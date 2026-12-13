@@ -1,94 +1,26 @@
 /**
  * The connection dialog's form data, declared in src/lib/db/connection-form.ts: a module with no React, icon or
  * component in its run-time graph, so a bundle without React (the VS Code extension's child, which serves
- * `engines/list`) can load it, and the table `DB_UI_CONFIG` is built from, entry by entry, with only an icon and a
- * colour added.
+ * `engines/list`) can load it.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import ts from "typescript";
 import * as uiConfig from "@/lib/db-ui-config";
-import { DB_UI_CONFIG } from "@/lib/db-ui-config";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
 import * as form from "@/lib/db/connection-form";
-import { DEFAULT_CONNECTION_TYPE } from "@/lib/db/default-connection-type";
-import {
-  CONNECTION_FORM,
-  CONNECTION_PICKER_ORDER,
-  connectionFieldHint,
-  connectionFieldPlaceholder,
-  connectionFieldPlacement,
-  offersSslPanel,
-} from "@/lib/db/connection-form";
-import type { DatabaseType } from "@/lib/types";
+import * as fieldRules from "@/lib/db/connection-field-rules";
 
 const ROOT = join(import.meta.dir, "..", "..", "..", "..");
 const MODULE = join(ROOT, "src/lib/db/connection-form.ts");
-const EVERY_TYPE = [...EXTERNAL_DATABASE_TYPES, "libredb"] as DatabaseType[];
 const MOVED_READERS = [
-  "offersSslPanel",
+  "sslPanelOffered",
   "connectionFieldLabel",
   "connectionFieldPlaceholder",
   "connectionFieldHint",
-  "connectionFieldPlacement",
-  "connectionFieldShown",
-  "connectionFieldRefusal",
 ] as const;
-
-// The picker order must cover the whole DatabaseType union, because this form is also the EDIT
-// form: a type missing here renders the edit dialog with no tile selected. Keyed by
-// DatabaseType, so adding a provider to the union fails `typecheck` on the missing key
-// instead of silently dropping it from the UI. Set an entry to false only to hide a type
-// on purpose, and say why.
-const PICKER_COVERAGE: Record<DatabaseType, boolean> = {
-  postgres: true,
-  mysql: true,
-  sqlite: true,
-  oracle: true,
-  db2: true,
-  mssql: true,
-  mongodb: true,
-  redis: true,
-  libredb: true,
-  couchbase: true,
-  clickhouse: true,
-  druid: true,
-  // Both search ids are selectable: the same form EDITS an existing connection, so
-  // an omitted type leaves the picker with nothing selected for a connection the
-  // product can otherwise open (issue #424 Phase 1).
-  elasticsearch: true,
-  opensearch: true,
-  trino: true,
-  cassandra: true,
-  libsql: true,
-  duckdb: true,
-  prometheus: true,
-  kafka: true,
-  etcd: true,
-  neo4j: true,
-  milvus: true,
-  qdrant: true,
-  weaviate: true,
-  influxdb: true,
-  influxdb3: true,
-  oxia: true,
-  databend: true,
-  bigquery: true,
-  s3: true,
-  kubernetes: true,
-  mqtt: true,
-  firestore: true,
-  rabbitmq: true,
-  snowflake: true,
-  spark: true,
-  opcua: true,
-  mtconnect: true,
-  modbus: true,
-  netconf: true,
-  snmp: true,
-  sparkplug: true,
-};
+/** The dialog's two field rule evaluators, which db-ui-config re-exports from the shared rule module. */
+const RULE_READERS = ["connectionFieldShown", "connectionFieldRefusal"] as const;
 
 /**
  * Every specifier a file loads at run time: value imports and re-exports, never a type-only one, and every
@@ -189,7 +121,6 @@ describe("src/lib/db/connection-form.ts", () => {
     ).toEqual([]);
     expect(files.filter((f) => f.startsWith(join(ROOT, "src/components")))).toEqual([]);
     expect(specifiers).toContain("@/lib/db/connection-fields");
-    expect(specifiers).toContain("@/lib/kubernetes/kubeconfig-import");
   });
 
   test("its type graph reaches no React, icon, component or dialog-table module either", () => {
@@ -217,38 +148,6 @@ describe("src/lib/db/connection-form.ts", () => {
     expect(run.exitCode).toBe(0);
   });
 
-  test("DB_UI_CONFIG is CONNECTION_FORM plus an icon and a colour, for every type", () => {
-    expect(Object.keys(CONNECTION_FORM).sort()).toEqual([...EVERY_TYPE].sort());
-    for (const type of EVERY_TYPE) {
-      const { icon, color, ...rest } = DB_UI_CONFIG[type];
-      expect({ type, rest }).toEqual({ type, rest: { ...CONNECTION_FORM[type] } });
-      expect({ type, keys: Object.keys(DB_UI_CONFIG[type]) }).toEqual({
-        type,
-        keys: ["icon", "color", ...Object.keys(CONNECTION_FORM[type])],
-      });
-      expect({ type, icon: icon !== undefined, color: typeof color }).toEqual({ type, icon: true, color: "string" });
-      expect({ type, branded: "icon" in CONNECTION_FORM[type] || "color" in CONNECTION_FORM[type] }).toEqual({
-        type,
-        branded: false,
-      });
-    }
-  });
-
-  test("credentialWarnings stays a getter on both tables", () => {
-    for (const type of EVERY_TYPE) {
-      for (const [name, table] of [
-        ["CONNECTION_FORM", CONNECTION_FORM],
-        ["DB_UI_CONFIG", DB_UI_CONFIG],
-      ] as const) {
-        expect({
-          type,
-          name,
-          getter: typeof Object.getOwnPropertyDescriptor(table[type], "credentialWarnings")?.get,
-        }).toEqual({ type, name, getter: "function" });
-      }
-    }
-  });
-
   test("db-ui-config re-exports the moved readers rather than copies", () => {
     const uiExports: Record<string, unknown> = { ...uiConfig };
     const formExports: Record<string, unknown> = { ...form };
@@ -258,120 +157,20 @@ describe("src/lib/db/connection-form.ts", () => {
         same: true,
       });
     }
+    // The two field rule evaluators are the shared rule module's own, which the test-connection path reads too, and
+    // the form table no longer holds them.
+    const ruleExports: Record<string, unknown> = { ...fieldRules };
+    for (const name of RULE_READERS) {
+      expect({
+        name,
+        same: typeof ruleExports[name] === "function" && uiExports[name] === ruleExports[name],
+        inForm: name in formExports,
+      }).toEqual({ name, same: true, inForm: false });
+    }
     // The read-only control's two sentences are re-exported the same way: one string, never a copy.
     expect([uiConfig.READ_ONLY_TOGGLE_HINT, uiConfig.READ_ONLY_FIXED_HINT]).toEqual([
       form.READ_ONLY_TOGGLE_HINT,
       form.READ_ONLY_FIXED_HINT,
-    ]);
-  });
-
-  test("offersSslPanel reads CONNECTION_FORM", () => {
-    for (const type of EVERY_TYPE) {
-      expect({ type, offered: offersSslPanel(type) }).toEqual({
-        type,
-        offered: CONNECTION_FORM[type].showSslPanel !== false,
-      });
-    }
-  });
-
-  test("the four v0 rows hold the values part 2's table derives", () => {
-    expect(CONNECTION_FORM.postgres).toMatchObject({ label: "PostgreSQL", defaultPort: "5432" });
-    expect(CONNECTION_FORM.mysql).toMatchObject({ label: "MySQL", defaultPort: "3306" });
-    expect(CONNECTION_FORM.mssql).toMatchObject({ label: "SQL Server", defaultPort: "1433" });
-    expect(CONNECTION_FORM.mongodb).toMatchObject({ label: "MongoDB", defaultPort: "27017" });
-    for (const type of ["postgres", "mysql", "mssql", "mongodb"] as const) {
-      expect({ type, defaultHost: CONNECTION_FORM[type].defaultHost, ssl: offersSslPanel(type) }).toEqual({
-        type,
-        defaultHost: undefined,
-        ssl: true,
-      });
-    }
-    expect(connectionFieldPlacement(CONNECTION_FORM.mssql, "instanceName")).toBe("advanced");
-    expect(connectionFieldHint(CONNECTION_FORM.mssql, "instanceName")).toBe(
-      "For named instances (e.g. SQLEXPRESS). Leave empty for default instance.",
-    );
-    expect(connectionFieldPlacement(CONNECTION_FORM.mongodb, "authSource")).toBe("open");
-    expect(connectionFieldHint(CONNECTION_FORM.mongodb, "authSource")).toBe(
-      "The database the user was created in, usually admin. Leave empty when the credentials live in the database above.",
-    );
-    expect(connectionFieldPlaceholder(CONNECTION_FORM.mongodb, "connectionString", "")).toBe(
-      "mongodb://localhost:27017/mydb  or  mongodb+srv://...",
-    );
-  });
-});
-
-describe("CONNECTION_PICKER_ORDER", () => {
-  test("starts with the product's default connection type, the one constant every no-connection reader names", () => {
-    expect(form.DEFAULT_CONNECTION_TYPE).toBe(DEFAULT_CONNECTION_TYPE);
-    expect(CONNECTION_PICKER_ORDER[0]).toBe(DEFAULT_CONNECTION_TYPE);
-  });
-
-  test("offers every database type a connection can carry, each once", () => {
-    const expected = Object.entries(PICKER_COVERAGE)
-      .filter(([, selectable]) => selectable)
-      .map(([type]) => type)
-      .sort();
-    const offered: string[] = [...CONNECTION_PICKER_ORDER].sort();
-    expect(offered).toEqual(expected);
-    expect(new Set(CONNECTION_PICKER_ORDER).size).toBe(CONNECTION_PICKER_ORDER.length);
-    expect(Object.isFrozen(CONNECTION_PICKER_ORDER)).toBe(true);
-  });
-
-  test("keeps the picker's shipped order", () => {
-    expect(CONNECTION_PICKER_ORDER).toEqual([
-      "postgres",
-      "mysql",
-      "sqlite",
-      "oracle",
-      "mssql",
-      "mongodb",
-      "couchbase",
-      "redis",
-      "libredb",
-      "clickhouse",
-      "druid",
-      "elasticsearch",
-      "opensearch",
-      "trino",
-      "cassandra",
-      "libsql",
-      "duckdb",
-      "prometheus",
-      "kafka",
-      "etcd",
-      "db2",
-      "neo4j",
-      "milvus",
-      "qdrant",
-      "influxdb",
-      "influxdb3",
-      "oxia",
-      "databend",
-      "bigquery",
-      "s3",
-      "kubernetes",
-      "mqtt",
-      "firestore",
-      "rabbitmq",
-      "snowflake",
-      "opcua",
-      "snmp",
-      "sparkplug",
-      "spark",
-      "mtconnect",
-      "modbus",
-      "netconf",
-      "weaviate",
-    ]);
-  });
-
-  test("puts the four v0 engines in part 2 criterion 2's order", () => {
-    const v0 = ["postgres", "mssql", "mysql", "mongodb"];
-    expect(CONNECTION_PICKER_ORDER.filter((type) => v0.includes(type))).toEqual([
-      "postgres",
-      "mysql",
-      "mssql",
-      "mongodb",
     ]);
   });
 });

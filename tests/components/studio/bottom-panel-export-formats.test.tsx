@@ -1,10 +1,12 @@
 /**
- * The result export menu's SQL formats, read per dialect (vector-family spec 3.10, R46 C4, BACKLOG U69).
+ * The result export menu's SQL formats, read from the active engine's catalog entry (vector-family spec 3.10, R46 C4,
+ * backlog U69).
  *
- * R46 C4 measured the Export menu of seven engines offering SQL INSERT and DDL; each keeps both here, under its
- * own language and dialect. Qdrant's record declines them, and so does a synthetic dialect record, which no shipped
- * engine has, so the rule is pinned apart from any engine: both the Export and the Copy items must leave them out. The registry is mocked for that one name only and the mock is
- * process-wide, so this file is separate from `BottomPanel.test.tsx`.
+ * R46 C4 measured the Export menu of seven engines offering SQL INSERT and DDL; each keeps both under its own entry,
+ * here or in the engine's own tests. A crafted copy of an entry that offers them declines them, and so does a planted
+ * package engine's own dialect row, which no shipped engine states, so the rule is pinned apart from any
+ * engine: both the Export and the Copy items must leave them out. Nothing is mocked: each case renders the panel inside
+ * the catalog it names.
  */
 import "../../setup-dom";
 import "../../helpers/mock-sonner";
@@ -12,30 +14,18 @@ import "../../helpers/mock-navigation";
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import React from "react";
-import { cleanup, render, within } from "@testing-library/react";
+import { cleanup, within } from "@testing-library/react";
+import {
+  bundledClientCatalog,
+  defaultClientCatalog,
+  renderWithEngineCatalog as render,
+} from "../../helpers/engine-catalog";
 import userEvent from "@testing-library/user-event";
-import type { DialectSpec } from "@/lib/db/query-dialects";
+import { BottomPanel } from "@/components/studio/BottomPanel";
+import type { ClientCatalog } from "@/lib/catalog/client-catalog";
 import type { ProviderCapabilities } from "@/lib/db/types";
-
-const SYNTHETIC_DIALECT = "synthetic-declines-sql";
-const DECLINES_SQL_EXPORT: DialectSpec = {
-  tabType: "kafka",
-  offersColumnProfiling: false,
-  offersCodeGeneration: false,
-  offersCountQuery: false,
-  offersSqlExport: false,
-};
-
-const realDialects = { ...(await import("@/lib/db/query-dialects")) };
-mock.module("@/lib/db/query-dialects", () => ({
-  ...realDialects,
-  dialectSpec: (capabilities: ProviderCapabilities | undefined) =>
-    (capabilities?.queryDialect as string | undefined) === SYNTHETIC_DIALECT
-      ? DECLINES_SQL_EXPORT
-      : realDialects.dialectSpec(capabilities),
-}));
-
-const { BottomPanel } = await import("@/components/studio/BottomPanel");
+import type { DatabaseConnection } from "@/lib/types";
+import { plantedEditorEngine } from "../../helpers/planted-editor-engine";
 
 const ALL_ITEMS = [
   "Export as CSV",
@@ -73,7 +63,15 @@ function capabilitiesOf(overrides: Partial<ProviderCapabilities>): ProviderCapab
 }
 
 /** Opens the Export menu over a one-row result and lists its items, Export and Copy alike. */
-async function exportMenuItems(capabilities: ProviderCapabilities | null): Promise<string[]> {
+async function exportMenuItems(
+  capabilities: ProviderCapabilities | null,
+  engine: string | null,
+  catalog: ClientCatalog = defaultClientCatalog(),
+): Promise<string[]> {
+  const activeConnection: DatabaseConnection | null =
+    engine === null
+      ? null
+      : { id: "c1", name: "Export", type: engine as DatabaseConnection["type"], createdAt: new Date("2026-01-01") };
   const props = {
     mode: "results",
     onSetMode: mock(() => {}),
@@ -84,7 +82,7 @@ async function exportMenuItems(capabilities: ProviderCapabilities | null): Promi
     runError: undefined,
     schema: [],
     schemaContext: "[]",
-    activeConnection: null,
+    activeConnection,
     metadata: capabilities === null ? null : { capabilities },
     historyKey: 0,
     savedKey: 0,
@@ -110,7 +108,9 @@ async function exportMenuItems(capabilities: ProviderCapabilities | null): Promi
     onExportResults: mock(() => {}),
     onCopyResults: mock(() => {}),
   };
-  const { getByText } = render(<BottomPanel {...(props as unknown as React.ComponentProps<typeof BottomPanel>)} />);
+  const { getByText } = render(<BottomPanel {...(props as unknown as React.ComponentProps<typeof BottomPanel>)} />, {
+    catalog,
+  });
   await userEvent.click(getByText("Export"));
   return within(document.body as HTMLElement)
     .getAllByRole("menuitem")
@@ -118,47 +118,40 @@ async function exportMenuItems(capabilities: ProviderCapabilities | null): Promi
 }
 
 /**
- * The seven engines R46 C4 probed, each by the language and dialect its provider declares, and InfluxDB
- * (InfluxQL), whose language is neither SQL nor JSON and declares no dialect (InfluxDB spec A.11).
+ * The engines R46 C4 probed, but those whose rows live in their own tests, each by the language and dialect its provider
+ * declares.
  */
-const PROBED: readonly (readonly [string, Partial<ProviderCapabilities>])[] = [
-  ["postgres", { queryLanguage: "sql" }],
-  ["mongodb", { queryLanguage: "json" }],
-  ["redis", { queryLanguage: "json", queryDialect: "redis" }],
-  ["libredb", { queryLanguage: "json", queryDialect: "libredb" }],
-  ["kafka", { queryLanguage: "json", queryDialect: "kafka" }],
-  ["etcd", { queryLanguage: "json", queryDialect: "etcd" }],
-  ["prometheus", { queryLanguage: "promql" }],
-  ["influxdb", { queryLanguage: "influxql" }],
-];
+const PROBED: readonly (readonly [string, Partial<ProviderCapabilities>])[] = [["postgres", { queryLanguage: "sql" }]];
 
 afterEach(() => cleanup());
 
-describe("the result export menu offers the SQL formats where the dialect says they apply", () => {
+describe("the result export menu offers the SQL formats where the engine's dialect row says they apply", () => {
   for (const [engine, declared] of PROBED) {
     test(`${engine} keeps both SQL formats in the Export and the Copy items`, async () => {
-      expect(await exportMenuItems(capabilitiesOf(declared))).toEqual(ALL_ITEMS);
+      expect(await exportMenuItems(capabilitiesOf(declared), engine)).toEqual(ALL_ITEMS);
     });
   }
 
-  test("capabilities that have not arrived keep both, as the menu always did", async () => {
-    expect(await exportMenuItems(null)).toEqual(ALL_ITEMS);
+  test("with no active connection both are kept, as the menu always did", async () => {
+    expect(await exportMenuItems(null, null)).toEqual(ALL_ITEMS);
   });
 
-  test("milvus, whose record declines them, loses both from the Export and the Copy items (vector-family spec 5.7)", async () => {
-    expect(await exportMenuItems(capabilitiesOf({ queryDialect: "milvus" }))).toEqual(WITHOUT_SQL);
+  test("an engine whose row declines them loses both before its capabilities arrive", async () => {
+    const declining = plantedEditorEngine();
+    expect(declining.engine.client.editor.dialect?.offersSqlExport).toBe(false);
+    expect(await exportMenuItems(null, declining.engine.id, declining.catalog)).toEqual(WITHOUT_SQL);
   });
 
-  test("qdrant, whose record declines them, loses both from the Export and the Copy items (vector-family spec 3.10)", async () => {
-    expect(await exportMenuItems(capabilitiesOf({ queryDialect: "qdrant" }))).toEqual(WITHOUT_SQL);
-  });
+  // A bundled engine's dialect row, crafted to say the opposite, had LibreDB's as its last subject: no bundled engine
+  // states one since its move into its provider package (#3182), and the next case holds both answers on planted
+  // package engines.
 
-  test("oxia, whose record declines them, loses both from the Export and the Copy items (SB2-4.4)", async () => {
-    expect(await exportMenuItems(capabilitiesOf({ queryDialect: "oxia" }))).toEqual(WITHOUT_SQL);
-  });
-
-  test("a dialect whose record declines them loses both, from the Export and the Copy items alike", async () => {
-    const declared = capabilitiesOf({ queryDialect: SYNTHETIC_DIALECT as ProviderCapabilities["queryDialect"] });
-    expect(await exportMenuItems(declared)).toEqual(WITHOUT_SQL);
+  test("a package engine's SQL export formats follow its own dialect row", async () => {
+    const declining = plantedEditorEngine();
+    expect(declining.engine.client.editor.dialect?.offersSqlExport).toBe(false);
+    expect(await exportMenuItems(declining.capabilities, declining.engine.id, declining.catalog)).toEqual(WITHOUT_SQL);
+    cleanup();
+    const offering = plantedEditorEngine({ offers: { offersSqlExport: true } });
+    expect(await exportMenuItems(offering.capabilities, offering.engine.id, offering.catalog)).toEqual(ALL_ITEMS);
   });
 });

@@ -532,6 +532,18 @@ describe("proxy", () => {
       await expectSessionRequired(res, "Authentication required");
     });
 
+    test("/api/engines without token answers 401 JSON: the engine catalog is not public", async () => {
+      const res = await proxy(createNextRequest("/api/engines"));
+
+      await expectSessionRequired(res, "Authentication required");
+    });
+
+    test("/api/db/objects/request without token answers 401 JSON: a package's request is not public", async () => {
+      const res = await proxy(createNextRequest("/api/db/objects/request"));
+
+      await expectSessionRequired(res, "Authentication required");
+    });
+
     test("/api/db/query with an expired token answers 401 JSON, not a redirect", async () => {
       const res = await proxy(createNextRequest("/api/db/query", await createToken("user", "-1h")));
 
@@ -700,7 +712,7 @@ describe("proxy", () => {
       // unauthenticated route past this middleware with NO matcher edit at all.
       // That is why the drive path this task added is one the matcher DOES route
       // (asserted above), guarded by a credential rather than by a path rule.
-      // The repo records the same dot-rule consequence in docs/BACKLOG.md A2.
+      // The repo records the same dot-rule consequence in backlog A2.
       const matcher = new RegExp(`^${config.matcher[0]}$`);
 
       expect(matcher.test("/.well-known/workflow/v1/flow")).toBe(false);

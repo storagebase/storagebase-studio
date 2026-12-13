@@ -1,12 +1,13 @@
 import { expect, test } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Gate 2 and gate 5 for the MQTT provider (#1635).
  * The unit and integration tests drive the provider over a recorded transport, so they prove the code is
  * right and nothing about whether a user can reach it. What a new type-id needs in order to be SELECTABLE
  * lives outside the provider, and the connection dialog's fields for MQTT are declarations
- * (`DatabaseUIConfig`, `READ_ONLY_ENFORCED`), which is why this runs in a browser.
+ * (`DatabaseUIConfig`, the engine record's `grants.readOnlyEnforced`), which is why this runs in a browser.
  *
  * The refusals here are answered before any socket opens, so no broker is needed: a `$share/` filter is
  * refused by the provider's own reader, and the two of them are asserted by their own text.
@@ -24,14 +25,26 @@ test.describe("MQTT in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    // By name, not by position: the header draws Show ERD Diagram before it once the sample's capabilities load,
-    // and `.first()` clicked that instead whenever they had loaded before the click.
-    await page.getByRole("button", { name: "New connection", exact: true }).click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
   test("is offered as its own driver", async ({ page }) => {
     await expect(page.locator('[role="dialog"]').getByRole("button", { name: "MQTT", exact: true })).toBeVisible();
+  });
+
+  test("its picker option draws the icon and colour its package's presentation declares, not the neutral icon", async ({
+    page,
+  }) => {
+    const option = page.locator('[role="dialog"]').getByRole("button", { name: "MQTT", exact: true });
+    await expect(option.locator("svg.lucide-database")).toHaveCount(0);
+    // The legacy mark the manifest states: a dot and three widening arcs, in Studio's own 24-unit frame.
+    const mark = option.locator('svg[viewBox="0 0 24 24"]');
+    await expect(mark.locator("circle")).toHaveCount(1);
+    await expect(mark.locator("path")).toHaveCount(3);
+    // Chosen, the option draws its declared identity colour.
+    await option.click();
+    await expect(mark).toHaveClass(/(^|\s)text-hue-pink-alt(\s|$)/);
   });
 
   test("selecting MQTT prefills port 1883 and offers no connection string", async ({ page }) => {

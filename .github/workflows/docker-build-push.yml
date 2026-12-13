@@ -4,12 +4,11 @@ on:
   push:
     branches:
       - main
-      - 'feat/**'
-      - 'fix/**'
-  # Version and latest tags are published ONLY from a release: a branch push
-  # (including any PR merge to main) must never overwrite a pinned version tag
-  # or move latest. main pushes publish the mutable "main" tag; feature/fix
-  # branches publish "dev"; both always publish an immutable sha- tag.
+  # Version and latest tags are published ONLY from a release: a push to main
+  # (any PR merge) must never overwrite a pinned version tag or move latest.
+  # main pushes publish the mutable "main" tag and an immutable sha- tag.
+  # Other branches build no image: the "dev" tag they used to move is no longer
+  # published (tests/unit/workflow-triggers.test.ts, "image builds").
   release:
     types: [published]
   workflow_dispatch:
@@ -19,7 +18,7 @@ on:
         required: true
         type: string
       publish_latest:
-        description: 'Also move the latest tag to this version (set by the release chain; leave false for backfills of old versions)'
+        description: 'Also move the latest tag to this version (set by the release chain; leave false for backfills of old versions). A release candidate never moves it, whatever this says.'
         required: false
         default: false
         type: boolean
@@ -35,7 +34,7 @@ on:
           - alpine-slim
 
 # Cancel an in-progress build when a newer commit is pushed to the same ref,
-# so rapid pushes to a feature/fix branch don't stack multi-arch builds.
+# so rapid pushes to main don't stack multi-arch builds.
 concurrency:
   group: docker-build-${{ github.ref }}
   cancel-in-progress: true
@@ -43,10 +42,14 @@ concurrency:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/${{ github.event.repository.name }}
+  # Every build is a two-architecture manifest: main, releases and dispatches all
+  # publish tags users pull. arm64 has no native runner in this job, so buildx
+  # emulates it through QEMU, which is most of this job's runtime.
+  PLATFORMS: linux/amd64,linux/arm64
 
 jobs:
   # Everything that is the same for all three image variants, resolved once:
-  # the gates, the version, the platform list and whether the Docker Hub mirror
+  # the gates, the version and whether the Docker Hub mirror
   # is in play. The build job below fans out over the variants and would
   # otherwise run ESLint and tsc three times on one commit and ask
   # distribution/channels.yaml the same question three times.
@@ -62,7 +65,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.extract-version.outputs.version }}
-      platforms: ${{ steps.platforms.outputs.list }}
+      prerelease: ${{ steps.extract-version.outputs.prerelease }}
       dockerhub: ${{ steps.dockerhub.outputs.enabled }}
       variants: ${{ steps.variants.outputs.matrix }}
 
@@ -84,10 +87,10 @@ jobs:
       - name: Run TypeScript type check
         run: bun run typecheck
         env:
-          # The whole-tree type check peaks near Node's default heap of about 4 GB
-          # on this runner, so it raises the heap as ci.yml does
-          # (tests/unit/ci-node-heap.test.ts).
-          NODE_OPTIONS: --max-old-space-size=6144
+          # The whole-tree type check outgrew Node's default heap of about 4 GB
+          # on this runner and then a 6 GB one, so it raises the heap as ci.yml
+          # does (tests/unit/ci-node-heap.test.ts).
+          NODE_OPTIONS: --max-old-space-size=8192
 
       - name: Extract version from package.json or branch name
         id: extract-version
@@ -103,39 +106,20 @@ jobs:
           else
             VERSION=$(bun -e "console.log(require('./package.json').version)")
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z][0-9A-Za-z.-]*)?$'; then
-            echo "Version '$VERSION' is not a valid semver (no v prefix) - refusing to tag images" >&2
-            exit 1
-          fi
+          # A release (x.y.z) or a release candidate (x.y.z-rc.N) and nothing
+          # else: the module refuses any other shape with its reason, and the
+          # step stops here before writing an output. Its prerelease answer
+          # keeps a candidate off latest, the chart and the Docker Hub listing
+          # below, whatever the event or the publish_latest input says.
+          TRACK=$(node scripts/release-track.mjs "$VERSION")
           if [ "$EVENT_NAME" = "release" ] && [ "$RELEASE_TAG" != "$VERSION" ]; then
             echo "Release tag '$RELEASE_TAG' does not match package.json version '$VERSION' - refusing to publish mismatched image tags" >&2
             exit 1
           fi
           echo "version=${VERSION}" >> $GITHUB_OUTPUT
+          printf '%s\n' "$TRACK" >> "$GITHUB_OUTPUT"
           echo "Version: ${VERSION}"
-
-      - name: Resolve build platforms
-        id: platforms
-        # arm64 has no native runner in this job, so buildx emulates it through
-        # QEMU: native module compilation in the deps stage plus a full
-        # `next build` run under emulation, which is most of this job's runtime.
-        # A feature-branch push only produces the mutable "dev" tag, consumed by
-        # the amd64 Channel E2E job below and nothing else, so paying for arm64
-        # on every commit of a PR buys nothing. main, releases and manual
-        # dispatches (the release chain) always build the full manifest.
-        # Single source of truth: the QEMU step and the build step below both
-        # read this output, so they cannot drift into "two arches, no emulator".
-        env:
-          # Via env, not inline interpolation: a branch name reaches this step
-          # and git allows characters a shell would reinterpret.
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-        run: |
-          if [ "$EVENT_NAME" = "push" ] && [ "$REF" != "refs/heads/main" ]; then
-            echo "list=linux/amd64" >> "$GITHUB_OUTPUT"
-          else
-            echo "list=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
-          fi
+          echo "$TRACK"
 
       # The image variants, and the one place they are listed (#840). The build
       # and Channel E2E jobs both consume this output, so they cannot drift into
@@ -229,7 +213,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
 
       - name: Set up QEMU for multi-platform builds
-        if: contains(needs.prepare.outputs.platforms, 'arm64')
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
@@ -295,7 +278,7 @@ jobs:
           # The variant suffix is written into each tag rather than set through
           # the action's `flavor`, which would have to carry an empty suffix for
           # the default image. `:0.16.2`, `:0.16.2-alpine`, `:0.16.2-alpine-slim`
-          # and the same three for latest/main/dev and the immutable sha- tag.
+          # and the same three for latest/main and the immutable sha- tag.
           tags: |
             type=raw,value=${{ needs.prepare.outputs.version }}${{ matrix.suffix }},enable=${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
             # latest moves on a real release event, or on the release chain's
@@ -303,12 +286,15 @@ jobs:
             # A plain manual dispatch (backfilling an old version) must never
             # move latest - the 0.9.46 chain shipped with latest stuck on the
             # previous release because dispatch could not move it at all.
+            # A release candidate never moves it, on either path: a prerelease
+            # a person publishes fires the release event too, and a recovery
+            # dispatch may pass publish_latest=true. Only prerelease == 'false'
+            # opens it, so an unknown track keeps latest where it is.
             # Keep this "release context" condition in step with the
             # dispatch-helm-release job's if: below - if they drift, the
             # chart dispatch and the latest tag disagree on what a release is.
-            type=raw,value=latest${{ matrix.suffix }},enable=${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true) }}
+            type=raw,value=latest${{ matrix.suffix }},enable=${{ needs.prepare.outputs.prerelease == 'false' && (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true)) }}
             type=raw,value=main${{ matrix.suffix }},enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-            type=raw,value=dev${{ matrix.suffix }},enable=${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
             type=sha,prefix=sha-,suffix=${{ matrix.suffix }}
 
       - name: Build and push Docker image
@@ -325,14 +311,14 @@ jobs:
           # them evicting each other's cache on every run.
           cache-from: type=gha,scope=${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
-          platforms: ${{ needs.prepare.outputs.platforms }}
+          platforms: ${{ env.PLATFORMS }}
           build-args: |
             JWT_SECRET_BUILD=build-time-placeholder-secret-32ch
             ADMIN_PASSWORD_BUILD=build
             USER_PASSWORD_BUILD=build
 
       # Release-context builds only, matching the version-tag condition above:
-      # branch pushes move the mutable main/dev tags, and signing an image no
+      # main pushes move the mutable main tag, and signing an image no
       # user installs only adds noise to the transparency log.
       #
       # Subject is the digest, never a tag - latest/main move, and the manifest
@@ -358,7 +344,7 @@ jobs:
           echo "**Variant:** ${{ matrix.variant }} (${{ matrix.dockerfile }})" >> $GITHUB_STEP_SUMMARY
           echo "**Version:** ${{ needs.prepare.outputs.version }}" >> $GITHUB_STEP_SUMMARY
           echo "**Docker Hub mirror:** ${{ needs.prepare.outputs.dockerhub }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Platforms:** ${{ needs.prepare.outputs.platforms }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Platforms:** ${{ env.PLATFORMS }}" >> $GITHUB_STEP_SUMMARY
           echo "**Image:** ${{ steps.image.outputs.name }}" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Tags:" >> $GITHUB_STEP_SUMMARY
@@ -370,7 +356,7 @@ jobs:
   # Browser E2E of the embedded samples against the image THIS run pushed
   # (docker channel of scripts/channel-embedded-sample-e2e.sh). The image is
   # already on GHCR - this cannot un-push it - but a red run blocks the
-  # release chain below and flags broken packaging on branch builds.
+  # release chain below and flags broken packaging on main builds.
   #
   # ONE RUN PER VARIANT, and that is the point of the matrix rather than a
   # convenience. `e2e/embedded-samples.spec.ts` waits on `.monaco-editor`, and
@@ -441,7 +427,7 @@ jobs:
     # runs only AFTER a successful publish: the version-bump merge's own
     # helm-release run ends as a no-op at its image gate, and this dispatch
     # re-triggers it now that the image exists. Release context only -
-    # main/dev branch builds must not publish charts - and a failed build
+    # main branch builds must not publish charts - and a failed build
     # dispatches nothing, so the chart correctly stays unpublished. Separate
     # job so actions:write is never granted to ordinary branch builds, and
     # the dispatch targets THIS run's ref so the chart is released from the
@@ -450,16 +436,19 @@ jobs:
     # condition as the latest-tag enable in the metadata step above - keep
     # the two in step. channel-e2e gates the dispatch: a release image that
     # fails the packaged-artifact browser test must not fan out to the chart.
+    # A release candidate dispatches no chart: helm-release.yml refuses a
+    # candidate appVersion on its own, and this keeps the chain from asking.
     name: Dispatch Helm chart release
-    needs: [build-and-push, channel-e2e]
+    needs: [prepare, build-and-push, channel-e2e]
     # The variant clause is the recovery path's guard, not part of the release
     # condition: a dispatch that rebuilt ONE leg beside two that already
     # published must not re-release a chart whose contents did not change, and
     # #167 then blocks the retry a real chart change needs.
     if: >-
-      github.event_name == 'release' ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true &&
-       (inputs.variant == '' || inputs.variant == 'all'))
+      needs.prepare.outputs.prerelease == 'false' &&
+      (github.event_name == 'release' ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true &&
+        (inputs.variant == '' || inputs.variant == 'all')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -517,9 +506,11 @@ jobs:
   # Same two gates as the mirror push itself: the token says CI *can* reach
   # Docker Hub, update.ci_enabled in distribution/channels.yaml says it
   # *should*. Release context only, so a branch build never rewrites the public
-  # page. Not continue-on-error: by the time this runs the images are published
-  # and a red job unpublishes nothing, so the only thing a swallowed failure
-  # buys is another listing that silently falls behind. The full_description cap
+  # page, and never for a release candidate, since the listing describes the
+  # image latest points at. Not continue-on-error: by the time this runs the
+  # images are published and a red job unpublishes nothing, so the only thing a
+  # swallowed failure buys is another listing that silently falls behind. The
+  # full_description cap
   # (25000 BYTES, measured against the live API, not characters) is held by
   # tests/unit/dockerhub-listing.test.ts, which fails the PR that
   # crosses it rather than the release that follows it.
@@ -528,6 +519,7 @@ jobs:
     needs: [prepare, build-and-push]
     if: >-
       needs.prepare.outputs.dockerhub == 'true' &&
+      needs.prepare.outputs.prerelease == 'false' &&
       vars.DOCKER_HUB_ORGANIZATION != '' &&
       (github.event_name == 'release' ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_latest == true))

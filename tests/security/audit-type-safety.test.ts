@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { beforeAll, afterAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createMockRequest, parseResponseJSON } from "../helpers/mock-next";
-import { createMockProvider } from "../helpers/mock-provider";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { getServerAuditBuffer, sanitizeAuditInput } from "@/lib/audit";
+import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../helpers/committed-package-catalog";
 
 /**
  * Threat: a non-string value reaching the authoritative stdout audit line unbounded, breaking the
@@ -17,8 +18,11 @@ import { getServerAuditBuffer, sanitizeAuditInput } from "@/lib/audit";
  * the real sanitizer against the real route.
  */
 
-const mockProvider = createMockProvider();
-const mockGetOrCreateProvider = mock(async () => mockProvider as never);
+// PostgreSQL, the connection type the cases here name, is served by its provider package (#3177), so the file installs
+// the catalog serving it.
+const fileCatalog = () => servingCommittedPackages("provider-postgres");
+beforeAll(() => installServerCatalog(fileCatalog()));
+afterAll(forgetServerCatalog);
 const mockGetSession = mock(
   async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
 );
@@ -45,24 +49,22 @@ mock.module("@/lib/seed/resolve-connection", () => {
       this.name = "SeedConnectionError";
     }
   }
+  const connectionOfBody = mock(async (body: Record<string, unknown>) => {
+    if (!body.connection && !body.connectionId) {
+      throw new SeedConnectionError("Either connection or connectionId is required", 400);
+    }
+    return body.connection;
+  });
   return {
-    resolveConnection: mock(async (body: Record<string, unknown>) => {
-      if (!body.connection && !body.connectionId) {
-        throw new SeedConnectionError("Either connection or connectionId is required", 400);
-      }
-      return body.connection;
-    }),
+    // The served resolve the route reads: the same resolution, with the record of the resolved type's engine, a legacy
+    // engine's, as the server catalog holds it.
+    resolveServedConnection: async (body: Record<string, unknown>) => {
+      const connection = (await connectionOfBody(body)) as { type?: unknown };
+      return { connection, engine: servedEngineRecord(connection.type) };
+    },
     SeedConnectionError,
   };
 });
-
-mock.module("@/lib/db", () => ({
-  getOrCreateProvider: mockGetOrCreateProvider,
-  createDatabaseProvider: mock(async () => mockProvider),
-  removeProvider: mock(async () => {}),
-  clearProviderCache: mock(async () => {}),
-  getProviderCacheStats: mock(() => ({ size: 0, connections: [] })),
-}));
 
 const { POST } = await import("@/app/api/db/maintenance/route");
 

@@ -1,13 +1,27 @@
 import "../setup-dom";
 
 import { describe, test, expect, mock } from "bun:test";
-import { renderHook, act } from "@testing-library/react";
+import { DIALECT_REQUEST_MAX_BYTES } from "@libredb/provider-sdk/calls";
+import { act } from "@testing-library/react";
+import { defaultClientCatalog, renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
+import { PLANTED_REFUSAL_CODE, publishedPlantedClientCatalog } from "../helpers/planted-client-catalog";
+import { plantedEditorEngine } from "../helpers/planted-editor-engine";
+import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
 
 import { useConnectionAdapter } from "@/workspace/hooks/use-connection-adapter";
 import type { WorkspaceConnection, WorkspaceObjectReader } from "@/workspace/types";
 import { relationObjects, type DetailedObject } from "@/lib/db/detailed-object";
-import type { Container, DatabaseObject, KindCount, ObjectDetail, ProviderCapabilities } from "@/lib/db/types";
+import type {
+  Container,
+  DatabaseObject,
+  KindCount,
+  ObjectDetail,
+  ObjectRequestInput,
+  ProviderCapabilities,
+} from "@/lib/db/types";
+import type { ColumnSchema } from "@/lib/types";
 import { SAMPLED_MARKER } from "../fixtures/sampled-schema";
+import { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE, unknownTypeSentence } from "@/lib/db/type-id";
 
 // ── Test Data ───────────────────────────────────────────────────────────────
 
@@ -146,7 +160,7 @@ describe("useConnectionAdapter", () => {
   });
 
   /**
-   * etcd spec 3.4 and E13, on the embedded shell: a host's object may carry the readable ranges of
+   * #1089 3.4 and E13, on the embedded shell: a host's object may carry the readable ranges of
    * a user who is not root, and a piece can be a single key. The schema keeps the host's array for
    * the two generators, and `schemaContext`, which the AI panels post to the model, leaves it out.
    */
@@ -511,9 +525,18 @@ describe("useConnectionAdapter", () => {
   // ── Provider metadata (#427) ───────────────────────────────────────────
 
   describe("provider metadata", () => {
-    const redisCapabilities = {
+    // A planted engine with a dialect of its own, its name generated at run time, served in the catalog each case renders
+    // in beside the published catalog's engines (the other connection's PostgreSQL among them): the host declares the
+    // five members below for it.
+    const planted = plantedEditorEngine();
+    const plantedType = planted.engine.id as WorkspaceConnection["type"];
+    const published = defaultClientCatalog();
+    const catalog = {
+      catalog: { engines: [...published.engines, planted.engine], unavailable: published.unavailable },
+    };
+    const plantedCapabilities = {
       queryLanguage: "json",
-      queryDialect: "redis",
+      queryDialect: planted.capabilities.queryDialect,
       tablesAreDerivedGroupings: true,
       supportsMaintenance: true,
       maintenanceOperations: ["analyze"],
@@ -532,27 +555,29 @@ describe("useConnectionAdapter", () => {
 
     test("reports the active connection's declared capabilities", () => {
       const connections = [
-        makeWorkspaceConnection({ id: "c1", type: "redis", capabilities: redisCapabilities }),
+        makeWorkspaceConnection({ id: "c1", type: plantedType, capabilities: plantedCapabilities }),
         makeWorkspaceConnection({ id: "c2" }),
       ];
       const onSchemaFetch = mock(() => Promise.resolve([]));
 
-      const { result } = renderHook(() =>
-        useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      const { result } = renderHook(
+        () => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+        catalog,
       );
 
-      expect(result.current.metadata?.capabilities.queryDialect).toBe("redis");
+      expect(result.current.metadata?.capabilities.queryDialect).toBe(planted.capabilities.queryDialect);
     });
 
     test("follows the active connection when it changes", () => {
       const connections = [
-        makeWorkspaceConnection({ id: "c1", type: "redis", capabilities: redisCapabilities }),
+        makeWorkspaceConnection({ id: "c1", type: plantedType, capabilities: plantedCapabilities }),
         makeWorkspaceConnection({ id: "c2" }),
       ];
       const onSchemaFetch = mock(() => Promise.resolve([]));
 
-      const { result } = renderHook(() =>
-        useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      const { result } = renderHook(
+        () => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+        catalog,
       );
 
       act(() => {
@@ -565,12 +590,13 @@ describe("useConnectionAdapter", () => {
     test("passes the host's labels through when it declares them", () => {
       const labels = { vacuumAction: "Memory Doctor" } as unknown as NonNullable<WorkspaceConnection["labels"]>;
       const connections = [
-        makeWorkspaceConnection({ id: "c1", type: "redis", capabilities: redisCapabilities, labels }),
+        makeWorkspaceConnection({ id: "c1", type: plantedType, capabilities: plantedCapabilities, labels }),
       ];
       const onSchemaFetch = mock(() => Promise.resolve([]));
 
-      const { result } = renderHook(() =>
-        useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      const { result } = renderHook(
+        () => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+        catalog,
       );
 
       expect(result.current.metadata?.labels?.vacuumAction).toBe("Memory Doctor");
@@ -580,11 +606,12 @@ describe("useConnectionAdapter", () => {
     // a host that knows only the capabilities leaves the wording to studio's own
     // fallbacks, and every consumer reads labels through `?.` (#427).
     test("leaves labels absent when the host declares only capabilities", () => {
-      const connections = [makeWorkspaceConnection({ id: "c1", type: "redis", capabilities: redisCapabilities })];
+      const connections = [makeWorkspaceConnection({ id: "c1", type: plantedType, capabilities: plantedCapabilities })];
       const onSchemaFetch = mock(() => Promise.resolve([]));
 
-      const { result } = renderHook(() =>
-        useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      const { result } = renderHook(
+        () => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+        catalog,
       );
 
       expect(result.current.metadata?.labels).toBeUndefined();
@@ -781,6 +808,330 @@ describe("useConnectionAdapter and the object model", () => {
 });
 
 // =============================================================================
+// A host connection whose type names no provider (FND-1)
+// =============================================================================
+//
+// A host is ordinary JavaScript, so a `WorkspaceConnection` may carry a type this version of the
+// package has no provider for (one the host's own backend serves), no type, or a type that is not
+// text. The shell lists such a connection and never opens it, as the standalone connection hook
+// does since FND-1: it is never shown by itself, a pick of it is refused by name, and a host list
+// that gives the open connection such a type closes it without opening another and says why.
+describe("useConnectionAdapter and a host connection whose type names no provider (FND-1)", () => {
+  const ACME_SENTENCE = unknownTypeSentence("acmefoo");
+  const hostRecord = (record: object) => record as unknown as WorkspaceConnection;
+  const U = hostRecord({ id: "u", name: "Acme", type: "acmefoo" });
+  const N = hostRecord({ id: "n", name: "Untyped" });
+  const M = hostRecord({ id: "m", name: "Malformed", type: { id: "postgres" } });
+  const P1 = makeWorkspaceConnection({ id: "p1", name: "DB One" });
+  const P2 = makeWorkspaceConnection({ id: "p2", name: "DB Two" });
+
+  function adapterOver(initial: WorkspaceConnection[]) {
+    const onSchemaFetch = mock<(id: string) => Promise<DetailedObject[]>>(() => Promise.resolve([]));
+    const hook = renderHook(
+      ({ connections }) => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      { initialProps: { connections: initial } },
+    );
+    return { ...hook, onSchemaFetch };
+  }
+
+  test("a host connection of a served package engine is made active and its pick accepted", () => {
+    const S = hostRecord({ id: "s", name: "Acme Browse", type: "acmebrowse" });
+    const G = hostRecord({ id: "g", name: "Acme Gone", type: "acmegone" });
+    const onSchemaFetch = mock<(id: string) => Promise<DetailedObject[]>>(() => Promise.resolve([]));
+    const { result } = renderHook(
+      ({ connections }) => useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      {
+        initialProps: { connections: [G, S, P1] },
+        catalog: publishedPlantedClientCatalog(["acmebrowse"], ["acmegone"]).client,
+      },
+    );
+    expect(result.current.activeConnection?.id).toBe("s");
+
+    let answer: boolean | undefined;
+    act(() => {
+      answer = result.current.setActiveConnection(result.current.connections[2]);
+    });
+    expect([answer, result.current.activeConnection?.id]).toEqual([true, "p1"]);
+    act(() => {
+      answer = result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect([answer, result.current.activeConnection?.id]).toEqual([true, "s"]);
+    expect(result.current.connectionRefusal).toBeNull();
+
+    act(() => {
+      answer = result.current.setActiveConnection(result.current.connections[0]);
+    });
+    expect([answer, result.current.activeConnection?.id]).toEqual([false, "s"]);
+    expect(result.current.connectionRefusal).toEqual({
+      title: "Connection unavailable",
+      description: `Acme Gone: ${unavailableTypeSentence("acmegone", [PLANTED_REFUSAL_CODE])}`,
+    });
+  });
+
+  test("opens on the first connection a provider can open, not on the first one listed", () => {
+    expect(adapterOver([U, P1]).result.current.activeConnection?.id).toBe("p1");
+    expect(adapterOver([N, M, P1]).result.current.activeConnection?.id).toBe("p1");
+  });
+
+  test("opens on no connection when no listed connection can be opened, and lists each as the host gave it", () => {
+    const { result } = adapterOver([U, N]);
+
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.connections.map((c): unknown[] => [c.id, c.type])).toEqual([
+      ["u", "acmefoo"],
+      ["n", undefined],
+    ]);
+    // Said on the workspace's line, which is drawn below the mobile breakpoint too, where no sidebar marks the rows.
+    expect(result.current.connectionRefusal).toEqual({
+      title: "Connection unavailable",
+      description: `Acme: ${ACME_SENTENCE}`,
+    });
+  });
+
+  test("a dismissed line for a list with nothing to open stays dismissed while the host passes the same list again", () => {
+    const { result, rerender } = adapterOver([U, N]);
+    act(() => {
+      result.current.dismissConnectionRefusal();
+    });
+
+    rerender({ connections: [U, N] });
+
+    expect(result.current.connectionRefusal).toBeNull();
+    expect(result.current.activeConnection).toBeNull();
+  });
+
+  test("a connection the host withdraws falls back past one whose type names no provider", () => {
+    const { result, rerender } = adapterOver([P1, P2]);
+    expect(result.current.activeConnection?.id).toBe("p1");
+
+    rerender({ connections: [U, P2] });
+
+    expect(result.current.activeConnection?.id).toBe("p2");
+  });
+
+  test("clearing the selection falls back to the first connection a provider can open", () => {
+    const { result } = adapterOver([U, P1, P2]);
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[2]);
+    });
+    expect(result.current.activeConnection?.id).toBe("p2");
+
+    act(() => {
+      result.current.setActiveConnection(null);
+    });
+
+    expect(result.current.activeConnection?.id).toBe("p1");
+  });
+
+  test("never reads the declared capabilities of a connection that cannot be opened", () => {
+    const capabilities = { queryLanguage: "sql" } as unknown as ProviderCapabilities;
+    const { result } = adapterOver([hostRecord({ id: "u", name: "Acme", type: "acmefoo", capabilities })]);
+
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.metadata).toBeNull();
+  });
+
+  test("reads no declared capabilities while no connection is open, whatever ids the host left out", () => {
+    const capabilities = { queryLanguage: "sql" } as unknown as ProviderCapabilities;
+    const { result } = adapterOver([hostRecord({ name: "Acme", type: "acmefoo", capabilities })]);
+
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.metadata).toBeNull();
+  });
+
+  test("a pick of it is refused by name and changes nothing", () => {
+    const { result, onSchemaFetch } = adapterOver([P1, U]);
+    let answer: boolean | undefined;
+
+    act(() => {
+      answer = result.current.setActiveConnection(result.current.connections[1]);
+    });
+
+    expect(answer).toBe(false);
+    expect(result.current.activeConnection?.id).toBe("p1");
+    expect(result.current.connectionRefusal).toEqual({
+      title: "Connection unavailable",
+      description: `Acme: ${ACME_SENTENCE}`,
+    });
+    expect(onSchemaFetch.mock.calls.map(([id]) => id)).not.toContain("u");
+  });
+
+  test("a connection with no type, a type that is not text, or no name is refused in its own words", () => {
+    const { result } = adapterOver([P1, N, M, hostRecord({ id: "x", type: "acmefoo" })]);
+    const refusalOf = (index: number) => {
+      act(() => {
+        result.current.setActiveConnection(result.current.connections[index]);
+      });
+      return result.current.connectionRefusal?.description;
+    };
+
+    expect(refusalOf(1)).toBe(`Untyped: ${ABSENT_TYPE_SENTENCE}`);
+    expect(refusalOf(2)).toBe(`Malformed: ${MALFORMED_TYPE_SENTENCE}`);
+    expect(refusalOf(3)).toBe(`This connection: ${ACME_SENTENCE}`);
+    expect(result.current.activeConnection?.id).toBe("p1");
+  });
+
+  test("an accepted pick clears the refusal, and so does dismissing it", () => {
+    const { result } = adapterOver([P1, U, P2]);
+    let answer: boolean | undefined;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.connectionRefusal).not.toBeNull();
+
+    act(() => {
+      answer = result.current.setActiveConnection(result.current.connections[2]);
+    });
+    expect(answer).toBe(true);
+    expect(result.current.activeConnection?.id).toBe("p2");
+    expect(result.current.connectionRefusal).toBeNull();
+
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.connectionRefusal).not.toBeNull();
+    act(() => {
+      result.current.dismissConnectionRefusal();
+    });
+    expect(result.current.connectionRefusal).toBeNull();
+    expect(result.current.activeConnection?.id).toBe("p2");
+  });
+
+  test("a refused pick's line is withdrawn when the host makes that connection openable, or drops it", () => {
+    const { result, rerender } = adapterOver([P1, U]);
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.connectionRefusal?.description).toBe(`Acme: ${ACME_SENTENCE}`);
+
+    rerender({ connections: [P1, hostRecord({ ...U, type: "postgres" })] });
+    expect(result.current.connectionRefusal).toBeNull();
+    expect(result.current.activeConnection?.id).toBe("p1");
+
+    rerender({ connections: [P1, U] });
+    expect(result.current.connectionRefusal).toBeNull();
+
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.connectionRefusal).not.toBeNull();
+    rerender({ connections: [P1] });
+    expect(result.current.connectionRefusal).toBeNull();
+  });
+
+  test("a host list that gives the open connection such a type opens no connection in its place and says why", () => {
+    const { result, rerender, onSchemaFetch } = adapterOver([P1, P2]);
+    expect(result.current.activeConnection?.id).toBe("p1");
+
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" }), P2] });
+
+    // Synchronous, as the removal pins above: the connection is closed in the render that retyped it, and the shell
+    // does not move the reader to DB Two, a database they did not pick.
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.connectionRefusal).toEqual({
+      title: "Connection unavailable",
+      description: `DB One: ${ACME_SENTENCE}`,
+    });
+    expect(result.current.connections[0].type as unknown).toBe("acmefoo");
+    expect(onSchemaFetch.mock.calls.map(([id]) => id)).not.toContain("p2");
+  });
+
+  test("and opens the same connection again, withdrawing the line, when the host gives its type back", () => {
+    const { result, rerender } = adapterOver([P1]);
+
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" })] });
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.connectionRefusal?.description).toBe(`DB One: ${ACME_SENTENCE}`);
+
+    rerender({ connections: [P1] });
+    expect(result.current.activeConnection?.id).toBe("p1");
+    expect(result.current.connectionRefusal).toBeNull();
+  });
+
+  test("a dismissed line stays dismissed while the host repeats the list, and is drawn again for the next retype", () => {
+    const retyped = [hostRecord({ ...P1, type: "acmefoo" }), P2];
+    const { result, rerender } = adapterOver([P1, P2]);
+    rerender({ connections: retyped });
+    expect(result.current.connectionRefusal).not.toBeNull();
+
+    act(() => {
+      result.current.dismissConnectionRefusal();
+    });
+    rerender({ connections: [...retyped] });
+    expect(result.current.connectionRefusal).toBeNull();
+    expect(result.current.activeConnection).toBeNull();
+
+    rerender({ connections: [P1, P2] });
+    expect(result.current.activeConnection?.id).toBe("p1");
+    expect(result.current.connectionRefusal).toBeNull();
+
+    rerender({ connections: [...retyped] });
+    expect(result.current.connectionRefusal?.description).toBe(`DB One: ${ACME_SENTENCE}`);
+  });
+
+  test("a retype of the open connection replaces the line about a pick refused before it", () => {
+    const { result, rerender } = adapterOver([P1, U]);
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.connectionRefusal?.description).toBe(`Acme: ${ACME_SENTENCE}`);
+
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" }), U] });
+
+    expect(result.current.activeConnection).toBeNull();
+    expect(result.current.connectionRefusal?.description).toBe(`DB One: ${ACME_SENTENCE}`);
+
+    // A pick refused after the retype is the newer fact, so the line names it, and the host repeating the list keeps it.
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" }), U] });
+    expect(result.current.connectionRefusal?.description).toBe(`Acme: ${ACME_SENTENCE}`);
+  });
+
+  test("one dismiss clears the line when the refused pick is the connection the list line already names", () => {
+    const { result } = adapterOver([U]);
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[0]);
+    });
+    expect(result.current.connectionRefusal?.description).toBe(`Acme: ${ACME_SENTENCE}`);
+
+    act(() => {
+      result.current.dismissConnectionRefusal();
+    });
+
+    expect(result.current.connectionRefusal).toBeNull();
+  });
+
+  test("one dismiss clears the line when the refused pick is the retyped open connection", () => {
+    const { result, rerender } = adapterOver([P1, P2]);
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" }), P2] });
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[0]);
+    });
+
+    act(() => {
+      result.current.dismissConnectionRefusal();
+    });
+
+    expect(result.current.connectionRefusal).toBeNull();
+    expect(result.current.activeConnection).toBeNull();
+  });
+
+  test("a pick of another connection while the open one is retyped opens it and withdraws the line", () => {
+    const { result, rerender } = adapterOver([P1, P2]);
+    rerender({ connections: [hostRecord({ ...P1, type: "acmefoo" }), P2] });
+
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+
+    expect(result.current.activeConnection?.id).toBe("p2");
+    expect(result.current.connectionRefusal).toBeNull();
+  });
+});
+
+// =============================================================================
 // The read generation guard (#789)
 // =============================================================================
 //
@@ -893,6 +1244,32 @@ describe("useConnectionAdapter and a slow host read", () => {
     // B is still in flight.
     expect(result.current.isLoadingSchema).toBe(true);
     expect(result.current.schema).toEqual([]);
+  });
+
+  test("clearing the schema when no connection is open supersedes the read in flight", async () => {
+    const { onSchemaFetch, settle } = pendingReader();
+    const connections = [makeWorkspaceConnection({ id: "a" })];
+
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let readA: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.isLoadingSchema).toBe(true);
+
+    act(() => {
+      result.current.clearSchema();
+    });
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table")]);
+      await readA!;
+    });
+
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.isLoadingSchema).toBe(false);
   });
 
   test("moving to a connection that defers its scan supersedes the read in flight", async () => {
@@ -1008,5 +1385,181 @@ describe("useConnectionAdapter and the describe seam", () => {
   test("readsColumns is true only where the host declared the member", () => {
     expect(adapterFor(new HostWithDetail({})).result.current.readsColumns).toBe(true);
     expect(adapterFor(noObjectReads).result.current.readsColumns).toBe(false);
+  });
+});
+
+describe("useConnectionAdapter and the object request seam", () => {
+  /**
+   * A host as a CLASS whose `writeObjectRequest` reaches its answer through `this`, so a seam that called it with no
+   * receiver gets a TypeError rather than the text. Each answer is a promise the case settles itself.
+   */
+  class HostWritingRequests implements WorkspaceObjectReader {
+    public readonly asked: { connectionId: string; input: ObjectRequestInput; receiver: unknown }[] = [];
+    constructor(private readonly answer: () => Promise<unknown>) {}
+    async listContainers(): Promise<readonly Container[]> {
+      return [];
+    }
+    async countObjects(): Promise<Record<string, KindCount>> {
+      return {};
+    }
+    async listObjects(): Promise<readonly DatabaseObject[]> {
+      return [];
+    }
+    writeObjectRequest(connectionId: string, input: ObjectRequestInput): Promise<string> {
+      this.asked.push({ connectionId, input, receiver: this });
+      return this.answer() as Promise<string>;
+    }
+  }
+
+  function adapterFor(onObjectsFetch: WorkspaceObjectReader) {
+    const connections = [makeWorkspaceConnection({ id: "host-conn-1" })];
+    return renderHook(() => useConnectionAdapter({ connections, onSchemaFetch: async () => [], onObjectsFetch }));
+  }
+
+  /** `input` as a tree click's or Generate Query's input; a row action's is a defect of the case that reads it so. */
+  function requestInput(
+    input: ObjectRequestInput | undefined,
+  ): Extract<ObjectRequestInput, { form: "table" | "select" | "count" }> {
+    if (input === undefined || input.form === "rowAction")
+      throw new Error("the host was asked no request of a column form");
+    return input;
+  }
+
+  /** What the seam answered for a `select` request of `["app", "orders"]`, or the error it rejected with. */
+  async function outcome(host: WorkspaceObjectReader): Promise<{ text?: string; error?: unknown }> {
+    const { result } = adapterFor(host);
+    const writer = result.current.requestWriter;
+    if (writer === undefined) throw new Error("the host declared a request writer and the seam holds none");
+    try {
+      // A row of the tree's own, holding more members than a request reads.
+      const row: ColumnSchema = { name: "id", type: "text", nullable: false, isPrimary: true };
+      const columns: Extract<ObjectRequestInput, { form: "table" | "select" | "count" }>["columns"] = [row];
+      return {
+        text: await writer(result.current.connections[0], { form: "select", path: ["app", "orders"], columns }),
+      };
+    } catch (error) {
+      return { error };
+    }
+  }
+
+  const UNREADABLE = "This host answered no request this workspace can open for this object.";
+  const WITHOUT_SENTENCE = "This host's request writer failed without a sentence.";
+
+  test("a host that declares no request writer gives the seam none", () => {
+    expect(adapterFor(noObjectReads).result.current.requestWriter).toBeUndefined();
+  });
+
+  test("a request reaches the host's method, bound, with the connection id and a frozen input, and answers its text", async () => {
+    const text = `read ${crypto.randomUUID()}`;
+    const host = new HostWritingRequests(async () => text);
+    expect(await outcome(host)).toEqual({ text });
+    expect(host.asked).toHaveLength(1);
+    const [asked] = host.asked;
+    expect(asked.connectionId).toBe("host-conn-1");
+    // Each column reaches the host as its name and type alone, whatever else the shell's row held.
+    expect(asked.input).toEqual({ form: "select", path: ["app", "orders"], columns: [{ name: "id", type: "text" }] });
+    const { columns } = requestInput(asked.input);
+    expect(Object.keys(columns[0] ?? {})).toEqual(["name", "type"]);
+    expect(Object.isFrozen(asked.input)).toBe(true);
+    expect(Object.isFrozen(asked.input.path)).toBe(true);
+    expect([columns, ...columns].every((value) => Object.isFrozen(value))).toBe(true);
+    expect(asked.receiver).toBe(host);
+  });
+
+  test("an input whose path names one key reaches the host with namesKey true, and one that names none without it", async () => {
+    const host = new HostWritingRequests(async () => "read");
+    const { result } = adapterFor(host);
+    const writer = result.current.requestWriter;
+    if (writer === undefined) throw new Error("the host declared a request writer and the seam holds none");
+    const connection = result.current.connections[0];
+    await writer(connection, { form: "table", path: ["0", "cache:*"], columns: [], namesKey: true });
+    await writer(connection, { form: "table", path: ["0", "cache:*"], columns: [] });
+    expect(host.asked.map(({ input }) => input)).toEqual([
+      { form: "table", path: ["0", "cache:*"], columns: [], namesKey: true },
+      { form: "table", path: ["0", "cache:*"], columns: [] },
+    ]);
+    expect(Object.hasOwn(host.asked[1]?.input ?? {}, "namesKey")).toBe(false);
+  });
+
+  test("an input's readable pieces reach the host as a frozen copy, and an input that states none carries no such member", async () => {
+    const host = new HostWritingRequests(async () => "read");
+    const { result } = adapterFor(host);
+    const writer = result.current.requestWriter;
+    if (writer === undefined) throw new Error("the host declared a request writer and the seam holds none");
+    const connection = result.current.connections[0];
+    const marker = crypto.randomUUID();
+    const readRanges = [
+      { key: `${marker}/a` },
+      { prefix: `${marker}/b/` },
+      { start: `${marker}/c`, end: `${marker}/d` },
+    ];
+    await writer(connection, { form: "table", path: ["0", "app/"], columns: [], readRanges });
+    await writer(connection, { form: "select", path: ["0", "app/"], columns: [], readRanges: [] });
+    await writer(connection, { form: "table", path: ["0", "app/"], columns: [] });
+    expect(host.asked.map(({ input }) => requestInput(input).readRanges)).toEqual([readRanges, [], undefined]);
+    const stated = requestInput(host.asked[0]?.input);
+    expect(stated.readRanges).not.toBe(readRanges);
+    expect([stated.readRanges, ...(stated.readRanges ?? [])].every((value) => Object.isFrozen(value))).toBe(true);
+    expect(stated.readRanges?.[0]).not.toBe(readRanges[0]);
+    expect(Object.hasOwn(host.asked[2]?.input ?? {}, "readRanges")).toBe(false);
+  });
+
+  test("a row action's input reaches the host as a frozen copy of its form, path, action and kind alone", async () => {
+    const text = `inspect ${crypto.randomUUID()}`;
+    const host = new HostWritingRequests(async () => text);
+    const { result } = adapterFor(host);
+    const writer = result.current.requestWriter;
+    if (writer === undefined) throw new Error("the host declared a request writer and the seam holds none");
+    const path = ["app", "gear"];
+    // An input carrying a member of the other form too, as a caller outside the type could: it is not handed on.
+    const input = { form: "rowAction", path, action: "inspect", kind: "widgets", columns: [] } as ObjectRequestInput;
+
+    expect(await writer(result.current.connections[0], input)).toBe(text);
+    expect(host.asked).toHaveLength(1);
+    const [asked] = host.asked;
+    expect(asked?.connectionId).toBe("host-conn-1");
+    expect(asked?.input).toEqual({ form: "rowAction", path, action: "inspect", kind: "widgets" });
+    expect(Object.keys(asked?.input ?? {})).toEqual(["form", "path", "action", "kind"]);
+    expect(asked?.input.path).not.toBe(path);
+    expect([asked?.input, asked?.input.path].every((value) => Object.isFrozen(value))).toBe(true);
+    expect(asked?.receiver).toBe(host);
+  });
+
+  test("a rejection with an Error keeps its sentence, and any other rejection is the seam's own sentence", async () => {
+    const sentence = `refused ${crypto.randomUUID()}`;
+    const withError = await outcome(new HostWritingRequests(() => Promise.reject(new Error(sentence))));
+    expect((withError.error as Error).message).toBe(sentence);
+    for (const reason of ["a string", { sentence }, new Error("")]) {
+      const { error } = await outcome(new HostWritingRequests(() => Promise.reject(reason)));
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(WITHOUT_SENTENCE);
+    }
+  });
+
+  test("a method that throws before returning, or returns no promise, rejects rather than throwing out of the call", async () => {
+    const sentence = `thrown ${crypto.randomUUID()}`;
+    const throwing = await outcome(
+      new HostWritingRequests(() => {
+        throw new Error(sentence);
+      }),
+    );
+    expect((throwing.error as Error).message).toBe(sentence);
+    const returningNothing = await outcome(new HostWritingRequests(() => undefined as never));
+    expect((returningNothing.error as Error).message).toBe(UNREADABLE);
+  });
+
+  test("an answer that is not a request of the request form is refused in the seam's own sentence", async () => {
+    const answers: unknown[] = [
+      42,
+      null,
+      "",
+      `walk ${"x".repeat(DIALECT_REQUEST_MAX_BYTES)}`,
+      "walk\u0009orders",
+      "walk\u202Eorders",
+    ];
+    for (const answer of answers) {
+      const { error } = await outcome(new HostWritingRequests(async () => answer));
+      expect({ answer, message: (error as Error | undefined)?.message }).toEqual({ answer, message: UNREADABLE });
+    }
   });
 });

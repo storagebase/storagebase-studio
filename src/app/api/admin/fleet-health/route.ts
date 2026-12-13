@@ -1,12 +1,14 @@
 import { NextResponse } from "next/server";
-import { createDatabaseProvider, getOrCreateProvider } from "@/lib/db";
 import type { DatabaseConnection } from "@/lib/types";
 import { createErrorResponse } from "@/lib/api/errors";
-import { resolveConnection } from "@/lib/seed/resolve-connection";
+import { connectionTextScrub, type ProviderTextScrub, withheldProviderError } from "@/lib/db/operations/provider-text";
+import { resolveServedConnection } from "@/lib/seed/resolve-connection";
 import { buildConnectionPayload } from "@/hooks/use-connection-payload";
 import { auditRoleDenial, guardRoute, adminRequiredResponse } from "@/lib/api/require-session";
-import { editorExecutionContext } from "@/lib/api/execution-context";
-import { logger } from "@/lib/logger";
+import { metadataMonitoringTarget } from "@/lib/api/editor-provider";
+import { packageAnswers } from "@/lib/api/package-errors";
+import { providerMonitoring } from "@/lib/api/provider-monitoring";
+import { recordResumesBilledCompute } from "@/lib/db/client-capabilities";
 
 /**
  * The widest fan-out one request may ask for. guardRoute bounds how OFTEN this route is called,
@@ -23,8 +25,9 @@ export interface FleetHealthItem {
   type: string;
   environment?: string;
   /**
-   * `not-checked` is a connection whose provider declares `resumesBilledCompute`: a check would
-   * resume compute the engine bills for, so the route sends it nothing and `latencyMs` is 0.
+   * `not-checked` is a connection whose provider declares `resumesBilledCompute`, or whose provider package's record
+   * states billed compute that names it (`recordResumesBilledCompute`): a check would resume compute the engine bills
+   * for, so the route sends it nothing and `latencyMs` is 0.
    */
   status: "healthy" | "degraded" | "error" | "not-checked";
   latencyMs: number;
@@ -73,29 +76,35 @@ export async function POST(request: Request) {
     const results: FleetHealthItem[] = await Promise.all(
       connections.map(async (conn): Promise<FleetHealthItem> => {
         const start = Date.now();
+        // Core's scrub of this item's resolved connection, held out here for the `catch` below: before the connection
+        // resolves no provider ran.
+        let scrub: ProviderTextScrub | undefined;
         try {
           /*
-           * Every item goes through `resolveConnection`, the caller's own connections included: a
+           * Every item goes through `resolveServedConnection`, the caller's own connections included: a
            * managed seed by its id, which injects the operator's credentials on the server, and
-           * anything else as the inline record it is, which `resolveConnection` refuses while
+           * anything else as the inline record it is, which the resolve refuses while
            * ALLOW_CUSTOM_CONNECTIONS is off and resolves from the seed file when its id claims the
            * `seed:` namespace. This line used to hand an inline record straight to the factory, the
            * one path in the product that opened a caller's connection without passing that gate. A
-           * refused item is reported as that item's error, beside the health of the rest.
+           * refused item is reported as that item's error, beside the health of the rest. The resolve
+           * answers the record of the connection's engine too, so any engine the server serves is
+           * health-checked, a provider package's through its package.
            */
-          const resolved = await resolveConnection(buildConnectionPayload(conn), guard.session);
-          const execution = editorExecutionContext(guard.session, resolved);
+          const { connection: resolved, engine } = await resolveServedConnection(
+            buildConnectionPayload(conn),
+            guard.session,
+          );
+          scrub = connectionTextScrub(resolved, undefined, "any");
+          const answers = packageAnswers(engine, scrub, "api/admin/fleet-health");
           /*
-           * The capability is read off an unconnected provider, the provider-meta pattern: a
-           * connection that resumes billed compute (a suspended Databend Cloud warehouse wakes on
-           * any statement) is answered without a cached provider or a statement, since a check on
-           * every dashboard refresh would keep it awake and billed. The factory logs its
-           * "[DB] Creating <type> provider" line for this build, once per row on every refresh,
-           * as provider-meta does; the declaration is read each time because an edit of the
-           * connection can change it.
+           * A connection that resumes billed compute (a suspended cloud warehouse wakes on any
+           * statement) is answered without a session or a statement, since a check on every dashboard
+           * refresh would keep it awake and billed. Its record's billed compute is read
+           * (`recordResumesBilledCompute`), from the connection's own fields and host, before its
+           * metadata session is opened, each time, because an edit of the connection can change it.
            */
-          const unconnected = await createDatabaseProvider(resolved, {}, execution);
-          if (unconnected.getCapabilities().resumesBilledCompute) {
+          if (recordResumesBilledCompute(engine, resolved)) {
             return {
               connectionId: conn.id,
               connectionName: conn.name,
@@ -105,16 +114,29 @@ export async function POST(request: Request) {
               latencyMs: 0,
             };
           }
-          const provider = await getOrCreateProvider(resolved, {}, execution);
-          const health = await provider.getHealth();
+          // Health and the overview are read on the record's metadata session,
+          // so a row never waits for a connection the
+          // editor's statements hold; each read goes through the monitoring facade and the host core
+          // under its own deadline, the statement timeout plus 10 s, and the request's signal. A package's failure, of
+          // its open or of a read, is answered and logged once through the item's `PackageAnswers`.
+          const target = await metadataMonitoringTarget(guard.session, resolved, engine, undefined).catch(
+            (error: unknown) => {
+              throw answers.answer("open", error);
+            },
+          );
+          const monitoring = providerMonitoring(target, answers, request.signal);
+          const health = await monitoring.readHealth();
           const latencyMs = Date.now() - start;
 
-          // Best-effort and outside the latency measurement above: getOverview() is a second
+          // Best-effort and outside the latency measurement above: the overview read is a second
           // round-trip this route did not previously make, and a provider that cannot answer it
           // (or has none of this data) must not turn a working connection into an error result.
-          const databaseSizeBytes = await provider
-            .getOverview()
-            .then((overview) => overview.databaseSizeBytes)
+          // It is read only where the session's engine offers the overview panel (FND-4): elsewhere
+          // the overview is not a reading of the engine, so it is never asked for and no byte figure
+          // is carried. An overview read stopped at its deadline or by the request is dropped the same way.
+          const databaseSizeBytes = await monitoring
+            .readOverview()
+            .then((overview) => overview?.databaseSizeBytes)
             .catch(() => undefined);
 
           return {
@@ -136,7 +158,14 @@ export async function POST(request: Request) {
             environment: conn.environment,
             status: "error",
             latencyMs: Date.now() - start,
-            error: err instanceof Error ? err.message : "Connection failed",
+            // A failure whose text holds a credential of the item's connection answers Studio's sentence naming its
+            // class.
+            error:
+              err instanceof Error
+                ? scrub === undefined
+                  ? err.message
+                  : (withheldProviderError(scrub, err)?.message ?? err.message)
+                : "Connection failed",
           };
         }
       }),

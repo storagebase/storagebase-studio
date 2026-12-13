@@ -36,14 +36,17 @@ import { ChunkBoundary, ViewLoading } from "@/components/LazyView";
 import { lazyRetry } from "@/lib/lazy";
 import { useStableCallback } from "@/hooks/use-stable-callback";
 import { useReturnFocus } from "@/hooks/use-return-focus";
-import { editorLanguageForTabType, resolveTabType } from "@/lib/editor/tab-language";
+import { editorLanguageOfTabType, planOfferOf, tabTypeOf } from "@/lib/catalog/editor-facts";
 import {
   buildResultExport,
   FALLBACK_TABLE_NAME,
   resultExportFileName,
+  type ResultExportFile,
   type ResultExportFormat,
   type ResultExportSource,
+  SqlExportRefusedError,
 } from "@/lib/export/result-export";
+import { buildResultFileWith, sqlExportWrittenOnServer, withResultFile } from "@/lib/export/sql-export-chunks";
 import { downloadText } from "@/lib/export/download";
 import { writeToClipboard } from "@/components/copy-button";
 import { newLocalId } from "@/lib/ids";
@@ -60,7 +63,13 @@ import { useConnectionOrder } from "@/hooks/use-connection-order";
 import { useConnectionGroups } from "@/hooks/use-connection-groups";
 import { useAuth } from "@/hooks/use-auth";
 import { useConnectionManager } from "@/hooks/use-connection-manager";
-import { type RunTabStatement, useTabManager } from "@/hooks/use-tab-manager";
+import {
+  type RunTabStatement,
+  type ServerRequestWriter,
+  type ServerRowActionWriter,
+  useTabManager,
+} from "@/hooks/use-tab-manager";
+import { httpServerRequestWriter, httpServerRowActionWriter, httpSqlWriter } from "@/hooks/server-request";
 import { useTabSummaries } from "@/hooks/use-tab-summaries";
 import { useTransactionControl } from "@/hooks/use-transaction-control";
 import { useQueryExecution } from "@/hooks/use-query-execution";
@@ -70,6 +79,9 @@ import { useFavoriteConnections } from "@/hooks/use-favorite-connections";
 import { storage } from "@/lib/storage";
 import { applyConnectionOrder } from "@/lib/connection-order";
 import { connectionAllowed, connectionsUnderPolicy, mergeVisibleOrder } from "@/lib/connection-policy";
+import { declaredFieldNames, engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { generatorRefusalFor } from "@/lib/query-generators";
 import {
   type MaskingConfig,
   loadMaskingConfig,
@@ -81,10 +93,9 @@ import {
 } from "@/lib/data-masking";
 import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
-import { Database, Plus } from "lucide-react";
+import { Database, Plus, TriangleAlert } from "lucide-react";
 import { DryRunBadge } from "@/components/studio/DryRunBadge";
 import { useDryRunEstimate } from "@/hooks/use-dry-run-estimate";
-import { getExplainStrategy } from "@/lib/explain";
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "@/components/ui/resizable";
 import { Button } from "@/components/ui/button";
 /*
@@ -111,6 +122,13 @@ const SchemaExplorer = React.lazy(
 /** The line the editor shows while the server's query log records statements in full (`queryLog.statementCapture`). */
 const STATEMENT_CAPTURE_NOTICE = "Statements you run are recorded in full in this server's query log.";
 
+/**
+ * Why a package engine's request the server answered opened no tab: an object apply was in flight when the answer
+ * arrived, and opening a tab would close its dialog before the apply reports (D82).
+ */
+const REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE =
+  "The request was answered while an object apply was in flight, so no tab was opened.";
+
 export default function Studio() {
   const queryEditorRef = useRef<QueryEditorRef>(null);
   const shortcutsDialogRef = useRef<ShortcutsDialogRef>(null);
@@ -121,11 +139,17 @@ export default function Studio() {
   const { user, isAdmin, handleLogout } = useAuth();
 
   // 1.5. Storage sync (write-through cache for server mode)
-  const { isReady: storageReady } = useStorageSync();
+  const { isReady: storageReady, syncError: storageSyncError } = useStorageSync();
 
   // 2. Connection Manager + Provider Metadata
   const conn = useConnectionManager(storageReady);
-  const { metadata, error: metadataError, retry: retryMetadata } = useProviderMetadata(conn.activeConnection);
+  const engineCatalog = useEngineCatalog();
+  const {
+    metadata,
+    error: metadataError,
+    retry: retryMetadata,
+    readRunControls,
+  } = useProviderMetadata(conn.activeConnection);
   // After the metadata, because the declaration decides whether a health check may be sent at all.
   const connectionPulse = useConnectionPulse(conn.activeConnection, metadata);
   // A connection the page opened by itself reads nothing while every request to it can resume billed compute, until
@@ -145,17 +169,58 @@ export default function Studio() {
   };
 
   // 3. Tab Manager
+  /**
+   * Whether the Source pane has an apply in flight, as of its latest change: the request writer below reads it when an
+   * answer arrives, since it was built in an earlier render. `applyInFlight` below is the same window as state.
+   */
+  const applyInFlightNow = useRef(false);
+  /**
+   * A package engine whose requests its package writes on Studio's server: the tab manager fetches them, a tree click's
+   * and Generate Query's here and a row action's in `writeServerRowAction` below, from this shell's own route for the
+   * active connection. An answer that arrives while an object apply is in flight is refused, so no tab is opened or
+   * activated under the apply dialog (D82): the click was taken before the apply began, and only its answer is late.
+   * The tab manager toasts the refusal's sentence.
+   */
+  const writeServerRequest = useMemo<ServerRequestWriter | undefined>(() => {
+    if (conn.activeConnection === null) return undefined;
+    const write = httpServerRequestWriter(conn.activeConnection);
+    return async (form, path, columns, scope) => {
+      const text = await write(form, path, columns, scope);
+      if (applyInFlightNow.current) throw new Error(REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE);
+      return text;
+    };
+  }, [conn.activeConnection]);
+  const writeServerRowAction = useMemo<ServerRowActionWriter | undefined>(() => {
+    if (conn.activeConnection === null) return undefined;
+    const write = httpServerRowActionWriter(conn.activeConnection);
+    return async (path, action) => {
+      const text = await write(path, action);
+      if (applyInFlightNow.current) throw new Error(REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE);
+      return text;
+    };
+  }, [conn.activeConnection]);
   const tabMgr = useTabManager({
     activeConnection: conn.activeConnection,
     metadata,
     schema: conn.schema,
+    writeServerRequest,
+    writeServerRowAction,
   });
 
-  // A live scan estimate, only where the connection's explain strategy declares its plan request a free dry run.
+  // The active connection's engine entry in the page's catalog: every connection the page makes active is one it serves.
+  const activeEngine = useMemo(
+    () => (conn.activeConnection === null ? null : servedEngine(engineCatalog, conn.activeConnection.type)),
+    [engineCatalog, conn.activeConnection],
+  );
+
+  // A live scan estimate, only where the engine's entry states its plan request a free dry run, asked while the person
+  // types (`planOfferOf`), for a connection that answers an explain format.
   const dryRun = useDryRunEstimate(
     conn.activeConnection,
     tabMgr.currentTab.query,
-    getExplainStrategy(metadata?.capabilities.explainFormat)?.liveEstimate === true && tabMgr.currentTab.type === "sql",
+    metadata?.capabilities.explainFormat !== undefined &&
+      planOfferOf(activeEngine)?.liveEstimate === true &&
+      tabMgr.currentTab.type === "sql",
   );
 
   // 4. Transaction Control
@@ -331,6 +396,11 @@ export default function Studio() {
    * plan, the round trip and the dialog all live inside the pane.
    */
   const [applyInFlight, setApplyInFlight] = useState(false);
+  /** The pane's mirror of the window, into both of its readers. */
+  const onApplyInFlightChange = useCallback((inFlight: boolean) => {
+    applyInFlightNow.current = inFlight;
+    setApplyInFlight(inFlight);
+  }, []);
 
   const { addTab } = tabMgr;
 
@@ -440,13 +510,14 @@ export default function Studio() {
     onObjectsChanged: objectsChanged,
     onTransactionEnded: txn.markTransactionEnded,
     onStatementSent: conn.markActiveUsed,
+    readRunControls,
     queryEditorRef,
   });
   const { executeQuery, cancelQuery } = queryExec;
   const runEditorQuery = useCallback(() => executeQuery(), [executeQuery]);
   const cancelEditorQuery = useCallback(() => cancelQuery(), [cancelQuery]);
   // Closing a tab stops its run as Stop does (SF-023): the tab's Stop button goes with it, and the statement used to
-  // run on, billed on Snowflake, until the browser closed. `cancelQuery` does nothing for a tab with no run in flight,
+  // run on, billed on a cloud warehouse, until the browser closed. `cancelQuery` does nothing for a tab with no run in flight,
   // and a tab the manager keeps open (the last one) keeps its run. Stable, so a keystroke leaves the bar's props alone.
   // Silent: the close's Undo toast is the one to click, and a cancel toast raised a moment later covered it.
   const closeTabAndCancel = useStableCallback((id: string, e: React.MouseEvent) => {
@@ -492,11 +563,12 @@ export default function Studio() {
   const onToggleEditing = canEditRows ? handleToggleEditing : undefined;
 
   // The transaction trio and the sandbox toggle are offered only where the provider
-  // declares it holds a transaction session (#464). The server's gate is
+  // declares it holds a transaction session (#464). The server's gate is the session's
+  // offer of `console.transaction`, once a legacy provider's
   // `isTransactionProvider(provider)` — a runtime shape check no client can read — so
   // both shells used to supply all four unconditionally and POST /api/db/transaction
   // answered 400 "Transaction control is not supported for this database type"
-  // (measured 2026-08-19 on OpenSearch, for both begin and rollback). Unknown hides
+  // (measured 2026-08-19 on one shipped engine, for both begin and rollback). Unknown hides
   // them, like the row-edit gate above: metadata is also null when
   // /api/db/provider-meta fails.
   //
@@ -523,8 +595,9 @@ export default function Studio() {
   // so keying on it too re-ran this effect a second time for the same connection and issued a
   // second identical schema read (#1402). Editing a connection keeps its `id` but produces a new
   // object (use-connection-form.ts), and that edit must still re-read the schema, so the id alone
-  // is not enough here. The tab-type update below, which does need `metadata`, is its own effect
-  // for the same reason `StudioWorkspace.tsx` splits them.
+  // is not enough here. The tab-type update below reads the active engine's catalog entry and is
+  // keyed on the connection's id and that entry's tab type, so it is its own effect, as in
+  // `StudioWorkspace.tsx`.
   useEffect(() => {
     if (conn.activeConnection) {
       txn.resetTransactionState();
@@ -537,7 +610,8 @@ export default function Studio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.activeConnection]);
 
-  const tabType = resolveTabType(metadata?.capabilities);
+  // The tab type the active engine's catalog entry states, so a tab is typed before provider-meta answers.
+  const tabType = tabTypeOf(activeEngine);
   useEffect(() => {
     if (!conn.activeConnection) return;
     tabMgr.setTabs((prev) =>
@@ -617,6 +691,11 @@ export default function Studio() {
   const [showDiagram, setShowDiagram] = useState(false);
   const handleShowDiagram = useCallback(() => setShowDiagram(true), []);
   const handleHideDiagram = useCallback(() => setShowDiagram(false), []);
+  // The diagram draws a failed catalog read with Try again, which reads the active connection again.
+  const { activeConnection, fetchSchema } = conn;
+  const handleRetrySchema = useCallback(() => {
+    if (activeConnection) void fetchSchema(activeConnection);
+  }, [activeConnection, fetchSchema]);
   const [isSaveQueryModalOpen, setIsSaveQueryModalOpen] = useState(false);
   const openSaveQuery = useCallback(() => setIsSaveQueryModalOpen(true), []);
   const [savedKey, setSavedKey] = useState(0);
@@ -635,7 +714,7 @@ export default function Studio() {
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const openImport = useCallback(() => setIsImportModalOpen(true), []);
   // The three modal targets are ADDRESSES, not labels (#789, Task 35). A label is not
-  // unique - two containers hold one `customers` on the SQL Server this was measured on -
+  // unique - two containers hold one `customers` on the server this was measured on -
   // so a target spelled as a name opened whichever object the flat list held first.
   const [profilerPath, setProfilerPath] = useState<readonly string[] | null>(null);
   const [codeGenPath, setCodeGenPath] = useState<readonly string[] | null>(null);
@@ -675,7 +754,6 @@ export default function Studio() {
   // what makes this acceptable — so anything added here that would lose unsaved
   // editor content must guard it rather than trusting a click to have happened.
   const agentArtifact = useAgentArtifact({
-    explainFormat: metadata?.capabilities.explainFormat,
     onShown: (surface) => queryExec.setBottomPanelMode(surface),
     onError: (message) => toast({ title: "The agent result could not be shown", description: message }),
   });
@@ -708,8 +786,14 @@ export default function Studio() {
   // memoized: a fresh one per keystroke re-rendered the whole rail (X5).
   const agentConnectionId = useMemo(
     () =>
-      conn.activeConnection === null ? null : resolveAgentRunConnectionId(conn.activeConnection, conn.servedSeeds),
-    [conn.activeConnection, conn.servedSeeds],
+      conn.activeConnection === null
+        ? null
+        : resolveAgentRunConnectionId(
+            conn.activeConnection,
+            conn.servedSeeds,
+            declaredFieldNames(engineCatalog, conn.activeConnection.type),
+          ),
+    [conn.activeConnection, conn.servedSeeds, engineCatalog],
   );
 
   /*
@@ -845,9 +929,8 @@ export default function Studio() {
   const closeSaveQuery = useCallback(() => setIsSaveQueryModalOpen(false), []);
   const closeImport = useCallback(() => setIsImportModalOpen(false), []);
   const closeSafety = useCallback(() => queryExec.setSafetyCheckQuery(null), [queryExec.setSafetyCheckQuery]);
-  const proceedSafety = useCallback(() => {
-    if (queryExec.safetyCheckQuery) queryExec.forceExecuteQuery(queryExec.safetyCheckQuery);
-  }, [queryExec.safetyCheckQuery, queryExec.forceExecuteQuery]);
+  // Bound to the connection the statement was confirmed for: the hook runs nothing on another one.
+  const proceedSafety = queryExec.proceedSafetyCheck;
   const closeProfiler = useCallback(() => setProfilerPath(null), []);
   const closeCodeGen = useCallback(() => setCodeGenPath(null), []);
   const closeTestData = useCallback(() => setTestDataPath(null), []);
@@ -942,7 +1025,7 @@ export default function Studio() {
         // The statement that fetched the tab's own rows names their table when it reads
         // exactly one (#1386); a run's rows were fetched by no statement of this tab.
         query: hydrated === null ? tabMgr.currentTab.resultQuery : undefined,
-        dialect: conn.activeConnection?.type,
+        engine: activeEngine ?? undefined,
         // The types the engine declared for THIS result, which is what the DDL form
         // writes when they are there — the only source for a computed column.
         columnTypes: source.columnTypes,
@@ -954,25 +1037,55 @@ export default function Studio() {
       tabMgr.currentTab.resultQuery,
       maskingConfig,
       effectiveMasking,
-      conn.activeConnection?.type,
+      activeEngine,
     ],
   );
 
+  /**
+   * The file `format` writes of the rows on screen, or null where there is none: no result, or a SQL form of an engine
+   * whose catalog entry states no SQL writing, which is refused with a toast carrying Studio's sentence so neither
+   * Export nor Copy writes anything. Any other error is raised. A SQL form of an engine whose provider package writes
+   * its typed cells or column types is written by Studio's server (`sqlExportWrittenOnServer`): the file is answered
+   * as a promise of the text the server wrote from the rows on screen, masked as they are drawn, sent in row chunks
+   * through `httpSqlWriter` (src/lib/export/sql-export-chunks.ts), and a refusal on that path is the same toast with
+   * the server's sentence.
+   */
   const buildResultFile = useCallback(
-    (format: ResultExportFormat, hydrated: AgentArtifactHydration | null, csvDelimiter?: CsvDelimiter) => {
+    (
+      format: ResultExportFormat,
+      hydrated: AgentArtifactHydration | null,
+      csvDelimiter?: CsvDelimiter,
+    ): ResultExportFile | null | Promise<ResultExportFile | null> => {
       const source = buildExportSource(hydrated);
       if (source === null) return null;
-      return buildResultExport(format, { ...source, csvDelimiter });
+      if (sqlExportWrittenOnServer(format, source)) {
+        const writer = conn.activeConnection === null ? undefined : httpSqlWriter(conn.activeConnection);
+        return buildResultFileWith(format, { ...source, csvDelimiter }, writer).catch((error: unknown) => {
+          toast({
+            title: "SQL export refused",
+            description: error instanceof Error ? error.message : String(error),
+            variant: "destructive",
+          });
+          return null;
+        });
+      }
+      try {
+        return buildResultExport(format, { ...source, csvDelimiter });
+      } catch (error) {
+        if (!(error instanceof SqlExportRefusedError)) throw error;
+        toast({ title: "SQL export refused", description: error.message, variant: "destructive" });
+        return null;
+      }
     },
-    [buildExportSource],
+    [buildExportSource, toast, conn.activeConnection],
   );
 
   const exportResults = useCallback(
     (format: ResultExportFormat, hydrated: AgentArtifactHydration | null = null, csvDelimiter?: CsvDelimiter) => {
       const fileName = (extension: string) => resultExportFileName(extension, hydrated?.runId);
-      const file = buildResultFile(format, hydrated, csvDelimiter);
-      if (file === null) return;
-      downloadText(file.content, file.mimeType, fileName(file.extension));
+      withResultFile(buildResultFile(format, hydrated, csvDelimiter), (file) =>
+        downloadText(file.content, file.mimeType, fileName(file.extension)),
+      );
     },
     [buildResultFile],
   );
@@ -996,16 +1109,16 @@ export default function Studio() {
    */
   const copyResults = useCallback(
     (format: ResultExportFormat, hydrated: AgentArtifactHydration | null = null, csvDelimiter?: CsvDelimiter) => {
-      const file = buildResultFile(format, hydrated, csvDelimiter);
-      if (file === null) return;
-      void writeToClipboard(file.content).then((copied) => {
-        if (copied) toast({ title: `Copied ${file.extension.toUpperCase()} to clipboard` });
-        else
-          toast({
-            title: "Could not copy to clipboard",
-            description: "Select the text and copy it yourself, or export the result as a file.",
-            variant: "destructive",
-          });
+      withResultFile(buildResultFile(format, hydrated, csvDelimiter), (file) => {
+        void writeToClipboard(file.content).then((copied) => {
+          if (copied) toast({ title: `Copied ${file.extension.toUpperCase()} to clipboard` });
+          else
+            toast({
+              title: "Could not copy to clipboard",
+              description: "Select the text and copy it yourself, or export the result as a file.",
+              variant: "destructive",
+            });
+        });
       });
     },
     [buildResultFile, toast],
@@ -1141,8 +1254,8 @@ export default function Studio() {
    * The same refusal as every other tab-opening gesture, because a key activation ends in
    * `setActiveTabId` too — and it is `openTabFor`'s rather than a second copy of it.
    *
-   * THE WALKED DATABASE TRAVELS WITH THE TAB. The panel walked ONE numbered database, and Redis has
-   * no database-qualified key syntax: the database is a property of the connection (`SELECT n`), so
+   * THE WALKED DATABASE TRAVELS WITH THE TAB. The panel walked ONE numbered database, and an engine of
+   * numbered databases may have no database-qualified key syntax: the database is a property of the connection (`SELECT n`), so
    * `GET report:daily` cannot name the one it means. Running this statement on the session's
    * database is what answered `(nil)` for a key that had just been listed, which is why the number
    * is handed over. `null` is the panel saying "the engine's own session database" - nothing to
@@ -1152,7 +1265,7 @@ export default function Studio() {
    * `enumeratedBy: "key-browser"` (`keyBrowserKind`) shows a key's value and metadata through the
    * object surface, addressed by the key alone, so nothing is generated and nothing runs where the
    * call below would write a read and execute it. The same refusal comes first, because this opens a
-   * tab too and ends in `setActiveTabId` (D82). Redis declares no such kind and keeps the call below.
+   * tab too and ends in `setActiveTabId` (D82). An engine that declares no such kind keeps the call below.
    * STABLE, and read at call time (X5), as `openTabFor` is: the metadata and the apply latch it reads
    * change while the sidebar it is handed to is memoized.
    */
@@ -1180,7 +1293,7 @@ export default function Studio() {
    * `SELECT * FROM order_total(integer) LIMIT 50` against the database. The old flat
    * explorer could not reach that state because it only ever listed relations; the tree
    * lists every kind the object surface enumerates (`enumerableKinds`: every declared kind
-   * but one only the Keys panel enumerates, such as etcd's `key`), so the gate is what keeps
+   * but one only the Keys panel enumerates, such as a key-value engine's `key`), so the gate is what keeps
    * a click on a function from being a failed statement in the reader's history.
    *
    * The PATH and not the name. `name` is the label and `path` is the address (standing
@@ -1199,7 +1312,7 @@ export default function Studio() {
         return;
       }
       /*
-       * A NON-RELATION row whose kind declares an ACTIVATING row action runs it: a Kubernetes pod
+       * A NON-RELATION row whose kind declares an ACTIVATING row action runs it: a cluster engine's pod
        * runs its Logs for the last 50 lines, the way a table previews 50 rows. It comes before the
        * source arm below, so a pod, whose kind also declares source, does not open its YAML; that
        * stays one menu item away as View Source.
@@ -1216,7 +1329,7 @@ export default function Studio() {
        * A NON-RELATION row whose kind declares source opens its Source tab (#789 Phase 2).
        *
        * One gesture, one behaviour per row, never two on one row. A relation that ALSO has
-       * source, a PostgreSQL view or a SQLite table, took the branch above and keeps its data
+       * source, a view or a table whose engine serves its definition, took the branch above and keeps its data
        * preview; its definition is one menu item away. The alternative, activating both, would
        * open two tabs from one press, and the alternative to THIS arm is the state Phase 1 left
        * every routine, trigger and package in: a row that does nothing at all on click, on
@@ -1247,8 +1360,12 @@ export default function Studio() {
    * Maintenance is withheld from a non-admin because the page it opens is the admin one; the
    * other five are the same for every role, exactly as the flat explorer had them.
    */
+  // Why Studio writes no generated statement for the active engine's objects, or null: the row menus draw Generate Query
+  // and Generate Count Query disabled with it.
+  const statementsRefused = generatorRefusalFor(activeEngine, metadata?.capabilities);
   const objectActions = useMemo<TreeRowActionHandlers>(
     () => ({
+      statementsRefused,
       onGenerateSelect: (object) => handleGenerateSelect(object.path),
       onGenerateCount: (object) => handleGenerateCount(object.path),
       onProfileObject: (object) => setProfilerPath(object.path),
@@ -1259,7 +1376,16 @@ export default function Studio() {
       onViewSource: openSourceTab,
       onRowAction: runRowAction,
     }),
-    [handleGenerateSelect, handleGenerateCount, openSourceTab, runRowAction, isAdmin, openMaintenance, openCreateTable],
+    [
+      statementsRefused,
+      handleGenerateSelect,
+      handleGenerateCount,
+      openSourceTab,
+      runRowAction,
+      isAdmin,
+      openMaintenance,
+      openCreateTable,
+    ],
   );
 
   const requestDeleteConnection = useCallback((id: string) => {
@@ -1269,8 +1395,7 @@ export default function Studio() {
   const handleDeleteConnection = (id: string) => {
     // Clean up the server-side provider cache and close connections and tunnels, best effort. The connection is sent as
     // every route is sent one, a connection of the user's own as its record: without governance the server removes only
-    // the providers that record's own key names, and refuses a bare id outside the seed namespace (docs/API_DOCS.md, the
-    // note on `POST /api/db/disconnect`).
+    // the providers that record's own key names, and refuses a bare id outside the seed namespace.
     const deleted = conn.connections.find((c) => c.id === id);
     if (deleted) {
       appFetch("/api/db/disconnect", {
@@ -1291,9 +1416,11 @@ export default function Studio() {
     // Rebuilt from storage, `updated` still holds the connections the server refuses while custom
     // connections are off, so the next selection is the first connection the lists show. The page
     // chooses it, not the person, so it is not counted as used: one whose requests resume billed
-    // compute is held until the person uses it (CL-CORE-2).
+    // compute is held until the person uses it (CL-CORE-2). A connection whose type names no engine the page's catalog
+    // serves is listed but never made active (FND-1), so the fallback is the first one listed whose engine is served.
     const listed = connectionsUnderPolicy(updated, { customConnections: conn.customConnections });
-    if (conn.activeConnection?.id === id) conn.activateFallback(listed[0] ?? null);
+    const fallback = listed.find((c) => engineRefusal(engineCatalog, c.type) === null) ?? null;
+    if (conn.activeConnection?.id === id) conn.activateFallback(fallback);
   };
 
   const confirmDeleteConnection = () => {
@@ -1401,6 +1528,7 @@ export default function Studio() {
                 onAddConnection={addConnectionAction}
                 governed={conn.governance}
                 connectionAccessUnavailable={conn.connectionAccessUnavailable}
+                unavailableSamples={conn.unavailableSamples}
                 onObjectClick={onObjectClick}
                 onOpenKey={onOpenKey}
                 objectActions={objectActions}
@@ -1481,6 +1609,19 @@ export default function Studio() {
               </p>
             )}
 
+            {storageSyncError !== null && (
+              <div
+                data-testid="storage-sync-error"
+                role="alert"
+                className="flex items-start gap-2 border-b border-hairline bg-danger-tint/10 px-3 py-1.5 text-danger"
+              >
+                <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span className="min-w-0 text-xs break-words">
+                  <span className="font-medium">Changes could not be saved.</span> {storageSyncError}
+                </span>
+              </div>
+            )}
+
             <main className="flex-1 overflow-hidden relative">
               {showDiagram && (
                 /*
@@ -1498,6 +1639,9 @@ export default function Studio() {
                     <SchemaDiagram
                       schema={conn.schema}
                       capabilities={metadata?.capabilities}
+                      schemaError={conn.schemaError}
+                      isLoadingSchema={conn.isLoadingSchema}
+                      onRetrySchema={handleRetrySchema}
                       onClose={handleHideDiagram}
                     />
                   </React.Suspense>
@@ -1524,8 +1668,8 @@ export default function Studio() {
                     connections={conn.connections}
                     activeConnection={conn.activeConnection}
                     onSelectConnection={(c) => {
-                      conn.setActiveConnection(c);
-                      setActiveMobileTab("editor");
+                      // A refused pick (FND-1) leaves the list open, where the refusal was made.
+                      if (conn.setActiveConnection(c)) setActiveMobileTab("editor");
                     }}
                     onDeleteConnection={requestDeleteConnection}
                     onDuplicateConnection={duplicateConnectionAction}
@@ -1537,6 +1681,7 @@ export default function Studio() {
                     onAddConnection={addConnectionAction}
                     governed={conn.governance}
                     accessUnavailable={conn.connectionAccessUnavailable}
+                    unavailableSamples={conn.unavailableSamples}
                   />
                 </div>
               )}
@@ -1565,6 +1710,7 @@ export default function Studio() {
                             tabMgr.handleGenerateCount(path);
                             setActiveMobileTab("editor");
                           }}
+                          statementsRefused={statementsRefused}
                           onCreateTableClick={() => openCreateTable([])}
                           isAdmin={isAdmin}
                           onOpenMaintenance={openMaintenance}
@@ -1636,7 +1782,7 @@ export default function Studio() {
                                     ? () => queryExec.executeQuery(undefined, undefined, true)
                                     : undefined
                                 }
-                                language={editorLanguageForTabType(tabMgr.currentTab.type)}
+                                language={editorLanguageOfTabType(engineCatalog, tabMgr.currentTab.type)}
                                 databaseType={conn.activeConnection?.type}
                                 schemaContext={conn.schemaContext}
                                 defaultContainer={conn.defaultContainer}
@@ -1694,8 +1840,9 @@ export default function Studio() {
                                 NOTHING HERE CONSULTS `metadata.capabilities` for the edit gate,
                                 and that is D57 closed by construction. The kind lookup above
                                 resolves a LABEL and nothing else. MEASURED end to end on a live
-                                MariaDB 12.3.2: `provider-meta` answered the MySQL six for a
-                                server whose connected provider serves `package` in full, so this
+                                wire-compatible server: `provider-meta` answered the six kinds
+                                of the engine it is compatible with, for a server whose
+                                connected provider serves `package` in full, so this
                                 shell's copy of a declaration is a statement about some server
                                 and not necessarily the connected one. The affordance travels
                                 with the read instead, on the part, from the provider that
@@ -1703,7 +1850,7 @@ export default function Studio() {
                               */
                               onApply={httpSourceApplier}
                               onApplied={handleApplied}
-                              onApplyInFlightChange={setApplyInFlight}
+                              onApplyInFlightChange={onApplyInFlightChange}
                               onChange={onSourceChange}
                             />
                           </div>
@@ -1809,6 +1956,7 @@ export default function Studio() {
         onCloseImport={closeImport}
         onImport={runImport}
         safetyCheckQuery={queryExec.safetyCheckQuery}
+        safetyCheckTypedConfirmation={queryExec.safetyCheckTypedConfirmation}
         onCloseSafety={closeSafety}
         onProceedSafety={proceedSafety}
         showCodeGenerator

@@ -1,17 +1,24 @@
-import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import path from "path";
 import type { DatabaseConnection } from "@/lib/types";
 
 const FIXTURES = path.resolve(__dirname, "../../fixtures/seed-connections");
 process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "multi-role-config.yaml");
 process.env.ADMIN_PG_PASS = "admin-secret";
-process.env.USER_MYSQL_PASS = "user-secret";
+process.env.USER_ANALYTICS_PASS = "user-secret";
 process.env.SHARED_PG_PASS = "shared-secret";
 process.env.BOTH_PG_PASS = "both-secret";
 
-import { resolveConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
+import { resolveServedConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
 import { resetCache } from "@/lib/seed";
 import { logger } from "@/lib/logger";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 /*
  * ALLOW_CUSTOM_CONNECTIONS off. The operator seeds every database the users need and forbids
@@ -38,13 +45,31 @@ describe("resolve-connection with custom connections switched off", () => {
       createdAt: new Date(),
     };
 
-    const error = await resolveConnection({ connection: own }, { role: "admin", username: "test" }).catch(
+    const error = await resolveServedConnection({ connection: own }, { role: "admin", username: "test" }).catch(
       (thrown: unknown) => thrown,
     );
 
     expect(error).toBeInstanceOf(SeedConnectionError);
     expect((error as SeedConnectionError).statusCode).toBe(403);
     expect((error as SeedConnectionError).message).toBe("Custom connections are disabled on this server");
+    expect((error as SeedConnectionError).code).toBe("CUSTOM_CONNECTIONS_DISABLED");
+  });
+
+  it("refuses a connection whose type names no provider for the switch, which is decided first (FND-1)", async () => {
+    const own = {
+      id: "user-conn",
+      name: "Acme",
+      type: "acmefoo",
+      host: "acme.example",
+      createdAt: new Date(),
+    } as unknown as DatabaseConnection;
+
+    const error = await resolveServedConnection({ connection: own }, { role: "admin", username: "test" }).catch(
+      (thrown: unknown) => thrown,
+    );
+
+    expect(error).toBeInstanceOf(SeedConnectionError);
+    expect((error as SeedConnectionError).statusCode).toBe(403);
     expect((error as SeedConnectionError).code).toBe("CUSTOM_CONNECTIONS_DISABLED");
   });
 
@@ -59,7 +84,7 @@ describe("resolve-connection with custom connections switched off", () => {
         createdAt: new Date(),
       };
 
-      await resolveConnection({ connection: own }, { role: "user", username: "ada" }).catch(() => undefined);
+      await resolveServedConnection({ connection: own }, { role: "user", username: "ada" }).catch(() => undefined);
 
       expect(warn).toHaveBeenCalledWith("Custom connection refused", {
         route: "seed/resolve-connection",
@@ -80,7 +105,9 @@ describe("resolve-connection with custom connections switched off", () => {
   ])("refuses a connection of the caller's own with %s with the same 403", async (_label, fields) => {
     const own = { id: "user-conn", host: "platform-postgres", ...fields } as unknown as DatabaseConnection;
 
-    await expect(resolveConnection({ connection: own }, { role: "admin", username: "test" })).rejects.toMatchObject({
+    await expect(
+      resolveServedConnection({ connection: own }, { role: "admin", username: "test" }),
+    ).rejects.toMatchObject({
       name: "SeedConnectionError",
       message: "Custom connections are disabled on this server",
       statusCode: 403,
@@ -89,7 +116,10 @@ describe("resolve-connection with custom connections switched off", () => {
   });
 
   it("still resolves a seed named by connectionId", async () => {
-    const result = await resolveConnection({ connectionId: "seed:everyone" }, { role: "user", username: "test" });
+    const { connection: result } = await resolveServedConnection(
+      { connectionId: "seed:everyone" },
+      { role: "user", username: "test" },
+    );
 
     expect(result.host).toBe("shared-pg.internal");
     expect(result.password).toBe("shared-secret");
@@ -110,7 +140,10 @@ describe("resolve-connection with custom connections switched off", () => {
       createdAt: new Date(),
     };
 
-    const result = await resolveConnection({ connection: copy }, { role: "user", username: "test" });
+    const { connection: result } = await resolveServedConnection(
+      { connection: copy },
+      { role: "user", username: "test" },
+    );
 
     expect(result.host).toBe("shared-pg.internal");
     expect(result.password).toBe("shared-secret");
@@ -125,7 +158,7 @@ describe("resolve-connection with custom connections switched off", () => {
       createdAt: new Date(),
     };
 
-    const error = await resolveConnection({ connection: forged }, { role: "user", username: "test" }).catch(
+    const error = await resolveServedConnection({ connection: forged }, { role: "user", username: "test" }).catch(
       (thrown: unknown) => thrown,
     );
 
@@ -164,7 +197,7 @@ describe("resolve-connection under governance", () => {
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
 
     try {
-      const error = await resolveConnection({ connection: own }, { role: "admin", username: "test" }).catch(
+      const error = await resolveServedConnection({ connection: own }, { role: "admin", username: "test" }).catch(
         (thrown: unknown) => thrown,
       );
 

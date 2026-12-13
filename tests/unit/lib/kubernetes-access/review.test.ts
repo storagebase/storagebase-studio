@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, te
 import { rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { type AddressInfo, createServer } from "node:net";
+import { REFUSED_LOOPBACK_PORT } from "@libredb/provider-sdk/testing";
 import { loadTlsFixtures } from "../../../helpers/tls-fixtures";
 import {
   FAKE_TOKEN,
@@ -306,6 +307,18 @@ describe("the answer", () => {
     expect(api.seen[0].body.spec?.groups).toEqual(subject.groups);
   });
 
+  test.each(["upgrade", "upgrade-close"] as const)(
+    "an API server that answers a 101 announcing an upgrade (%s) fails as network at once, and the socket is closed",
+    async (answer) => {
+      api.answer = answer;
+      const started = Date.now();
+      expect(await requestAccessReview(DEV_A, SECRET)).toEqual({ kind: "failed", reason: "network" });
+      expect(Date.now() - started).toBeLessThan(2000);
+      expect(api.seen).toHaveLength(1);
+      await Promise.all(api.upgradedSockets);
+    },
+  );
+
   test("an API server that does not answer within the deadline fails", async () => {
     api.answer = "hang";
     const started = Date.now();
@@ -369,10 +382,6 @@ test("a CA file whose certificate is damaged fails before any request reaches th
 });
 
 test("an address nothing listens on fails as a network failure", async () => {
-  const probe = createServer();
-  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", () => resolve()));
-  const { port } = probe.address() as { port: number };
-  await new Promise<void>((resolve) => probe.close(() => resolve()));
-  process.env.KUBERNETES_ACCESS_REVIEW_API_URL = `https://127.0.0.1:${port}`;
+  process.env.KUBERNETES_ACCESS_REVIEW_API_URL = `https://127.0.0.1:${REFUSED_LOOPBACK_PORT}`;
   expect(await requestAccessReview(DEV_A, SECRET)).toEqual({ kind: "failed", reason: "network" });
 });

@@ -7,7 +7,11 @@ import type { BottomPanelMode } from "@/components/studio/BottomPanel";
 import { useToast } from "@/hooks/use-toast";
 import { newLocalId } from "@/lib/ids";
 import { isDangerousQuery } from "@/components/QuerySafetyDialog";
-import { statementRefusal } from "@/lib/db/destructive-commands";
+import { confirmationReadByServer, statementRefusal } from "@/lib/db/destructive-commands";
+import type { StatementVerdict, TypedConfirmation } from "@/lib/editor/statement-analysis";
+import { heldStatementVerdict, VERDICT_ELSEWHERE_SENTENCE, VERDICT_READER_FAILED } from "@/workspace/statement-verdict";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
 
 /**
@@ -16,7 +20,7 @@ import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
  * The adapter used to build its tab result from an explicit five-key list, so
  * anything the host attached beyond those keys was dropped and the embedding saw
  * neither the query warnings nor the declared column types the standalone app
- * shows. Both are read straight off `result` by `ResultsGrid`, so carrying them is
+ * shows. Both are read straight off `result` by `ResultsGridView`, so carrying them is
  * the whole fix — and the declared types go into the contract's existing
  * `columns[].type` slot rather than a second shape for the same information.
  *
@@ -48,6 +52,29 @@ function carriedChannels(
   };
 }
 
+/**
+ * Why the safety dialog's Proceed ran nothing: the connection the statement was confirmed for is no longer the open one,
+ * because the host's list closed or replaced it while the dialog was open. Drawn on the tab, as a refused statement is.
+ */
+export const CONFIRMED_ELSEWHERE_SENTENCE =
+  "This statement was not run: it was confirmed for a connection that is no longer the open one. Open the connection it is meant for and run it again.";
+
+/**
+ * Why a dialog's statement (Import, Test Data) ran nothing: another connection is the open one now than the one its
+ * dialog was opened on, because the host's list closed or replaced that one while the dialog was open, or because the
+ * dialog was opened while none was open. Drawn on the tab, as a refused statement is, and handed to the dialog's
+ * failure channel where it has one. Drawn only while a connection is open, so "open now" is always true where it is read.
+ */
+export const DIALOG_ELSEWHERE_SENTENCE =
+  "This statement was not run: the connection open now is not the one its dialog was opened on. Open the connection it is meant for and run it from a dialog opened there.";
+
+/**
+ * Why `executeQuery` ran nothing: no connection is open. Drawn on the tab, as a refused statement is, because this shell
+ * mounts no toaster; a modal's statement (Test Data) left open while the host's list closed the connection lands here.
+ */
+export const NO_CONNECTION_SENTENCE =
+  "This statement was not run: no connection is open. Open the connection it is meant for and run it again.";
+
 interface UseQueryAdapterParams {
   activeConnection: DatabaseConnection | null;
   onQueryExecute: (
@@ -59,6 +86,13 @@ interface UseQueryAdapterParams {
       unlimited?: boolean;
     },
   ) => Promise<WorkspaceQueryResult>;
+  /**
+   * The host's verdict on a statement of an engine whose catalog entry names its package's own confirmation reader
+   * (`confirmationReadByServer`), asked once per run entry before the safety dialog and before `onQueryExecute`; never
+   * asked for any other engine, on Proceed, on a later page or on an unlimited run. Where it is missing, such an engine's
+   * every statement asks one click and nothing typed, as before.
+   */
+  onStatementVerdict?: (connectionId: string, statement: string) => Promise<StatementVerdict>;
   tabs: QueryTab[];
   activeTabId: string;
   currentTab: QueryTab;
@@ -70,6 +104,7 @@ interface UseQueryAdapterParams {
 export function useQueryAdapter({
   activeConnection,
   onQueryExecute,
+  onStatementVerdict,
   tabs,
   activeTabId,
   currentTab,
@@ -80,6 +115,7 @@ export function useQueryAdapter({
   // Reserved for future use (schema refresh after DDL, feature gating)
   void _fetchSchema;
   void _features;
+  const engineCatalog = useEngineCatalog();
   const cancelledRef = useRef(false);
 
   /**
@@ -129,7 +165,33 @@ export function useQueryAdapter({
     };
   }, []);
 
-  const [safetyCheckQuery, setSafetyCheckQuery] = useState<string | null>(null);
+  /**
+   * The id of the connection open now, kept current by an effect and never written during render, so a run that awaited
+   * the host's verdict asks whether the connection it was asked for is still the open one before it goes on.
+   */
+  const openConnectionIdRef = useRef<string | undefined>(activeConnection?.id);
+  useEffect(() => {
+    openConnectionIdRef.current = activeConnection?.id;
+  }, [activeConnection]);
+
+  /**
+   * The statement the safety dialog asks about, with the id of the connection it was raised on and, where the host's
+   * verdict asked it, the typed ask the dialog draws (left out by the browser's own gate, which states none). The host
+   * owns the list, so it can close or replace the open connection while the dialog is open; Proceed compares the two
+   * ids (`proceedSafetyCheck`) and never runs a statement on a connection it was not confirmed for.
+   */
+  const [safetyCheck, setSafetyCheck] = useState<{
+    query: string;
+    connectionId: string | undefined;
+    typedConfirmation?: TypedConfirmation | null;
+  } | null>(null);
+  const safetyCheckQuery = safetyCheck?.query ?? null;
+  const safetyCheckTypedConfirmation = safetyCheck?.typedConfirmation;
+  /** Raises the dialog for `query` on the connection open now, or withdraws it with null. */
+  const setSafetyCheckQuery = useCallback(
+    (query: string | null) => setSafetyCheck(query === null ? null : { query, connectionId: activeConnection?.id }),
+    [activeConnection],
+  );
   const [unlimitedWarningOpen, setUnlimitedWarningOpen] = useState(false);
   const [pendingUnlimitedQuery, setPendingUnlimitedQuery] = useState<{
     query: string;
@@ -188,36 +250,59 @@ export function useQueryAdapter({
        * says so.
        */
       executionOptions?: { limit?: number; offset?: number; unlimited?: boolean },
-    ) => {
+      /**
+       * Handed the message of a run that failed: the refusal, the verdict's or the host's sentence, the same text the
+       * tab shows. A dialog that ran a statement for the user keeps itself open and shows it there, where the results
+       * pane sits under the dialog, as `onFailure` in use-query-execution.ts states for the standalone shell.
+       *
+       * Not called for a run that did not fail at all: a run handed to the safety dialog (which runs it on Proceed,
+       * through `proceedSafetyCheck`), a cancel, a run a newer one superseded, or an empty statement. Those resolve
+       * `false` with no message, and the import dialog closes for them, so the statement the safety dialog runs is
+       * never offered a second time. Kept out of `executionOptions`, which is carried to the host verbatim.
+       */
+      onFailure?: (message: string) => void,
+    ): Promise<boolean> => {
       const targetTabId = tabId || activeTabId;
       const tabToExec = tabs.find((t) => t.id === targetTabId) || currentTab;
 
       const queryToExecute = overrideQuery || tabToExec.query;
 
+      /** Draws `sentence` on the tab as a refused run, hands it to the caller, and answers that nothing ran. */
+      const refuse = (sentence: string) => {
+        refuseRun(targetTabId, sentence);
+        onFailure?.(sentence);
+        return false;
+      };
+
       if (!activeConnection) {
-        toast({ title: "No Connection", description: "Select a connection first.", variant: "destructive" });
-        return;
+        return refuse(NO_CONNECTION_SENTENCE);
       }
 
-      // Before the gate and before anything reaches the host, which owns the fetch.
-      const refusal = statementRefusal(queryToExecute, activeConnection.type);
+      // Before the gate and before anything reaches the host, which owns the fetch. The gate reads the connection's
+      // engine as the page's catalog serves it, and a type the catalog does not serve is refused with the server's
+      // error.
+      const engine = servedEngine(engineCatalog, activeConnection.type);
+      const refusal = statementRefusal(queryToExecute, engine);
       if (refusal !== undefined) {
-        refuseRun(targetTabId, refusal);
-        return;
+        return refuse(refusal);
       }
 
       if (!queryToExecute || queryToExecute.trim() === "") {
         toast({ title: "Empty Query", description: "Enter a query to execute.", variant: "destructive" });
-        return;
+        return false;
       }
+
+      // The browser holds no package code, so the row it compiles for an engine whose package reads its confirmation
+      // asks about every statement; where the host passed its verdict, the verdict decides what is asked instead.
+      const asksHost = onStatementVerdict !== undefined && confirmationReadByServer(engine);
 
       // Safety check for dangerous queries (skip for force-execute via forceExecuteQuery)
       // Read under the active connection's dialect, as the standalone path does
       // (#292): the same characters are a comment in one engine and code in
       // another, and only the connection says which.
-      if (isDangerousQuery(queryToExecute, activeConnection.type)) {
-        setSafetyCheckQuery(queryToExecute);
-        return;
+      if (!asksHost && isDangerousQuery(queryToExecute, engine)) {
+        setSafetyCheck({ query: queryToExecute, connectionId: activeConnection.id });
+        return false;
       }
 
       cancelledRef.current = false;
@@ -252,6 +337,46 @@ export function useQueryAdapter({
       );
       setBottomPanelMode("results");
 
+      if (asksHost) {
+        // The claim above comes first, so the tab is shown executing and Cancel is live while the verdict is awaited.
+        // The call is wrapped in `async`, so a throw before returning becomes a rejection and a value that is no promise
+        // is held by the form check, as `requestWriter` in use-connection-adapter.ts states. A rejection is drawn as
+        // the host's own `Error` where it carries a sentence, else as `VERDICT_READER_FAILED`; a failed or unreadable
+        // verdict refuses the run, never opens a dialog and never runs.
+        let verdict: StatementVerdict;
+        try {
+          let answer: unknown;
+          try {
+            answer = await (async () => onStatementVerdict(activeConnection.id, queryToExecute))();
+          } catch (error) {
+            throw error instanceof Error && error.message !== "" ? error : new Error(VERDICT_READER_FAILED);
+          }
+          verdict = heldStatementVerdict(answer);
+        } catch (error) {
+          if (cancelledRef.current || !ownsTab()) return false;
+          return refuse((error as Error).message);
+        }
+        if (cancelledRef.current || !ownsTab()) return false;
+        // The host's list can close or replace the open connection while the verdict is awaited, and nothing may run
+        // or be asked on a connection the verdict was not asked for.
+        if (openConnectionIdRef.current !== activeConnection.id) {
+          return refuse(VERDICT_ELSEWHERE_SENTENCE);
+        }
+        if (verdict.decision === "refuse") {
+          return refuse(verdict.refusal);
+        }
+        if (verdict.decision === "confirm") {
+          setTabs((prev) => prev.map((t) => (t.id === targetTabId ? { ...t, isExecuting: false } : t)));
+          setSafetyCheck({
+            query: queryToExecute,
+            connectionId: activeConnection.id,
+            typedConfirmation: verdict.typedConfirmation,
+          });
+          return false;
+        }
+        // A verdict of run is advice about what to ask, never a permission: the host's run decides what runs.
+      }
+
       const startTime = Date.now();
 
       try {
@@ -264,7 +389,7 @@ export function useQueryAdapter({
             : await onQueryExecute(activeConnection.id, queryToExecute, executionOptions);
 
         // Check if cancelled, or overtaken by a newer run on this tab, while awaiting
-        if (cancelledRef.current || !ownsTab()) return;
+        if (cancelledRef.current || !ownsTab()) return false;
 
         const executionTime = result.executionTime || Date.now() - startTime;
 
@@ -303,10 +428,11 @@ export function useQueryAdapter({
         // from both paths or it would exist for standalone users only. Last in
         // the block and unable to throw: the result is already in the tab.
         maybeInviteToStar();
+        return true;
       } catch (error) {
         // Skip updates if cancelled, or if a newer run now owns the tab: clearing its
         // flags or raising a toast for a run nobody is waiting for is the same write.
-        if (cancelledRef.current || !ownsTab()) return;
+        if (cancelledRef.current || !ownsTab()) return false;
 
         const errorMessage = error instanceof Error ? error.message : "Unknown error";
         // The failure REPLACES the previous result, as it does in `use-query-execution`: the
@@ -331,15 +457,29 @@ export function useQueryAdapter({
         );
 
         toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
+        onFailure?.(errorMessage);
+        return false;
       }
     },
-    [activeConnection, tabs, currentTab, activeTabId, toast, onQueryExecute, setTabs, beginRun, refuseRun],
+    [
+      activeConnection,
+      engineCatalog,
+      tabs,
+      currentTab,
+      activeTabId,
+      toast,
+      onQueryExecute,
+      onStatementVerdict,
+      setTabs,
+      beginRun,
+      refuseRun,
+    ],
   );
 
   // Force execute (bypass safety check)
   const forceExecuteQuery = useCallback(
     (query: string) => {
-      setSafetyCheckQuery(null);
+      setSafetyCheck(null);
 
       if (!activeConnection) {
         toast({ title: "No Connection", description: "Select a connection first.", variant: "destructive" });
@@ -347,7 +487,7 @@ export function useQueryAdapter({
       }
 
       // Proceed skips the gate, never this check.
-      const refusal = statementRefusal(query, activeConnection.type);
+      const refusal = statementRefusal(query, servedEngine(engineCatalog, activeConnection.type));
       if (refusal !== undefined) {
         refuseRun(activeTabId, refusal);
         return;
@@ -448,7 +588,43 @@ export function useQueryAdapter({
           toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
         });
     },
-    [activeConnection, activeTabId, toast, onQueryExecute, setTabs, beginRun, refuseRun],
+    [activeConnection, engineCatalog, activeTabId, toast, onQueryExecute, setTabs, beginRun, refuseRun],
+  );
+
+  /**
+   * The safety dialog's Proceed: runs the pending statement on the connection it was confirmed for. When another
+   * connection, or none, is open by now, it runs nothing, withdraws the dialog and says why on the tab, as a refused
+   * statement is said, because this shell mounts no toaster.
+   */
+  const proceedSafetyCheck = useCallback(() => {
+    if (safetyCheck === null) return;
+    if (safetyCheck.connectionId !== activeConnection?.id) {
+      setSafetyCheck(null);
+      refuseRun(activeTabId, CONFIRMED_ELSEWHERE_SENTENCE);
+      return;
+    }
+    forceExecuteQuery(safetyCheck.query);
+  }, [safetyCheck, activeConnection, activeTabId, refuseRun, forceExecuteQuery]);
+
+  /**
+   * A dialog's statement (Import, Test Data): runs only on the connection its dialog was opened on, `openedOn`, the id
+   * the shell took when the dialog opened (undefined where none was open). The host owns the list, so it can close or
+   * replace that connection while the dialog is open and the shell falls back to another one; while a connection is
+   * open and it is not `openedOn`, this runs nothing, draws `DIALOG_ELSEWHERE_SENTENCE` on the tab, hands the same
+   * sentence to `onFailure` and answers false. Otherwise it is `executeQuery` with `onFailure`, so no open connection
+   * is refused as any run is. A statement the gate hands to the safety dialog is recorded there with the open
+   * connection's id, which is `openedOn`, so its Proceed stays bound by `proceedSafetyCheck`.
+   */
+  const executeDialogStatement = useCallback(
+    (sql: string, openedOn: string | undefined, onFailure?: (message: string) => void): Promise<boolean> => {
+      if (activeConnection !== null && activeConnection.id !== openedOn) {
+        refuseRun(activeTabId, DIALOG_ELSEWHERE_SENTENCE);
+        onFailure?.(DIALOG_ELSEWHERE_SENTENCE);
+        return Promise.resolve(false);
+      }
+      return executeQuery(sql, undefined, false, undefined, onFailure);
+    },
+    [activeConnection, activeTabId, refuseRun, executeQuery],
   );
 
   // Cancel running query (best-effort via ref flag)
@@ -498,7 +674,10 @@ export function useQueryAdapter({
 
     // The statement this page would re-run, checked here because paging calls the host itself and never re-enters
     // `executeQuery`.
-    const pageRefusal = statementRefusal(currentTab.resultQuery ?? currentTab.query, activeConnection.type);
+    const pageRefusal = statementRefusal(
+      currentTab.resultQuery ?? currentTab.query,
+      servedEngine(engineCatalog, activeConnection.type),
+    );
     if (pageRefusal !== undefined) {
       refuseRun(currentTab.id, pageRefusal);
       return;
@@ -571,7 +750,7 @@ export function useQueryAdapter({
                 // THE SHAPE COMES FROM THE ROWS ON SCREEN, NOT FROM THE PAGE THAT ARRIVED.
                 //
                 // A page of the same statement cannot legitimately name different columns,
-                // and an empty page often names none at all: SQLite answers `... LIMIT 50
+                // and an empty page often names none at all: one embedded engine answers `... LIMIT 50
                 // OFFSET 100` on a hundred-row table with `rows: 0, fields: []`. Taking the
                 // page's own list left the grid holding its hundred rows under zero columns
                 // - the strip read "100 rows / 0 columns" and the table rendered
@@ -616,7 +795,7 @@ export function useQueryAdapter({
         const errorMessage = error instanceof Error ? error.message : "Unknown error";
         toast({ title: "Load More Error", description: errorMessage, variant: "destructive" });
       });
-  }, [currentTab, activeConnection, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
+  }, [currentTab, activeConnection, engineCatalog, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
 
   // Unlimited query handler
   const handleUnlimitedQuery = useCallback(() => {
@@ -625,7 +804,7 @@ export function useQueryAdapter({
 
     const { query, tabId } = pendingUnlimitedQuery;
 
-    const refusal = statementRefusal(query, activeConnection.type);
+    const refusal = statementRefusal(query, servedEngine(engineCatalog, activeConnection.type));
     if (refusal !== undefined) {
       refuseRun(tabId, refusal);
       setUnlimitedWarningOpen(false);
@@ -727,15 +906,18 @@ export function useQueryAdapter({
 
     setUnlimitedWarningOpen(false);
     setPendingUnlimitedQuery(null);
-  }, [pendingUnlimitedQuery, activeConnection, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
+  }, [pendingUnlimitedQuery, activeConnection, engineCatalog, onQueryExecute, setTabs, toast, beginRun, refuseRun]);
 
   return {
     executeQuery,
+    executeDialogStatement,
     forceExecuteQuery,
+    proceedSafetyCheck,
     cancelQuery,
     handleLoadMore,
     handleUnlimitedQuery,
     safetyCheckQuery,
+    safetyCheckTypedConfirmation,
     setSafetyCheckQuery,
     unlimitedWarningOpen,
     setUnlimitedWarningOpen,

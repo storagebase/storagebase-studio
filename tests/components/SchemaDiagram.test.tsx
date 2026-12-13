@@ -92,7 +92,6 @@ mock.module("@xyflow/react", () => {
     getSmoothStepPath: () => ["M0 0 L10 10", 5, 5],
     getNodesBounds: mockGetNodesBounds,
     getViewportForBounds: () => ({ x: 32, y: 32, zoom: 1 }),
-    applyNodeChanges: (_changes: unknown, nodes: unknown[]) => nodes,
     useNodesState: () => [[], mock(() => {}), mock(() => {})],
     useEdgesState: () => [[], mock(() => {}), mock(() => {})],
     // The real useReactFlow returns a referentially stable instance; effects
@@ -819,6 +818,115 @@ describe("SchemaDiagram", () => {
     expect(view.queryByText("PNG")).toBeNull();
     expect(view.queryByText("Compact")).toBeNull();
     expect(view.queryByPlaceholderText("Filter tables...")).toBeNull();
+  });
+
+  // ── A failed catalog read ───────────────────────────────────────────────
+  // A failed read empties the schema, so the diagram used to draw its spinner over it and never
+  // resolve. It draws the read's own error instead, and a way to ask for the read again.
+
+  test("a failed catalog read draws its error and a retry instead of the spinner", () => {
+    const props = createDefaultProps({
+      schema: emptySchema,
+      schemaError: "Failed to open SQLite database: database is locked",
+      onRetrySchema: mock(() => {}),
+    });
+    const { container } = render(<SchemaDiagram {...props} />);
+    const view = within(container);
+
+    expect(view.queryByText("Generating ERD Diagram...")).toBeNull();
+    expect(view.getByTestId("diagram-read-failed")).not.toBeNull();
+    expect(view.getByText("The objects could not be read")).not.toBeNull();
+    expect(view.getByText("Failed to open SQLite database: database is locked")).not.toBeNull();
+    expect(view.getByRole("button", { name: "Try again" })).not.toBeNull();
+  });
+
+  test("Try again on a failed catalog read asks for the read again", () => {
+    const onRetrySchema = mock(() => {});
+    const props = createDefaultProps({ schema: emptySchema, schemaError: "database is locked", onRetrySchema });
+    const { container } = render(<SchemaDiagram {...props} />);
+
+    fireEvent.click(within(container).getByRole("button", { name: "Try again" }));
+
+    expect(onRetrySchema).toHaveBeenCalledTimes(1);
+  });
+
+  test("a failed catalog read with no retry handed in draws the error without a button", () => {
+    const props = createDefaultProps({ schema: emptySchema, schemaError: "database is locked" });
+    const { container } = render(<SchemaDiagram {...props} />);
+    const view = within(container);
+
+    expect(view.getByText("database is locked")).not.toBeNull();
+    expect(view.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  test("while the catalog is read again the spinner is drawn, not the previous failure", () => {
+    const props = createDefaultProps({
+      schema: emptySchema,
+      schemaError: "database is locked",
+      isLoadingSchema: true,
+      onRetrySchema: mock(() => {}),
+    });
+    const { container } = render(<SchemaDiagram {...props} />);
+    const view = within(container);
+
+    expect(view.queryByText("Generating ERD Diagram...")).not.toBeNull();
+    expect(view.queryByTestId("diagram-read-failed")).toBeNull();
+  });
+
+  // Every state that covers the editor without a diagram draws the diagram's own Close, so a read
+  // that keeps failing, or one that is still running, never leaves the editor out of reach.
+  test("a failed catalog read draws Close beside Try again, and Close closes the diagram", () => {
+    const onClose = mock(() => {});
+    const props = createDefaultProps({
+      schema: emptySchema,
+      schemaError: "database is locked",
+      onRetrySchema: mock(() => {}),
+      onClose,
+    });
+    const { container } = render(<SchemaDiagram {...props} />);
+
+    fireEvent.click(within(container).getByRole("button", { name: "Close schema diagram" }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("the spinner draws Close while the catalog is read", () => {
+    const onClose = mock(() => {});
+    const props = createDefaultProps({ schema: emptySchema, isLoadingSchema: true, onClose });
+    const { container } = render(<SchemaDiagram {...props} />);
+    const view = within(container);
+
+    expect(view.queryByText("Generating ERD Diagram...")).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Close schema diagram" }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  // A read that ended with no relation in it (an empty database, a deferred scan, a held connection)
+  // has nothing to draw, and the spinner would wait for a read that is not coming.
+  test("a catalog read that ended with nothing to draw says so instead of the spinner", () => {
+    const onClose = mock(() => {});
+    const props = createDefaultProps({ schema: emptySchema, schemaError: null, isLoadingSchema: false, onClose });
+    const { container } = render(<SchemaDiagram {...props} />);
+    const view = within(container);
+
+    expect(view.queryByText("Generating ERD Diagram...")).toBeNull();
+    expect(view.getByTestId("diagram-empty")).not.toBeNull();
+    expect(view.getByText("No objects to draw")).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "Close schema diagram" }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("a schema with objects but no relation, read to the end, draws the empty state", () => {
+    const props = createDefaultProps({
+      schema: [{ name: "refresh_totals", kind: "procedure", columns: [] } as unknown as DetailedObject],
+      capabilities: { objectKinds: [{ id: "procedure", role: "routine" }] } as unknown as ProviderCapabilities,
+      isLoadingSchema: false,
+    });
+    const { container } = render(<SchemaDiagram {...props} />);
+
+    expect(within(container).getByTestId("diagram-empty")).not.toBeNull();
   });
 
   // ── Search affects edge count ───────────────────────────────────────────
@@ -1740,6 +1848,13 @@ describe("SchemaDiagram", () => {
     });
   });
 
+  // React Flow 13 lifts a selected table's edges above everything by default, which drew the highlighted
+  // FK lines over their own cardinality badges; the diagram highlights a selection's edges itself.
+  test("selecting a table does not lift its edges above the cardinality labels", () => {
+    render(<SchemaDiagram {...createDefaultProps()} />);
+    expect(lastReactFlowProps.elevateEdgesOnSelect).toBe(false);
+  });
+
   // ═══════════════════════════════════════════════════════════════════════
   // Async FK arrival (two-phase schema fetch)
   // ═══════════════════════════════════════════════════════════════════════
@@ -1904,7 +2019,7 @@ describe("SchemaDiagram", () => {
       // Waited on directly rather than behind a sleep: the call IS the assertion, so a wait
       // for it cannot end early, and a machine slower than the sleep no longer reports a
       // swallowed fit-view that was merely late.
-      await waitFor(() => expect(mockFitView).toHaveBeenCalledWith({ padding: 0.15 }));
+      await waitFor(() => expect(mockFitView).toHaveBeenCalledWith({ padding: "6.5%" }));
     });
 
     test("the layout spinner shows while ELK is in flight and clears when it resolves", async () => {
@@ -2034,13 +2149,15 @@ describe("SchemaDiagram", () => {
       // than 20ms of hoping.
       await waitFor(() => expect(mockFitView).toHaveBeenCalled());
 
-      const onNodesChange = lastReactFlowProps.onNodesChange as (changes: unknown[]) => void;
+      // React Flow 13 hands onNodesChange an iterable NodeChangeset with applyTo().
+      const onNodesChange = lastReactFlowProps.onNodesChange as (changes: unknown) => void;
+      const changes = [
+        { id: "wide", type: "position", position: { x: 123, y: 456 } },
+        { id: "wide", type: "select", selected: true },
+        { id: "wide", type: "position" }, // no position payload - must be ignored
+      ];
       act(() => {
-        onNodesChange([
-          { id: "wide", type: "position", position: { x: 123, y: 456 } },
-          { id: "wide", type: "select", selected: true },
-          { id: "wide", type: "position" }, // no position payload - must be ignored
-        ]);
+        onNodesChange(Object.assign(changes, { applyTo: (nodes: unknown[]) => nodes }));
       });
 
       // Expanding rebuilds the graph with the same structural signature; the

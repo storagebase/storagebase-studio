@@ -3,10 +3,10 @@
  * and the environment URLs. Each source reads its own input and hands the operator loader validated entries;
  * the loader resolves them, refuses collisions, caches them and records each source's status for the admin view.
  * Every message, skip and note a source writes carries variable, parameter, field, file and id names only, never a
- * value.
+ * value, and the type an unavailable entry names, as written, which `UNAVAILABLE_TYPE_SHAPE` in ../types.ts bounds to a
+ * type id's shape.
  */
-import type { DatabaseType } from "@/lib/types";
-import type { SeedConnection } from "../types";
+import type { SeedFileConnection, UnavailableSeedEntry } from "../types";
 
 /** The variable that turns a source on, which is also its name in the admin status. */
 export type OperatorSourceName =
@@ -30,10 +30,23 @@ export interface OperatorSource {
 }
 
 export interface OperatorEntry {
-  /** Validated, with its own file's `defaults` merged; ${ENV} not yet resolved. */
-  connection: SeedConnection;
+  /**
+   * Validated, with its own file's `defaults` merged; ${ENV} not yet resolved. A connection of an engine an admitted
+   * provider package serves.
+   */
+  connection: SeedFileConnection;
   /** true: no ${ENV} or ${vault:...} resolution and no plaintext warning. */
   literal: boolean;
+  /** A file path or a variable name, never a value. */
+  origin: string;
+}
+
+/**
+ * A seed entry whose type names no provider this Studio has (FND-1): listed as unavailable, opened by no route. It
+ * carries only the fields Studio reads from it (`UnavailableSeedEntrySchema`), its `environment` defaulted.
+ */
+export interface OperatorUnavailableEntry {
+  entry: UnavailableSeedEntry;
   /** A file path or a variable name, never a value. */
   origin: string;
 }
@@ -53,6 +66,8 @@ export interface OperatorSkip {
 
 export interface OperatorSourceResult {
   entries: OperatorEntry[];
+  /** The entries whose type names no provider (FND-1), apart from `entries`. */
+  unavailable: OperatorUnavailableEntry[];
   skips: OperatorSkip[];
   notes: SourceNote[];
   /** A source never reports "error": it throws, and the loader records the error status. */
@@ -78,7 +93,20 @@ export interface OperatorSourceReport {
   state: OperatorSourceState;
   checkedAt: string;
   error: { code: OperatorSourceErrorCode; message: string } | null;
-  connected: { id: string; name: string; type: DatabaseType }[];
+  /** Each connection kept, with its type: the id of an engine an admitted provider package serves. */
+  connected: { id: string; name: string; type: string }[];
   skipped: OperatorSkip[];
   notes: SourceNote[];
+  /** The entries listed as unavailable because their type names no provider (FND-1), each with the refusal. */
+  unavailable: OperatorUnavailable[];
+}
+
+/** One entry of a source's report listed as unavailable: its names, the type as written, and the refusal's sentence. */
+export interface OperatorUnavailable {
+  id: string;
+  name: string;
+  type: string;
+  origin: string;
+  /** `unknownTypeSentence(type)`: the sentence every surface refuses the entry with. */
+  reason: string;
 }

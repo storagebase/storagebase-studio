@@ -1,18 +1,19 @@
 /**
  * Fixtures for the MCP server's tests (#246).
  *
- * A pinned environment, a real seed file, real SQLite and DuckDB files, and patches of a real
+ * A pinned environment, a real seed file, and patches of a real
  * provider's prototype methods that count, hold or fail a call. A prototype patch reaches every
- * provider the factory builds, because the factory's dynamic import and a test's static import
- * load the same module record, and it leaves no process-wide module replacement behind: every
+ * provider the factory builds, because the legacy provider index's dynamic import and a test's static
+ * import load the same module record, and it leaves no process-wide module replacement behind: every
  * patch is undone by its own restore().
  */
-import { Database } from "bun:sqlite";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { getServerAuditBuffer } from "@/lib/audit";
 import { clearProviderCache } from "@/lib/db/factory";
+import { type ProviderTextScrub, providerTextScrub } from "@/lib/db/operations/provider-text";
+import type { ManagedConnection } from "@/lib/seed";
 import { resetCache } from "@/lib/seed";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -53,9 +54,9 @@ export interface SeedEntry {
  * Writes a JSON seed file and points the loader at it. Every entry carries mcp: true unless it
  * says otherwise, and null writes no mcp key at all. Until the seed schema declares the field
  * it strips the key silently, so these files already carry the opt-in the product requires.
- * Every entry is offered to admins only unless it names its roles: SQLite, the engine these suites
- * run on, opens for MCP only on a seed no other role can use (#1523), so a test about another role
- * says so.
+ * Every entry is offered to admins only unless it names its roles: an engine whose record refuses
+ * denied file access, as SQLite's does, opens for MCP only on a seed no other role can use (#1523),
+ * so a test about another role says so.
  */
 export function writeSeedFile(
   dir: string,
@@ -73,34 +74,6 @@ export function writeSeedFile(
   process.env.SEED_CONFIG_PATH = path;
   resetCache();
   return path;
-}
-
-export function createSqliteFile(path: string, statements: readonly string[]): void {
-  const db = new Database(path, { create: true });
-  try {
-    for (const statement of statements) db.run(statement);
-  } finally {
-    db.close();
-  }
-}
-
-/** A file-backed DuckDB database, checkpointed so a read-only handle sees every statement. */
-export async function createDuckdbFile(path: string, statements: readonly string[]): Promise<void> {
-  const { DuckDBProvider } = await import("@/lib/db/providers/sql/duckdb");
-  const writer = new DuckDBProvider({
-    id: "fixture-writer",
-    name: "fixture writer",
-    type: "duckdb",
-    database: path,
-    createdAt: new Date(),
-  });
-  await writer.connect();
-  try {
-    for (const statement of statements) await writer.query(statement);
-    await writer.query("CHECKPOINT");
-  } finally {
-    await writer.disconnect();
-  }
 }
 
 type AnyMethod = (this: unknown, ...args: unknown[]) => unknown;
@@ -217,4 +190,12 @@ export async function resetMcpTestState(): Promise<void> {
   resetCache();
   clearRateLimitState();
   getServerAuditBuffer().clear();
+}
+
+/**
+ * A fake MCP context's `textScrub`: the scrub of the listed connection, which is what the real one answers for a
+ * connection with no Vault reference.
+ */
+export async function fakeTextScrub(listed: ManagedConnection): Promise<ProviderTextScrub> {
+  return providerTextScrub(listed, "profiled");
 }

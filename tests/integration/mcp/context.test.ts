@@ -2,20 +2,36 @@
  * The MCP tools' per-request view of one caller's connections (#246).
  *
  * The seed file is read lazily and once per request, and concurrent first acquisitions of one
- * connection and profile open one provider, keyed on the factory's own cache key: the same id
+ * connection and session open one session, keyed on the factory's own cache key: the same id
  * with different credentials is a different key, and a failed first acquisition is retried by
- * the next caller. Providers are counted on the real SQLite provider's connect, which the factory
- * calls exactly once for each provider it constructs (src/lib/db/factory.ts).
+ * the next caller; those acquisitions, which count opens, are
+ * tests/integration/mcp/context-acquisition.test.ts's. The SQL seeds here are of the planted SQL and file engines
+ * (tests/helpers/mcp-planted-sql-seed.ts), installed for the cases above the describes that install catalogs of
+ * their own.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import type { OpenContext } from "@libredb/provider-sdk/calls";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { editorExecutionContext } from "@/lib/api/execution-context";
-import { ExecutionProfileError } from "@/lib/db/errors";
-import { acquireExecutionProfileProvider, getOrCreateProvider } from "@/lib/db/factory";
-import { PostgresProvider } from "@/lib/db/providers/sql/postgres";
-import { SQLiteProvider } from "@/lib/db/providers/sql/sqlite";
+import {
+  ExecutionProfileError,
+  ProviderUnavailableError,
+  StudioProfileRefusal,
+  UnknownProviderError,
+} from "@/lib/db/errors";
+import { typeIdRefusal, unknownTypeSentence } from "@/lib/db/type-id";
+import { clearProviderCache } from "@/lib/db/factory";
+import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
+import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
+import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
+import {
+  committedPackagesWithFunctions,
+  servingCommittedPackageOver,
+  servingCommittedPackages,
+  stoppedOpenImpl,
+} from "../../helpers/committed-package-catalog";
 import { logger } from "@/lib/logger";
 import {
   assertAgentCredentialWhereRequired,
@@ -24,21 +40,22 @@ import {
   McpConnectionContext,
   mcpCaller,
 } from "@/lib/mcp/context";
-import { MCP_AGENT_CREDENTIAL_REQUIRED } from "@/lib/db/compatibility";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import type { OpenWait } from "@/lib/provider-host/core/open-once";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
 import type { ManagedConnection } from "@/lib/seed";
-import type { DatabaseType } from "@/lib/types";
 import { resetVaultCache } from "@/lib/seed/vault-client";
+import { pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../../helpers/mcp-fixtures";
 import {
-  countMethod,
-  createDuckdbFile,
-  createSqliteFile,
-  failNextCall,
-  gateMethod,
-  holdGate,
-  pinMcpTestEnvironment,
-  resetMcpTestState,
-  writeSeedFile,
-} from "../../helpers/mcp-fixtures";
+  admittedFor,
+  admittedManifest,
+  craftedCatalog,
+  type EditableEngine,
+  withCatalog,
+} from "../../helpers/package-catalog";
+import { admitSessionPackages, setHooks } from "../../helpers/package-session-fixture";
+import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
+import { type PlantedMcpSqlSeeds, plantMcpSqlSeeds } from "../../helpers/mcp-planted-sql-seed";
 
 const STAND_IN_PASSWORD = ["not", "a", "real", "password"].join("-");
 const STAND_IN_AGENT_PASSWORD = ["not", "a", "real", "agent", "password"].join("-");
@@ -51,8 +68,13 @@ const dir = mkdtempSync(join(tmpdir(), "libredb-mcp-context-"));
 const alice = { username: "alice", role: "admin" } as const;
 const bob = { username: "bob", role: "user" } as const;
 
-beforeAll(() => {
-  createSqliteFile(join(dir, "shop.db"), ["CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)"]);
+const planting = scratchDirectory("studio-mcp-context-planted-");
+let planted: PlantedMcpSqlSeeds;
+
+beforeAll(async () => {
+  installHostCore(createHostCore(), "test");
+  // LibreDB is served beside the planted engines by its provider package since #3182.
+  planted = await plantMcpSqlSeeds(planting, [], await committedPackagesWithFunctions("provider-libredb"));
 });
 
 afterEach(async () => {
@@ -60,8 +82,12 @@ afterEach(async () => {
 });
 
 afterAll(() => {
+  removeScratch(planting);
   rmSync(dir, { recursive: true, force: true });
 });
+
+/** A caller's wait that never ends, for an acquisition whose wait the test does not read. */
+const noWait = (): OpenWait => ({ signal: new AbortController().signal });
 
 async function visibleIds(context: McpConnectionContext): Promise<string[]> {
   const visible = await context.visibleConnections();
@@ -70,7 +96,7 @@ async function visibleIds(context: McpConnectionContext): Promise<string[]> {
 }
 
 function seedShop(): void {
-  writeSeedFile(dir, [{ id: "shop", type: "sqlite", database: join(dir, "shop.db") }]);
+  writeSeedFile(dir, [{ id: "shop", type: planted.sql.id, host: "db.example.test" }]);
 }
 
 async function shopConnection(context: McpConnectionContext) {
@@ -93,7 +119,7 @@ describe("the seed file", () => {
     seedShop();
     const context = new McpConnectionContext(alice);
     const first = await context.visibleConnections();
-    writeSeedFile(dir, [{ id: "other", type: "sqlite", database: join(dir, "shop.db") }]);
+    writeSeedFile(dir, [{ id: "other", type: planted.sql.id, host: "db.example.test" }]);
 
     expect(await context.visibleConnections()).toBe(first);
     // The control: a new context reads the rewritten file.
@@ -117,8 +143,8 @@ describe("the seed file", () => {
 
   test("holds only the connections opted in with mcp: true", async () => {
     writeSeedFile(dir, [
-      { id: "shop", type: "sqlite", database: join(dir, "shop.db") },
-      { id: "silent", type: "sqlite", database: join(dir, "shop.db"), mcp: null },
+      { id: "shop", type: planted.sql.id, host: "db.example.test" },
+      { id: "silent", type: planted.sql.id, host: "db.example.test", mcp: null },
     ]);
     expect(await visibleIds(new McpConnectionContext(alice))).toEqual(["seed:shop"]);
   });
@@ -130,9 +156,9 @@ describe("the seed file", () => {
     process.env.OIDC_ROLE_PREFIX = "team-";
     try {
       writeSeedFile(dir, [
-        { id: "billing", type: "sqlite", database: join(dir, "shop.db"), roles: ["team-billing"] },
-        { id: "analytics", type: "sqlite", database: join(dir, "shop.db"), roles: ["team-analytics"] },
-        { id: "public", type: "sqlite", database: join(dir, "shop.db"), roles: ["*"] },
+        { id: "billing", type: planted.sql.id, host: "db.example.test", roles: ["team-billing"] },
+        { id: "analytics", type: planted.sql.id, host: "db.example.test", roles: ["team-analytics"] },
+        { id: "public", type: planted.sql.id, host: "db.example.test", roles: ["*"] },
       ]);
       const caller = { username: "charlie", role: "user" as const, claimRoles: ["team-billing"] };
       const context = new McpConnectionContext(caller);
@@ -195,23 +221,31 @@ describe("reachableTypes", () => {
 
   test("answers the engines of the connections the caller can read, and no other", async () => {
     writeSeedFile(dir, [
-      { id: "shop", type: "sqlite", database: join(dir, "shop.db") },
-      { id: "mongo", type: "mongodb", host: "127.0.0.1", port: 27017, database: "app" },
+      { id: "shop", type: planted.sql.id, host: "db.example.test" },
+      { id: "ring", type: "libredb", database: join(dir, "ring.libredb") },
       { id: "hidden", type: "postgres", host: "127.0.0.1", port: 5432, mcp: false },
-      { id: "users", type: "duckdb", database: join(dir, "users.duckdb"), roles: ["user"] },
+      { id: "users", type: "libredb", database: join(dir, "users.libredb"), roles: ["user"] },
     ]);
-    expect(await new McpConnectionContext(alice).reachableTypes()).toEqual(new Set(["sqlite", "mongodb"]));
+    expect(await new McpConnectionContext(alice).reachableTypes()).toEqual(new Set([planted.sql.id, "libredb"]));
   });
 
   test("leaves out a connection no MCP open can serve for the caller", async () => {
     writeSeedFile(dir, [
-      { id: "files", type: "sqlite", database: join(dir, "shop.db"), roles: ["*"] },
-      { id: "warehouse", type: "duckdb", database: join(dir, "warehouse.duckdb"), roles: ["*"] },
+      { id: "files", type: planted.file.id, database: join(dir, "shop.db"), roles: ["*"] },
+      { id: "warehouse", type: "libredb", database: join(dir, "warehouse.libredb"), roles: ["*"] },
     ]);
-    expect(await new McpConnectionContext(bob).reachableTypes()).toEqual(new Set(["duckdb"]));
+    expect(await new McpConnectionContext(bob).reachableTypes()).toEqual(new Set(["libredb"]));
     // A seed another role can use opens with file access denied for every caller, admins included.
-    writeSeedFile(dir, [{ id: "files", type: "sqlite", database: join(dir, "shop.db"), roles: ["*"] }]);
+    writeSeedFile(dir, [{ id: "files", type: planted.file.id, database: join(dir, "shop.db"), roles: ["*"] }]);
     expect(await new McpConnectionContext(alice).reachableTypes()).toEqual(new Set());
+  });
+
+  test("reachableTypes leaves out a seed whose type names no provider", async () => {
+    writeSeedFile(dir, [
+      { id: "acme", type: "acmefoo" },
+      { id: "shop", type: planted.sql.id, host: "db.example.test" },
+    ]);
+    expect(await new McpConnectionContext(alice).reachableTypes()).toEqual(new Set([planted.sql.id]));
   });
 
   test("answers unreadable for a seed file that cannot be parsed", async () => {
@@ -234,197 +268,80 @@ describe("reachableTypes", () => {
   test("reads the listing the context already holds, so one request reads the seed file once", async () => {
     seedShop();
     const context = new McpConnectionContext(alice);
-    expect(await context.reachableTypes()).toEqual(new Set(["sqlite"]));
-    writeSeedFile(dir, [{ id: "other", type: "sqlite", database: join(dir, "shop.db") }]);
+    expect(await context.reachableTypes()).toEqual(new Set([planted.sql.id]));
+    writeSeedFile(dir, [{ id: "other", type: planted.sql.id, host: "db.example.test" }]);
     expect(await visibleIds(context)).toEqual(["seed:shop"]);
   });
 });
 
 describe("acquire", () => {
-  test("joins twelve concurrent first acquisitions of one connection and profile into one provider", async () => {
-    seedShop();
-    const context = new McpConnectionContext(alice);
-    const connection = await shopConnection(context);
-    const gate = gateMethod(SQLiteProvider.prototype, "connect");
-    try {
-      const acquisitions = Array.from({ length: 12 }, () => context.acquire(connection, "agent-read-only"));
-      await gate.entered;
-      await holdGate();
-      expect(gate.calls).toBe(1);
-      gate.release();
-      const providers = await Promise.all(acquisitions);
-
-      expect(gate.calls).toBe(1);
-      expect(new Set(providers).size).toBe(1);
-    } finally {
-      gate.release();
-      gate.restore();
-    }
-  });
-
-  test("the same hold without the join opens twelve providers, so the case above can tell the two apart", async () => {
-    seedShop();
-    const connection = await shopConnection(new McpConnectionContext(alice));
-    const gate = gateMethod(SQLiteProvider.prototype, "connect");
-    try {
-      const acquisitions = Array.from({ length: 12 }, () =>
-        acquireExecutionProfileProvider(connection, "agent-read-only", {}, editorExecutionContext(alice, connection)),
-      );
-      await gate.entered;
-      await holdGate();
-      expect(gate.calls).toBe(12);
-      gate.release();
-      const providers = new Set(await Promise.all(acquisitions));
-      expect(providers.size).toBe(12);
-      await Promise.all([...providers].map((provider) => provider.disconnect()));
-    } finally {
-      gate.release();
-      gate.restore();
-    }
-  });
-
-  test("opens one provider per profile", async () => {
-    seedShop();
-    const context = new McpConnectionContext(alice);
-    const connection = await shopConnection(context);
-    const connects = countMethod(SQLiteProvider.prototype, "connect");
-    try {
-      const [readOnly, operations] = await Promise.all([
-        context.acquire(connection, "agent-read-only"),
-        context.acquire(connection, "agent-operations"),
-      ]);
-
-      expect(connects.calls).toBe(2);
-      expect(readOnly).not.toBe(operations);
-    } finally {
-      connects.restore();
-    }
-  });
-
-  test("does not join two connections that share an id but not their credentials", async () => {
-    seedShop();
-    const context = new McpConnectionContext(alice);
-    const connection = await shopConnection(context);
-    const other = { ...connection, password: "a-different-credential-written-in-words" };
-    const connects = countMethod(SQLiteProvider.prototype, "connect");
-    try {
-      await Promise.all([context.acquire(connection, "agent-read-only"), context.acquire(other, "agent-read-only")]);
-
-      expect(connects.calls).toBe(2);
-    } finally {
-      connects.restore();
-    }
-  });
-
-  test("lets the next caller retry after a first acquisition that failed", async () => {
-    seedShop();
-    const context = new McpConnectionContext(alice);
-    const connection = await shopConnection(context);
-    const failing = failNextCall(SQLiteProvider.prototype, "connect", new Error("the first open failed"));
-    try {
-      await expect(context.acquire(connection, "agent-read-only")).rejects.toThrow("the first open failed");
-      const provider = await context.acquire(connection, "agent-read-only");
-
-      expect(provider.isConnected()).toBe(true);
-      expect(failing.calls).toBe(2);
-    } finally {
-      failing.restore();
-    }
+  // The last cases on the planted engines: the describes below install a catalog and a host core of their own, or read
+  // Studio's own catalog.
+  afterAll(() => {
+    forgetServerCatalog();
+    forgetHostCore();
   });
 
   test.each([[["*"]], [["admin", "user"]]])(
-    "a SQLite seed offered to %p opens for no caller, admin included",
+    "a seed of an engine whose record refuses denied file access, offered to %p, opens for no caller, admin included",
     async (roles) => {
-      // SQLite's drivers cannot confine a statement's file access, so the caller's posture reaches the
-      // profiled handle (#1523): on a seed a non-admin role can use that posture is denied for every
-      // caller, and the acquisition is refused at connect rather than served read-only. Each caller lists
-      // its own copy of the seed, and alice's copy of the second seed names ["admin"] alone.
-      writeSeedFile(dir, [{ id: "shop", type: "sqlite", database: join(dir, "shop.db"), roles }]);
+      // The planted file engine's record reads the file-access posture and refuses a denied handle, so the caller's
+      // posture reaches the profiled handle (#1523): on a seed a non-admin role can use that posture is denied for
+      // every caller, and the acquisition is refused with the record's sentence rather than served read-only. Each
+      // caller lists its own copy of the seed, and alice's copy of the second seed names ["admin"] alone.
+      writeSeedFile(dir, [{ id: "shop", type: planted.file.id, database: join(dir, "shop.db"), roles }]);
       for (const caller of [alice, bob]) {
         const context = new McpConnectionContext(caller);
         // oxlint-disable-next-line no-await-in-loop -- each refusal is read before the next caller asks.
         const connection = await shopConnection(context);
         // oxlint-disable-next-line no-await-in-loop -- as above.
-        await expect(context.acquire(connection, "agent-read-only")).rejects.toThrow("require an administrator");
+        await expect(context.statementTarget(connection, noWait())).rejects.toThrow(planted.fileRefusal);
       }
     },
   );
 
-  test("an admin's operations acquisition on an admin-only DuckDB seed borrows the editor's open handle", async () => {
-    // The non-admin DuckDB file-access change with B49: the editor holds the file under the admin
-    // posture, which is the posture this caller gets in the editor on a seed only admins can use, so
-    // the borrow lends it that handle rather than opening a second one beside it.
-    const file = join(dir, "admin-only.duckdb");
-    await createDuckdbFile(file, ["CREATE TABLE t (id INTEGER)"]);
-    writeSeedFile(dir, [{ id: "warehouse", type: "duckdb", database: file, roles: ["admin"] }]);
-    const context = new McpConnectionContext(alice);
-    const connection = await context.resolve("seed:warehouse");
-    if (connection === null || connection === MCP_CONNECTIONS_UNREADABLE)
-      throw new Error("seed:warehouse did not resolve");
-    const editor = await getOrCreateProvider(connection, {}, { allowExternalFileAccess: true });
+  // An MCP acquisition of a LibreDB seed, a single-writer file, borrowing the editor's handle or shared between
+  // callers, was the legacy provider's acquisition; LibreDB is served by its provider package since #3182, whose package
+  // shares one handle per file itself (packages/provider-libredb/tests/integration/single-writer.test.ts), and the legacy
+  // acquisition goes with the legacy machinery (backlog PP398).
 
-    expect(await context.acquire(connection, "agent-operations")).toBe(editor);
-  });
-
-  test("a user's operations acquisition is never lent an admin's full-reach handle on the same file", async () => {
-    // The MCP context must pass the CALLER'S own editor posture to the acquisition, not a constant.
-    // A user on a roles ["*"] mcp seed gets the denied posture, so even with an admin's full-reach
-    // handle open on the same file (an admin-only record naming it), the user's agent-operations
-    // borrow must not reach it. If the context passed a constant allow posture instead, the user
-    // would borrow the admin's handle: a wider handle than its own.
-    const file = join(dir, "shared-by-roles.duckdb");
-    await createDuckdbFile(file, ["CREATE TABLE t (id INTEGER)"]);
-    writeSeedFile(dir, [
-      { id: "warehouse", type: "duckdb", database: file, roles: ["*"], mcp: true },
-      { id: "warehouse-admin", type: "duckdb", database: file, roles: ["admin"], mcp: true },
-    ]);
-    // An admin's full-reach handle holds the file, opened under the admin-only record.
-    const adminContext = new McpConnectionContext(alice);
-    const adminConnection = await adminContext.resolve("seed:warehouse-admin");
-    if (adminConnection === null || adminConnection === MCP_CONNECTIONS_UNREADABLE)
-      throw new Error("seed:warehouse-admin did not resolve");
-    const adminEditor = await getOrCreateProvider(adminConnection, {}, { allowExternalFileAccess: true });
-
-    const context = new McpConnectionContext(bob);
-    const connection = await context.resolve("seed:warehouse");
-    if (connection === null || connection === MCP_CONNECTIONS_UNREADABLE)
-      throw new Error("seed:warehouse did not resolve");
-
-    if (process.platform === "win32") {
-      // Windows refuses any second handle on a file this process holds, and the user must not borrow
-      // the admin's, so the acquisition is refused rather than served the wider handle.
-      await expect(context.acquire(connection, "agent-operations")).rejects.toThrow();
-    } else {
-      const acquired = await context.acquire(connection, "agent-operations");
-      expect(acquired).not.toBe(adminEditor);
-    }
-  });
-
-  test("an admin's and a user's read acquisitions of a DuckDB seed offered to both are one provider", async () => {
-    // Each caller lists its own copy, ["admin"] for alice and ["user"] for bob; the posture, and so the
-    // profiled key, comes from the operator's list, so both are served by one handle on the file.
-    const file = join(dir, "offered-to-both.duckdb");
-    await createDuckdbFile(file, ["CREATE TABLE t (id INTEGER)"]);
-    writeSeedFile(dir, [{ id: "warehouse", type: "duckdb", database: file, roles: ["admin", "user"] }]);
-    const providers = [];
-    for (const caller of [alice, bob]) {
-      const context = new McpConnectionContext(caller);
-      // oxlint-disable-next-line no-await-in-loop -- one caller at a time.
-      const connection = await context.resolve("seed:warehouse");
-      if (connection === null || connection === MCP_CONNECTIONS_UNREADABLE)
-        throw new Error("seed:warehouse did not resolve");
-      // oxlint-disable-next-line no-await-in-loop -- as above.
-      providers.push(await context.acquire(connection, "agent-read-only"));
-    }
-    expect(providers[1]).toBe(providers[0]);
-  });
+  // A user's acquisition never lent an admin's full-reach handle on the same file was DuckDB's case in the legacy
+  // factory, whose single-writer borrow read the posture. No legacy engine reads the posture now (LibreDB's handle has no
+  // file access to narrow), and DuckDB's package shares one database per file inside the package (its
+  // single-writer.test.ts), so the case has no legacy subject and is not restated.
 });
+
+/**
+ * PostgreSQL is served from its provider package (#3177), over an implementation whose open is stopped where a case
+ * reads what it was handed (`stoppedOpenImpl`): a package engine's MCP reads open its read-only statement session
+ * (`statementTarget`) and its read-only metadata session (`metadataTarget`), where a legacy engine's acquired a provider
+ * under each agent profile. `stopping` sets what the open records, installed with a host core around each describe.
+ */
+let stopping: (ctx: OpenContext) => Error = () => new Error("no case stated what the open records: a test defect");
+
+function servingStoppedPostgres(): void {
+  beforeAll(async () => {
+    installHostCore(createHostCore(), "test");
+    installServerCatalog(
+      await servingCommittedPackageOver(
+        "provider-postgres",
+        stoppedOpenImpl((ctx) => stopping(ctx)),
+      ),
+    );
+  });
+  afterAll(() => {
+    forgetServerCatalog();
+    forgetHostCore();
+  });
+}
 
 describe("a seed's Vault reference", () => {
   const REFERENCE = "${vault:secret/data/mcp/warehouse#password}";
   const VAULT_ADDR = "http://127.0.0.1:8200";
   const realFetch = globalThis.fetch;
   let vaultCalls: string[] = [];
+
+  servingStoppedPostgres();
 
   beforeEach(() => {
     vaultCalls = [];
@@ -454,16 +371,14 @@ describe("a seed's Vault reference", () => {
     ]);
   }
 
-  /** The password each Postgres provider was opened with, and the open stopped there, before any socket. */
+  /** The password each open of PostgreSQL's package was handed, and the open stopped there, before any socket. */
   function capturePasswords(): { readonly passwords: unknown[]; restore(): void } {
     const passwords: unknown[] = [];
-    const connect = spyOn(PostgresProvider.prototype, "connect").mockImplementation(async function (
-      this: PostgresProvider,
-    ) {
-      passwords.push(this.config.password);
-      throw new Error("stopped after the open read its password");
-    });
-    return { passwords, restore: () => connect.mockRestore() };
+    stopping = (ctx) => {
+      passwords.push(ctx.connection.password);
+      return new Error("stopped after the open read its password");
+    };
+    return { passwords, restore: () => undefined };
   }
 
   async function warehouse(context: McpConnectionContext) {
@@ -490,8 +405,8 @@ describe("a seed's Vault reference", () => {
     expect(vaultCalls).toEqual([]);
     const captured = capturePasswords();
     try {
-      await expect(context.acquire(connection, "agent-read-only")).rejects.toThrow("stopped after the open");
-      await expect(context.acquire(connection, "agent-operations")).rejects.toThrow("stopped after the open");
+      await expect(context.statementTarget(connection, noWait())).rejects.toThrow("stopped after the open");
+      await expect(context.metadataTarget(connection, noWait())).rejects.toThrow("stopped after the open");
     } finally {
       captured.restore();
     }
@@ -510,7 +425,7 @@ describe("a seed's Vault reference", () => {
     let refusal: unknown;
     let logged: unknown[][] = [];
     try {
-      refusal = await context.acquire(connection, "agent-read-only").catch((error: unknown) => error);
+      refusal = await context.statementTarget(connection, noWait()).catch((error: unknown) => error);
       logged = [...errors.mock.calls];
     } finally {
       captured.restore();
@@ -541,7 +456,7 @@ describe("a seed's Vault reference", () => {
     const errors = spyOn(logger, "error").mockImplementation(() => {});
     let refusal: unknown;
     try {
-      refusal = await context.acquire(await warehouse(context), "agent-read-only").catch((error: unknown) => error);
+      refusal = await context.statementTarget(await warehouse(context), noWait()).catch((error: unknown) => error);
     } finally {
       errors.mockRestore();
     }
@@ -565,7 +480,7 @@ describe("a seed's Vault reference", () => {
     let refusal: unknown;
     let logged: unknown[][] = [];
     try {
-      refusal = await context.acquire(connection, "agent-read-only").catch((error: unknown) => error);
+      refusal = await context.statementTarget(connection, noWait()).catch((error: unknown) => error);
       logged = [...errors.mock.calls];
     } finally {
       captured.restore();
@@ -586,7 +501,7 @@ describe("a seed's Vault reference", () => {
     const context = new McpConnectionContext(alice);
     const captured = capturePasswords();
     try {
-      await expect(context.acquire(await warehouse(context), "agent-read-only")).rejects.toThrow(
+      await expect(context.statementTarget(await warehouse(context), noWait())).rejects.toThrow(
         "stopped after the open",
       );
     } finally {
@@ -602,6 +517,8 @@ describe("a seed's agent credential", () => {
   const VAULT_ADDR = "http://127.0.0.1:8200";
   const realFetch = globalThis.fetch;
 
+  servingStoppedPostgres();
+
   afterEach(() => {
     globalThis.fetch = realFetch;
     delete process.env.VAULT_ADDR;
@@ -610,16 +527,14 @@ describe("a seed's agent credential", () => {
     resetVaultCache();
   });
 
-  /** The user and password each Postgres provider was opened with, and the open stopped there, before any socket. */
+  /** The user and password each open of PostgreSQL's package was handed, and the open stopped there, before any socket. */
   function captureLogins(): { readonly logins: unknown[][]; restore(): void } {
     const logins: unknown[][] = [];
-    const connect = spyOn(PostgresProvider.prototype, "connect").mockImplementation(async function (
-      this: PostgresProvider,
-    ) {
-      logins.push([this.config.user, this.config.password]);
-      throw new Error("stopped after the open read its login");
-    });
-    return { logins, restore: () => connect.mockRestore() };
+    stopping = (ctx) => {
+      logins.push([ctx.connection.user, ctx.connection.password]);
+      return new Error("stopped after the open read its login");
+    };
+    return { logins, restore: () => undefined };
   }
 
   test("is what MCP signs in with, its references resolved, and never the seed's own login", async () => {
@@ -649,9 +564,10 @@ describe("a seed's agent credential", () => {
       throw new Error("seed:warehouse did not resolve");
     const captured = captureLogins();
     try {
-      for (const profile of ["agent-read-only", "agent-operations"] as const) {
-        await expect(context.acquire(connection, profile)).rejects.toThrow("stopped after the open");
-      }
+      await Promise.all([
+        expect(context.statementTarget(connection, noWait())).rejects.toThrow("stopped after the open"),
+        expect(context.metadataTarget(connection, noWait())).rejects.toThrow("stopped after the open"),
+      ]);
     } finally {
       captured.restore();
     }
@@ -663,12 +579,19 @@ describe("a seed's agent credential", () => {
   });
 });
 
+/**
+ * The engine is PostgreSQL's record, served from its provider package (#3177) and crafted (`ROOTED`) to require read
+ * roots, installed with `withCatalog` around each case that reads it; outside it the same engine is its package's own
+ * record (`SERVED`), which grants none.
+ */
 describe("an engine MCP reads only beneath read roots", () => {
+  const SERVED = servingCommittedPackages("provider-postgres");
+  const ROOTED = craftedCatalog({ postgres: { readRootsRequired: true } }, {}, SERVED);
   const listed = (fields: Record<string, unknown> = {}): ManagedConnection => ({
     id: "seed:plant",
     name: "plant",
-    type: "opcua",
-    host: "opc.tcp://plc.ornek.net:4840/",
+    type: "postgres",
+    host: "db.example.test",
     createdAt: new Date(),
     managed: true,
     roles: ["*"],
@@ -676,10 +599,10 @@ describe("an engine MCP reads only beneath read roots", () => {
     ...fields,
   });
 
-  test("refuses a connection that declares none in Studio's words, naming the connection", () => {
+  test("refuses a connection that declares none in Studio's words, naming the connection", async () => {
     let refusal: unknown;
     try {
-      assertReadRootsWhereRequired(listed());
+      await withCatalog(ROOTED, () => assertReadRootsWhereRequired(listed()));
     } catch (error) {
       refusal = error;
     }
@@ -690,21 +613,30 @@ describe("an engine MCP reads only beneath read roots", () => {
     );
   });
 
-  test("admits one that declares roots, and every connection of an engine the registry does not name", () => {
-    expect(() => assertReadRootsWhereRequired(listed({ agentReadRoots: ["nsu=urn:plant;s=Line1"] }))).not.toThrow();
-    expect(() => assertReadRootsWhereRequired({ ...listed(), type: "postgres" })).not.toThrow();
+  test("admits one that declares roots, and every connection of an engine the registry does not name", async () => {
+    const roots = [`root-${randomUUID()}`];
+    await withCatalog(ROOTED, () => {
+      expect(() => assertReadRootsWhereRequired(listed({ agentReadRoots: roots }))).not.toThrow();
+    });
+    await withCatalog(SERVED, () => {
+      expect(() => assertReadRootsWhereRequired(listed())).not.toThrow();
+    });
   });
 
-  test("an acquisition refuses it before anything is resolved or opened", async () => {
+  test("an open refuses it before anything is resolved or opened", async () => {
     const context = new McpConnectionContext(mcpCaller({ extra: { role: "admin", username: "alice" } } as never));
-    await expect(context.acquire(listed(), "agent-read-only")).rejects.toMatchObject({
-      reasonCode: "READ_ROOTS_REQUIRED",
-    });
+    const refused = await withCatalog(ROOTED, () =>
+      context.statementTarget(listed(), noWait()).then(
+        () => null,
+        (error: unknown) => error,
+      ),
+    );
+    expect(refused).toMatchObject({ reasonCode: "READ_ROOTS_REQUIRED" });
   });
 });
 
 describe("an engine MCP reads only under an agent credential", () => {
-  const listed = (type: DatabaseType, fields: Record<string, string> = {}): ManagedConnection => ({
+  const listed = (type: string, fields: Record<string, string> = {}): ManagedConnection => ({
     id: "seed:store",
     name: "store",
     type,
@@ -714,7 +646,14 @@ describe("an engine MCP reads only under an agent credential", () => {
     seedId: "store",
     ...fields,
   });
-  const required = { ...MCP_AGENT_CREDENTIAL_REQUIRED, postgres: true };
+  const required = (type: string) => ({
+    agentCredentialRequired: type === "postgres",
+  });
+
+  // PostgreSQL (#3177) and LibreDB (#3182) are served from their provider packages: a check that reads a record reads
+  // the package's.
+  beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres", "provider-libredb")));
+  afterAll(forgetServerCatalog);
 
   test("refuses a connection with no agent credential in Studio's words, naming the connection", () => {
     let refusal: unknown;
@@ -742,7 +681,8 @@ describe("an engine MCP reads only under an agent credential", () => {
   });
 
   test("admits every connection of an engine the registry does not name", () => {
-    expect(() => assertAgentCredentialWhereRequired(listed("mysql"), required)).not.toThrow();
+    // LibreDB's grant read from its package's record: the legacy table this case read by type holds no row since #3182.
+    expect(() => assertAgentCredentialWhereRequired(listed("libredb"))).not.toThrow();
     expect(() => assertAgentCredentialWhereRequired(listed("postgres"))).not.toThrow();
   });
 });
@@ -763,5 +703,281 @@ describe("the context's source", () => {
       expect(source).not.toContain(seam);
     }
     expect(existsSync(join(ROOT, "src/lib/mcp/guards/cancellation.ts"))).toBe(false);
+  });
+});
+
+// A connection of an engine only a provider package serves: the open's two checks read the server's engine catalog, so
+// a refused package's engine is answered PROVIDER_UNAVAILABLE naming the refusal code, as every route answers it, and
+// an admitted package's engine is read by its record's grants: with no register row each check's grant is at its
+// restrictive value, which no package's open can meet.
+describe("a connection of an engine a provider package serves or a refused package names", () => {
+  const listed = (type: string): ManagedConnection =>
+    ({
+      id: "seed:acme",
+      name: "Acme Store",
+      type,
+      host: "db.acme.internal",
+      createdAt: new Date(),
+      managed: true,
+      roles: ["*"],
+      seedId: "acme",
+    }) as unknown as ManagedConnection;
+
+  beforeEach(() => {
+    installServerCatalog(
+      composeServerCatalog(
+        [admittedFor("acme-mcp-served", admittedManifest("acmemcpserved"))],
+        [{ name: "acme-mcp-gone", version: "1.0.0", engines: ["acmemcpgone"], code: "PROVIDER_LOAD_FAILED" }],
+        STUDIO_GRANT_REGISTER,
+      ),
+    );
+  });
+
+  afterEach(() => {
+    forgetServerCatalog();
+  });
+
+  test("both open checks refuse a refused package's engine as PROVIDER_UNAVAILABLE naming the code, and read an admitted one's grants from its record", () => {
+    const checks = [
+      [assertAgentCredentialWhereRequired, "AGENT_CREDENTIAL_REQUIRED"],
+      [assertReadRootsWhereRequired, "READ_ROOTS_REQUIRED"],
+    ] as const;
+    for (const [check, code] of checks) {
+      let gone: unknown;
+      try {
+        check(listed("acmemcpgone"));
+      } catch (error) {
+        gone = error;
+      }
+      expect(gone).toBeInstanceOf(ProviderUnavailableError);
+      expect((gone as ProviderUnavailableError).code).toBe("PROVIDER_UNAVAILABLE");
+      expect((gone as ProviderUnavailableError).codes).toEqual(["PROVIDER_LOAD_FAILED"]);
+      let served: unknown;
+      try {
+        check(listed("acmemcpserved"));
+      } catch (error) {
+        served = error;
+      }
+      // No register row: the grant each check reads is at its restrictive value.
+      expect(served).toBeInstanceOf(StudioProfileRefusal);
+      expect((served as StudioProfileRefusal).reasonCode).toBe(code);
+    }
+  });
+});
+
+// An admitted package's engine whose register row grants it MCP exposure: both open checks read its grants from its
+// record, and the context opens its read-only metadata session through its package, the package's own `open`, once per
+// key. A record that requires read roots is refused as a legacy one is where the connection declares none, before any
+// open, and opens both targets handed the seed's roots where it declares them; a record that requires an agent
+// credential is refused as a legacy one is where the connection carries none, and opens as the agent where it carries
+// one.
+describe("a connection of an engine an admitted provider package serves", () => {
+  const OPEN = "acmemcpctxopen";
+  const CRED = "acmemcpctxcred";
+  const ROOTS = "acmemcpctxroots";
+  const providers = scratchDirectory("studio-mcp-context-packages-");
+  const exposed = (engine: EditableEngine) => {
+    engine.mcp = { ...engine.mcp, exposable: true };
+  };
+  const pair = { form: "pair", supersededBy: [] } as const;
+  const listed = (type: string, fields: Record<string, unknown> = {}): ManagedConnection =>
+    ({
+      id: "seed:acme",
+      name: "Acme Store",
+      type,
+      host: "db.acme.internal",
+      createdAt: new Date(),
+      managed: true,
+      roles: ["*"],
+      seedId: "acme",
+      ...fields,
+    }) as unknown as ManagedConnection;
+  /** Hooks that answer each open with a fresh handle and record the engine whose `open` was called. */
+  const opening = (engine: string, opened: string[]) =>
+    setHooks(engine, {
+      open: () => {
+        opened.push(engine);
+        return Promise.resolve({ handle: { session: randomUUID() } });
+      },
+      close: () => Promise.resolve(),
+    });
+
+  beforeAll(async () => {
+    installHostCore(createHostCore(), "test");
+    const row = { exposable: true, agentCredentialRequired: false, readRootsRequired: false } as const;
+    await admitSessionPackages(
+      providers,
+      [
+        { name: "acme-mcp-ctx-open", engine: OPEN, edit: exposed },
+        {
+          name: "acme-mcp-ctx-cred",
+          engine: CRED,
+          edit: (engine) => {
+            exposed(engine);
+            engine.mcp = { ...engine.mcp, agentCredentialRequired: true };
+            engine.connection.agentCredential = { supersededBy: [...pair.supersededBy] };
+          },
+        },
+        { name: "acme-mcp-ctx-roots", engine: ROOTS, edit: exposed, honours: ["readOnly"] },
+      ],
+      {
+        [OPEN]: { ...row, deniedFileAccessRefusal: null },
+        [CRED]: {
+          ...row,
+          deniedFileAccessRefusal: null,
+          agentCredentialRequired: true,
+          agentCredentialForm: null,
+          agentCredential: pair,
+        },
+        [ROOTS]: { ...row, deniedFileAccessRefusal: null, readRootsRequired: true, agentExecution: true },
+      },
+    );
+  });
+
+  afterAll(() => {
+    forgetServerCatalog();
+    forgetHostCore();
+    removeScratch(providers);
+  });
+
+  test("both open checks open a package engine's connection through its package", async () => {
+    const opened: string[] = [];
+    opening(OPEN, opened);
+    expect(() => assertAgentCredentialWhereRequired(listed(OPEN))).not.toThrow();
+    expect(() => assertReadRootsWhereRequired(listed(OPEN))).not.toThrow();
+    const connection = listed(OPEN);
+    const context = new McpConnectionContext(alice);
+    const first = await context.metadataTarget(connection, noWait());
+    const again = await context.metadataTarget(connection, noWait());
+    const other = await new McpConnectionContext(alice).metadataTarget(listed(OPEN), noWait());
+    expect(opened).toEqual([OPEN]);
+    expect(again.session).toBe(first.session);
+    expect(other.session).toBe(first.session);
+  });
+
+  test("a package engine whose record requires an agent credential is refused without one and opens as the agent with one", async () => {
+    const handed: unknown[][] = [];
+    setHooks(CRED, {
+      open: (ctx: unknown) => {
+        const { policy, connection } = ctx as OpenContext;
+        handed.push([policy.readOnly, policy.sendsStatements, connection.user, connection.password]);
+        return Promise.resolve({ handle: { session: randomUUID() } });
+      },
+      close: () => Promise.resolve(),
+    });
+    // The row grants exposure beside the requirement, so only the requirement refuses.
+    expect(servedEngineRecord(CRED).grants).toMatchObject({ exposable: true, agentCredentialRequired: true });
+    const context = new McpConnectionContext(alice);
+    // With neither field: refused in the sentence a legacy record's connection gets, before any open.
+    const refusal = await context.metadataTarget(listed(CRED), noWait()).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(StudioProfileRefusal);
+    expect((refusal as StudioProfileRefusal).reasonCode).toBe("AGENT_CREDENTIAL_REQUIRED");
+    expect((refusal as Error).message).toBe(
+      'Connection "seed:acme" is read by MCP only under a read credential of its own (agentUser and agentPassword), and it has none: an operator sets agentUser and agentPassword on this seed.',
+    );
+    expect(handed).toEqual([]);
+    // With a pair: the metadata target opens, handed the pair in place of the connection's own login.
+    const agent = { agentUser: `agent-${randomUUID()}`, agentPassword: randomUUID() };
+    await context.metadataTarget(listed(CRED, { user: "owner", password: randomUUID(), ...agent }), noWait());
+    expect(handed).toEqual([[true, false, agent.agentUser, agent.agentPassword]]);
+  });
+
+  test("a package engine whose record requires read roots opens both targets handed the seed's roots, and is refused without them before any open", async () => {
+    const handed: unknown[][] = [];
+    setHooks(ROOTS, {
+      open: (ctx: unknown) => {
+        const { policy, agentReadRoots } = ctx as OpenContext;
+        handed.push([policy.readOnly, policy.sendsStatements, agentReadRoots]);
+        return Promise.resolve({ handle: { session: randomUUID() } });
+      },
+      close: () => Promise.resolve(),
+    });
+    // The row grants exposure and agent execution beside the requirement, so only the requirement refuses.
+    expect(servedEngineRecord(ROOTS).grants).toMatchObject({
+      exposable: true,
+      agentExecution: true,
+      readRootsRequired: true,
+    });
+    const context = new McpConnectionContext(alice);
+    // With none: refused in the sentence a legacy record's connection gets, before any open, on both targets.
+    expect(() => assertReadRootsWhereRequired(listed(ROOTS))).toThrow(StudioProfileRefusal);
+    for (const target of ["metadataTarget", "statementTarget"] as const) {
+      const refusal = await context[target](listed(ROOTS), noWait()).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(StudioProfileRefusal);
+      expect((refusal as StudioProfileRefusal).reasonCode).toBe("READ_ROOTS_REQUIRED");
+      expect((refusal as Error).message).toBe(
+        'Connection "seed:acme" is read by MCP only beneath read roots its seed entry declares, and it declares none: an operator sets agentReadRoots on this seed.',
+      );
+    }
+    expect(handed).toEqual([]);
+    // With roots: both targets open, each handed exactly the seed's roots.
+    const roots = [randomUUID(), randomUUID()];
+    expect(() => assertReadRootsWhereRequired(listed(ROOTS, { agentReadRoots: roots }))).not.toThrow();
+    await context.metadataTarget(listed(ROOTS, { agentReadRoots: roots }), noWait());
+    await context.statementTarget(listed(ROOTS, { agentReadRoots: roots }), noWait());
+    expect(handed).toEqual([
+      [true, false, roots],
+      [true, true, roots],
+    ]);
+    await clearProviderCache();
+  });
+
+  // A legacy engine's connection reaching a package target was a host defect; no engine is served by the legacy path
+  // since LibreDB's move into its provider package (#3182), so no connection can name one (backlog PP398).
+});
+
+describe("a connection whose type names no provider (FND-1)", () => {
+  const listed = (type: unknown, fields: Record<string, unknown> = {}): ManagedConnection =>
+    ({
+      id: "seed:acme",
+      name: "Acme Store",
+      type,
+      host: "db.acme.internal",
+      createdAt: new Date(),
+      managed: true,
+      roles: ["*"],
+      seedId: "acme",
+      ...fields,
+    }) as unknown as ManagedConnection;
+
+  test("both open checks refuse a type that is no type id by name before their table is read", () => {
+    for (const type of ["acmefoo", "constructor", undefined] as unknown[]) {
+      for (const check of [assertAgentCredentialWhereRequired, assertReadRootsWhereRequired]) {
+        let thrown: unknown;
+        try {
+          check(listed(type));
+        } catch (error) {
+          thrown = error;
+        }
+        expect(thrown).toBeInstanceOf(UnknownProviderError);
+        expect((thrown as UnknownProviderError).message).toBe(typeIdRefusal(type)?.sentence as string);
+      }
+    }
+  });
+
+  test("an open refuses a connection whose type names no provider before any secret is read", async () => {
+    const realFetch = globalThis.fetch;
+    const vaultCalls: string[] = [];
+    process.env.VAULT_ADDR = "http://127.0.0.1:8200";
+    process.env.VAULT_TOKEN = "not-a-real-token";
+    resetVaultCache();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      vaultCalls.push(String(input));
+      return new Response("{}", { status: 503 });
+    }) as unknown as typeof fetch;
+    try {
+      const context = new McpConnectionContext(alice);
+      const refusal = await context
+        .statementTarget(listed("acmefoo", { password: "${vault:secret/data/acme#password}" }), noWait())
+        .catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(UnknownProviderError);
+      expect((refusal as UnknownProviderError).message).toBe(unknownTypeSentence("acmefoo"));
+      expect(vaultCalls).toEqual([]);
+    } finally {
+      globalThis.fetch = realFetch;
+      delete process.env.VAULT_ADDR;
+      delete process.env.VAULT_TOKEN;
+      resetVaultCache();
+    }
   });
 });

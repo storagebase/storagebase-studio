@@ -144,12 +144,15 @@ mock.module("@radix-ui/react-scroll-area", () => {
 });
 
 import { describe, test, expect, afterEach } from "bun:test";
-import { render, fireEvent, cleanup, act } from "@testing-library/react";
+import { fireEvent, cleanup, act } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 
 import { mockPostgresConnection, mockMySQLConnection } from "../../fixtures/connections";
+import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
+import { plantedClientCatalog } from "../../helpers/planted-client-catalog";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
+import type { DatabaseConnection } from "@/lib/types";
 import { connectionPulseTitle } from "@/hooks/use-connection-pulse";
 
 // ---- Load the component under test AFTER all mock.module registrations ----
@@ -507,6 +510,14 @@ describe("Sidebar", () => {
     expect(capturedGroupProps.accessUnavailable).toBeUndefined();
   });
 
+  test("passes the unavailable built-in samples through to ConnectionsList", () => {
+    const unavailableSamples = [
+      { seedId: "sqlite-embedded-sample", name: "Sample (Employees)", reason: "asset-missing" as const, sentence: "x" },
+    ];
+    render(<Sidebar {...createDefaultProps({ unavailableSamples })} />);
+    expect(capturedGroupProps.unavailableSamples).toBe(unavailableSamples);
+  });
+
   test("passes the connection groups and every group callback through to ConnectionsList (#1170)", () => {
     const groupProps = {
       connectionGroups: [{ id: "g1", name: "Prod", collapsed: false, connectionIds: [] }],
@@ -606,17 +617,40 @@ describe("Sidebar", () => {
     }
   });
 
-  test("no ERD button on a connection declaring Cypher, whose relationship types are no tables (SR20)", () => {
-    const cypher = {
-      capabilities: { ...oneLevel, queryLanguage: "cypher" },
-    } as unknown as ProviderMetadata;
-    const { container, unmount } = render(<Sidebar {...createDefaultProps({ metadata: cypher })} />);
-    expect(container.querySelector('[title="Show ERD Diagram"]')).toBeNull();
-    unmount();
-
-    // The control: the same connection while its capabilities have not answered keeps the button.
-    const pending = render(<Sidebar {...createDefaultProps({ metadata: null })} />);
-    expect(pending.container.querySelector('[title="Show ERD Diagram"]')).not.toBeNull();
+  test("no ERD button for an engine whose catalog entry withholds the schema diagram, answered capabilities or not, and an engine that states nothing keeps it", () => {
+    const { client: catalog } = plantedClientCatalog(["acmediagramwithheld", "acmediagramoffered"], [], {
+      acmediagramwithheld: (engine) => {
+        engine.editor.withholdsSchemaDiagram = true;
+      },
+    });
+    const withheld = {
+      ...mockPostgresConnection,
+      id: "w-1",
+      type: "acmediagramwithheld",
+    } as unknown as DatabaseConnection;
+    const offered = {
+      ...mockPostgresConnection,
+      id: "o-1",
+      type: "acmediagramoffered",
+    } as unknown as DatabaseConnection;
+    for (const [connection, shown] of [
+      [withheld, false],
+      [offered, true],
+    ] as const) {
+      for (const metadata of [{ capabilities: oneLevel } as ProviderMetadata, null]) {
+        const { container, unmount } = render(
+          <Sidebar {...createDefaultProps({ connections: [connection], activeConnection: connection, metadata })} />,
+          { catalog },
+        );
+        const button = container.querySelector('[title="Show ERD Diagram"]');
+        expect([connection.type, metadata === null, button !== null]).toEqual([
+          connection.type,
+          metadata === null,
+          shown,
+        ]);
+        unmount();
+      }
+    }
   });
 
   test("clicking ERD button calls onShowDiagram", () => {
@@ -1029,7 +1063,7 @@ describe("Sidebar", () => {
   /*
    * A DEFAULT MUST NOT OUTLIVE THE CONNECTION IT WAS DERIVED FOR, which is what storing it did: the
    * first version of the test above passed while one OPC UA or MQTT connection left `keys` in the
-   * sidebar's state for good, so the next Redis, etcd, Oxia or S3 connection opened on a key walk
+   * sidebar's state for good, so the next Redis, prefix walk, Oxia or object store connection opened on a key walk
    * nobody asked for - on Redis an unrequested `SCAN` against whatever server that is - with the
    * object tree absent until the reader found the tab. Two connections in ONE sidebar is the only
    * shape that can see it; a test that renders one never will.
@@ -1114,7 +1148,7 @@ describe("Sidebar", () => {
   });
 
   /*
-   * A PATTERN BELONGS TO THE CONNECTION IT WAS ASKED FOR ON. `docs/BACKLOG.md` U108 recorded the
+   * A PATTERN BELONGS TO THE CONNECTION IT WAS ASKED FOR ON. Backlog U108 recorded the
    * opposite as deferred - a Browse Keys pattern carried to the next connection, where it reads
    * `Scanned 0` - and the Keys default above turned it from "a reader who presses Keys meets it"
    * into "it is the first screen after connecting", because MQTT and OPC UA open on that panel.
@@ -1176,8 +1210,8 @@ describe("Sidebar", () => {
   test("hands Browse Keys the bare prefix and its separator under a prefix declaration", () => {
     const props = createDefaultProps({
       activeConnection: mockPostgresConnection,
-      // A walk that reads a literal prefix under `/` and declares no container level: what etcd answers.
-      // `objectKinds` is declared because etcd declares five: an engine that enumerates NOTHING now
+      // A walk that reads a literal prefix under `/` and declares no container level: what a counted prefix walk
+      // answers. `objectKinds` is declared because such an engine declares several: an engine that enumerates NOTHING now
       // opens on the Keys tab (MQTT and OPC UA are the only two), and this test is about the
       // handover FROM the object tree, which such an engine has no reason to draw.
       metadata: {
@@ -1231,7 +1265,7 @@ describe("Sidebar", () => {
     const props = createDefaultProps({
       activeConnection: mockPostgresConnection,
       // A level walk under `/` with no container level: what an object store declares, its buckets being
-      // the key space's first segment. `objectKinds` is declared because S3 declares one (`object`
+      // the key space's first segment. `objectKinds` is declared because an object store declares one (`object`
       // is key-browser enumerated, and the bucket kind is what the tree draws): an engine that
       // enumerates NOTHING now opens on the Keys tab, and this test is about the handover from the
       // object tree.
@@ -1308,32 +1342,27 @@ describe("Sidebar", () => {
     expect(getByTestId("object-tree").getAttribute("data-actions")).toBe("onBrowseKeys");
   });
 
-  test("offers no Keys tab to a shell that owns the reads when the declaration is S3's level walk", () => {
-    // The embedded workspace's host answers the tree's reads itself and ships no /api/db/keys/scan, so S3's level walk
-    // (a `levels` declaration with the bucket as its root) is withheld exactly as a flat walk is.
+  test("offers no Keys tab to a shell that owns the reads when the declaration is a level walk with a root kind", () => {
+    // The embedded workspace's host answers the tree's reads itself and ships no /api/db/keys/scan, so a level walk
+    // (a `levels` declaration with a planted root kind) is withheld exactly as a flat walk is.
     const props = createDefaultProps({
-      activeConnection: {
-        ...mockPostgresConnection,
-        id: "s3-1",
-        type: "s3",
-        port: 9000,
-      },
+      activeConnection: mockPostgresConnection,
       metadata: {
         capabilities: {
           queryLanguage: "json",
           containerLevels: [],
           objectKinds: [
             {
-              id: "bucket",
+              id: "acmeroot",
               role: "config",
-              label: "Bucket",
-              labelPlural: "Buckets",
+              label: "Root",
+              labelPlural: "Roots",
             },
           ],
           keyScan: {
             defaultCount: 500,
             maxCount: 1000,
-            levels: { rootKind: "bucket" },
+            levels: { rootKind: "acmeroot" },
           },
         },
       } as unknown as ProviderMetadata,
@@ -1361,13 +1390,13 @@ describe("Sidebar", () => {
     );
   });
 
-  test("hands the panel the engine's own container level, as the walk's database", () => {
+  test("hands the panel the engine's own container level, as the walk's database, where the walk names a numbered database", () => {
     const props = createDefaultProps({
       activeConnection: mockPostgresConnection,
       metadata: {
         capabilities: {
           ...oneLevel,
-          keyScan: { defaultCount: 500, maxCount: 1000 },
+          keyScan: { defaultCount: 500, maxCount: 1000, database: "numbered" },
           containerLevels: [{ id: "schema", label: "Database", labelPlural: "Databases" }],
         },
       } as unknown as ProviderMetadata,
@@ -1379,6 +1408,26 @@ describe("Sidebar", () => {
     // The label is the ENGINE's word for the level, handed over rather than written here: the panel
     // labels its choice with it and never invents one.
     expect(queryByTestId("key-browser")?.getAttribute("data-level")).toBe("Database");
+  });
+
+  test("a container level beside a walk that names no database hands the panel no level, so it draws no picker", () => {
+    // A walk the engine states with no numbered database walks one key space whatever level the tree draws: a
+    // picker there would offer a choice the walk refuses.
+    const props = createDefaultProps({
+      activeConnection: mockPostgresConnection,
+      metadata: {
+        capabilities: {
+          ...oneLevel,
+          keyScan: { defaultCount: 500, maxCount: 1000 },
+          containerLevels: [{ id: "datastore", label: "Datastore", labelPlural: "Datastores" }],
+        },
+      } as unknown as ProviderMetadata,
+    });
+    const { getByRole, queryByTestId } = render(<Sidebar {...props} />);
+
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+
+    expect(queryByTestId("key-browser")?.getAttribute("data-level")).toBe("none");
   });
 
   test("hands the key browser the activation handler it was given", () => {

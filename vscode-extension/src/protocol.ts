@@ -3,9 +3,10 @@
 import type { CancellationToken } from "vscode-jsonrpc";
 import type { EditorQueryBody } from "@/lib/api/editor-query";
 import type { ApiErrorCode } from "@/lib/api/error-codes";
+import type { RunConfirmationOffer } from "@/lib/api/run-confirmation";
 import type { TestConnectionAnswer } from "@/lib/api/test-connection";
 import type { ParsedConnection } from "@/lib/connection-string-parser";
-import type { ConnectionField, FieldPlacement } from "@/lib/db/connection-fields";
+import type { ErrorKind, ExecuteOutcome } from "@libredb/provider-sdk/errors";
 import type {
   Container,
   DatabaseObject,
@@ -16,18 +17,36 @@ import type {
   ProviderLabels,
 } from "@/lib/db/types";
 import type { EditorLanguage } from "@/lib/editor/tab-language";
-import type { DatabaseConnection, DatabaseType } from "@/lib/types";
+import type { SqlSpanGrammar } from "@/lib/sql/spans";
+import type { DatabaseConnection } from "@/lib/types";
 
-/** The version initialize carries both ways; the child refuses any other with PROTOCOL_MISMATCH. */
-export const PROTOCOL_VERSION = 1;
+/**
+ * The version initialize carries both ways; the child refuses any other with PROTOCOL_MISMATCH. Version 5: engines/list
+ * lists a declared select with its choices and whether it offers None (`DeclaredEngineField`), which a version 4 host
+ * would ask in a box as text. Version 4: engines/list
+ * lists the fields an engine declares for itself, each with the class Studio grants it (`EngineField.declared`), which a
+ * version 3 host would ask and store as one of Studio's own fields. Version 3: engines/list
+ * lists the backend's served records, in the picker's order, and the backend decides its own enabled set; a version 2
+ * host would fork it with a list of its own; and connection/open answers the engine's span grammar for the Results
+ * view. Version 2 carried the run confirmation: a version 1 child offers none and runs a write the host never asked
+ * about.
+ */
+export const PROTOCOL_VERSION = 5;
 
-/** A DatabaseConnection as JSON carries it; the child revives createdAt. */
-export type WireConnection = Omit<DatabaseConnection, "createdAt"> & { createdAt: string };
+/**
+ * A DatabaseConnection as JSON carries it; the child revives createdAt. `type` is the profile's type as text: an id the
+ * child's served catalog may not hold, which the child refuses by name, so the host claims no closed union for it.
+ */
+export type WireConnection = Omit<DatabaseConnection, "createdAt" | "type"> & { createdAt: string; type: string };
 
-/** Always explicit: getOrCreateProvider reads an absent posture as deny. */
+/** Always explicit: the provider factory reads an absent posture as deny. */
 export type Posture = Required<Pick<EditorExecutionContext, "allowExternalFileAccess">>;
 
-/** data.code of an error response: the route's ApiErrorCode, or one of the six the extension adds. */
+/**
+ * data.code of an error response: the route's ApiErrorCode, or one of the seven the extension adds. REQUEST_DECLINED is
+ * objects/selectStatement's 422 where a provider package's request function writes no request for the object, the
+ * refusal POST /api/db/objects/request answers with the same status and sentence.
+ */
 export type BackendErrorCode =
   | ApiErrorCode
   | "CONNECTION_NOT_OPEN"
@@ -35,7 +54,8 @@ export type BackendErrorCode =
   | "PROTOCOL_MISMATCH"
   | "RUNTIME_UNSUPPORTED"
   | "TEXT_TOO_LARGE"
-  | "CANCEL_UNSUPPORTED";
+  | "CANCEL_UNSUPPORTED"
+  | "REQUEST_DECLINED";
 
 /** data of an error response that carries a code; InvalidParams and ServerNotInitialized carry none. */
 export interface BackendErrorData {
@@ -43,6 +63,16 @@ export interface BackendErrorData {
   retryable?: boolean;
   details?: unknown;
   fixStatement?: string;
+  /** On a database error only: its kind and whether the statement may have reached the database, as the route body. */
+  kind?: ErrorKind;
+  outcome?: ExecuteOutcome;
+  /**
+   * On a database error of a provider step only: the SQLSTATE the driver reported, when there is one and the error's
+   * text was not withheld, as the route body.
+   */
+  sqlState?: string;
+  /** On a CONFIRMATION_REQUIRED only: the 428's offer, the token to send back and what the gate asks. */
+  confirmation?: RunConfirmationOffer;
 }
 
 export interface InitializeParams {
@@ -52,16 +82,32 @@ export interface InitializeParams {
 export interface InitializeResult {
   protocolVersion: number;
   runtime: { node: string; electron: string | null; modules: string; platform: string; arch: string };
-  enabledProviders: readonly DatabaseType[] | null;
+  /** The served engine ids the backend enables, the ids its start set in process, or null where every one is enabled. */
+  enabledProviders: readonly string[] | null;
 }
 
 export interface ProviderDescription {
+  /**
+   * The opened provider's capabilities where the engine's record offers per-connection declarations, else the
+   * record's own with the run controls of the editor session the open opened (`sessionRunControls`), as
+   * POST /api/db/provider-meta answers each once that session is open.
+   */
   capabilities: ProviderCapabilities & { supportsQueryCancel: boolean };
-  labels: ProviderLabels;
-  /** editorLanguageForTabType(resolveTabType(capabilities)), computed in the child from the provider it opened. */
+  /** The opened provider's labels, or null where the record answers none per connection, a package engine's. */
+  labels: ProviderLabels | null;
+  /**
+   * `servedEditorLanguageOf(engine)`, computed in the child from the engine's record and the served catalog: the tab
+   * type the record states, rendered in the Monaco id the served engines' records state for it.
+   */
   editorLanguage: EditorLanguage;
-  /** executionUiFor(connection.type).commitKeyword, computed in the child: the keyword the rolled-back notice names. */
+  /** The commit keyword of the engine record's execution UI facts: the keyword the rolled-back notice names. */
   commitKeyword: string;
+  /**
+   * The lexical facts of the engine's statement grammar, `spanGrammarOf` of its record's grammar where a register row
+   * reviewed it, null otherwise: what the Results view reads a statement's order under. Computed in the child, since
+   * the host bundles no SQL reader.
+   */
+  spanGrammar: SqlSpanGrammar | null;
 }
 
 /** The core's own union, so the wire answer cannot drift from the route's. */
@@ -116,19 +162,23 @@ export interface RunTargetParams extends ConnectionIdParams {
   text: string;
   selection: OffsetRange;
   cursor: number;
+  /** The catalog the run will reach, as query/run sends it, since the token binds it. */
+  catalog?: string;
 }
 
 /**
- * range is absent when the statement is the whole text; statement is "" when the target holds no code; dangerous is
- * true when the web editor would ask before running it (isDangerousQuery under the connection's type). It is required,
- * so the compiler refuses a handler here that leaves it out, but nothing checks the wire: a stale or swapped child can
- * still omit it, so the host asks unless it reads false exactly.
+ * range is absent when the statement is the whole text; statement is "" when the target holds no code. confirmation
+ * is the server's run gate's verdict on the statement, asked with "ask": null where the gate does not ask (and for a
+ * target with no code), else the 428's offer, whose token query/run accepts once for this statement.
  */
 export interface RunTargetResult {
   statement: string;
   range?: OffsetRange;
-  dangerous: boolean;
+  confirmation: RunConfirmationOffer | null;
 }
+
+/** The run routes' confirmation field: "ask", or the token of an offer and what the person typed where it asks. */
+export type RunConfirmationParam = "ask" | { token: string; typed?: string };
 
 export interface RunQueryParams {
   connectionId: string;
@@ -142,10 +192,15 @@ export interface RunQueryParams {
   limit: number;
   /** 0 for a run; the previous offset plus the rows returned for a page read. */
   offset: number;
+  /** As the run routes read it: absent takes no part, except on a production connection. The host always sends it. */
+  confirmation?: RunConfirmationParam;
 }
 
-/** The body POST /api/db/query answers (EditorQueryBody, which has no explainFormat), plus resultSetCount above 1. */
-export type QueryPage = EditorQueryBody & { resultSetCount?: number };
+/**
+ * The body POST /api/db/query answers (EditorQueryBody, which has no explainFormat), plus resultSetCount above 1, and
+ * confirmation "unconfirmed" where advisory mode ran a statement the gate asks about without its confirmation.
+ */
+export type QueryPage = EditorQueryBody & { resultSetCount?: number; confirmation?: "unconfirmed" };
 
 export interface CancelParams {
   connectionId: string;
@@ -156,41 +211,73 @@ export interface CancelResult {
   cancelled: boolean;
 }
 
-/** One field as the add-connection flow asks for it (part 2, "Backend methods this part adds"). */
-export interface EngineField {
-  name: ConnectionField;
-  /** connectionFieldLabel(spec, name, ""), with "" sent as null. */
-  label: string | null;
-  /** connectionFieldHint(spec, name), with undefined sent as null. */
-  hint: string | null;
-  /** connectionFieldPlaceholder(spec, name, ""), with "" sent as null. */
-  placeholder: string | null;
-  /** connectionFieldPlacement for one of PLACEABLE_FIELDS, "open" for every other field. */
-  placement: FieldPlacement;
+/** One choice of a declared select: the value a pick writes, and the label it is listed by. */
+export interface DeclaredFieldChoice {
+  value: string;
+  label: string;
 }
 
-/** One engine the add-connection flow offers. */
+/**
+ * How the add-connection flow asks and stores a field an engine declares for itself (`client.connection.declaredFields`
+ * of its record): the class Studio grants it (`grants.connectionFieldClasses`), which decides whether its value is
+ * masked and kept in SecretStorage, and its input kind, read from the control it declares: a text box is asked in a box
+ * as text, a text area never, and a select as a pick of its `choices` (the engine's `dialog.options` entry for the
+ * field, in order), None first where `offerNone`, which writes nothing.
+ */
+export type DeclaredEngineField =
+  | { class: "secret" | "public" | "identity"; input: "text" | "none" }
+  | {
+      class: "secret" | "public" | "identity";
+      input: "select";
+      choices: DeclaredFieldChoice[];
+      offerNone: boolean;
+    };
+
+/**
+ * One field as the add-connection flow asks for it (part 2, "Backend methods this part adds"), read from the served
+ * record's `client.connection.form.dialog` lists.
+ */
+export interface EngineField {
+  /** One of Studio's connection fields (`ConnectionField`) where `declared` is null, else a name the engine declares. */
+  name: string;
+  /** The `dialog.labels` entry's text for the field, with "" and none sent as null. */
+  label: string | null;
+  /** The `dialog.hints` entry's text for the field, with "" and none sent as null. */
+  hint: string | null;
+  /** The `dialog.placeholders` entry's text for the field, with "" and none sent as null. */
+  placeholder: string | null;
+  /**
+   * "advanced" for a field the engine declares behind the web dialog's Advanced accordion (its declaration's
+   * `dialog.advanced`), "open" for every other field.
+   */
+  placement: "open" | "advanced";
+  /** null for one of Studio's connection fields; for a field the engine declares for itself, how it is asked and stored. */
+  declared: DeclaredEngineField | null;
+}
+
+/** One engine the add-connection flow offers, read from its served record's `client` facts. */
 export interface EngineForm {
-  type: DatabaseType;
-  /** CONNECTION_FORM[type].label */
+  /** The served engine's id, `record.id`. */
+  type: string;
+  /** `client.displayName` */
   label: string;
-  /** CONNECTION_FORM[type].defaultHost, null where the entry declares none. */
+  /** `client.connection.form.defaults.host`, null where the form declares none. */
   defaultHost: string | null;
-  /** CONNECTION_FORM[type].defaultPort */
+  /** `client.connection.form.defaults.port` as decimal text, "" where the form declares none. */
   defaultPort: string;
-  /** CONNECTION_STRING[type].scheme */
+  /** `client.connectionString.scheme` */
   pasteScheme: string | null;
-  /** CONNECTION_FORM_URI_MODE[type] */
+  /** `client.connection.dialogOffersUri` */
   keepsPastedString: boolean;
-  /** offersSslPanel(type) */
+  /** Whether `client.connection.form.tls.modes` lists any mode. */
   offersSsl: boolean;
-  /** CONNECTION_FIELDS[type] of src/lib/db/connection-fields.ts, in its order. */
+  /** `client.connection.fields`, in its order. */
   fields: EngineField[];
 }
 
 export interface EngineCatalog {
   engines: EngineForm[];
-  /** PASTE_FORMATS_TEXT of src/lib/connection-paste-formats.ts: the forms the paste box reads, as one phrase. */
+  /** `pasteFormatsText` of src/lib/connection-paste-formats.ts: the forms the paste box reads, as one phrase. */
   pasteFormats: string;
 }
 
@@ -200,9 +287,12 @@ export interface ParseParams {
 }
 
 export interface PastedConnection {
-  /** parseConnectionString(text) */
+  /**
+   * parsePaste(text) over the paste rows of the served catalog (servedPasteRows), a provider package's reader read in
+   * the backend child through readServedPaste
+   */
   parsed: ParsedConnection | null;
-  /** CONNECTION_FORM[parsed.type].label when parsed is not null. */
+  /** The served entry's display name for parsed.type when parsed is not null. */
   label: string | null;
 }
 

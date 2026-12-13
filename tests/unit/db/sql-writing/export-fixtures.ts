@@ -2,8 +2,7 @@
  * The SQL export output of every engine, rendered as text after the inline edit lines.
  *
  * Each line is one `buildResultExport` call and the file content it answered, or the
- * error it threw: today a prototype key and an unknown string throw on some paths, and
- * the golden pins that too. Every call is made with `tabName: "t"` and no `query`, so the
+ * error it threw, and the golden pins that too. Every call is made with `tabName: "t"` and no `query`, so the
  * table name never comes from reading a statement.
  *
  * The lines render under `Asia/Tokyo`, the zone `tests/unit/lib/export/result-export.test.ts`
@@ -16,7 +15,6 @@
  * because `columnTypes` carries strings only.
  */
 import { buildResultExport, type ResultExportSource } from "@/lib/export/result-export";
-import type { DatabaseType } from "@/lib/types";
 
 /** One cell of every kind the DDL form infers a type from, and every escape edge of the INSERT form. */
 export const EXPORT_ROW: Readonly<Record<string, unknown>> = Object.freeze({
@@ -108,7 +106,7 @@ export const DECLARED_DDL_NAMES: readonly string[] = Object.freeze([
   "year",
 ]);
 
-/** Every Snowflake VECTOR sample shape, including no value to read and one it cannot read. */
+/** Every VECTOR sample shape a declaration from a sample reads, including no value to read and one it cannot read. */
 const VECTOR_SAMPLES: readonly unknown[] = [[1.5, 2], "[1,2,3]", null, { bad: 1 }];
 
 const NON_FINITE_WORDS = ["NaN", "Infinity", "-Infinity"];
@@ -404,8 +402,17 @@ function typed(declared: string | undefined): Pick<ResultExportSource, "columnTy
   return declared === undefined ? {} : { columnTypes: { c: declared } };
 }
 
-export function renderExportGolden(type: string | undefined): string {
-  const dialect = type as DatabaseType | undefined;
+/**
+ * The export lines of `type`: each call made with no connection where `type` is undefined, or over `served`, an engine
+ * as the browser holds it from a composed catalog, so the same inputs can be read through a provider package's entry.
+ *
+ * @throws {Error} For a `type` with no `served` engine: Studio bundles no engine whose entry could stand in.
+ */
+export function renderExportGolden(type: string | undefined, served?: ResultExportSource["engine"]): string {
+  if (type !== undefined && served === undefined) {
+    throw new Error(`${type} has no served engine here: an engine's export lines read its served entry.`);
+  }
+  const engine = served;
   const lines: string[] = [];
   const line = (call: string, build: () => string) => {
     let result: string;
@@ -416,10 +423,8 @@ export function renderExportGolden(type: string | undefined): string {
     }
     lines.push(`${call} => ${result}`);
   };
-  const exported = (
-    format: "sql-insert" | "sql-ddl" | "csv",
-    source: Omit<ResultExportSource, "dialect" | "tabName">,
-  ) => buildResultExport(format, { ...source, dialect, tabName: "t" }).content;
+  const exported = (format: "sql-insert" | "sql-ddl" | "csv", source: Omit<ResultExportSource, "engine" | "tabName">) =>
+    buildResultExport(format, { ...source, engine, tabName: "t" }).content;
 
   const runnerZone = process.env.TZ;
   process.env.TZ = "Asia/Tokyo";

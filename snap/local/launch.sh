@@ -12,14 +12,37 @@
 # (issue #807): snap-exec applies that block over the caller's environment, so
 # a key set there can never be overridden by the systemd drop-in the docs
 # recommend. A default here applies only when the operator set nothing.
+# NEXT_MANUAL_SIG_HANDLE=true gives Studio's shutdown handler the exit, since
+# the runtime is the bundled Node.js (docs/DISTRIBUTION.md, "Stopping the
+# server").
+# GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072 fixes glibc's mmap
+# threshold at its own initial 128 KiB (mallopt(3), M_MMAP_THRESHOLD), which
+# switches off the dynamic raise under which large blocks freed during
+# start-up stay resident, so the server's idle memory is lower and steadier.
+# LIBREDB_BUNDLED_PROVIDERS_DIR is not a default: it is always set to the
+# payload's providers directory (docs/DISTRIBUTION.md, "Bundled providers
+# directory"), and a value from the systemd drop-in or the caller, the empty
+# one included, is refused by one sentence, exit 1, before a server starts.
 # ==============================================================================
 set -eu
+
+if [ -n "${LIBREDB_BUNDLED_PROVIDERS_DIR+set}" ]; then
+  echo 'libredb-studio: LIBREDB_BUNDLED_PROVIDERS_DIR is set in the environment this launcher runs in, and only Studio sets it: this launcher sets it to the providers directory of its payload, so unset it (docs/DISTRIBUTION.md#bundled-providers-directory).' >&2
+  exit 1
+fi
+LIBREDB_BUNDLED_PROVIDERS_DIR="$SNAP/providers"
 
 : "${NODE_ENV:=production}"
 : "${NEXT_TELEMETRY_DISABLED:=1}"
 : "${STORAGE_PROVIDER:=sqlite}"
 : "${STORAGE_SQLITE_PATH:=$SNAP_DATA/libredb-storage.db}"
 : "${PORT:=3000}"
+# No colon, on purpose: an empty value from the drop-in is the operator's choice
+# of Next.js's handler and is kept; only an absent one becomes true.
+: "${NEXT_MANUAL_SIG_HANDLE=true}"
+# No colon here either: an empty GLIBC_TUNABLES from the drop-in is kept as the
+# operator gave it; only an absent one gets glibc's own initial threshold.
+: "${GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072}"
 
 # Local-first bind, as in the .deb/.rpm wrapper (issue #134): under systemd
 # (INVOCATION_ID set) HOSTNAME is the operator's drop-in value or loopback. A
@@ -31,6 +54,6 @@ else
   HOSTNAME="${LIBREDB_BIND:-127.0.0.1}"
 fi
 
-export NODE_ENV NEXT_TELEMETRY_DISABLED STORAGE_PROVIDER STORAGE_SQLITE_PATH PORT HOSTNAME
+export NODE_ENV NEXT_TELEMETRY_DISABLED STORAGE_PROVIDER STORAGE_SQLITE_PATH PORT HOSTNAME NEXT_MANUAL_SIG_HANDLE GLIBC_TUNABLES LIBREDB_BUNDLED_PROVIDERS_DIR
 
 exec "$SNAP/node/bin/node" "$SNAP/server.js"

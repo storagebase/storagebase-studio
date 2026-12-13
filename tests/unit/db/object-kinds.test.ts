@@ -1,6 +1,19 @@
 import { describe, test, expect } from "bun:test";
+import {
+  applySourceBound,
+  SOURCE_CHARACTER_LIMIT,
+  SOURCE_PART_LIMIT,
+  sourceBoundTruncationReason,
+} from "@libredb/provider-sdk/calls";
 import { QueryError } from "@/lib/db/errors";
-import type { ContainerLevelSpec, ObjectKindSpec, ObjectSourcePart, ProviderCapabilities } from "@/lib/db/types";
+import * as objectKinds from "@/lib/db/object-kinds";
+import type {
+  ContainerLevelSpec,
+  KindCount,
+  ObjectKindSpec,
+  ObjectSourcePart,
+  ProviderCapabilities,
+} from "@/lib/db/types";
 import {
   acceptedContainerShapes,
   assertContainerPathShape,
@@ -24,10 +37,6 @@ import {
   kindHasSource,
   isSourcePartUnavailable,
   isSourcePartStatement,
-  applySourceBound,
-  sourceBoundTruncationReason,
-  SOURCE_CHARACTER_LIMIT,
-  SOURCE_PART_LIMIT,
   requireSourceKind,
   kindAcceptsSourceEdits,
   requireEditableKind,
@@ -36,9 +45,14 @@ import {
   kindGroup,
   kindsForContainer,
   activationRowActionForKind,
+  assertObjectPathShape,
+  declaredLevels,
+  type ObjectModelView,
   rowActionsForKind,
 } from "@/lib/db/object-kinds";
 import type { KindRowAction } from "@/exports/types";
+import { type ComposedObjectModel, composeObjectModel } from "@libredb/provider-sdk/manifest";
+import { declaredObjectModel } from "../../helpers/declared-object-model";
 
 const base = { queryLanguage: "sql" } as unknown as ProviderCapabilities;
 
@@ -81,7 +95,7 @@ describe("containerDepth", () => {
    * would write one and has to be cast in here. What the cast reaches is the clamp, and the
    * clamp answers two rather than three: the tree models two levels, and every two-level
    * provider's own path validation refuses a three-segment container independently
-   * (`tests/integration/db/duckdb-provider.test.ts`, `.../trino-provider.test.ts`).
+   * (DuckDB's package, `packages/provider-duckdb/tests/integration/duckdb-provider.test.ts`).
    */
   test("a third declared level is clamped to two, which is the deepest tree this phase models", () => {
     const threeLevels = {
@@ -107,7 +121,7 @@ describe("declaredKinds", () => {
 });
 
 /**
- * A kind only the Keys panel enumerates (#1089 3.4). etcd declares one, `key`, because the Source tab
+ * A kind only the Keys panel enumerates (#1089 3.4): an engine declares one, `key`, because the Source tab
  * and the guarded edit need a declared kind, while a folder, an inventory listing or a line of plan
  * mode's prompt per key would put key names where the tree and the agent read them. So the kind leaves
  * every walk over all kinds and still resolves by id.
@@ -139,7 +153,9 @@ describe("enumerableKinds and keyBrowserKind", () => {
       },
     ],
   } as unknown as ProviderCapabilities;
-  const engine = { displayName: "A key-value engine", type: "redis" } as const;
+  // A type no engine owns: these readers interpolate the type into a QueryError's sentence and read it no further.
+  const keyValueType: string = "acmekeys";
+  const engine = { displayName: "A key-value engine", type: keyValueType } as const;
 
   test("with no enumeratedBy anywhere, every declared kind is enumerable, in declaration order", () => {
     expect(enumerableKinds(withKinds).map((kind) => kind.id)).toEqual(["table", "view", "procedure"]);
@@ -285,6 +301,19 @@ describe("isCountUnavailable", () => {
   });
 });
 
+describe("a union member present with no value reads as absent", () => {
+  test("isCountUnavailable, isCountSampled and isIndexesUnavailable read an arm by its member's value, never by its presence", () => {
+    // The tree answer check admits each of these shapes; the type of a count that crossed it does not state them.
+    const shapes = (value: object): KindCount => value as KindCount;
+    expect(isCountUnavailable(shapes({ count: 5, unavailable: undefined }))).toBe(false);
+    expect(isCountSampled(shapes({ count: 5, unavailable: undefined }))).toBe(false);
+    expect(isCountSampled(shapes({ count: 2, sampledFrom: undefined }))).toBe(false);
+    expect(isCountUnavailable(shapes({ unavailable: "refused", count: undefined, sampledFrom: undefined }))).toBe(true);
+    expect(isCountSampled(shapes({ unavailable: "refused", count: undefined, sampledFrom: undefined }))).toBe(false);
+    expect(isIndexesUnavailable({ unavailable: undefined } as unknown as { readonly unavailable: string })).toBe(false);
+  });
+});
+
 describe("isIndexesUnavailable", () => {
   test("a refused index read is a refusal, empty array and populated array are not", () => {
     expect(isIndexesUnavailable({ unavailable: "permission denied for system.data_skipping_indices" })).toBe(true);
@@ -311,7 +340,7 @@ describe("isCountSampled", () => {
 });
 
 /**
- * A kind whose count and listing are one read (#1089 3.4, 4.7), which etcd's leases, users and roles
+ * A kind whose count and listing are one read (#1089 3.4, 4.7), which a key-value store's leases, users and roles
  * are: the count IS the listing's length, so a refused count is a refused listing.
  */
 describe("kindCountIsListing", () => {
@@ -500,6 +529,25 @@ describe("isSourcePartStatement", () => {
   });
 });
 
+describe("a source part's form", () => {
+  test("a source part's form is read by its value: a readable part with its own undefined unavailable is neither a refusal nor a statement", () => {
+    const readable = {
+      id: "definition",
+      label: "Definition",
+      text: "SELECT 1",
+      language: "sql",
+      form: "complete",
+      origin: "stored",
+      unavailable: undefined,
+      statement: true,
+    } as unknown as ObjectSourcePart;
+
+    expect(Object.hasOwn(readable, "unavailable")).toBe(true);
+    expect(isSourcePartUnavailable(readable)).toBe(false);
+    expect(isSourcePartStatement(readable)).toBe(false);
+  });
+});
+
 describe("applySourceBound", () => {
   test("an unbounded call marks nothing, because marking an exact answer teaches a reader to discount every mark", () => {
     const bounded = applySourceBound("SELECT 1", undefined);
@@ -562,8 +610,15 @@ describe("the source bounds", () => {
     expect(SOURCE_CHARACTER_LIMIT).toBe(1_000_000);
   });
 
-  test("the part bound is four times the largest shape any engine in the fleet produces", () => {
+  test("the part bound is twice the largest shape any engine in the fleet produces", () => {
     expect(SOURCE_PART_LIMIT).toBe(8);
+  });
+
+  // object-kinds.ts is in the VS Code extension's host bundle, which never carries workspace package code
+  // (vscode-extension/scripts/bundle-checks.mjs), so the bounds are read from the SDK and never through it.
+  test("object-kinds states no source bound, reason or bound helper, so every reader imports the SDK's", () => {
+    const stated = ["SOURCE_CHARACTER_LIMIT", "SOURCE_PART_LIMIT", "sourceBoundTruncationReason", "applySourceBound"];
+    expect(stated.filter((name) => name in objectKinds)).toEqual([]);
   });
 
   test("the bound sentence names the number and the caller", () => {
@@ -1070,5 +1125,151 @@ describe("kindsForContainer, applicableKinds and rowActionsForKind", () => {
     for (const group of [null, 5, "workloads", { id: 5, label: "Workloads" }, { id: "workloads" }]) {
       expect(kindGroup({ ...pods, group } as unknown as ObjectKindSpec)).toBeUndefined();
     }
+  });
+});
+
+describe("the object model in either form", () => {
+  /** One planted model as a legacy provider's capabilities state it: absent members where it has none. */
+  const stated = {
+    ...base,
+    containerLevels: [
+      { id: "catalog", label: "Shelf", labelPlural: "Shelves" },
+      { id: "schema", label: "Folder", labelPlural: "Folders" },
+    ],
+    containerPathShapes: "prefixes",
+    containersNameKinds: true,
+    objectKinds: [
+      {
+        id: "item",
+        role: "relation",
+        label: "Item",
+        labelPlural: "Items",
+        hasColumns: true,
+        acceptsRowWrites: true,
+        countIsListing: true,
+        group: { id: "stock", label: "Stock" },
+      },
+      {
+        id: "key",
+        role: "config",
+        label: "Key",
+        labelPlural: "Keys",
+        enumeratedBy: "key-browser",
+        hasSource: true,
+        sourceLanguage: "json",
+      },
+      { id: "part", role: "attached", label: "Part", labelPlural: "Parts", attachedTo: "item" },
+      {
+        id: "entry",
+        role: "routine",
+        label: "Entry",
+        labelPlural: "Entries",
+        hasSource: true,
+        sourceLanguage: "sql",
+        acceptsSourceEdits: true,
+      },
+      {
+        id: "draft",
+        role: "routine",
+        label: "Draft",
+        labelPlural: "Drafts",
+        hasSource: true,
+        acceptsSourceEdits: true,
+      },
+      { id: "sealed", role: "config", label: "Sealed", labelPlural: "Sealed", machineNames: "withheld" },
+    ],
+    rowActions: [
+      { id: "run", label: "Run", kinds: ["entry"], activates: true },
+      { id: "peek", label: "Peek", kinds: ["item", "entry"] },
+    ],
+  } as unknown as ProviderCapabilities;
+
+  const ENGINE = { code: "postgres", label: "A planted", attachedSegment: "required" } as const;
+  const DISPLAY = { displayName: "Planted", type: "postgres" } as const;
+  const IDS = ["item", "key", "part", "entry", "draft", "sealed", "unstated"];
+
+  /** What `run` answers, or the message it throws. */
+  const outcome = (run: () => unknown): unknown => {
+    try {
+      return { answered: run() };
+    } catch (error) {
+      return { threw: (error as Error).message };
+    }
+  };
+  const idsOf = (kinds: readonly { readonly id: string }[]) => kinds.map((kind) => kind.id);
+
+  /** Every object kind reader's answer over `model`, kinds compared by id. */
+  function answers(model: ObjectModelView) {
+    return {
+      depth: containerDepth(model),
+      declared: idsOf(declaredKinds(model)),
+      enumerable: idsOf(enumerableKinds(model)),
+      forContainer: idsOf(kindsForContainer(model, ["item", "key", "entry"])),
+      applicable: idsOf(applicableKinds(enumerableKinds(model), undefined)),
+      keyBrowser: keyBrowserKind(model)?.id,
+      levels: declaredLevels(model).map((level) => level.id),
+      shapes: acceptedContainerShapes(model).map((shape) => shape.length),
+      containers: [0, 1, 2, 3].map((length) =>
+        outcome(() => assertContainerPathShape(model, Array(length).fill("x"), { ...ENGINE, shapeNames: "label" })),
+      ),
+      relations: outcome(() => relationKindIds(model)),
+      kinds: IDS.map((id) => {
+        const spec = findKind(model, id);
+        return {
+          found: spec?.id,
+          rowActions: rowActionsForKind(model, id).map((action) => action.id),
+          activation: outcome(() => activationRowActionForKind(model, id)?.id),
+          rowWrites: kindAcceptsRowWrites(model, id),
+          countIsListing: kindCountIsListing(model, id),
+          source: kindHasSource(model, id),
+          edits: kindAcceptsSourceEdits(model, id),
+          group: spec === undefined ? undefined : kindGroup(spec),
+          columns: kindHasColumns(spec),
+          withheld: kindNamesWithheld(spec),
+          requireSource: outcome(() => requireSourceKind(model, id, DISPLAY).sourceLanguage),
+          requireEditable: outcome(() => requireEditableKind(model, id, DISPLAY).sourceLanguage),
+          paths:
+            spec === undefined
+              ? []
+              : [2, 3, 4].map((length) =>
+                  outcome(() => assertObjectPathShape(model, spec, id, Array(length).fill("x"), ENGINE)),
+                ),
+        };
+      }),
+    };
+  }
+
+  test("every object kind reader takes the session's model, not a built provider's capabilities", () => {
+    const declared: ComposedObjectModel = composeObjectModel(declaredObjectModel(stated));
+    const fromCapabilities = answers(stated);
+    const fromDeclared = answers(declared);
+    /** `read`'s answers without the kind `draft`'s. */
+    const withoutDraft = (read: ReturnType<typeof answers>) => ({
+      ...read,
+      kinds: read.kinds.filter((_, index) => IDS[index] !== "draft"),
+    });
+
+    // A declaration has source exactly where it states a source language, so it cannot state `draft`, a kind with
+    // source and no language: its declared form has no source. Every other kind reads the same in either form.
+    expect(withoutDraft(fromDeclared)).toEqual(withoutDraft(fromCapabilities));
+    expect(fromDeclared.kinds[IDS.indexOf("draft")]?.source).toBe(false);
+    // The planted model reaches every arm: a kind the key browser alone enumerates, an attached kind, a source kind
+    // with and without its language, a grouped kind, a withheld kind and an activating row action.
+    expect(fromCapabilities.enumerable).toEqual(["item", "part", "entry", "draft", "sealed"]);
+    expect(fromCapabilities.keyBrowser).toBe("key");
+    const byId = Object.fromEntries(fromCapabilities.kinds.map((kind, index) => [IDS[index], kind]));
+    expect(byId.entry?.activation).toEqual({ answered: "run" });
+    expect(byId.draft?.requireSource).toEqual({
+      threw: 'Planted declares readable source for the kind "draft" and no sourceLanguage to render it with',
+    });
+    expect(byId.part?.paths).toEqual([
+      { threw: 'A planted "part" path is [shelf, folder, item, name], received ["x","x"]' },
+      { threw: 'A planted "part" path is [shelf, folder, item, name], received ["x","x","x"]' },
+      { answered: undefined },
+    ]);
+    expect(byId.item?.group).toEqual({ id: "stock", label: "Stock" });
+    expect(byId.sealed?.withheld).toBe(true);
+    expect(byId.unstated?.requireSource).toEqual({ threw: 'Planted declares no object kind "unstated"' });
+    expect(fromCapabilities.shapes).toEqual([1, 2]);
   });
 });

@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { forgetHeldSnapshots } from "@/lib/agent/context-snapshot";
-import { QueryError } from "@/lib/db/errors";
+import { QueryError, RowBudgetRefusal } from "@/lib/db/errors";
 import type { AgentRunEvent } from "@/lib/agent/types";
 import { UNTRUSTED_CONTENT_END } from "@/lib/agent/untrusted-content";
 import {
@@ -11,14 +11,31 @@ import {
   openEvalRun,
 } from "../isolated/fixtures/agent-eval-harness";
 import { type ScriptedTurn, answersProse, modelOver, scriptedModel } from "../isolated/fixtures/agent-scripted-model";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+import {
+  admitEvalPackageEngine,
+  EVAL_PACKAGE_LIMIT_NOTE,
+  forgetEvalPackageEngine,
+} from "../isolated/fixtures/agent-eval-package";
+
+// The agent's statements run through the host core's read-only execute, so this file installs one for its runs.
+// The package engine is admitted once for the file, beside it.
+beforeAll(async () => {
+  installHostCore(createHostCore(), "test");
+  await admitEvalPackageEngine();
+});
+afterAll(async () => {
+  await forgetEvalPackageEngine();
+  forgetHostCore();
+});
 
 /**
  * Plan mode, driven end to end against the run loop, on every engine the harness
  * carries — including one this server cannot ground at all.
  *
- * This is the eval-level half of the plan-mode grounding design of 2026-08-15
- * (`docs/superpowers/specs/2026-08-15-plan-mode-sql-generator-design.md`, work items
- * 2 and 3). The unit tests assert what each piece composes and packs; what only a
+ * This is the eval-level half of the plan-mode grounding design of 2026-08-15 (work
+ * items 2 and 3). The unit tests assert what each piece composes and packs; what only a
  * drive can show is what a whole planning run DID: which statements reached the
  * engine, what the model was actually sent, and what the ledger records afterwards.
  *
@@ -50,11 +67,11 @@ beforeEach(() => {
   // THE COLD PROCESS, expressed rather than assumed. The held inventory is a
   // module-level map in this process, and every engine preset here opens on the same
   // connection id (`conn_eval`), so without this the second test in the file would be
-  // handed the FIRST one's inventory — a PostgreSQL schema shown to a SQLite run.
+  // handed the FIRST one's inventory: a PostgreSQL schema shown to a package engine run.
   // That is a property of the fixture's ids and not of the hold, but it is also the
   // shape of a hazard worth naming: the hold is keyed on a connection id alone, and a
   // connection whose id survives being re-pointed at another database would be served
-  // the old one's tables. Recorded for `docs/BACKLOG.md` rather than fixed here.
+  // the old one's tables. Recorded for the backlog rather than fixed here.
   forgetHeldSnapshots();
 });
 
@@ -81,7 +98,7 @@ const PLAN = [
 ];
 
 describe("a plan run on a cold process grounds itself in the database it is about", () => {
-  for (const engine of ["postgres", "sqlite"] as const) {
+  for (const engine of ["postgres", "package"] as const) {
     test(`${engine}: names this database's real tables, and sends no statement of the user's`, async () => {
       const run = await openPlan(engine);
 
@@ -129,27 +146,27 @@ describe("a plan run on a cold process grounds itself in the database it is abou
     expect(drive.transcripts[0] ?? "").toContain("25.0% null, estimated");
   });
 
-  test("sqlite: says once that this engine records no per-column distribution at all", async () => {
-    // Not a gap left per column for the model to interpret. SQLite holds no distinct
-    // count and no null fraction anywhere, and a limit stated once is the difference
-    // between a model that knows it cannot have them and one that assumes zero.
-    const run = await openPlan("sqlite");
+  test("package: says once the limit its engine states, rather than leaving a gap per column", async () => {
+    // Not a gap left per column for the model to interpret. The package engine states
+    // no distinct count and no null fraction anywhere, and a limit stated once is the
+    // difference between a model that knows it cannot have them and one that assumes zero.
+    const run = await openPlan("package");
 
     const drive = await run.drive(PLAN);
 
-    expect(drive.transcripts[0] ?? "").toContain("This engine records no per-column distinct count or null fraction");
+    expect(drive.transcripts[0] ?? "").toContain(EVAL_PACKAGE_LIMIT_NOTE);
   });
 });
 
 describe("a plan run on an engine this server cannot ground says so", () => {
-  test("mysql: no statement is sent, nothing is captured, and the run is told it has seen nothing", async () => {
-    // `catalogCapture` is supplied for PostgreSQL and SQLite and MySQL is not one of them,
+  test("libredb: no statement is sent, nothing is captured, and the run is told it has seen nothing", async () => {
+    // `catalogCapture` is supplied for PostgreSQL and the package engine and Oracle is not one of them,
     // so no catalog STATEMENT is composed here — which is what `drive.statements`
     // pins. Since #414 that is no longer the whole reason the run is ungrounded: the
     // dialect falls through to its PROVIDER instead, and this preset's provider
     // carries no `getSchema` (nor `queryReadOnly`), so it stands in for an engine
     // whose provider cannot describe itself.
-    const run = await openPlan("mysql");
+    const run = await openPlan("libredb");
 
     const drive = await run.drive(PLAN);
 
@@ -158,8 +175,8 @@ describe("a plan run on an engine this server cannot ground says so", () => {
     const sent = drive.transcripts[0] ?? "";
     // The capture's own diagnosis (#414). This asserted "on this mysql connection"
     // while the note was written here and named the engine; the engine is not the
-    // reason now, and saying it would report a property of MySQL on a build where a
-    // real MySQL provider describes itself perfectly well. What stopped THIS run is a
+    // reason now, and saying it would report a property of Oracle on a build where a
+    // real Oracle provider describes itself perfectly well. What stopped THIS run is a
     // `getSchema()` that rejected — the only way a provider fails to describe a
     // database, since the method is required on every one of them — so the engine's own
     // words are what the run is told, and they arrive fenced because the database wrote
@@ -221,7 +238,7 @@ describe("a refused capture records why it was refused", () => {
       mode: "planning",
       objective: "Which department has the most employees?",
       catalogAnswer: () => {
-        throw new QueryError("Read-only execution exceeded the row budget: 536 rows > 200 allowed", "postgres");
+        throw new RowBudgetRefusal("Read-only execution exceeded the row budget: 536 rows > 200 allowed", "postgres");
       },
     });
     runs.push(run);
@@ -242,11 +259,29 @@ describe("a refused capture records why it was refused", () => {
     expect(drive.status).toBe("succeeded");
   });
 
-  test("mysql: a provider that cannot describe itself records the reason and states no budget", async () => {
+  test("postgres: a capture refused with the row sentence in an engine error records no pair", async () => {
+    const run = await openEvalRun({
+      engine: "postgres",
+      mode: "planning",
+      objective: "Which department has the most employees?",
+      catalogAnswer: () => {
+        throw new QueryError("Read-only execution exceeded the row budget: 536 rows > 200 allowed", "postgres");
+      },
+    });
+    runs.push(run);
+
+    const drive = await run.drive(PLAN);
+
+    const event = eventOfKind(drive, "context-unavailable");
+    expect(event).toMatchObject({ reasonCode: "CATALOG_READ_REFUSED" });
+    expect(event).not.toHaveProperty("rowBudget");
+  });
+
+  test("libredb: a provider that cannot describe itself records the reason and states no budget", async () => {
     // The other refusal family, and the reason `rowBudget` is optional rather than a
     // pair of zeros: this run met no budget, so a number here would be a measurement
     // nobody took.
-    const run = await openPlan("mysql");
+    const run = await openPlan("libredb");
 
     const drive = await run.drive(PLAN);
 
@@ -301,7 +336,7 @@ describe("a plan that names no statement is asked for one, whoever the model is"
     modelName: string,
     script: readonly ScriptedTurn[],
   ): Promise<{ drive: EvalDrive; sent: readonly string[] }> {
-    const run = await openPlan("sqlite");
+    const run = await openPlan("package");
     const scripted = scriptedModel(...script);
     const drive = await run.driveModel(await modelOver(scripted.fetch, "https://api.openai.com/v1", modelName));
     return { drive, sent: scripted.turns.map((turn) => turn.transcript) };

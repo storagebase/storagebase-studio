@@ -13,15 +13,21 @@
  * engine authenticates with. Credentials are literal on purpose, because a platform that rewrites
  * the file whenever a database changes cannot use `${ENV}` references, which are fixed for the
  * life of the container.
+ *
+ * libSQL is served by its provider package, so every case reads the file with the published server catalog installed
+ * (`publishedServerCatalog`: the bundled engines plus the packages the distribution bundles), as a served Studio boot
+ * installs it before it reads any seed file.
  */
-import { describe, it, expect, beforeEach, afterEach } from "bun:test";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { getManagedConnections, resetCache } from "@/lib/seed";
 import { resetPlaintextWarnings } from "@/lib/seed/credential-resolver";
-import { resolveConnection } from "@/lib/seed/resolve-connection";
+import { resolveServedConnection } from "@/lib/seed/resolve-connection";
 import { SeedConfigSchema, type ManagedConnection } from "@/lib/seed/types";
+import { publishedServerCatalog } from "../../helpers/planted-client-catalog";
 
 const FIXTURE = path.resolve(import.meta.dir, "../../fixtures/dokploy-golden-seed.json");
 const FIXTURE_SHA256 = "f50ecd19298a8abc460801d70b4efbbdfda9633ae84da650780b7ce14a759c31";
@@ -37,6 +43,14 @@ const SEED_IDS = [
   "dokploy-mariadb-474206101a77",
 ];
 
+beforeAll(() => {
+  installServerCatalog(publishedServerCatalog());
+});
+
+afterAll(() => {
+  forgetServerCatalog();
+});
+
 /** The fields that decide where a connection goes and as whom, with an absent field kept as undefined. */
 function addressOf(conn: ManagedConnection | undefined) {
   return {
@@ -46,7 +60,8 @@ function addressOf(conn: ManagedConnection | undefined) {
     database: conn?.database,
     user: conn?.user,
     password: conn?.password,
-    authSource: conn?.authSource,
+    // A field MongoDB's package declares for itself (#3309), which the managed connection's type names none of.
+    authSource: (conn as Readonly<Record<string, unknown>> | undefined)?.authSource,
   };
 }
 
@@ -61,8 +76,13 @@ describe("the golden seed file shared with Dokploy", () => {
     const result = SeedConfigSchema.safeParse(JSON.parse(RAW));
 
     expect(result.error?.issues).toBeUndefined();
+    // The parse adds `unavailable`, the entries whose type names no provider. Empty, because every type the renderer
+    // writes is one Studio has: a renderer type Studio lacks would be listed here rather than fail the file.
+    if (!result.success) throw result.error;
+    const { unavailable, ...parsed } = result.data;
+    expect(unavailable).toEqual([]);
     // Deep equality, key order aside: a key the schema did not declare would be missing from the parse.
-    expect(result.data).toStrictEqual(JSON.parse(RAW));
+    expect(parsed).toStrictEqual(JSON.parse(RAW));
   });
 });
 
@@ -173,7 +193,7 @@ describe("what Studio makes of the golden seed file", () => {
   });
 
   it("hands the libSQL seed's user and password to the server-side resolution a provider is built from", async () => {
-    const resolved = await resolveConnection(
+    const { connection: resolved } = await resolveServedConnection(
       { connectionId: "seed:dokploy-libsql-6af07a96089c" },
       { role: "user", username: "user@libredb.org" },
     );

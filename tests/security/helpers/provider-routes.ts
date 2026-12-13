@@ -60,7 +60,7 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
   "agent/runs/[runId]":
     "reads, cancels, pauses and resumes one run's own durable ledger; the resume action drives the run in-process, which reaches a provider, but the route still requires a session (guardRoute, through src/lib/api/agent-run-access.ts)",
   "agent/runs/[runId]/artifacts/[correlationId]":
-    "hands back rows one run already stored, from process memory; no database or LLM provider is reached to answer it (GET, no POST export). Same guardRoute path as above, through src/lib/api/agent-run-access.ts, and tests/api/agent/artifacts.test.ts proves an unauthenticated caller gets 401 and reads nothing",
+    "hands back rows one run already stored, from process memory, and for a plan operation the plan drawn from those rows by the format the run's engine declares, by the function its package declares where it names a renderer, package code that is handed the stored rows and reaches no connection; no database or LLM provider is reached to answer it (GET, no POST export). Same guardRoute path as above, through src/lib/api/agent-run-access.ts, and tests/api/agent/artifacts.test.ts proves an unauthenticated caller gets 401 and reads nothing",
   "agent/runs/[runId]/stream":
     "follows one run's own durable ledger; no database or LLM provider (GET, no POST export). Same guardRoute path as above",
   "auth/launch": "exchanges a platform launch token for a session; a session cannot be required before one exists",
@@ -82,6 +82,8 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
     "reads seed config metadata and the CapRover discovery export, or under governance the in-process governance snapshot; never opens a database connection, and its only network use is a bare node:net reachability probe for built-image candidates when SEED_DISCOVERY_PATH is set and, with KUBERNETES_ACCESS_REVIEW on, one SubjectAccessReview to the Kubernetes API per connection that names its Kubernetes Secret (GET, no POST export)",
   "connections/policy":
     "answers whether custom connections are allowed, from process.env alone (ALLOW_CUSTOM_CONNECTIONS); no database or LLM provider (GET, no POST export). It requires a session, a bare getSession() answering the session-required 401 like connections/managed, and tests/api/seed/policy-route.test.ts proves an unauthenticated caller learns nothing about the policy",
+  engines:
+    "answers the served catalog's client facts and grants of every served engine, data composed at boot, with no database or LLM provider (GET, no POST export). It requires a session, a bare getSession() answering the session-required 401 like connections/policy, and tests/api/engines.test.ts proves an unauthenticated caller learns nothing of the catalog",
   health:
     "liveness only: returns a fixed body and touches nothing, so there is no provider to require a session for (GET, no POST export). The connection-scoped check is POST /api/db/health, which is not on this list",
   mcp: "reaches a provider, but is called by an MCP client of the user's own and verifies a scoped bearer token instead of a session (src/lib/mcp/bearer.ts): its 401 body differs from guardRoute's on purpose, and tests/security/mcp-auth.test.ts proves that no refused identity constructs a provider",
@@ -96,11 +98,15 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
 export const PROVIDER_ROUTES = ALL_ROUTES.filter(([key]) => !(key in ROUTES_WITHOUT_A_PROVIDER));
 
 /**
- * The provider routes that pass the request body to `resolveConnection`, directly or through `handleObjectRequest` in
- * src/lib/api/object-route.ts, each with a minimal well-formed body: the fields the route reads beside the
- * connection. A test adds a `connectionId` or an inline `connection` to it, so every route that turns a request into
- * a connection is sent both, and the inventory test in tests/security/governance-grants.test.ts fails until a new
- * provider route is classified here or in `PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY`.
+ * The provider routes that pass the request body to `resolveServedConnection` (the one resolve, which Test Connection,
+ * the query route, the transaction route, the multi-query route, the cancel and disconnect routes, the monitoring,
+ * health and pool statistics routes, the maintenance and preview routes, fleet health, the provider metadata, column
+ * profile and statement analysis routes, the agent classify, runs and hand-over routes, an agent run's drive and
+ * `handleObjectRequest` call), directly or through `handleObjectRequest` in
+ * src/lib/api/object-route.ts, each with a minimal well-formed body: the fields the route reads beside the connection.
+ * A test adds a `connectionId` or an inline `connection` to it, so every route that turns a request into a connection
+ * is sent both, and the inventory test in tests/security/governance-grants.test.ts fails until a new provider route is
+ * classified here or in `PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY`.
  */
 export const CONNECTION_ROUTES: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   "db/cancel": { queryId: "governance-probe" },
@@ -117,35 +123,41 @@ export const CONNECTION_ROUTES: Readonly<Record<string, Readonly<Record<string, 
   "db/objects/edit-plan": { path: ["public", "orders_view"], kind: "view", partId: "definition", text: "SELECT 1" },
   "db/objects/inventory": {},
   "db/objects/list": { container: ["public"], kind: "table" },
+  "db/objects/request": { form: "table", path: ["public", "orders"] },
   "db/objects/search": { term: "orders" },
   "db/objects/source": { path: ["public", "orders_view"], kind: "view" },
   "db/pool-stats": {},
   "db/profile": { tablePath: ["public", "orders"], columns: ["id"] },
   "db/provider-meta": {},
   "db/query": { sql: "SELECT 1" },
+  "db/sql-writing": { form: "bound-edit", edits: [] },
   "db/statement/analyze": { text: "SELECT 1", selection: { start: 0, end: 0 }, cursor: 0 },
   "db/test-connection": {},
   "db/transaction": { action: "begin" },
 };
 
 /**
- * Every other provider route, with the reason it passes no request body to `resolveConnection`. An entry needs a
- * reason, as `ROUTES_WITHOUT_A_PROVIDER` does, and the inventory test fails when an entry names no provider route.
+ * Every other provider route, with the reason it passes no request body to `resolveServedConnection`. An entry needs
+ * a reason, as `ROUTES_WITHOUT_A_PROVIDER` does, and the inventory test fails when an entry names no provider route.
  */
 export const PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY: Readonly<Record<string, string>> = {
   "admin/fleet-health":
-    "resolves each item of its `connections` list through resolveConnection on its own and reports a refusal as that item's error, so it never answers one connection's refusal for the whole request (tests/api/admin/fleet-health.test.ts)",
+    "resolves each item of its `connections` list through resolveServedConnection on its own and reports a refusal as that item's error, so it never answers one connection's refusal for the whole request (tests/api/admin/fleet-health.test.ts)",
   "agent/classify":
     "takes only a connectionId, which it resolves as a seed id, never an inline connection; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
   "agent/runs":
     "takes only a connectionId, which it resolves as a seed id, never an inline connection; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
   "agent/runs/[runId]/handover":
     "resolves only the connectionId the run recorded, under the run's own actor, and reads no connection from the request; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
+  "connections/import":
+    "runs a provider package's connection importer on a pasted text and takes no connection: it opens no provider and resolves no connection, only the engine its body names, and with custom connections off, governance mode among them, it answers 403 before it reads the body (tests/api/connection-import.test.ts)",
+  "connections/paste":
+    "runs a provider package's paste reader on a pasted connection string and takes no connection: it opens no provider and resolves no connection, only the engine its body names, and with custom connections off, governance mode among them, it answers 403 before it reads the body (tests/api/connections/paste.test.ts)",
   "ai/describe-schema": "reaches only an LLM: the schema it describes arrives as text, and no connection is resolved",
   "ai/explain": "reaches only an LLM: the statement and the plan arrive as text, and no connection is resolved",
   "ai/query-safety": "reaches only an LLM: the statement arrives as text, and no connection is resolved",
   "db/disconnect":
-    "builds none, and under governance resolves no connection: it removes only the caller's own cached providers of the connection id it names, which needs no grant; without governance it resolves a connection of the user's own only to name the cache entries it removes, the editor's and the execution profiles' of that record (tests/api/db/disconnect.test.ts)",
+    "builds none, and under governance resolves no connection: it removes only the caller's own cached providers of the connection id it names, which needs no grant; without governance it resolves a connection of the user's own, of any engine, through resolveServedConnection only to name the cache entries it removes, a legacy provider's editor and execution-profile entries or a provider package's editor and metadata sessions of that record (tests/api/db/disconnect.test.ts)",
   "mcp/token":
     "mints an MCP token for the session's own user and takes no connection; under governance MCP is held off, so it mints none (tests/unit/mcp/config.test.ts)",
   // StorageBase fork (SEAMS.md S14): the /api/sb/** routes resolve a FORK resource connection (the

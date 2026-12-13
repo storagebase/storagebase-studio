@@ -4,9 +4,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as vscode from "vscode";
 import { newLocalId } from "@/lib/ids";
+import { BackendCatalog } from "./backend-catalog";
 import { BackendClient } from "./backend-client";
 import { BackendSupervisor } from "./backend-supervisor";
-import { type AddConnectionDeps, addConnection, cachedCatalog } from "./connections/add-connection-ui";
+import { type AddConnectionDeps, addConnection } from "./connections/add-connection-ui";
 import { ProfileConnectionSource } from "./connections/connection-source";
 import { ConnectionStore, connectionsSetting } from "./connections/connection-store";
 import { type RemoveDeps, releaseOnChange, removeConnection } from "./connections/remove-connection";
@@ -14,6 +15,7 @@ import { BindingStore, editorRelease } from "./editor/bindings";
 import { cancelQuery, changeConnection, type EditorCommandDeps, newQuery, selectRows } from "./editor/commands";
 import { ContextKeys } from "./editor/context-keys";
 import { DocumentLifecycle } from "./editor/document-lifecycle";
+import { askToRun } from "./editor/run-confirmation";
 import { runQuery } from "./editor/run-query";
 import { RunRegistry } from "./editor/run-registry";
 import { RunService } from "./editor/run-service";
@@ -62,15 +64,23 @@ export function activate(context: vscode.ExtensionContext): void {
   const opened = new OpenConnections();
   const client = new BackendClient(
     supervisor,
-    new ProfileConnectionSource({ store, window: vscode.window, workspace: vscode.workspace }),
+    // Read only at an open, once activate has returned, so the catalog declared below is set by then.
+    new ProfileConnectionSource({
+      store,
+      catalog: () => catalog.read(),
+      window: vscode.window,
+      workspace: vscode.workspace,
+    }),
     opened,
   );
-  const icons = new EngineIcons(context.extensionUri, index);
+  const catalog = new BackendCatalog(supervisor, () => client.servedCatalog());
+  const icons = new EngineIcons(context.extensionUri, index, catalog);
   const tree = new ConnectionsTree({
     store,
     client,
     opened,
     link: supervisor,
+    catalog,
     icons,
     window: vscode.window,
   });
@@ -82,7 +92,7 @@ export function activate(context: vscode.ExtensionContext): void {
   tree.attach(view);
   const adding: AddConnectionDeps = {
     client,
-    catalog: cachedCatalog(() => client.listEngines({})),
+    catalog: () => catalog.read(),
     store,
     window: vscode.window,
     workspace: vscode.workspace,
@@ -121,7 +131,15 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   // The log keeps one metadata line per run beside the view: the only run history a window reload leaves.
   const presenter = fanOut(results, new LogResultsPresenter(log));
-  const service = new RunService({ client, runs, presenter, opened, window: vscode.window, newQueryId: randomUUID });
+  const service = new RunService({
+    client,
+    runs,
+    presenter,
+    opened,
+    window: vscode.window,
+    newQueryId: randomUUID,
+    confirm: (ask, token) => askToRun(vscode.window, ask, token),
+  });
   const statusBar = new ConnectionStatusBar({ window: vscode.window, bindings, runs, store, icons });
   const lifecycle = new DocumentLifecycle({
     workspace: vscode.workspace,
@@ -152,6 +170,7 @@ export function activate(context: vscode.ExtensionContext): void {
     setting,
     store,
     opened,
+    catalog,
     tree,
     view,
     vscode.commands.registerCommand(COMMANDS.addConnection, () => addConnection(adding)),

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,6 +20,7 @@ const REQUIRED_PATHS = [
   "extension/media/icon.png",
   "extension/media/libredb.svg",
   "extension/media/engines/index.json",
+  "extension/dist/providers/providers.lock.json",
 ];
 
 interface Entry {
@@ -57,12 +58,41 @@ describe("vsixViolations", () => {
   });
 
   it("requires the package manifest, both bundles, the webview's script and stylesheet, the notices, the licence, the Marketplace icon, the view container icon and the engine index", () => {
-    assert.equal(REQUIRED.length, 10);
+    assert.equal(REQUIRED.length, 11);
     assert.ok(REQUIRED.includes("extension/dist/webview/results.js"));
     assert.ok(REQUIRED.includes("extension/dist/webview/results.css"));
     assert.ok(REQUIRED.includes("extension/media/icon.png"));
     assert.ok(REQUIRED.includes("extension/media/libredb.svg"));
     assert.ok(REQUIRED.includes("extension/media/engines/index.json"));
+  });
+
+  it("a VSIX holds the bundled providers lock, and may hold the locked packages' files under dist/providers", () => {
+    const lock = "extension/dist/providers/providers.lock.json";
+    assert.ok(REQUIRED.includes(lock));
+    const withoutLock = passing().entries.filter((entry) => entry.path !== lock);
+    assert.equal(one(passing(withoutLock)), `${lock} is missing.`);
+    const artifacts = [
+      "extension/dist/providers/@acme/provider-store/0.1.0/package.json",
+      "extension/dist/providers/@acme/provider-store/0.1.0/libredb-provider.json",
+      "extension/dist/providers/@acme/provider-store/0.1.0/dist/index.mjs",
+      "extension/dist/providers/@acme/provider-store/0.1.0/THIRD_PARTY_NOTICES.txt",
+      // A sample a package's manifest declares ships inside its artifact, with its attribution beside it.
+      "extension/dist/providers/@acme/provider-store/0.1.0/sample/data.db",
+      "extension/dist/providers/@acme/provider-store/0.1.0/sample/ATTRIBUTION.md",
+      "extension/dist/providers/acme-plain/1.0.0/dist/index.mjs",
+    ];
+    const entries = [...passing().entries, ...artifacts.map((path) => ({ path, size: KIB }))];
+    assert.deepEqual(vsixViolations(passing(entries)), []);
+    // Only the lock sits directly under dist/providers, and the forbidden kinds stay forbidden inside an artifact.
+    for (const [path, why] of [
+      ["extension/dist/providers/stray.txt", "not on the VSIX allowlist"],
+      ["extension/dist/providers/acme-plain/package.json", "not on the VSIX allowlist"],
+      ["extension/dist/providers/acme-plain/1.0.0/dist/index.mjs.map", "a source map ships"],
+      ["extension/dist/providers/acme-plain/1.0.0/node_modules/x/index.js", "a node_modules entry ships"],
+      ["extension/dist/providers/acme-plain/1.0.0/build/x.node", "a native addon ships"],
+    ]) {
+      assert.equal(one(passing([...passing().entries, { path, size: KIB }])), `${path}: ${why}.`);
+    }
   });
 
   it("passes the engine logos of both themes beside the engine index", () => {
@@ -114,6 +144,15 @@ describe("vsixViolations", () => {
       entry.path === "extension/dist/backend.js" ? { ...entry, size: BUDGET.backendBytes + 1 } : entry,
     );
     assert.match(one(passing(entries)), /extension\/dist\/backend\.js/);
+  });
+
+  it("passes the unpacked content measured at 05978d406 with room for one more package as large as the largest bundled one", () => {
+    const entries = totalling(passing().entries, "extension/readme.md", 26_308_352 + 3_031_592);
+    assert.deepEqual(vsixViolations(passing(entries)), []);
+  });
+
+  it("keeps the unpacked budget within what the VSIX budget admits at the packing ratio measured at 05978d406", () => {
+    assert.ok(BUDGET.unpackedBytes * 7_146_241 <= BUDGET.vsixBytes * 26_308_352);
   });
 
   for (const path of [
@@ -267,4 +306,22 @@ describe("check-vsix.mjs as a program", () => {
       assert.equal(run.status, 1);
     });
   }
+
+  it("prints the packed, unpacked and backend bytes beside their budgets for a VSIX within them", () => {
+    const file = join(dir, "within.vsix");
+    const files = Object.fromEntries(REQUIRED_PATHS.map((path) => [path, "x"]));
+    writeFileSync(file, storedZip({ "extension.vsixmanifest": PRE_RELEASE_MANIFEST, ...files }));
+    const run = spawnSync(process.execPath, [CHECK_VSIX, file], { encoding: "utf8" });
+    const packed = statSync(file).size;
+    // The manifest's bytes plus one byte for each required path, extension/dist/backend.js among them.
+    const unpacked = Buffer.byteLength(PRE_RELEASE_MANIFEST) + REQUIRED_PATHS.length;
+    // console.log ends the line with LF on every platform, Windows included.
+    assert.equal(
+      run.stdout,
+      `${file}: ${packed} of ${BUDGET.vsixBytes} bytes packed, ${unpacked} of ${BUDGET.unpackedBytes} unpacked, ` +
+        `1 of ${BUDGET.backendBytes} in extension/dist/backend.js, ${REQUIRED_PATHS.length + 1} entries, within budget.\n`,
+    );
+    assert.equal(run.stderr, "");
+    assert.equal(run.status, 0);
+  });
 });

@@ -1,149 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { AGENT_EXECUTION_ENGINES, namedList } from "@/lib/agent/engine-support";
-import { getDBConfig } from "@/lib/db-ui-config";
-import { BaseDatabaseProvider } from "@/lib/db/base-provider";
-import type { DatabaseType } from "@/lib/types";
+import { namedList } from "@/lib/agent/engine-support";
+import { publishedServerCatalog } from "../../../helpers/planted-client-catalog";
 
-/**
- * `AGENT_EXECUTION_ENGINES` is a CLAIM about the providers, not a second source of truth.
- * Since the `POST /api/agent/runs` pre-flight started refusing on it, a stale entry is no
- * longer a wrong sentence on the login hero - it is a 400 on a run the factory would have
- * executed, or a run admitted that the factory then kills with
- * `PROFILE_UNSUPPORTED_BY_PROVIDER`. The factory's real gate is
- * `acquisition.requiresReadOnlyStatements && typeof provider.queryReadOnly !== "function"`
- * (`src/lib/db/factory.ts`).
- *
- * So this file measures the providers instead of reciting the list a second time - a test
- * that repeats `["postgres", "sqlite"]` on both sides pins nothing. It closes the loop over
- * EVERY id in the `DatabaseType` union, and derives all three inputs from source:
- *
- * 1. the union itself, parsed out of `src/lib/types.ts` (the ids are erased at runtime);
- * 2. the module specifier and class name per id, parsed out of the `createProvider` switch
- *    in `src/lib/db/factory.ts` - the same map the factory dispatches on;
- * 3. `typeof Class.prototype.queryReadOnly`, read off the real class after importing it.
- *    Property lookup walks the prototype chain, so an implementation inherited from
- *    `SQLBaseProvider` counts exactly as the factory's `typeof provider.queryReadOnly`
- *    would count it.
- *
- * Adding `queryReadOnly` to any provider, adding a provider, or adding a `DatabaseType`
- * therefore fails this file until `AGENT_EXECUTION_ENGINES` is updated to match.
- */
-
-const repoRoot = join(import.meta.dir, "..", "..", "..", "..");
-const typesSource = readFileSync(join(repoRoot, "src", "lib", "types.ts"), "utf8");
-const factorySource = readFileSync(join(repoRoot, "src", "lib", "db", "factory.ts"), "utf8");
-
-/** Every member of the `DatabaseType` union, parsed from its declaration in `src/lib/types.ts`. */
-function parseDatabaseTypes(): DatabaseType[] {
-  // The declaration ends at the semicolon after a quoted arm, not at the first `;` at a line end: a
-  // comment inside the union may end its line with one (the neo4j arm's does), which cut the parse short.
-  const declaration = /export type DatabaseType =([\s\S]*?")\s*;\n/.exec(typesSource);
-  if (!declaration) throw new Error("could not locate the DatabaseType declaration in src/lib/types.ts");
-  const ids = [...declaration[1].matchAll(/^\s*\|\s*"([a-z0-9]+)"/gm)].map((match) => match[1] as DatabaseType);
-  if (ids.length === 0) throw new Error("parsed no ids out of the DatabaseType declaration");
-  // A union arm whose id the `[a-z0-9]+` class cannot spell (a hyphen, an underscore) would be
-  // dropped SILENTLY, and the factory scan below would drop it in the same way, so the
-  // parity test would still pass and the new engine would go unmeasured. Counting the
-  // arms independently of their spelling makes that a hard failure instead.
-  const arms = [...declaration[1].matchAll(/^\s*\|/gm)].length;
-  if (arms !== ids.length) {
-    throw new Error(`the DatabaseType declaration has ${arms} arms but ${ids.length} parsed as ids`);
-  }
-  return ids;
-}
-
-/** type-id -> { class name, module specifier }, parsed from the `createProvider` switch. */
-function parseFactoryDispatch(): Map<DatabaseType, { exportName: string; specifier: string }> {
-  const dispatch = new Map<DatabaseType, { exportName: string; specifier: string }>();
-  // `(?:(?!case ")[\s\S])*?` instead of a bare `[\s\S]*?`: a lazy any-run would let a case
-  // that constructs its provider WITHOUT its own `await import(...)` borrow the specifier of
-  // the NEXT case, silently measuring the wrong provider class for it. Refusing to cross a
-  // `case "` boundary makes such a case fail to parse, which the union-parity test below
-  // then reports as a missing id.
-  const cases = factorySource.matchAll(
-    /case "([a-z0-9]+)": \{(?:(?!case ")[\s\S])*?const \{ (\w+) \} = await import\("(\.[^"]+)"\)/g,
-  );
-  for (const [, id, exportName, specifier] of cases) {
-    dispatch.set(id as DatabaseType, { exportName, specifier });
-  }
-  if (dispatch.size === 0) throw new Error("parsed no cases out of the createProvider switch");
-  return dispatch;
-}
-
-const databaseTypes = parseDatabaseTypes();
-const dispatch = parseFactoryDispatch();
-
-/**
- * mongodb is measured like every other engine now: its module imports under the Bun this
- * suite runs on, and #1614 gave its provider a `queryReadOnly` of its own. The source-scan
- * branch this replaced existed because the module could not be imported under Bun 1.3.14
- * (`bson` reached `node:v8 isBuildingSnapshot`), and its conservative fallback - "no mention
- * of the method at all" - was only ever able to be too strict. The import has been verified
- * to work under the current Bun (`bun -e` against the module, 2026-10-15); if it ever fails
- * again, the failure is loud right here, and the honest fix is to re-measure, not to fold
- * back to a scan that cannot see a method it was written to assume absent.
- */
-async function hasReadOnlyPath(type: DatabaseType): Promise<boolean> {
-  const entry = dispatch.get(type);
-  if (!entry) throw new Error(`no createProvider case for "${type}"`);
-  const modulePath = join(repoRoot, "src", "lib", "db", entry.specifier);
-
-  const imported = (await import(modulePath)) as Record<string, unknown>;
-  const exported = imported[entry.exportName];
-  if (typeof exported !== "function") {
-    throw new Error(`${entry.specifier} exports no class named ${entry.exportName}`);
-  }
-  const prototype = (exported as { prototype: { queryReadOnly?: unknown } }).prototype;
-  return typeof prototype.queryReadOnly === "function";
-}
-
-describe("AGENT_EXECUTION_ENGINES", () => {
-  test("the factory dispatches on exactly the DatabaseType union", () => {
-    expect([...dispatch.keys()].sort()).toEqual([...databaseTypes].sort());
-  });
-
-  test("every listed engine is a real DatabaseType", () => {
-    for (const type of AGENT_EXECUTION_ENGINES) {
-      expect(databaseTypes).toContain(type);
-    }
-  });
-
-  test("the base class that mongodb inherits from exposes no read-only path", () => {
-    expect(typeof (BaseDatabaseProvider.prototype as { queryReadOnly?: unknown }).queryReadOnly).not.toBe("function");
-  });
-
-  test("names exactly the engines whose provider offers queryReadOnly", async () => {
-    const results = await Promise.all(databaseTypes.map(hasReadOnlyPath));
-    const measured = databaseTypes.filter((_, index) => results[index]);
-    expect(measured.sort()).toEqual([...AGENT_EXECUTION_ENGINES].sort());
-  });
-
-  test("firestore offers its metadata-only read path, so agent mode executes on it", async () => {
-    expect(databaseTypes).toContain("firestore");
-    expect(await hasReadOnlyPath("firestore")).toBe(true);
-    expect(AGENT_EXECUTION_ENGINES).toContain("firestore");
-  });
-
-  test("mqtt now offers the read-only statement path, so agent mode executes on it", async () => {
-    expect(databaseTypes).toContain("mqtt");
-    expect(await hasReadOnlyPath("mqtt")).toBe(true);
-    expect(AGENT_EXECUTION_ENGINES).toContain("mqtt");
-  });
-
-  test("sparkplug now offers the read-only statement path, so agent mode executes on it", async () => {
-    expect(databaseTypes).toContain("sparkplug");
-    expect(await hasReadOnlyPath("sparkplug")).toBe(true);
-    expect(AGENT_EXECUTION_ENGINES).toContain("sparkplug");
-  });
-
-  test("spark still offers no read-only statement path, so agent mode does not execute on it", async () => {
-    expect(databaseTypes).toContain("spark");
-    expect(await hasReadOnlyPath("spark")).toBe(false);
-    expect(AGENT_EXECUTION_ENGINES).not.toContain("spark");
-  });
-});
+// "the agent execution review rows" held the legacy providers to their register rows in both directions: a reviewed
+// engine has the protected read path (`queryReadOnly`), and a provider that gains one fails until a review row is
+// written. No legacy provider or legacy row is left since LibreDB, the last, moved into its provider package (#3182): a
+// package engine's grant of agent execution and its read-only statement session are its register row's and its
+// manifest's, held by tests/isolated/factory-package-read-only-session.test.ts and the register admission tests, and
+// the review rows' census goes with the legacy machinery in M18a (backlog PP398).
 
 /**
  * The engine list is now THREE names long, and "A and B and C" is what a two-name join
@@ -165,12 +29,15 @@ describe("namedList", () => {
   });
 
   test("the engines agent mode executes on read as one list", () => {
-    // Derived from the array rather than typed out, so this stays true of the next engine
-    // and fails only if the JOIN regresses.
-    const names = AGENT_EXECUTION_ENGINES.map((type) => getDBConfig(type).label);
+    // Derived from the published catalog's engines Studio grants agent execution rather than typed out, so this stays
+    // true of the next engine and fails only if the JOIN regresses.
+    const names = [...publishedServerCatalog().engines.values()]
+      .filter(({ grants }) => grants.agentExecution)
+      .map(({ displayName }) => displayName);
     const sentence = namedList(names);
 
+    expect(names.length).toBeGreaterThan(2);
     for (const name of names) expect(sentence).toContain(name);
-    expect(sentence.match(/ and /g)?.length).toBe(1);
+    expect(sentence.match(/ and /g)?.length ?? 0).toBe(1);
   });
 });

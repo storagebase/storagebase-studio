@@ -1,14 +1,15 @@
 import { expect, test } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * The Modbus provider in a browser, against the compose fixture on 127.0.0.1:1502
- * (`docker/modbus/README.md`).
+ * (`packages/provider-modbus/tests/fixtures/docker/README.md`).
  *
  * WHY A BROWSER IS THE ONLY PLACE THIS CAN BE ASKED. The defect this file holds was invisible to
  * every other layer: the provider answers a column called `address` carrying the register the
  * caller asked for, and the data masking that starred it out runs in the browser
- * (`ResultsGrid` reads the rules through `src/lib/data-masking.ts`). So the provider was right,
+ * (`ResultsGridView` reads the rules through `src/lib/data-masking.ts`). So the provider was right,
  * the integration test was green, the live check was green, and a reader still could not see
  * which register answered. `tests/unit/components/results-grid-masking-exemption.test.ts` holds
  * the decision; this holds what a reader actually sees.
@@ -35,7 +36,7 @@ const FIXTURE = {
 };
 const READ = '{"unit":1,"table":"holding_register","address":0,"count":5}';
 
-/** The fixture's holding table, as the formula `docker/modbus/README.md` documents. */
+/** The fixture's holding table, as the formula `packages/provider-modbus/tests/fixtures/docker/README.md` documents. */
 const holding = (address: number): number => 7000 + 11 * address;
 
 /**
@@ -49,7 +50,7 @@ const holding = (address: number): number => 7000 + 11 * address;
  * `opcua-screens.spec.ts` guard their live cases this same way, and the dialog cases below need
  * nothing but a browser and keep running everywhere.
  *
- * NOT "does the port accept". MEASURED and recorded in `tests/live/modbus-ready-probe.ts`:
+ * NOT "does the port accept". MEASURED and recorded in `packages/provider-modbus/tests/live/modbus-ready-probe.ts`:
  * against a published container port Docker itself answers the accept in 5 ms while the server
  * behind it took 332 ms to listen, so an accept is not a readiness fact. This asks the device for
  * one register and requires the reply's MBAP header to echo the transaction and unit it was sent.
@@ -107,7 +108,7 @@ test.describe("Modbus in the connection dialog", () => {
     await page.getByRole("button", { name: "Sign In" }).click();
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
-    await page.getByRole("button", { name: "New connection", exact: true }).click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
@@ -177,7 +178,7 @@ test.describe("a read of the fixture, as a reader sees it", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    await page.getByRole("button", { name: "New connection", exact: true }).click();
+    await openConnectionDialog(page);
     const dialog = page.locator('[role="dialog"]');
     await expect(dialog).toBeVisible({ timeout: 5000 });
     await dialog.getByRole("button", { name: "Modbus", exact: true }).click();
@@ -268,12 +269,12 @@ test.describe("a read of the fixture, as a reader sees it", () => {
      * The first writing of this looked for `[role='gridcell'] input, td input`, which matches
      * nothing here whatever the product does - an absence that is true for the selector's reason
      * rather than the engine's. The cell editor is an `<input autoFocus>`
-     * (the `autoFocus` input in `ResultsGrid.tsx`), so if one had opened it would be THE focused
+     * (the `autoFocus` input in `ResultsGridView.tsx`), so if one had opened it would be THE focused
      * input on the page;
      * the query editor is Monaco, whose own field is a textarea.
      *
      * And the branch this asserts is real: with `editingEnabled` false the cell renders without
-     * an `onDoubleClick` at all (the cell's handler in `ResultsGrid.tsx`), which is what `supportsInlineRowEdit:
+     * an `onDoubleClick` at all (the cell's handler in `ResultsGridView.tsx`), which is what `supportsInlineRowEdit:
      * false` buys on this engine.
      */
     await expect(page.locator("input:focus")).toHaveCount(0);

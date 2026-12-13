@@ -1,26 +1,18 @@
-import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
+import { beforeAll, afterAll, describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
+import { craftedCatalog } from "../../helpers/package-catalog";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
-import {
-  QueryError,
-  TimeoutError,
-  DatabaseError,
-  DatabaseConfigError,
-  ConnectionError,
-  AuthenticationError,
-  PoolExhaustedError,
-  isDatabaseError,
-  isConnectionError,
-  isQueryError,
-  isTimeoutError,
-  isAuthenticationError,
-  isRetryableError,
-} from "@/lib/db/errors";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
 import { providerCacheKey, providerOwner } from "@/lib/db/provider-cache-key";
 import type { EditorExecutionContext } from "@/lib/db/types";
 import type { DatabaseConnection } from "@/lib/types";
 import { CUSTOM_CONNECTIONS_DISABLED_MESSAGE } from "@/lib/config/custom-connections";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages, withCatalogInPlaceOf } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL, the connection type the cases here name, is served by its provider package (#3177), so the file installs
+// the catalog serving it.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 // Typed with the factory's arguments, so a test can remove only the entries a scope names.
 const mockRemoveProvider = mock<(...args: unknown[]) => Promise<void>>(async () => {});
@@ -41,30 +33,6 @@ mock.module("@/lib/db/factory", () => ({
   removeProvider: mockRemoveProvider,
   clearProviderCache: mock(async () => {}),
   getProviderCacheStats: mock(() => ({ size: 0, connections: [] })),
-  registerShutdownHandlers: mock(() => {}),
-}));
-
-mock.module("@/lib/db", () => ({
-  createDatabaseProvider: mock(async () => ({})),
-  getOrCreateProvider: mock(async () => ({})),
-  removeProvider: mockRemoveProvider,
-  clearProviderCache: mock(async () => {}),
-  getProviderCacheStats: mock(() => ({ size: 0, connections: [] })),
-  registerShutdownHandlers: mock(() => {}),
-  QueryError,
-  TimeoutError,
-  DatabaseError,
-  DatabaseConfigError,
-  ConnectionError,
-  AuthenticationError,
-  PoolExhaustedError,
-  isDatabaseError,
-  isConnectionError,
-  isQueryError,
-  isTimeoutError,
-  isAuthenticationError,
-  isRetryableError,
-  mapDatabaseError,
 }));
 
 // Named, so a test can read the lines the route logs about what a disconnect removed.
@@ -173,7 +141,7 @@ describe("POST /api/db/disconnect", () => {
 // ─── Caller-scoped disconnect without governance (docs/SECURITY.md, note 0.9) ───
 //
 // Without governance every caller of a connection shares its provider, so the route cannot scope a disconnect by owner.
-// It resolves the caller's own record through resolveConnection, as every route does, and removes only the cache entries
+// It resolves the caller's own record through resolveServedConnection, for any engine, and removes only the cache entries
 // that record's provider key names, through the factory's key scope. The key frames the server and the credentials, so
 // a request that names another user's connection id closes nothing of theirs, neither their provider nor the SSH
 // tunnel it reaches the connection through. A seed id removes nothing: one provider serves every user of that seed,
@@ -293,25 +261,29 @@ describe("POST /api/db/disconnect without governance", () => {
   });
 
   test("without governance, the key frames the caller's own file-access posture", async () => {
-    // A DuckDB handle opens under the file-access posture of the session that opened it, and its key frames that
-    // posture (non-admin DuckDB file access), so an admin's disconnect names the key of the admin's own handle, which
-    // a key derived without the session would miss.
+    // A handle of an engine whose record grants the posture's read opens under the file-access posture of the session
+    // that opened it, and its key frames that posture (non-admin DuckDB file access), so an admin's disconnect names the
+    // key of the admin's own handle, which a key derived without the session would miss. No legacy record grants the
+    // read since DuckDB's move, so LibreDB's installed record is crafted to grant it.
     const local: DatabaseConnection = {
       id: "conn-local",
       name: "Local",
-      type: "duckdb",
-      database: "/data/local.duckdb",
+      type: "libredb",
+      database: "/data/local.libredb",
       createdAt: new Date("2026-10-15T00:00:00Z"),
     };
-    const adminKey = await keyOf(local, ADMIN);
-    expect(adminKey).not.toBe(await keyOf(local, ALICE));
-    const providers = providersByKey([{ connectionId: local.id, key: adminKey }]);
-    as(ADMIN);
+    const fileCatalog = () => servingCommittedPackages("provider-postgres");
+    await withCatalogInPlaceOf(fileCatalog, craftedCatalog({ libredb: { readsFileAccessPosture: true } }), async () => {
+      const adminKey = await keyOf(local, ADMIN);
+      expect(adminKey).not.toBe(await keyOf(local, ALICE));
+      const providers = providersByKey([{ connectionId: local.id, key: adminKey }]);
+      as(ADMIN);
 
-    expect((await disconnect({ connection: local })).status).toBe(200);
+      expect((await disconnect({ connection: local })).status).toBe(200);
 
-    expect(mockRemoveProvider).toHaveBeenCalledWith(local.id, { key: adminKey });
-    expect(providers.connected(adminKey)).toBe(false);
+      expect(mockRemoveProvider).toHaveBeenCalledWith(local.id, { key: adminKey });
+      expect(providers.connected(adminKey)).toBe(false);
+    });
   });
 
   test("without governance, a custom connection is refused while custom connections are off, and nothing is removed", async () => {

@@ -2,22 +2,24 @@
 // proved"): Run goes through the real store, source, client, run registry and run service into ResultsViewPresenter,
 // whose PageRunner is the run service, over one forked dist/backend.js, and every message it posts is cloned and read
 // back through parseHostMessage as the webview reads it. The cases hold the backend's answers behind criteria 8 to 11
-// as the host turns them into messages, the commit keyword connection/open answers (H1), and the shapes of the
-// recorded sequences the browser leg renders.
+// as the host turns them into messages, the commit keyword and span grammar connection/open answers (H1), and the
+// shapes of the recorded sequences the browser leg renders.
 import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { executionUiFor } from "@/lib/db/execution-ui";
+import { servedEngineRecord } from "@/lib/db/server-catalog";
+import { spanGrammarOf } from "@/lib/sql/spans";
 import { BackendClient } from "../../src/host/backend-client";
 import { type BackendCrash, type BackendLink, BackendSupervisor } from "../../src/host/backend-supervisor";
 import { ProfileConnectionSource } from "../../src/host/connections/connection-source";
 import { ConnectionStore } from "../../src/host/connections/connection-store";
 import type { ProfileEntry } from "../../src/host/connections/profile";
 import { BindingStore } from "../../src/host/editor/bindings";
-import { RUN_ANYWAY, runQuery } from "../../src/host/editor/run-query";
+import { askToRun, RUN_ANYWAY } from "../../src/host/editor/run-confirmation";
+import { runQuery } from "../../src/host/editor/run-query";
 import { RunRegistry } from "../../src/host/editor/run-registry";
 import { RunService } from "../../src/host/editor/run-service";
 import { OpenConnections } from "../../src/host/open-connections";
@@ -51,6 +53,7 @@ import { EMPTY_AND_NOTICES, FAILURES, LOAD_MORE_ON_POSTGRES, MONGODB_DOCUMENTS }
 import { type EngineService, type RunningEngine, START_DEADLINE_MS, startEngine, stopEngine } from "./containers";
 import { ENGINES, type EngineFixture } from "./engines";
 import { type BackendRuntime, backendRuntime, forkBackend } from "./runtime";
+import { admitShippedPackages } from "./served-catalog";
 
 const EXTENSION_ROOT = join(__dirname, "..", "..");
 const POSTURE = { allowExternalFileAccess: false };
@@ -184,7 +187,17 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
   /** The view's host side over the link: a presenter whose PageRunner is the run service it presents for. */
   function hostOver(link: ConstructorParameters<typeof BackendClient>[0]): Host {
     const opened = new OpenConnections();
-    const client = new BackendClient(link, new ProfileConnectionSource({ store, window, workspace }), opened);
+    const client: BackendClient = new BackendClient(
+      link,
+      // Read only at an open, once the client is set.
+      new ProfileConnectionSource({
+        store,
+        catalog: async () => (await client.servedCatalog()).catalog,
+        window,
+        workspace,
+      }),
+      opened,
+    );
     const runs = new RunRegistry(() => new CancellationTokenSource());
     const posted: HostToWebview[] = [];
     const sent: RunQueryParams[] = [];
@@ -218,6 +231,7 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
       presenter,
       opened,
       window,
+      confirm: (ask, token) => askToRun(window, ask, token),
       newQueryId: () => {
         minted += 1;
         return randomUUID();
@@ -296,6 +310,7 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
 
   before(async function () {
     this.timeout(900_000);
+    await admitShippedPackages();
     runtime = await backendRuntime();
     console.log(`runtime ${runtime.name}: ${runtime.execPath}`);
     const runId = `${process.pid}-${Date.now()}`;
@@ -366,11 +381,15 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
     }
   });
 
-  it("posts the commit keyword connection/open answers, the registry's for each engine (H1)", async () => {
+  it("posts the commit keyword and the span grammar connection/open answers, the served record's for each engine (H1)", async () => {
     for (const fixture of ENGINES) {
       const id = profileId(fixture.service);
       const type = fixture.connection(engineOf(fixture.service), id).type;
-      const expected = executionUiFor(type).commitKeyword;
+      const record = servedEngineRecord(type);
+      assert.equal(record.grants.reviewedGrammar, true, fixture.service);
+      const grammar = record.statementGrammar;
+      assert.ok(grammar !== null, `${fixture.service}: its record declares no statement grammar`);
+      const expected = record.client.editor.executionUi.commitKeyword;
       const text =
         fixture.service === "mongodb"
           ? JSON.stringify({ collection: "it_four", operation: "find", filter: {} })
@@ -379,7 +398,10 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
       console.log(`${fixture.service}: commitKeyword ${JSON.stringify(grid.commitKeyword)}`);
       assert.equal(host.opened.get(id)?.description.commitKeyword, expected, fixture.service);
       assert.equal(grid.commitKeyword, expected, fixture.service);
-      assert.equal(grid.databaseType, type);
+      // The grid's grammar is the open answer's, the span facts of the grammar the engine's record declares, which its
+      // register row reviewed.
+      assert.deepEqual(grid.resultGrammar, spanGrammarOf(grammar), fixture.service);
+      assert.equal(Object.hasOwn(grid, "databaseType"), false, fixture.service);
     }
   });
 
@@ -417,6 +439,7 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
       assert.equal(read.offset, 2);
       assert.equal(read.limit, 2);
       assert.equal(read.statement, fixture.selectFour);
+      assert.equal(read.confirmation, "ask", "a page read asks the gate");
       assert.notEqual(read.queryId, runQueryId);
       assert.deepEqual(
         more.map((message) => message.type),
@@ -473,7 +496,7 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
       assert.ok(elapsed < 5000, `${elapsed} ms`);
       const messages = host.posted.slice(from);
       assert.deepEqual(messages[1], {
-        v: 1,
+        v: 2,
         type: "runFailed",
         runId: runIdOf(messages[0]),
         failure: { kind: "cancelled" },
@@ -522,7 +545,7 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
         console.log(`postgres: a killed child posts ${JSON.stringify(own.posted.at(-1))}`);
         assert.equal(own.posted.length, 2);
         assert.deepEqual(own.posted[1], {
-          v: 1,
+          v: 2,
           type: "runFailed",
           runId: runIdOf(own.posted[0]),
           failure: { kind: "backendExited", exitCode: null, signal: "SIGKILL" },
@@ -549,11 +572,14 @@ describe("the Results view against PostgreSQL, SQL Server, MySQL and MongoDB", (
       } finally {
         answerMessages(() => undefined);
       }
-      // The real child's verdict reaches the host here: the gate flags the UPDATE and Run asks before sending it.
+      // The real child's verdict reaches the host here: the gate asks about the UPDATE and Run asks before sending it.
       assert.deepEqual(
         shownMessages.slice(shown).map(({ level, options, items }) => ({ level, options, items })),
         [{ level: "warning", options: { modal: true, detail: statement }, items: [RUN_ANYWAY] }],
       );
+      // The run carried the token the child's query/target minted for the UPDATE.
+      const carried = host.sent.at(-1)?.confirmation;
+      assert.ok(typeof carried === "object" && typeof carried.token === "string");
       const { page } = succeeded(messages);
       assert.equal(page.rowCount, 3);
       assert.deepEqual(page.rows, []);

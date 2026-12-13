@@ -1,53 +1,21 @@
 /**
- * The hints `inspect_schema` carries on one token's tools/list (#2252, part 3): the record of the engines whose
- * metadata read changes state the engine keeps, and the helper that reads it by the engines a token reaches.
+ * The hints `inspect_schema` carries on one token's tools/list (#2252, part 3): the helper that reads the grant of
+ * the engines a token reaches whose metadata read changes state.
  */
-import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { MCP_EXPOSABLE, MCP_METADATA_READ_CHANGES_STATE, SHIPPED_DATABASE_TYPES } from "@/lib/db/compatibility";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { UnknownProviderError } from "@/lib/db/errors";
+import { unknownTypeSentence } from "@/lib/db/type-id";
 import { MCP_READ_ONLY_ANNOTATIONS } from "@/lib/mcp/output";
 import { metadataReadAnnotations } from "@/lib/mcp/tools/annotations";
-import { getDBConfig } from "@/lib/db-ui-config";
-import type { DatabaseType } from "@/lib/types";
-import { namedLabels } from "../../helpers/repo-text-scope";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
 
-const ROOT = join(import.meta.dir, "..", "..", "..");
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 const STATE_CHANGING = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
-const TRUE_ROWS = SHIPPED_DATABASE_TYPES.filter((type) => MCP_METADATA_READ_CHANGES_STATE[type]);
-
-describe("MCP_METADATA_READ_CHANGES_STATE", () => {
-  test("answers for every shipped type-id and for nothing else", () => {
-    expect(Object.keys(MCP_METADATA_READ_CHANGES_STATE).sort()).toEqual([...SHIPPED_DATABASE_TYPES].sort());
-  });
-
-  test("is frozen, so no reader can change it at run time", () => {
-    expect(Object.isFrozen(MCP_METADATA_READ_CHANGES_STATE)).toBe(true);
-  });
-
-  test("holds true only where MCP offers the engine", () => {
-    expect(TRUE_ROWS.length).toBeGreaterThan(0);
-    for (const type of TRUE_ROWS) expect(MCP_EXPOSABLE[type]).toBe(true);
-  });
-
-  test("its true rows are the engines docs/MCP.md names for the hint", () => {
-    const lines = readFileSync(join(ROOT, "docs", "MCP.md"), "utf8")
-      .split("\n")
-      .filter((line) => line.includes("`destructiveHint: false`"));
-    expect(lines).toHaveLength(1);
-    const labels = SHIPPED_DATABASE_TYPES.map((type) => getDBConfig(type).label);
-    expect(namedLabels(lines[0] ?? "", labels).sort()).toEqual(TRUE_ROWS.map((type) => getDBConfig(type).label).sort());
-  });
-
-  test("the provider doc of each engine whose row is true states the hint, and no other provider doc does", () => {
-    const stating = [...new Bun.Glob("docs/providers/*.md").scanSync(ROOT)]
-      .filter((file) => readFileSync(join(ROOT, file), "utf8").includes("`readOnlyHint: false`"))
-      .map((file) => basename(file, ".md"))
-      .sort();
-    expect(stating).toEqual([...TRUE_ROWS].sort());
-  });
-});
 
 describe("metadataReadAnnotations", () => {
   test("without a reach answers the read-only hints the full handler registers", () => {
@@ -56,33 +24,38 @@ describe("metadataReadAnnotations", () => {
 
   test("answers the read-only hints for an empty reach and for a reach of engines whose rows are false", () => {
     expect(metadataReadAnnotations(new Set())).toBe(MCP_READ_ONLY_ANNOTATIONS);
-    expect(metadataReadAnnotations(new Set<DatabaseType>(["postgres", "redis"]))).toBe(MCP_READ_ONLY_ANNOTATIONS);
+    // A reach of postgres, served from its provider package: no shipped type holds a false row since DuckDB's move into
+    // its provider package, so the reach of two has no second engine (backlog PP398).
+    expect(metadataReadAnnotations(new Set<string>(["postgres"]))).toBe(MCP_READ_ONLY_ANNOTATIONS);
   });
 
-  test("answers not read-only and not destructive, closed-world, for a reach holding an engine whose row is true", () => {
-    for (const type of TRUE_ROWS) {
-      expect(metadataReadAnnotations(new Set<DatabaseType>(["postgres", type]))).toEqual(STATE_CHANGING);
-    }
-  });
-
-  test("reads the record it is given", () => {
+  test("reads the grants of the reader it is given", () => {
+    const changed =
+      (change: Partial<Record<string, boolean>>) =>
+      (type: string): { metadataReadChangesState: boolean } => ({
+        metadataReadChangesState: change[type] ?? false,
+      });
+    expect(metadataReadAnnotations(new Set<string>(["postgres"]), changed({ postgres: true }))).toEqual(STATE_CHANGING);
     expect(
-      metadataReadAnnotations(new Set<DatabaseType>(["postgres"]), {
-        ...MCP_METADATA_READ_CHANGES_STATE,
-        postgres: true,
-      }),
-    ).toEqual(STATE_CHANGING);
-    expect(
-      metadataReadAnnotations(new Set<DatabaseType>(["databend", "libredb"]), {
-        ...MCP_METADATA_READ_CHANGES_STATE,
-        databend: false,
-        libredb: false,
-      }),
+      metadataReadAnnotations(new Set<string>(["databend", "libredb"]), changed({ databend: false, libredb: false })),
     ).toBe(MCP_READ_ONLY_ANNOTATIONS);
   });
 
+  // A reach is built from listed connections MCP can serve, which leaves out a type that names no provider (FND-1); one
+  // that holds such a type anyway is refused by name rather than read as a row of the table, inherited keys included.
+  test("refuses a reach that holds a type that is no type id", () => {
+    for (const type of ["acmefoo", "constructor"]) {
+      expect(() => metadataReadAnnotations(new Set([type]) as ReadonlySet<string>)).toThrow(UnknownProviderError);
+      expect(() => metadataReadAnnotations(new Set(["postgres", type]) as ReadonlySet<string>)).toThrow(
+        unknownTypeSentence(type),
+      );
+    }
+  });
+
   test("sets no idempotentHint in either answer", () => {
-    expect(metadataReadAnnotations(new Set<DatabaseType>(["postgres"]))).not.toHaveProperty("idempotentHint");
-    expect(metadataReadAnnotations(new Set<DatabaseType>(TRUE_ROWS))).not.toHaveProperty("idempotentHint");
+    expect(metadataReadAnnotations(new Set<string>(["postgres"]))).not.toHaveProperty("idempotentHint");
+    expect(
+      metadataReadAnnotations(new Set<string>(["postgres"]), () => ({ metadataReadChangesState: true })),
+    ).not.toHaveProperty("idempotentHint");
   });
 });

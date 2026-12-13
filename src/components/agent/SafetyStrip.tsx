@@ -3,8 +3,8 @@
 import React, { useId, useRef, useState } from "react";
 import { Info } from "lucide-react";
 import { type AgentPostureTone, agentPosture } from "@/lib/agent/posture";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import type { AgentRunMode } from "@/lib/agent/types";
-import type { DatabaseType } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 /**
@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
  * It renders `src/lib/agent/posture.ts` and decides nothing. That split is the point — the
  * posture module owns every claim and every derived figure, this component owns the palette
  * and the popover — so a restyle here cannot change what the rail asserts, and a change to
- * `AGENT_EXECUTION_ENGINES` or to a policy row reaches this surface without a class being
+ * an engine's agent grants in the engine catalog or to a policy row reaches this surface without a class being
  * touched. Nothing below writes a sentence of its own; grep this file for a full stop
  * outside a comment and you will not find one.
  *
@@ -22,7 +22,7 @@ import { cn } from "@/lib/utils";
  *
  *  - **The qualifier sits BESIDE the pill, never behind the ⓘ.** A bare "Executes nothing
  *    it drafts" overclaims: on the dialects that supply a `catalogCapture`, plan mode's grounding
- *    capture IS a catalog read, and `engine-support.ts` says in its own header that copy
+ *    capture IS a catalog read, and the review record's docblock in `src/lib/db/claim-grants.ts` says that copy
  *    compressing these facts overclaims. Both halves are on one line, and the row
  *    flex-WRAPS rather than truncating, because a qualifier cut off mid-clause is the same
  *    overclaim with an ellipsis on the end.
@@ -45,8 +45,8 @@ export interface SafetyStripProps {
   /** The mode the rail currently shows, which is the axis this strip reads. */
   readonly mode: AgentRunMode;
   /** The engine the run's connection speaks, or null when none is resolved. */
-  readonly engine: DatabaseType | null;
-  /** `getDBConfig(engine).label` — the product's own name for that engine. */
+  readonly engine: string | null;
+  /** The engine's declared display name, the product's own name for it. */
   readonly engineLabel: string;
   /** Whether the editor hand-over is consented for the run this strip describes. */
   readonly handover: boolean;
@@ -77,7 +77,8 @@ const TONE_PILL: Readonly<Record<AgentPostureTone, string>> = Object.freeze({
 } satisfies Record<AgentPostureTone, string>);
 
 export function SafetyStrip({ mode, engine, engineLabel, handover, refusedHere = null }: SafetyStripProps) {
-  const posture = agentPosture({ mode, engine, engineLabel, handover, refusedHere });
+  const engineCatalog = useEngineCatalog();
+  const posture = agentPosture({ mode, catalog: engineCatalog, engine, engineLabel, handover, refusedHere });
   const [open, setOpen] = useState(false);
   /*
     The description's id, and the ⓘ's `aria-controls` target. From `useId` rather than a

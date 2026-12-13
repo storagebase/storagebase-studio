@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * The SNMP entry in a real browser (#1721).
@@ -7,8 +8,8 @@ import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
  * The unit and integration suites drive the provider over an in-process agent and over datagrams
  * recorded from the pinned fixture, so they prove the code is right and nothing about whether a
  * reader can reach it. What a new type-id needs in order to be SELECTABLE lives outside the
- * provider, and this entry's copy is a set of declarations (`DatabaseUIConfig`) that only a render
- * turns into controls.
+ * provider, and this entry's copy is the connection its package's manifest declares (its labels,
+ * hints, consent and refusals), which only a render turns into controls.
  *
  * TWO OF THE ASSERTIONS HERE HOLD A DEFECT THAT WAS REAL. The connection record carries the
  * secret in its `password` field and the consent to sending it in clear in `allowInsecureAuth`,
@@ -32,8 +33,7 @@ test.describe("SNMP in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    const sidebarButtons = page.locator("text=LibreDB Studio").locator("..").locator("..").locator("button");
-    await sidebarButtons.first().click();
+    await openConnectionDialog(page);
   });
 
   test("is offered as its own driver", async ({ page }) => {
@@ -86,11 +86,10 @@ test.describe("SNMP in the connection dialog", () => {
     await dialog.getByRole("button", { name: "SNMP", exact: true }).click();
 
     /*
-     * ABSENCE tied to `showSslPanel: false`, measured HERE as well as in the two tests that already
-     * hold it, because those two are joined by a mock: `tests/unit/lib/db-ui-config.test.ts` pins
-     * that the REAL entry declares `false`, and `tests/components/ConnectionModal.test.tsx` pins
-     * that `false` removes the panel - but it declares the flag on a MOCK entry, so neither draws
-     * the real snmp entry on a screen.
+     * ABSENCE tied to the package's manifest declaring no TLS mode, measured HERE as well as below
+     * the browser, because the two halves there are never joined: the manifest states the empty
+     * mode list, and Studio's dialog tests pin that an engine with none draws no panel, on a planted
+     * entry, so neither draws the real snmp entry on a screen.
      *
      * The transport is bare UDP, so a certificate chain has no session to secure, and the consent
      * box right beside it says there is no transport security under a v2c datagram at all.
@@ -109,11 +108,9 @@ test.describe("SNMP in the connection dialog", () => {
     await dialog.getByRole("button", { name: "SNMP", exact: true }).click();
 
     /*
-     * ABSENCE tied to `showSshTunnel: false`, and NOT the same reason as the panel above. Something
-     * would read this one: the factory opens a tunnel for any connection that carries one, with no
-     * test on the engine, and then rewrites host and port to the tunnel's LOCAL TCP endpoint. This
-     * provider would send datagrams to a port where a TCP listener sits, so the box would break the
-     * connection it offers to carry.
+     * ABSENCE tied to Studio's grant of SNMP's tunnel claim, and NOT the same reason as the panel above:
+     * a tunnel forwards TCP and this provider sends datagrams, so core refuses an SNMP connection whose
+     * tunnel is on, and the dialog, which reads the same row, offers no panel for one.
      */
     await expect(dialog.getByText("SSH Tunnel", { exact: true })).toHaveCount(0);
     // The control, by the same reading as above: the address boxes are drawn.

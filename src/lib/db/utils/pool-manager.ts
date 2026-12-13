@@ -3,7 +3,7 @@
  * Abstract pool management utilities for database providers
  */
 
-import { type PoolConfig, DEFAULT_POOL_CONFIG, type DatabaseType } from "../types";
+import { type PoolConfig, DEFAULT_POOL_CONFIG } from "../types";
 import { TimeoutError } from "../errors";
 
 // ============================================================================
@@ -51,7 +51,7 @@ export function validatePoolConfig(config: PoolConfig): void {
 export async function withTimeout<T>(
   promise: Promise<T>,
   timeout: number,
-  provider: DatabaseType,
+  provider: string,
   operation: string,
 ): Promise<T> {
   let timeoutId: NodeJS.Timeout;
@@ -78,7 +78,7 @@ export async function withTimeout<T>(
 export function createCancellableQuery<T>(
   queryFn: (signal?: AbortSignal) => Promise<T>,
   timeout: number,
-  provider: DatabaseType,
+  provider: string,
 ): { promise: Promise<T>; cancel: () => void } {
   const controller = new AbortController();
   let timeoutId: NodeJS.Timeout;
@@ -116,7 +116,7 @@ export async function checkConnectionHealth<T>(
   releaseFn: (conn: T) => void,
   pingFn: (conn: T) => Promise<void>,
   timeout: number,
-  provider: DatabaseType,
+  provider: string,
 ): Promise<boolean> {
   try {
     const conn = await withTimeout(acquireFn(), timeout, provider, "Connection acquire");
@@ -157,7 +157,7 @@ export async function withRetry<T>(
   fn: () => Promise<T>,
   options: RetryOptions = {},
   isRetryable: (error: unknown) => boolean = () => true,
-  provider?: DatabaseType,
+  provider?: string,
 ): Promise<T> {
   const opts = { ...DEFAULT_RETRY_OPTIONS, ...options };
   let lastError: Error | undefined;
@@ -203,41 +203,6 @@ export function formatRowCount(rows: number): string {
 export function formatRowCountTitle(rows: number): string {
   if (!Number.isFinite(rows) || rows < 0) return "Row count unavailable";
   return `${rows.toLocaleString("en-US")} rows, as the engine reported them, which is an estimate on most engines`;
-}
-
-/**
- * Format bytes to human readable size.
- *
- * A negative or non-finite input is not a magnitude, so it is refused as "N/A"
- * rather than drawn as a figure. All five of -1, -1536, NaN, Infinity and
- * -Infinity measured as the literal "NaN undefined" before this guard, by two
- * different routes: `Math.log` is NaN for a negative and for NaN, so the unit
- * index is NaN, while `Math.log(Infinity)` is Infinity, so the index is Infinity
- * — either way it lands outside the array and the division reduces to NaN. "N/A"
- * is the string this codebase already uses for a size it does not have (see the
- * `databaseSize` arms of MongoDBProvider.getHealth). A real 0 stays "0 B"
- * because zero bytes IS a measurement, and `-0` reaches that arm first
- * (`-0 === 0` is true), so it never sees the refusal below.
- *
- * The ladder gains PB and EB, and the index is CLAMPED to its end. Two rungs is
- * a judgement, the clamp is the guarantee: a byte count stops being an exact
- * integer in a double at 2^53, which is 8 PB, so rungs past EB would spell
- * magnitudes the input can no longer carry - and a double stays finite up to
- * 1024^102 (measured), so no ladder length can outrun the input range. Without
- * the clamp a petabyte read as "1 undefined" - a number wearing a missing unit,
- * which scans as a figure rather than as garbage - and so did every larger
- * input. ClickHouseProvider's OVERVIEW_SIZE_SQL sums bytes_on_disk over every
- * active part of the current database, so PB-scale inputs are reachable.
- */
-export function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  if (!Number.isFinite(bytes) || bytes < 0) return "N/A";
-
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
-
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
 /**

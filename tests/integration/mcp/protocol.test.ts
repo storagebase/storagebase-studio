@@ -1,23 +1,28 @@
 /**
  * The MCP protocol layer (#246), served by the SDK's createMcpHandler and driven by the SDK's
  * own client in process: both eras, the revisions served, the capability objects, GET and
- * DELETE, ping, notifications, and how a cancel reaches a running call.
+ * DELETE, ping, notifications, how a cancel reaches a running call, and the cells of an answer
+ * as a client reads them.
  *
  * Everything here calls the production handler directly with an identity built in the test;
- * the route's own admission is tested through the route.
+ * the route's own admission is tested through the route. The `shop` seed is of the planted SQL engine
+ * (tests/helpers/mcp-planted-sql-seed.ts), whose package answers the rows or the failure a case states. The `slow`
+ * seed's session is the fake package session (tests/helpers/fake-package-provider.ts), LibreDB's package served with the
+ * fake's implementation, whose read a case holds or answers with the values it states.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { providerError } from "@libredb/provider-sdk/errors";
+import { decodeValue } from "@libredb/provider-sdk/values";
 import { getServerAuditBuffer } from "@/lib/audit";
-import { DuckDBProvider } from "@/lib/db/providers/sql/duckdb";
+import { forgetServerCatalog } from "@/lib/db/server-catalog";
 import { logger } from "@/lib/logger";
+import { MCP_CELL_FORM } from "@/lib/mcp/output";
 import { listedStatementArms } from "@/lib/mcp/tools/statement-arms";
 import {
   APP_VERSION,
-  createDuckdbFile,
-  createSqliteFile,
   gateMethod,
   pinMcpTestEnvironment,
   resetMcpTestState,
@@ -34,7 +39,20 @@ import {
   readJsonRpc,
   testAuthInfo,
 } from "../../helpers/mcp-harness";
+import {
+  FakePackageProvider,
+  fakePackageBeside,
+  PACKAGE_STAND_IN,
+  resetFakePackage,
+} from "../../helpers/fake-package-provider";
+import { plantedRows, plantMcpSqlSeeds, servePlantedSql } from "../../helpers/mcp-planted-sql-seed";
 import { listedMcpToolNames, registeredMcpToolNames } from "../../helpers/mcp-tool-names";
+import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+
+beforeAll(() => installHostCore(createHostCore(), "test"));
+afterAll(forgetHostCore);
 
 pinMcpTestEnvironment();
 
@@ -46,36 +64,32 @@ const ROOT = resolve(import.meta.dir, "../../..");
 const serve = handlerServe();
 const dir = mkdtempSync(join(tmpdir(), "libredb-mcp-protocol-"));
 const SDK_ONERROR = "MCP request refused or failed inside the SDK";
-
-beforeAll(async () => {
-  createSqliteFile(join(dir, "shop.db"), [
-    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
-    "INSERT INTO users VALUES (1, 'Ada'), (2, 'Grace')",
-  ]);
-  await createDuckdbFile(join(dir, "slow.duckdb"), [
-    "CREATE TABLE answers (answer INTEGER)",
-    "INSERT INTO answers VALUES (42)",
-  ]);
-});
+const providers = scratchDirectory("studio-mcp-protocol-");
+// At the module's top, so the lists below read the catalog the planted packages compose.
+const planted = await plantMcpSqlSeeds(providers, [], await fakePackageBeside());
 
 beforeEach(() => {
   writeSeedFile(dir, [
-    { id: "shop", type: "sqlite", database: join(dir, "shop.db") },
-    { id: "slow", type: "duckdb", database: join(dir, "slow.duckdb") },
+    { id: "shop", type: planted.sql.id, host: "db.example.test" },
+    { id: "slow", type: PACKAGE_STAND_IN.type, database: "shop" },
   ]);
+  FakePackageProvider.answer = () => ({ rows: [{ answer: 42 }], fields: ["answer"], rowCount: 1, executionTime: 1 });
 });
 
 afterEach(async () => {
+  resetFakePackage();
   await resetMcpTestState();
 });
 
 afterAll(() => {
+  forgetServerCatalog();
+  removeScratch(providers);
   rmSync(dir, { recursive: true, force: true });
 });
 
 const TOOL_NAMES = registeredMcpToolNames();
-/** The admin token's list: this file seeds a SQLite and a DuckDB connection offered to admins. */
-const LISTED = listedMcpToolNames(new Set(["sqlite", "duckdb"]));
+/** The admin token's list: this file seeds a planted SQL connection and a legacy LibreDB one offered to admins. */
+const LISTED = listedMcpToolNames(new Set([planted.sql.id, PACKAGE_STAND_IN.type]));
 const legacyInitialize = (protocolVersion: string) =>
   legacyPost(
     {
@@ -98,7 +112,9 @@ describe("the default legacy client", () => {
       expect(listed).toEqual(LISTED);
       // The wire order against the records themselves: the metadata tools first, then each serving arm in record order.
       expect(listed.slice(0, 2)).toEqual(["list_connections", "inspect_schema"]);
-      expect(listed.slice(2)).toEqual(listedStatementArms(new Set(["sqlite", "duckdb"])).map((arm) => arm.tool));
+      expect(listed.slice(2)).toEqual(
+        listedStatementArms(new Set([planted.sql.id, PACKAGE_STAND_IN.type])).map((arm) => arm.tool),
+      );
 
       const result = await session.client.callTool({ name: "list_connections", arguments: {} });
       expect(result.isError ?? false).toBe(false);
@@ -273,19 +289,22 @@ describe("the server factory", () => {
 });
 
 describe("a cancel of a running call", () => {
+  // The `slow` seed's engine is LibreDB's, read by run_libredb_read: no bundled engine is served by run_read_query since
+  // PostgreSQL's and DuckDB's moves into their provider packages (#3177).
   const slowCall = {
-    name: "run_read_query",
-    arguments: { connection_id: "seed:slow", sql: "SELECT answer FROM answers" },
+    name: "run_libredb_read",
+    arguments: { connection_id: "seed:slow", statement: "get answer" },
   };
   const failedRunEvents = () =>
     getServerAuditBuffer()
       .getAll()
       .filter(
-        (event) => event.action === "run_read_query" && event.result === "failure" && event.reason === "mcp_cancelled",
+        (event) =>
+          event.action === "run_libredb_read" && event.result === "failure" && event.reason === "mcp_cancelled",
       );
 
   test("in the modern era reaches the handler through the request's signal, and no answer is delivered", async () => {
-    const gate = gateMethod(DuckDBProvider.prototype, "queryReadOnly");
+    const gate = gateMethod(FakePackageProvider.prototype, "queryReadOnly");
     const session = await connectClient(serve, { negotiation: "auto" });
     try {
       const controller = new AbortController();
@@ -306,7 +325,7 @@ describe("a cancel of a running call", () => {
   });
 
   test("the control: the same call without an abort returns its result", async () => {
-    const gate = gateMethod(DuckDBProvider.prototype, "queryReadOnly");
+    const gate = gateMethod(FakePackageProvider.prototype, "queryReadOnly");
     const session = await connectClient(serve, { negotiation: "auto" });
     try {
       const call = session.client.callTool(slowCall);
@@ -322,7 +341,7 @@ describe("a cancel of a running call", () => {
   });
 
   test("in the legacy era reaches the handler when the request's signal aborts", async () => {
-    const gate = gateMethod(DuckDBProvider.prototype, "queryReadOnly");
+    const gate = gateMethod(FakePackageProvider.prototype, "queryReadOnly");
     try {
       const controller = new AbortController();
       const response = await serve(
@@ -340,6 +359,121 @@ describe("a cancel of a running call", () => {
       gate.restore();
     }
   });
+});
+
+describe("an error answer's record", () => {
+  const clients: [string, Parameters<typeof connectClient>[1]][] = [
+    ["default legacy (2025-11-25)", {}],
+    ["2025-06-18 only", { supportedProtocolVersions: ["2025-06-18"] }],
+    ["modern pinned (2026-07-28)", { negotiation: "pinned" }],
+  ];
+
+  test.each(clients)("a %s client reads a failure's record in structuredContent", async (_label, options) => {
+    servePlantedSql(planted.sql.id, () => {
+      throw providerError("query", { message: "no such table: no_such_table" });
+    });
+    const session = await connectClient(serve, options);
+    try {
+      const result = await session.client.callTool({
+        name: "run_read_query",
+        arguments: { connection_id: "seed:shop", sql: "SELECT id FROM no_such_table" },
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toEqual({
+        error: { kind: "query", code: "QUERY_ERROR", outcome: "unknown" },
+      });
+    } finally {
+      await session.close();
+    }
+  });
+
+  test.each(clients)(
+    "a %s client reads no record on a refusal Studio makes with no failure",
+    async (_label, options) => {
+      const session = await connectClient(serve, options);
+      try {
+        const result = await session.client.callTool({
+          name: "run_read_query",
+          arguments: { connection_id: "seed:no-such-connection", sql: "SELECT 1" },
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toBeUndefined();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+describe("the cells of an answer", () => {
+  /**
+   * One statement tool call through the SDK's own client, answered as the client reads it: run_read_query on the planted
+   * SQL engine's `shop`, and run_libredb_read on the fake package session's `slow`, whose engine is LibreDB's.
+   */
+  const callRows = async (connection: string, sql: string, extra: Record<string, unknown> = {}) => {
+    const session = await connectClient(serve);
+    try {
+      return await session.client.callTool(
+        connection === "seed:slow"
+          ? { name: "run_libredb_read", arguments: { connection_id: connection, statement: sql, ...extra } }
+          : { name: "run_read_query", arguments: { connection_id: connection, sql, ...extra } },
+      );
+    } finally {
+      await session.close();
+    }
+  };
+
+  test("a BLOB and infinite REAL cell reach the client as bytes and nf tagged values", async () => {
+    servePlantedSql(planted.sql.id, () =>
+      plantedRows(
+        ["data", "p", "n"],
+        [[new Uint8Array([0, 255, 16]), Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]],
+      ),
+    );
+    const result = await callRows("seed:shop", "SELECT data, p, n FROM blobs");
+    expect(result.isError ?? false).toBe(false);
+    const rows = (result.structuredContent as { rows: unknown }).rows;
+    expect(rows).toEqual([
+      { data: { $: "bytes", v: "AP8Q" }, p: { $: "nf", v: "Infinity" }, n: { $: "nf", v: "-Infinity" } },
+    ]);
+    const content = result.content as { type: string; text: string }[];
+    expect(content[1].text).toBe(JSON.stringify(result.structuredContent));
+    expect(decodeValue(rows)).toEqual([
+      { data: new Uint8Array([0, 255, 16]), p: Number.POSITIVE_INFINITY, n: Number.NEGATIVE_INFINITY },
+    ]);
+  });
+
+  test("a row whose columns are exactly $ and v reaches the client in the obj escape", async () => {
+    servePlantedSql(planted.sql.id, () => plantedRows(["$", "v"], [["i64", "9"]]));
+    const result = await callRows("seed:shop", `SELECT 'i64' AS "$", '9' AS v`);
+    expect(result.isError ?? false).toBe(false);
+    const rows = (result.structuredContent as { rows: unknown }).rows;
+    expect(rows).toEqual([{ $: "obj", v: { $: "i64", v: "9" } }]);
+    expect(decodeValue(rows)).toEqual([{ $: "i64", v: "9" }]);
+  });
+
+  // Four cases left with LibreDB's legacy provider (#3182; backlog PP398): MCP's own encoding of the cells a legacy
+  // provider handed as row objects (every tag, a value outside the codec, the depth bound, a row past max_rows). On the
+  // package path the host core measures each cell as the package's result source pages it, so a package engine's cell
+  // forms are held by the planted SQL cases above.
+
+  test.each([
+    ["default legacy (2025-11-25)", {}],
+    ["modern pinned (2026-07-28)", { negotiation: "pinned" }],
+  ] as [string, Parameters<typeof connectClient>[1]][])(
+    "tools/list states the cell form on the statement tools' rows (%s)",
+    async (_label, options) => {
+      const session = await connectClient(serve, options);
+      try {
+        const tools = (await session.client.listTools()).tools;
+        const tool = tools.find((listed) => listed.name === "run_read_query");
+        const rows = (tool?.outputSchema?.properties as Record<string, { description?: string }> | undefined)?.rows;
+        expect(rows?.description).toBe(MCP_CELL_FORM);
+      } finally {
+        await session.close();
+      }
+    },
+  );
 });
 
 describe("the protocol layer's source", () => {

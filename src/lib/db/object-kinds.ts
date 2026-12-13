@@ -1,5 +1,9 @@
 /**
- * Pure derivations over a provider's object declarations.
+ * Pure derivations over an engine's object model, in either of the two forms
+ * it is stated in: the engine declaration's `objects` member, which a provider package's session states and which
+ * writes every member out with `null` where the engine has none, and `ProviderCapabilities`, which
+ * leaves such a member absent. `ObjectModelView` is the one type both satisfy, and every reader here reads `null` and
+ * absent alike.
  *
  * Exists so no consumer inlines a default. Every question a consumer asks about a kind
  * is answered here, in one place, so the defaults cannot drift: an absent
@@ -8,14 +12,61 @@
 import { QueryError } from "@/lib/db/errors";
 import type {
   ContainerLevelSpec,
-  DatabaseType,
   KindCount,
-  KindRowAction,
   ObjectKindSpec,
   ObjectSourcePart,
   ProviderCapabilities,
 } from "@/lib/db/types";
 import type { IndexSchema } from "@/lib/types";
+
+/**
+ * One object kind as an engine's object model states it: an `ObjectKindSpec` of `ProviderCapabilities`, or
+ * an `ObjectKind` of an engine declaration, which writes `null` where the spec leaves a member out. Every member but
+ * the kind's identity is optional, and each reader here reads `null` and absent alike.
+ */
+export interface ObjectKindView {
+  readonly id: string;
+  readonly role: ObjectKindSpec["role"];
+  readonly label: string;
+  readonly labelPlural: string;
+  readonly hasSource?: boolean;
+  readonly sourceLanguage?: string | null;
+  readonly hasColumns?: boolean;
+  readonly acceptsSourceEdits?: boolean;
+  readonly childKinds?: readonly string[];
+  readonly attachedTo?: string | null;
+  readonly acceptsRowWrites?: boolean;
+  readonly enumeratedBy?: "key-browser" | null;
+  readonly countIsListing?: boolean;
+  readonly machineNames?: "withheld" | null;
+  readonly group?: { readonly id: string; readonly label: string } | null;
+}
+
+/** One row action as an engine's object model states it, in either form. */
+export interface RowActionView {
+  readonly id: string;
+  readonly label: string;
+  readonly kinds: readonly string[];
+  readonly activates?: boolean;
+}
+
+/**
+ * The members of an engine's object model the readers here take, as both forms state them: a session's `objectModel`
+ * (the SDK's `ObjectModel`) and `ProviderCapabilities` each satisfy it. Generic over the kind and
+ * the row action, so a reader that answers a kind or an action answers the caller's own type.
+ */
+export interface ObjectModelView<K extends ObjectKindView = ObjectKindView, A extends RowActionView = RowActionView> {
+  readonly containerLevels?: readonly ContainerLevelSpec[];
+  readonly containerPathShapes?: "exact" | "prefixes";
+  readonly objectKinds?: readonly K[];
+  readonly rowActions?: readonly A[];
+  readonly containersNameKinds?: boolean;
+}
+
+/** Whether a member of the model is stated: neither absent, as capabilities leave it, nor `null`, as a declaration writes it. */
+function stated<T>(value: T | null | undefined): value is T {
+  return value !== undefined && value !== null;
+}
 
 /**
  * How many container levels this engine declares, as the tree models them.
@@ -26,8 +77,8 @@ import type { IndexSchema } from "@/lib/types";
  * is read by nothing. This arm is what a cast past that type still meets, and what every
  * two-level provider's own path validation already refuses independently.
  */
-export function containerDepth(capabilities: ProviderCapabilities): 0 | 1 | 2 {
-  const levels = capabilities.containerLevels?.length ?? 0;
+export function containerDepth(model: ObjectModelView): 0 | 1 | 2 {
+  const levels = model.containerLevels?.length ?? 0;
   if (levels >= 2) return 2;
   if (levels === 1) return 1;
   return 0;
@@ -38,12 +89,12 @@ export function containerDepth(capabilities: ProviderCapabilities): 0 | 1 | 2 {
  * included: `findKind` resolves through it, and the Source tab and both edit routes need that kind.
  * A reader that walks all kinds reads `enumerableKinds()` below instead (#1089 3.4).
  */
-export function declaredKinds(capabilities: ProviderCapabilities): readonly ObjectKindSpec[] {
-  return capabilities.objectKinds ?? [];
+export function declaredKinds<K extends ObjectKindView>(model: ObjectModelView<K>): readonly K[] {
+  return model.objectKinds ?? [];
 }
 
-export function findKind(capabilities: ProviderCapabilities, id: string): ObjectKindSpec | undefined {
-  return declaredKinds(capabilities).find((kind) => kind.id === id);
+export function findKind<K extends ObjectKindView>(model: ObjectModelView<K>, id: string): K | undefined {
+  return declaredKinds(model).find((kind) => kind.id === id);
 }
 
 /**
@@ -59,8 +110,8 @@ export function findKind(capabilities: ProviderCapabilities, id: string): Object
  * gets is a folder, an inventory listing or a line of plan mode's prompt, any of which would put key
  * names where the tree and the agent read them.
  */
-export function enumerableKinds(capabilities: ProviderCapabilities): readonly ObjectKindSpec[] {
-  return declaredKinds(capabilities).filter((kind) => kind.enumeratedBy === undefined);
+export function enumerableKinds<K extends ObjectKindView>(model: ObjectModelView<K>): readonly K[] {
+  return declaredKinds(model).filter((kind) => !stated(kind.enumeratedBy));
 }
 
 /**
@@ -76,10 +127,10 @@ export function enumerableKinds(capabilities: ProviderCapabilities): readonly Ob
  * here rather than raised, because the tree calls this inside its render; the object-surface
  * conformance refuses such a declaration by name instead.
  */
-export function applicableKinds(
-  kinds: readonly ObjectKindSpec[],
+export function applicableKinds<K extends ObjectKindView>(
+  kinds: readonly K[],
   containerKinds: readonly string[] | undefined,
-): readonly ObjectKindSpec[] {
+): readonly K[] {
   if (containerKinds === undefined) return kinds;
   return kinds.filter((kind) => containerKinds.includes(kind.id));
 }
@@ -88,11 +139,11 @@ export function applicableKinds(
  * The enumerable kinds of one container: `applicableKinds` over every kind the object surface
  * enumerates, for a reader that holds no narrower list, which is the object-surface conformance.
  */
-export function kindsForContainer(
-  capabilities: ProviderCapabilities,
+export function kindsForContainer<K extends ObjectKindView>(
+  model: ObjectModelView<K>,
   containerKinds: readonly string[] | undefined,
-): readonly ObjectKindSpec[] {
-  return applicableKinds(enumerableKinds(capabilities), containerKinds);
+): readonly K[] {
+  return applicableKinds(enumerableKinds(model), containerKinds);
 }
 
 /**
@@ -100,10 +151,9 @@ export function kindsForContainer(
  *
  * The one reader of the field. An embedded host's declaration is not type-checked at run time and the
  * tree reads the group inside its render, so `group: null`, or a group without a string `id` and a
- * string `label`, is read as no group, the way `registeredDialect` reads a host's dialect, rather than
- * thrown on.
+ * string `label`, is read as no group rather than thrown on.
  */
-export function kindGroup(spec: ObjectKindSpec): { readonly id: string; readonly label: string } | undefined {
+export function kindGroup(spec: ObjectKindView): { readonly id: string; readonly label: string } | undefined {
   const group: unknown = spec.group;
   if (typeof group !== "object" || group === null) return undefined;
   const { id, label } = group as {
@@ -116,16 +166,19 @@ export function kindGroup(spec: ObjectKindSpec): { readonly id: string; readonly
 /**
  * The row actions declared for one kind, in declaration order. Empty on every engine that declares none.
  *
- * The one reader of `ProviderCapabilities.rowActions`: the row menu offers these, and the tab manager
+ * The one reader of the model's `rowActions`: the row menu offers these, and the tab manager
  * refuses an action id that is not among them. Read defensively for the reason `kindGroup` gives: a
  * declaration that is not a list, and an entry that is not a record with a string `id`, a string `label`
  * and a `kinds` list, offer nothing.
  */
-export function rowActionsForKind(capabilities: ProviderCapabilities, kindId: string): readonly KindRowAction[] {
-  const declared: unknown = capabilities.rowActions;
+export function rowActionsForKind<A extends RowActionView>(
+  model: ObjectModelView<ObjectKindView, A>,
+  kindId: string,
+): readonly A[] {
+  const declared: unknown = model.rowActions;
   if (!Array.isArray(declared)) return [];
   return declared.filter(
-    (action: unknown): action is KindRowAction =>
+    (action: unknown): action is A =>
       typeof action === "object" &&
       action !== null &&
       typeof (action as { id?: unknown }).id === "string" &&
@@ -142,11 +195,11 @@ export function rowActionsForKind(capabilities: ProviderCapabilities, kindId: st
  * actions that both activate one kind are a declaration error and raise here, at the first activation of such a row,
  * rather than one of them being picked by its place in the list.
  */
-export function activationRowActionForKind(
-  capabilities: ProviderCapabilities,
+export function activationRowActionForKind<A extends RowActionView>(
+  model: ObjectModelView<ObjectKindView, A>,
   kindId: string,
-): KindRowAction | undefined {
-  const activating = rowActionsForKind(capabilities, kindId).filter(
+): A | undefined {
+  const activating = rowActionsForKind(model, kindId).filter(
     (action) => (action as { activates?: unknown }).activates === true,
   );
   if (activating.length > 1)
@@ -161,13 +214,14 @@ export function activationRowActionForKind(
  * (#1089 3.4, 4.6).
  *
  * It is what the Keys panel's activation reads to open a key's Source tab instead of running a
- * generated read; Redis declares no such kind and keeps its generated read. It answers the FIRST
- * such kind, and on a declaration the census admits that is the only one:
- * `tests/isolated/object-source-declarations.test.ts` refuses a second, one without `hasSource` and
- * one on capabilities without `keyScan`.
+ * generated read; a key-value engine that declares no such kind keeps its generated read. It answers the FIRST
+ * such kind, and on a declaration admission takes that is the only one: the SDK's manifest validation refuses a
+ * package's key-browser kind named as its walk's root kind, and the legacy fleet's source census refused a second, one
+ * without `hasSource` and one on capabilities without `keyScan`, until LibreDB, the last legacy engine, moved into its
+ * provider package (#3182).
  */
-export function keyBrowserKind(capabilities: ProviderCapabilities): ObjectKindSpec | undefined {
-  return declaredKinds(capabilities).find((kind) => kind.enumeratedBy === "key-browser");
+export function keyBrowserKind<K extends ObjectKindView>(model: ObjectModelView<K>): K | undefined {
+  return declaredKinds(model).find((kind) => kind.enumeratedBy === "key-browser");
 }
 
 /**
@@ -176,12 +230,12 @@ export function keyBrowserKind(capabilities: ProviderCapabilities): ObjectKindSp
  */
 export type ObjectPathShapeEngine = {
   /** The engine code the thrown `QueryError` is stamped with. */
-  code: DatabaseType;
-  /** The message's opening subject, article included: "A PostgreSQL", "An Oracle". */
+  code: string;
+  /** The message's opening subject, article included: the engine's display name after "A" or "An". */
   label: string;
   /**
-   * Whether a kind that declares `attachedTo` also admits the bare shape. MySQL and
-   * Oracle answer yes; every other engine requires the attached segment.
+   * Whether a kind that declares `attachedTo` also admits the bare shape. Two shipped
+   * engines answer yes; every other engine requires the attached segment.
    */
   attachedSegment: "required" | "optional";
 };
@@ -189,11 +243,10 @@ export type ObjectPathShapeEngine = {
 /**
  * The container levels this engine declares, sliced to the depth `containerDepth()`
  * reports. The same derivation every provider kept locally; hoisted with the assert so
- * the depth rule and the level list cannot be taken by two different rules. Exported for
- * `jsonCommandAddress`, which reads a MongoDB statement's database the same way.
+ * the depth rule and the level list cannot be taken by two different rules.
  */
-export function declaredLevels(capabilities: ProviderCapabilities): readonly ContainerLevelSpec[] {
-  return (capabilities.containerLevels ?? []).slice(0, containerDepth(capabilities));
+export function declaredLevels(model: ObjectModelView): readonly ContainerLevelSpec[] {
+  return (model.containerLevels ?? []).slice(0, containerDepth(model));
 }
 
 /** Whether requests run in a catalog the caller names (#1530): `catalogSessions` and a `catalog` level. */
@@ -211,10 +264,9 @@ export function catalogOfPath(capabilities: ProviderCapabilities, path: readonly
  * Refuses a path no shape of this kind admits, naming every shape it does admit.
  *
  * Hoisted from nine provider-local copies (#978) that had drifted apart in more than the
- * signature. MySQL and Oracle read an attached kind by EITHER address, so they name both
- * shapes in the error and carry `attachedSegment: "optional"`; PostgreSQL, SQLite,
- * libSQL and Cassandra require the attached segment; ClickHouse, Redis and MongoDB
- * declare no attached kind, so the policy never fires for them. The engine descriptor
+ * signature. Two engines read an attached kind by EITHER address, so they name both
+ * shapes in the error and carry `attachedSegment: "optional"`; four require the attached
+ * segment; three declare no attached kind, so the policy never fires for them. The engine descriptor
  * keeps those behaviours exactly as they were, because a hoist that quietly picked one
  * would change what a bare-shaped path means on four engines.
  *
@@ -225,23 +277,22 @@ export function catalogOfPath(capabilities: ProviderCapabilities, path: readonly
  * caller's own words.
  */
 export function assertObjectPathShape(
-  capabilities: ProviderCapabilities,
-  spec: ObjectKindSpec,
+  model: ObjectModelView,
+  spec: ObjectKindView,
   kind: string,
   path: readonly string[],
   engine: ObjectPathShapeEngine,
 ): void {
-  const levels = declaredLevels(capabilities).map((level) => level.label.toLowerCase());
+  const levels = declaredLevels(model).map((level) => level.label.toLowerCase());
   const attachedTo = spec.attachedTo;
-  const shapes: string[][] =
-    attachedTo === undefined
-      ? [[...levels, "name"]]
-      : engine.attachedSegment === "optional"
-        ? [
-            [...levels, attachedTo, "name"],
-            [...levels, "name"],
-          ]
-        : [[...levels, attachedTo, "name"]];
+  const shapes: string[][] = !stated(attachedTo)
+    ? [[...levels, "name"]]
+    : engine.attachedSegment === "optional"
+      ? [
+          [...levels, attachedTo, "name"],
+          [...levels, "name"],
+        ]
+      : [[...levels, attachedTo, "name"]];
   if (shapes.some((shape) => shape.length === path.length)) return;
   throw new QueryError(
     `${engine.label} "${kind}" path is ${shapes.map((shape) => `[${shape.join(", ")}]`).join(" or ")}, ` +
@@ -263,7 +314,7 @@ export function assertObjectPathShape(
  * SPEAKS: its opening words, and which field of a level spells a shape.
  *
  * A rule that only one engine's reads need stays in that engine's file, next to the reads it
- * protects, the way PostgreSQL's `containerSchema` refuses a declaration that names no `schema`
+ * protects, the way one package's `containerSchema` refuses a declaration that names no `schema`
  * level (#1092). A field here that only one engine would set is a sign that its rule belongs in
  * that engine.
  *
@@ -273,13 +324,13 @@ export function assertObjectPathShape(
  */
 export type ContainerPathShapeEngine = {
   /** The engine code the thrown `QueryError` is stamped with. */
-  code: DatabaseType;
-  /** The message's opening subject, article included: "A MySQL", "An Oracle". */
+  code: string;
+  /** The message's opening subject, article included: the engine's display name after "A" or "An". */
   label: string;
   /**
    * Which field of a declared level spells the shape. `label` is the engine's own word for
-   * a person reading a refusal, which is what most engines print; `id` is what Trino and
-   * PostgreSQL print, because a declaration whose label is prose would otherwise describe
+   * a person reading a refusal, which is what most engines print; `id` is what two shipped
+   * engines print, because a declaration whose label is prose would otherwise describe
    * a shape no read accepts, since every read binds its segment by `id`. On both engines'
    * own declarations the two are the same word, so only a varied declaration shows it.
    * The HTTP route's refusal always spells by `label`, because it binds nothing (#1147).
@@ -290,7 +341,7 @@ export type ContainerPathShapeEngine = {
 /**
  * The container paths this engine accepts as an ADDRESS, as lists of its declared levels (#1147).
  *
- * The one reader of `ProviderCapabilities.containerPathShapes`, and both refusals read it: the
+ * The one reader of the model's `containerPathShapes`, and both refusals read it: the
  * provider's own `assertContainerPathShape` below, and the address check of the HTTP object routes
  * in `src/lib/api/object-route.ts`. `exact` answers the declared levels as the only shape;
  * `prefixes` answers every leading slice of them, from one level up to all of them, because on
@@ -309,11 +360,9 @@ export type ContainerPathShapeEngine = {
  * the empty path, because the depth it asks for is zero; `prefixes` answers no shape at all, since
  * every prefix of an empty list is a shape it never declared.
  */
-export function acceptedContainerShapes(
-  capabilities: ProviderCapabilities,
-): readonly (readonly ContainerLevelSpec[])[] {
-  const levels = declaredLevels(capabilities);
-  if (capabilities.containerPathShapes !== "prefixes") return [levels];
+export function acceptedContainerShapes(model: ObjectModelView): readonly (readonly ContainerLevelSpec[])[] {
+  const levels = declaredLevels(model);
+  if (model.containerPathShapes !== "prefixes") return [levels];
   return levels.map((_, index) => levels.slice(0, index + 1));
 }
 
@@ -328,8 +377,8 @@ export function acceptedContainerShapes(
  * The empty wording follows from the shapes, which is to say from the declared policy: over no
  * level, `exact` accepts the empty path alone and prints `empty`, and `prefixes` accepts nothing
  * and prints `nothing: this declaration carries no container level`. An empty join would read as a
- * formatting bug rather than as the fact it is, which is how SQL Server's copy came to print
- * `A SQL Server container path is , received [...]` (#1065).
+ * formatting bug rather than as the fact it is, which is how one engine's copy came to print
+ * `A <engine> container path is , received [...]` (#1065).
  */
 export function renderContainerShapes(
   shapes: readonly (readonly ContainerLevelSpec[])[],
@@ -359,11 +408,11 @@ export function renderContainerShapes(
  * and a path one segment too long would bind the object's own name as the missing level.
  */
 export function assertContainerPathShape(
-  capabilities: ProviderCapabilities,
+  model: ObjectModelView,
   container: readonly string[],
   engine: ContainerPathShapeEngine,
 ): void {
-  const shapes = acceptedContainerShapes(capabilities);
+  const shapes = acceptedContainerShapes(model);
   if (shapes.some((shape) => shape.length === container.length)) return;
   throw new QueryError(
     `${engine.label} container path is ${renderContainerShapes(shapes, engine.shapeNames)}, received ${JSON.stringify(container)}`,
@@ -377,10 +426,9 @@ export function assertContainerPathShape(
  * Deliberately NOT conjoined with any engine-wide flag, and the name says `kind` so a caller
  * cannot mistake the scope. The engine-wide `supportsInlineRowEdit` gates the results grid's
  * inline row editor (`canEditRows` in `src/components/Studio.tsx`), and folding it in here
- * would answer false for three engines that do take row writes: MongoDB, Couchbase and
- * Cassandra all declare `supportsInlineRowEdit: false` in `getCapabilities()`
- * (`src/lib/db/providers/document/mongodb/index.ts`,
- * `src/lib/db/providers/document/couchbase/index.ts` and `src/lib/db/providers/sql/cassandra/index.ts`),
+ * would answer false for three engines that do take row writes: all three answer `supportsInlineRowEdit` false
+ * from their provider packages: two manifests state no SQL writing forms, and the third states its inline row edit
+ * not offered,
  * and #789 declares a kind that accepts a row write on
  * each of the three, so a conjunction would silently drop all three out of the import
  * target list.
@@ -388,8 +436,8 @@ export function assertContainerPathShape(
  * A caller that needs an engine fact as well asks a predicate that names both, such as
  * `offersTestDataGeneration` below.
  */
-export function kindAcceptsRowWrites(capabilities: ProviderCapabilities, id: string): boolean {
-  return findKind(capabilities, id)?.acceptsRowWrites === true;
+export function kindAcceptsRowWrites(model: ObjectModelView, id: string): boolean {
+  return findKind(model, id)?.acceptsRowWrites === true;
 }
 
 /**
@@ -419,7 +467,7 @@ export function offersTestDataGeneration(capabilities: ProviderCapabilities, id:
  * these kinds when it asks the inventory route for objects, which is both a correctness fact
  * and a cost one: the flat readings hold relations and nothing else, so every routine,
  * trigger and event in a full answer is an object the join can never match and can only
- * CONTEST - measured on MySQL 26.7.0, where a table, a procedure and an event called `foo`
+ * CONTEST - measured on one shipped engine, where a table, a procedure and an event called `foo`
  * carry the identical address and the table therefore came back with no kind at all - and
  * asking for three kinds instead of seven is three listings per container instead of seven.
  * `tests/helpers/object-surface-conformance.ts` reads it to perform that same join, so the
@@ -430,7 +478,7 @@ export function offersTestDataGeneration(capabilities: ProviderCapabilities, id:
  *
  * A KIND THE KEYS PANEL ENUMERATES IS NOT ONE OF THESE, for the same reason it is not in
  * `enumerableKinds`: every reader of this function LISTS what it names, and that kind is listed by
- * the Keys panel alone. Measured in a browser on OPC UA, where it was not excluded: connecting
+ * the Keys panel alone. Measured in a browser on an industrial engine, where it was not excluded: connecting
  * asked the inventory route for the `node` kind, the provider refused it by design ("nodes are
  * listed in the Keys panel, one level at a time"), and the reader's first screen after connecting
  * carried a red "Schema Error" toast quoting that sentence - a refusal drawn as a failure, on
@@ -438,15 +486,13 @@ export function offersTestDataGeneration(capabilities: ProviderCapabilities, id:
  * kind: "nothing declared a kind whose rows this list renders, so there is nothing to ask for and
  * nothing to show. It is not reported as an error, because no reading failed."
  *
- * ONE ENGINE'S ANSWER CHANGES, measured over all 33 shipped declarations: `opcua`, from `["node"]`
- * to `[]`. MQTT's own kind declares `role: "config"` rather than `"relation"`, so it was never
+ * ONE ENGINE'S ANSWER CHANGES, measured over all 33 shipped declarations: that industrial engine's, from
+ * `["node"]` to `[]`. A message engine's own kind declares `role: "config"` rather than `"relation"`, so it was never
  * among these and answers `[]` either way - what the two engines share is `enumerableKinds`, which
  * is the rule the sidebar and the tree read.
  */
-export function relationKindIds(capabilities: ProviderCapabilities): readonly string[] {
-  const relations = declaredKinds(capabilities).filter(
-    (kind) => kind.role === "relation" && kind.enumeratedBy === undefined,
-  );
+export function relationKindIds(model: ObjectModelView): readonly string[] {
+  const relations = declaredKinds(model).filter((kind) => kind.role === "relation" && !stated(kind.enumeratedBy));
   const withheld = relations.find((kind) => kindNamesWithheld(kind));
   if (withheld !== undefined) {
     throw new Error(
@@ -463,21 +509,27 @@ export function relationKindIds(capabilities: ProviderCapabilities): readonly st
  * modifiers, so `{ readonly unavailable: string }` survives the subtraction and every
  * caller is left holding the whole union with no `.count` on it. Measured against
  * TypeScript 6.0.3.
+ *
+ * The arm is read by its member's value, never by the member's presence: a member of another arm present with no
+ * value reads as absent, so `{ count: 5, unavailable: undefined }`, which
+ * the tree answer check admits, is a count. The `in` only narrows the type for the value's reading.
  */
 export function isCountUnavailable(count: KindCount): count is { readonly unavailable: string } {
-  return "unavailable" in count;
+  return "unavailable" in count && count.unavailable !== undefined;
 }
 
 /**
  * Whether an index list is a REFUSAL rather than an array of index schemas (#1768).
  *
  * Follows the `isCountUnavailable` precedent: a union between the successful reading
- * and `{ readonly unavailable: string }` carries the refusal sentence directly.
+ * and `{ readonly unavailable: string }` carries the refusal sentence directly, read by its value.
  */
 export function isIndexesUnavailable(
   indexes: readonly IndexSchema[] | { readonly unavailable: string } | undefined,
 ): indexes is { readonly unavailable: string } {
-  return indexes !== undefined && !Array.isArray(indexes) && "unavailable" in indexes;
+  return (
+    indexes !== undefined && !Array.isArray(indexes) && "unavailable" in indexes && indexes.unavailable !== undefined
+  );
 }
 
 /**
@@ -493,9 +545,12 @@ export function isIndexesUnavailable(
  * variant being additive: `count.count` narrows on both members. It is the RENDERER that
  * needs it, because "1,204 tables" and "at least 1,204 key groupings" are different facts
  * and the badge is the only place a person meets either (#789).
+ *
+ * The field is read by its value, as `isCountUnavailable` reads its own: `{ count, sampledFrom: undefined }` is a
+ * population.
  */
 export function isCountSampled(count: KindCount): count is { readonly count: number; readonly sampledFrom: string } {
-  return "sampledFrom" in count;
+  return "sampledFrom" in count && count.sampledFrom !== undefined;
 }
 
 /**
@@ -505,11 +560,11 @@ export function isCountSampled(count: KindCount): count is { readonly count: num
  * Absent and undeclared both read as false, and the name says the scope, for the reason
  * `kindAcceptsRowWrites` gives. The agent's grounding walk is the one reader: for such a kind whose
  * count answered `{ unavailable }` it sends no listing, which would only meet the same refusal and
- * end the whole capture, and carries the sentence as `AgentInventoryKind.unavailable` instead. A kind
+ * cost a failed read, and carries the sentence as `AgentInventoryKind.unavailable` instead. A kind
  * that declares nothing is walked exactly as before, a refused count and all.
  */
-export function kindCountIsListing(capabilities: ProviderCapabilities, id: string): boolean {
-  return findKind(capabilities, id)?.countIsListing === true;
+export function kindCountIsListing(model: ObjectModelView, id: string): boolean {
+  return findKind(model, id)?.countIsListing === true;
 }
 
 /**
@@ -518,7 +573,7 @@ export function kindCountIsListing(capabilities: ProviderCapabilities, id: strin
  * Absent and undeclared both read as false. It takes the SPEC, as `kindHasColumns` does, because its one reader,
  * the agent's grounding walk, already holds it.
  */
-export function kindNamesWithheld(kind: ObjectKindSpec | undefined): boolean {
+export function kindNamesWithheld(kind: ObjectKindView | undefined): boolean {
   return kind?.machineNames === "withheld";
 }
 
@@ -538,7 +593,7 @@ export function kindNamesWithheld(kind: ObjectKindSpec | undefined): boolean {
  * per call, and it is here rather than in each provider because fourteen copies of a
  * sentence is how the three phrasings happened.
  *
- * A provider that applies a SECOND bound of its own - redis and libredb walk a bounded
+ * A provider that applies a SECOND bound of its own - a provider that walks a bounded
  * keyspace - names that one in its own words and joins the two, because they are two
  * different bounds rather than two phrasings of one. The shared conformance guard asks
  * only that a caller-bounded batch's reason CONTAIN this sentence, never that it equal
@@ -557,19 +612,19 @@ export function callerBoundTruncationReason(limit: number): string {
  * can answer it. Four kinds in the fleet are readable for some of their objects and not
  * others, and this answers for the kind.
  */
-export function kindHasSource(capabilities: ProviderCapabilities, id: string): boolean {
-  return findKind(capabilities, id)?.hasSource === true;
+export function kindHasSource(model: ObjectModelView, id: string): boolean {
+  return findKind(model, id)?.hasSource === true;
 }
 
 /**
  * Whether THIS KIND has columns (#789, columns under an object row).
  *
  * Absent and undeclared both read as FALSE, and the name says the scope so a caller cannot inline
- * the default. It takes the SPEC rather than `(capabilities, id)` like its siblings, because both
+ * the default. It takes the SPEC rather than `(model, id)` like its siblings, because both
  * readers already hold one: the tree walk holds the folder's spec, and the conformance guard
- * iterates them. A caller holding only an id passes `findKind(capabilities, id)` straight in.
+ * iterates them. A caller holding only an id passes `findKind(model, id)` straight in.
  */
-export function kindHasColumns(kind: ObjectKindSpec | undefined): boolean {
+export function kindHasColumns(kind: ObjectKindView | undefined): boolean {
   return kind?.hasColumns === true;
 }
 
@@ -581,8 +636,8 @@ export function kindHasColumns(kind: ObjectKindSpec | undefined): boolean {
  * source is a broken DECLARATION, and the census refuses it by name. A derivation that hid it by
  * answering false would take the only guard that can see it away.
  */
-export function kindAcceptsSourceEdits(capabilities: ProviderCapabilities, id: string): boolean {
-  return findKind(capabilities, id)?.acceptsSourceEdits === true;
+export function kindAcceptsSourceEdits(model: ObjectModelView, id: string): boolean {
+  return findKind(model, id)?.acceptsSourceEdits === true;
 }
 
 /**
@@ -593,98 +648,45 @@ export function kindAcceptsSourceEdits(capabilities: ProviderCapabilities, id: s
  * every caller is left holding the whole union with no `.text` on it. The one-property spelling
  * `isCountUnavailable` uses does not compile here at all, because `ObjectSourcePart` has three
  * required members on the refused arm, and that red build is the safe direction.
+ *
+ * A part's form is read by its member's VALUE, as `isCountUnavailable` reads a count's: a part
+ * holding `unavailable` as an own `undefined` is not a refusal, as the SDK's `checkSourceAnswer`
+ * reads it and `boundSourceAnswer` rebuilds it. The
+ * `in` only narrows the type.
  */
 export function isSourcePartUnavailable(part: ObjectSourcePart): part is {
   readonly id: string;
   readonly label: string;
   readonly unavailable: string;
 } {
-  return "unavailable" in part;
+  return "unavailable" in part && part.unavailable !== undefined;
 }
 
 /**
  * The narrowing predicate for a neutral statement part, the member that carries a fact about the
  * object rather than a refusal to read it.
  *
- * Ask it BEFORE `isSourcePartUnavailable`, which answers true for a statement too. Only the part's
- * OWN `statement` key counts, and only the value `true`: a part that crossed a host seam or a JSON
- * round trip with `statement: "true"` is not a statement, and the reader's shape check refuses it.
+ * Ask it BEFORE `isSourcePartUnavailable`, which answers true for a statement too. Only a part
+ * whose `unavailable` holds a value (`isSourcePartUnavailable`) and whose OWN `statement` key holds
+ * `true` counts: a part that crossed a host seam or a JSON round trip with `statement: "true"` is
+ * not a statement, and the reader's shape check refuses it.
  */
 export function isSourcePartStatement(
   part: ObjectSourcePart,
 ): part is { readonly id: string; readonly label: string; readonly unavailable: string; readonly statement: true } {
   return (
-    "unavailable" in part && Object.hasOwn(part, "statement") && (part as { statement?: unknown }).statement === true
+    isSourcePartUnavailable(part) &&
+    Object.hasOwn(part, "statement") &&
+    (part as { statement?: unknown }).statement === true
   );
-}
-
-/** The default per-part character bound the source route applies when a caller names none. */
-export const SOURCE_CHARACTER_LIMIT = 1_000_000;
-
-/**
- * The most parts one document may carry before the route refuses it.
- *
- * The tuple type has no upper bound and the shipped maximum is two (an Oracle or MariaDB
- * package), but the embedded seam takes its document from a HOST outside our compiler, so the
- * real response size is `SOURCE_CHARACTER_LIMIT` times `parts.length` unless something bounds
- * the count. Four times the largest shape any engine produces, so no correct provider can
- * reach it.
- */
-export const SOURCE_PART_LIMIT = 8;
-
-/**
- * The ONE sentence a caller's source bound is reported with (#789 Phase 2).
- *
- * A function beside `callerBoundTruncationReason` rather than a reuse of it: the two bound
- * different things and the existing sentence names objects. One place for the same reason that
- * one records, which is that eleven implementers wrote three unrelated phrasings for one event
- * before it was written down.
- */
-export function sourceBoundTruncationReason(limit: number): string {
-  return `the source read was bounded at ${limit.toLocaleString("en-US")} characters by its caller`;
-}
-
-/**
- * One part's text under a caller's bound, with the mark the bound owes (#789 Phase 2).
- *
- * Hoisted here rather than written sixteen times, on the evidence that `comparePaths` was
- * written four times before anyone owned it. An exact answer is NEVER marked, which is the
- * rule `sampledFrom` already follows verbatim, because marking one teaches a reader to
- * discount every mark.
- */
-export function applySourceBound(
-  text: string,
-  limit: number | undefined,
-): {
-  readonly text: string;
-  readonly truncated?: { readonly limit: number; readonly reason: string };
-} {
-  if (limit === undefined || text.length <= limit) return { text };
-  const cut = text.slice(0, limit);
-  // The bound counts UTF-16 CODE UNITS, so it can land BETWEEN the two halves of a surrogate
-  // pair, and an astral character is exactly that: a PL/pgSQL body or a Lua library holding an
-  // emoji, cut at that offset, would end in an unpaired high surrogate. That is not a
-  // character, JSON serializes it as a lone escape and Monaco draws a replacement glyph, so
-  // the pair is dropped whole. The last unit of the cut can only BE a high surrogate when its
-  // low half sits at `limit` in the original, because this arm runs only when the text is
-  // longer than the bound. `truncated.limit` still names the CALLER's number rather than the
-  // emitted length: the bound is what was asked for, and reporting anything else describes a
-  // bound nobody set.
-  const last = cut.charCodeAt(cut.length - 1);
-  const kept = last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
-  return {
-    text: kept,
-    truncated: { limit, reason: sourceBoundTruncationReason(limit) },
-  };
 }
 
 /**
  * The entry guard every `readObjectSource` opens with, in ONE place (#789 Phase 2).
  *
- * Hoisted in the same spirit as `applySourceBound` above it and for the same measured reason
+ * Hoisted in the same spirit as the provider SDK's `applySourceBound` and for the same measured reason
  * standing ruling 5h gives for `comparePaths`: this preamble was written NINE times, verbatim,
- * across `sqlite`, `libsql`, `clickhouse`, `cassandra`, `trino`, `postgres`, `mssql`, `mysql`
- * and `duckdb`, and SonarCloud's duplication report on PR #820 named one of its copies as a
+ * across nine SQL providers, and SonarCloud's duplication report on PR #820 named one of its copies as a
  * block repeating across five providers at once. The only thing that ever differed between the
  * nine was the engine's display name and its type id, so both are arguments.
  *
@@ -708,12 +710,12 @@ export function applySourceBound(
  * The return narrows `sourceLanguage` to `string`, which is the whole point of the third throw:
  * the caller reads `spec.sourceLanguage` with no `??` and no second undefined check.
  */
-export function requireSourceKind(
-  capabilities: ProviderCapabilities,
+export function requireSourceKind<K extends ObjectKindView>(
+  model: ObjectModelView<K>,
   kind: string,
-  engine: { readonly displayName: string; readonly type: DatabaseType },
-): ObjectKindSpec & { readonly sourceLanguage: string } {
-  const spec = findKind(capabilities, kind);
+  engine: { readonly displayName: string; readonly type: string },
+): K & { readonly sourceLanguage: string } {
+  const spec = findKind(model, kind);
   if (spec === undefined) {
     throw new QueryError(`${engine.displayName} declares no object kind "${kind}"`, engine.type);
   }
@@ -721,7 +723,7 @@ export function requireSourceKind(
     throw new QueryError(`${engine.displayName} publishes no definition text for the kind "${kind}"`, engine.type);
   }
   const { sourceLanguage } = spec;
-  if (sourceLanguage === undefined) {
+  if (!stated(sourceLanguage)) {
     throw new QueryError(
       `${engine.displayName} declares readable source for the kind "${kind}" and no sourceLanguage to render it with`,
       engine.type,
@@ -746,14 +748,15 @@ export function requireSourceKind(
  *
  * THE ENGINE IS ONE ARGUMENT rather than two adjacent strings, for `requireSourceKind`'s measured
  * reason: both are strings, a positional pair of them can be swapped silently, and an object at
- * the call site names each one.
+ * the call site names each one. `engine.type` names the refusal's provider, where it is defined; both callers, the
+ * edit routes, pass undefined, since they ask a provider package's engine of the opened session's model.
  */
-export function requireEditableKind(
-  capabilities: ProviderCapabilities,
+export function requireEditableKind<K extends ObjectKindView>(
+  model: ObjectModelView<K>,
   kind: string,
-  engine: { readonly displayName: string; readonly type: DatabaseType },
-): ObjectKindSpec & { readonly sourceLanguage: string } {
-  const spec = findKind(capabilities, kind);
+  engine: { readonly displayName: string; readonly type: string | undefined },
+): K & { readonly sourceLanguage: string } {
+  const spec = findKind(model, kind);
   if (spec === undefined) {
     throw new QueryError(`${engine.displayName} declares no object kind "${kind}"`, engine.type);
   }
@@ -764,7 +767,7 @@ export function requireEditableKind(
     );
   }
   const { sourceLanguage } = spec;
-  if (sourceLanguage === undefined) {
+  if (!stated(sourceLanguage)) {
     throw new QueryError(
       `${engine.displayName} declares an editable kind "${kind}" and no sourceLanguage to render it with`,
       engine.type,

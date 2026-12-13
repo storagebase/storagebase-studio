@@ -29,11 +29,12 @@
  *   read on this path is going to be rendered into a prompt, so the cap that
  *   matters is the one that keeps a result affordable in tokens; the editor's
  *   own paging limits are irrelevant here. The caps refuse rather than truncate
- *   (the providers throw on an over-budget result), which is what lets a caller
- *   trust that a delivered result is complete.
+ *   (the providers throw on an over-budget result, and on the read-only statement
+ *   path, the model's statements, the composed catalog, plan and profile reads and
+ *   the hand-over, `runReadOnlyExecute` refuses one again in core, as
+ *   `runReadOnlyReading` does for the two cluster readings), which is what lets a caller trust that a delivered result is complete.
  */
 
-import type { ExecutionProfile } from "@/lib/db/factory";
 import type { ExecutionBudget } from "@/lib/db/operations/budgets";
 import type { ExecutionPolicy } from "@/lib/db/operations/policy";
 import type { ReadOnlyStatementBudget } from "@/lib/db/types";
@@ -41,67 +42,22 @@ import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
 import type { AgentRunWorkflowType } from "./types";
 
 /**
- * The only profile an agent execution may be served under. Named here so the
- * tool layer cannot be handed the shared writable path by a caller that supplies
- * its own profile string; `acquireExecutionProfileProvider` refuses anything else
- * anyway, and the type keeps the two in step at compile time.
- */
-export const AGENT_EXECUTION_PROFILE: ExecutionProfile = "agent-read-only";
-
-/**
- * The profile a CURATED operational read is served under.
- *
- * A second profile rather than a second acquirer, so the operations path keeps every
- * property the read-only one has — the profiled cache, the `agentUser` credential,
- * the `readOnly: true` open — and differs in exactly one thing: it does not require
- * the engine to offer a read-only statement path, because it sends no statement.
- * That single difference is what lets this workflow run on MySQL, Oracle, SQL Server,
- * MongoDB and Redis, and it is expressed once, in `factory.ts`'s profile table.
- */
-export const AGENT_OPERATIONS_PROFILE: ExecutionProfile = "agent-operations";
-
-/**
- * The profile the EDITOR HAND-OVER is served under (#373 review).
- *
- * The hand-over replays the answer's statement where the user works, and it used to
- * do that through the ordinary editor route — a plain read-write session whose only
- * protection was `isDangerousQuery`, a syntactic check. That is not the boundary the
- * checkbox promises. A `SELECT` may call a VOLATILE function that performs an
- * `INSERT`: inside the agent's own `BEGIN READ ONLY` the engine raises SQLSTATE
- * 25006, and in a read-write session it succeeds. So the same statement text was
- * harmless where the run proved it and harmful where it was replayed, and no
- * inspection of the text could tell the two apart.
- *
- * A THIRD profile rather than a widened first one. `AGENT_EXECUTION_PROFILE` keeps
- * its 10 s statement timeout and 200-row cap unchanged — those bound what a MODEL may
- * spend on a run, and the hand-over is not that. What the two share is the whole of
- * the boundary: `PROFILE_ACQUISITION` gives both the same `readOnly: true` open, the
- * same optional `agentUser` credential, the same profiled cache (never the editor's
- * writable pool), and the same demand that the provider expose a read-only
- * statement path (`queryReadOnly`), which is what makes `BEGIN READ ONLY` and
- * `PRAGMA query_only` apply to a replayed statement exactly as they do to the run's
- * own. They differ in one thing, the budget below, and they are separate names so
- * that a later change to one cannot silently move the other.
- */
-export const AGENT_HANDOVER_PROFILE: ExecutionProfile = "agent-handover";
-
-/**
  * The largest `statementTimeoutMs` the read-only path admits, which is how "no time
  * limit" is spelled.
  *
  * The checkbox promises a replay with no statement timeout, and the plumbing cannot
  * express an absent one: `assertReadOnlyBudget` requires every field to be a positive
- * integer, and it must, because PostgreSQL interpolates this value into
+ * integer, and it must, because an engine's read-only session interpolates this value into
  * `SET LOCAL statement_timeout = N` (SET takes no bind parameters), so anything that
  * is not an integer would be text reaching a statement. Weakening that check to admit
  * `undefined` or `0` would trade a real guard for a cosmetic one.
  *
- * So the timeout is an explicit ceiling instead: 2 147 483 647 ms — PostgreSQL's own
- * 32-bit limit for the setting, and the same figure the check tops out at — which is
+ * So the timeout is an explicit ceiling instead: 2 147 483 647 ms - that engine's own
+ * 32-bit limit for the setting, and the same figure the check tops out at - which is
  * a little over 24 days. Nothing a user waits for reaches it, so the promise holds in
  * practice; what does not hold is the word "no", and that is stated here rather than
- * implied. On SQLite the field is a post-execution reading rather than a preemption
- * (`sqlite.ts` has no interrupt to call), so at this value it never refuses either.
+ * implied. On an embedded engine's in-process sessions the field is a post-execution reading rather than a
+ * preemption (the driver has no interrupt to call), so at this value it never refuses either.
  */
 const HANDOVER_STATEMENT_TIMEOUT_MS = 2_147_483_647;
 
@@ -112,7 +68,7 @@ const HANDOVER_STATEMENT_TIMEOUT_MS = 2_147_483_647;
  *   number the checkbox names and the number the server enforces have to be one
  *   value. It refuses rather than truncates, like every other read on this path
  *   (the "Handing the answer to the editor (auto-execute)" section of `docs/AGENT.md`
- *   argues at length against injecting a `LIMIT`, and a server-side truncation would
+ *   says why no `LIMIT` is injected, and a server-side truncation would
  *   be the same lie with a different author). Condition 1 of the gate has already
  *   established that this statement
  *   returned 200 rows or fewer on the agent's own path, so the headroom to 500 is
@@ -203,7 +159,14 @@ function workflowBudget(input: {
   readonly maxTotalRunMs: number;
 }): AgentWorkflowBudget {
   const budgets: ExecutionBudget = Object.freeze({
-    /** The run loop is sequential: one statement in flight, so a run cannot fan out. */
+    /**
+     * The run loop is sequential: one read at a time. Each read counts until its
+     * provider call settles, also one Studio stopped waiting for at its timeout
+     * (`runReadOnlyExecute`, `runReadOnlyReading`) or at the time its call was granted
+     * (`budgetGrantEnd` in `src/lib/api/provider-monitoring.ts`, for the grounding walk
+     * and the statistics read), through `executeAuditedOperation`'s hold, and the run's
+     * next call waits for it (`runAuditedAgentCall`).
+     */
     maxConcurrentExecutions: 1,
     /** A whole drive — catalog reads, drafts, repairs, plan inspections, curated readings. */
     maxStatementsPerRun: input.maxStatementsPerRun,
@@ -223,9 +186,9 @@ function workflowBudget(input: {
         the number that produced it, which is the whole job of the field. Bump the
         trailing number whenever a row's fields change. The `agent-read-only` prefix
         names the POSTURE every one of these policies expresses — risk class 1, agent
-        mode, no write — and not the execution profile a call is served under; the
-        `operations` workflow is served under `AGENT_OPERATIONS_PROFILE` and carries
-        exactly the same posture.
+        mode, no write — and not the session a call is served on; the `operations`
+        workflow, served on the read-only metadata session, carries exactly the same
+        posture.
       */
       version: `agent-read-only.${input.workflowType}.${input.policyRevision ?? 1}`,
       /** A bounded data read is risk class 1; nothing above it is registrable at all. */
@@ -290,10 +253,11 @@ function workflowBudget(input: {
  *
  *   What grounding actually costs, counted rather than rounded, because this record is
  *   what a `STATEMENT_BUDGET_EXCEEDED` is traced back to. A catalog capture is three
- *   statements on PostgreSQL and two on SQLite; `readSchemaStatistics` adds one on
- *   PostgreSQL and two on SQLite (it probes `sqlite_stat1` before reading it) and runs
- *   in PLAN mode only. So the worst case before the first turn is FOUR on either engine
- *   in plan mode, and three in agent mode — which is the mode where the reading ceiling
+ *   statements on one engine and two on another, one on every other engine;
+ *   `readSchemaStatistics` adds one on two engines and two on the two engines that
+ *   probe their statistics table before reading it, and runs in PLAN mode only.
+ *   So the worst case before the first turn is FOUR in plan mode (three or two on the
+ *   others), and three in agent mode, which is the mode where the reading ceiling
  *   is what binds, so 18 − 3 leaves more than the twelve readings the row was sized for.
  *   Six rather than four is deliberate slack in a row nothing has yet been measured
  *   against: this is the workflow whose statements come from a closed set, so an
@@ -329,7 +293,7 @@ function workflowBudget(input: {
  *   - `runDeadlineMs` bounds the run too, and on the WALL clock: it is derived from
  *     `createdAtMs`, so time a run spends paused or between drives is spent against it.
  *   - `maxModelTurns` and the repair ledger are still per drive. A resumed run counts its
- *     own turns, and its repair attempts start again (`docs/BACKLOG.md` B6).
+ *     own turns, and its repair attempts start again (backlog B6).
  */
 export const AGENT_WORKFLOW_BUDGETS: Readonly<Record<AgentRunWorkflowType, AgentWorkflowBudget>> = Object.freeze({
   investigation: workflowBudget({
@@ -383,7 +347,7 @@ export const AGENT_WORKFLOW_BUDGETS: Readonly<Record<AgentRunWorkflowType, Agent
  *
  * Each settled step records what the run has spent, and a resumed drive opens its allowance with that figure, so a
  * resume continues the run's allowance rather than starting a fresh one, as the statement count and the database time
- * do. An engine that charges it reads it off the budget it is handed; Firestore is the one engine that charges it.
+ * do. An engine that charges it reads it off the budget it is handed; one shipped engine charges it.
  */
 export const AGENT_RUN_READ_ALLOWANCE = 10_000;
 

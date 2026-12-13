@@ -27,7 +27,7 @@ import { describeAgentCapability } from "@/lib/agent/capability-labels";
   variant says whether its answer may be handed over. It gates nothing: the refusal is
   the route's, and this is a notice about it.
 */
-import { AGENT_STATEMENT_LANGUAGE, type AgentStatementLanguageId, agentVariant } from "@/lib/agent/agent-manifest";
+import type { AgentModuleLanguageId } from "@/lib/agent/agent-manifest";
 import {
   AGENT_MAX_OBJECTIVE_LENGTH,
   AGENT_REPORT_RESERVE_MS,
@@ -40,7 +40,9 @@ import {
   neither can state a bound the other contradicts. The consent sentence lives there too,
   beside the posture that quotes it.
 */
-import { agentPosture } from "@/lib/agent/posture";
+import { agentPosture, handoverLanguageOf, railLanguageOf } from "@/lib/agent/posture";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import {
   DEFAULT_AGENT_WORKFLOW_TYPE,
   type AgentChartSpec,
@@ -57,8 +59,6 @@ import { AGENT_TERMINAL_STATUSES } from "@/lib/agent/types";
   bundle. The same rule `use-agent-run.ts` follows for the capability probe.
 */
 import type { AgentWorkflowClassification } from "@/lib/agent/workflow-classifier";
-import { getDBConfig } from "@/lib/db-ui-config";
-import type { DatabaseType } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AnswerCard, answerCardState } from "./AnswerCard";
 import { AgentHistory } from "./AgentHistory";
@@ -69,7 +69,15 @@ import { ConsentCard } from "./ConsentCard";
   live here. Same components, same comments, same accessible names — see
   `rail-parts.tsx` for why a second copy was not the answer.
 */
-import { guardReading, guardSummaryLine, HydrationControls, InfoNote, OPEN_STATUSES, QuotedBlock } from "./rail-parts";
+import {
+  guardReading,
+  guardReadingMarked,
+  guardSummaryLine,
+  HydrationControls,
+  InfoNote,
+  OPEN_STATUSES,
+  QuotedBlock,
+} from "./rail-parts";
 import { SafetyStrip } from "./SafetyStrip";
 import {
   type AgentBudgetGauge,
@@ -142,9 +150,9 @@ export interface AgentRailProps {
   /**
    * The engine this run's connection speaks, or null when nothing is selected. Read
    * for one sentence only: what a long read costs is not the same fact on every
-   * engine, and SQLite's is the one a user consents to when they tick auto-execute.
+   * engine, and an engine may state its own for the user to consent to when they tick auto-execute.
    */
-  readonly connectionType?: DatabaseType | null;
+  readonly connectionType?: string | null;
   /**
    * Puts a statement the RUN handed over into the host's editor and runs it there,
    * at the editor's own default row limit (§2.1). Distinct from `onApplyStatement`
@@ -236,14 +244,14 @@ type AgentWorkflowChoice = AgentRunWorkflowType | "automatic";
  *
  * So it is snapshotted with the rest of the decision, exactly as the mode and workflow
  * axes are frozen for the same window (`startHeld`). The engine travels with it because
- * the consent copy has a sentence that is true of SQLite and of nothing else, and a
- * warning that disappears while the run still opens on SQLite is the same defect in a
+ * the consent copy may have a sentence that is true of one engine and of nothing else, and a
+ * warning that disappears while the run still opens on that engine is the same defect in a
  * smaller print size.
  */
 interface AgentStartConnection {
   readonly id: string;
   readonly name: string | null;
-  readonly type: DatabaseType | null;
+  readonly type: string | null;
 }
 
 /** One start, entirely decided: nothing below reads a control again. */
@@ -266,7 +274,7 @@ interface AgentDecidedStart {
 /** A start held at the consent step, with the statement language its hand-over was offered in. */
 interface AgentHeldStart extends AgentDecidedStart {
   /** What `handOverLanguage` answered when the step was raised: the step states this language's terms. */
-  readonly language: AgentStatementLanguageId;
+  readonly language: AgentModuleLanguageId;
 }
 
 /**
@@ -365,7 +373,7 @@ function refusalActionText(planModeOffered: boolean, streamingDisproved: boolean
     // itself: the SERVER reads the catalog and the engine's estimated statistics before
     // the first turn. What is still true is the sentence the mode is actually sold on,
     // and it is the one the user is given here.
-    return "Plan mode needs no tools, so it may still work with this model: it reasons about your question and drafts a statement for you to run yourself. It runs no statement of yours and writes nothing. Try it, or configure a different model — one that passes the probe — for a run that investigates the database itself.";
+    return "Plan mode needs no tools, so it may still work with this model: it reasons about your question and drafts a statement for you to run yourself. It runs no statement of yours and writes nothing. Try it, or configure a different model, one that passes the probe, for a run that investigates the database itself.";
   }
   if (streamingDisproved) {
     return "This endpoint answered without streaming, and plan mode reads the same stream, so it would produce nothing here either. A different model, or an endpoint that streams, is what gets an answer.";
@@ -557,16 +565,19 @@ function ProseBlock({
  * `data-read-only` stays, carrying the guard's own verdict as data rather than as a class
  * name, so the distinction can be asserted in a test instead of inferred from styling —
  * three values since #414, because `"unexamined"` is a verdict the guard did not reach and
- * reads as neither `"true"` nor an objection.
+ * reads as neither `"true"` nor an objection. `data-request-check` carries, beside it, what
+ * the engine's own request check said of a draft the guard cannot read (#3379), and is
+ * absent where no request check read it.
  */
 function PlanStatementCard({ draft }: { readonly draft: AgentPlanStatementView }) {
   return (
     <section
       data-testid="agent-plan-statement"
       data-read-only={!draft.guardApplicable ? "unexamined" : draft.readOnly ? "true" : "false"}
+      data-request-check={draft.requestCheck?.verdict}
       className={cn(
         "mt-1 ml-3.5 rounded border p-1.5",
-        draft.readOnly ? "border-hairline-strong" : "border-warning/50 bg-warning-tint/5",
+        guardReadingMarked(guardReading(draft)) ? "border-warning/50 bg-warning-tint/5" : "border-hairline-strong",
       )}
     >
       {/*
@@ -576,7 +587,10 @@ function PlanStatementCard({ draft }: { readonly draft: AgentPlanStatementView }
       */}
       <p
         data-testid="agent-plan-statement-summary"
-        className={cn("text-[0.625rem]", guardReading(draft) === "checked" ? "text-fg-muted" : "text-warning-bright")}
+        className={cn(
+          "text-[0.625rem]",
+          guardReadingMarked(guardReading(draft)) ? "text-warning-bright" : "text-fg-muted",
+        )}
       >
         {guardSummaryLine(draft)} The statement, what the name check found and what applying it would and would not
         establish are in the answer at the top of this rail.
@@ -633,7 +647,7 @@ function TimelineEntryBody({
   readonly planCarded: boolean;
 }) {
   /*
-    The guard's reading, said once (L3). Measured on the MongoDB plan run: the card's
+    The guard's reading, said once (L3). Measured on a document engine's plan run: the card's
     guard line, then THIS paragraph — four lines of it — then the amber summary box
     below, all inside ~400px. One fact, three renderings, two of them long.
 
@@ -643,6 +657,9 @@ function TimelineEntryBody({
     Every other entry's detail is untouched — it is the only place its own fact is said.
   */
   const detail = planCarded && item.planStatement !== undefined ? undefined : item.detail;
+  // The request check's sentence a request-checked draft quotes (#3379) is printed once, by the answer card under its
+  // guard line, while the card shows the plan, for the reason the detail is withheld above.
+  const quoted = planCarded && item.planStatement !== undefined ? undefined : item.quoted;
 
   return (
     <>
@@ -745,7 +762,7 @@ function TimelineEntryBody({
           <p key={declined.id} data-testid="agent-handover-declined" className="mt-0.5 pl-3.5 text-xs text-warning/80">
             It was not run: this run was opened on {declined.openedOn ?? "another connection"} and your editor has moved
             to a different one since. The answer would have arrived in a tab that is connected somewhere else, so
-            nothing was executed. The statement is below — take it yourself if you want it on the connection you are on
+            nothing was executed. The statement is below: take it yourself if you want it on the connection you are on
             now.
           </p>
         ))}
@@ -754,9 +771,7 @@ function TimelineEntryBody({
       block rather than folded into a sentence: it is untrusted input, and the
       user should be able to see where the app stops speaking.
     */}
-      {item.quoted !== undefined && (
-        <QuotedBlock text={item.quoted} testId="agent-quoted-copy" className="mt-1 ml-3.5" />
-      )}
+      {quoted !== undefined && <QuotedBlock text={quoted} testId="agent-quoted-copy" className="mt-1 ml-3.5" />}
       {/*
         Withheld on the ONE entry the answer card is already offering these for (item 8
         of the redesign), and rendered here for every other entry exactly as before.
@@ -833,6 +848,9 @@ export const AgentRail = React.memo(function AgentRail({
   onShowArtifact,
   prefill = null,
 }: AgentRailProps) {
+  // The page's engine catalog: the connection's engine's agent grants are read from its entry, it names the engine
+  // (`engineLabel`), and the followed run's timeline reads its engine's reading words from it (`useAgentRun`).
+  const engineCatalog = useEngineCatalog();
   // Everything below asks only "is there an id"; the reason is read once, where the
   // caveat is written.
   const connectionId = connection?.id ?? null;
@@ -911,7 +929,7 @@ export const AgentRail = React.memo(function AgentRail({
   const [offeredObjective, setOfferedObjective] = useState<string | null>(null);
   /** Whether the run-history panel is open under the header. */
   const [historyOpen, setHistoryOpen] = useState(false);
-  const run = useAgentRun();
+  const run = useAgentRun(engineCatalog);
 
   /*
     Which ceilings the meter states: the ones the server is enforcing on the run the
@@ -1133,16 +1151,17 @@ export const AgentRail = React.memo(function AgentRail({
 
     It answers with the LANGUAGE rather than a yes, because the consent step states that
     language's terms: a card that assumed SQL would promise SQL's read-only session on an
-    engine that has none. `canHandOver` is the yes.
+    engine that has none. `canHandOver` is the yes. The language is read from the engine's
+    catalog entry (`railLanguageOf`), and only a module language hands an answer over
+    (`handoverLanguageOf`): a language declared as data hands nothing over.
   */
-  const handOverLanguage = (candidate: AgentRunWorkflowType): AgentStatementLanguageId | null => {
-    const language = connectionType === null ? "sql" : AGENT_STATEMENT_LANGUAGE[connectionType];
-    const offered =
-      mode === "agent" &&
-      language !== null &&
-      agentVariant(language, candidate)?.canAutoExecute === true &&
-      onRunStatement !== undefined;
-    return offered ? language : null;
+  const handOverLanguage = (candidate: AgentRunWorkflowType): AgentModuleLanguageId | null => {
+    const language =
+      connectionType === null
+        ? { module: "sql" as const }
+        : railLanguageOf(servedEngine(engineCatalog, connectionType));
+    const offered = mode === "agent" && language !== null && onRunStatement !== undefined;
+    return offered ? handoverLanguageOf(language, candidate) : null;
   };
   const canHandOver = (candidate: AgentRunWorkflowType): boolean => handOverLanguage(candidate) !== null;
 
@@ -1320,12 +1339,16 @@ export const AgentRail = React.memo(function AgentRail({
    * reintroduced in front of the same button. An abort lands in the `catch` below, so
    * it reaches the fallback every other failure reaches.
    */
-  const classifyObjective = async (text: string, onConnection: string): Promise<AgentWorkflowClassification> => {
+  const classifyObjective = async (
+    text: string,
+    onConnection: string,
+    inMode: AgentRunMode,
+  ): Promise<AgentWorkflowClassification> => {
     try {
       const res = await appFetch("/api/agent/classify", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ objective: text, connectionId: onConnection }),
+        body: JSON.stringify({ objective: text, connectionId: onConnection, mode: inMode }),
         signal: AbortSignal.timeout(CLASSIFY_REQUEST_TIMEOUT_MS),
       });
       const body = (await res.json()) as { workflowType?: unknown; outcome?: unknown };
@@ -1392,8 +1415,10 @@ export const AgentRail = React.memo(function AgentRail({
     }
 
     setClassifying(true);
-    // The connection the run is opened on, so the objective is classified in that engine's own terms.
-    const classification = await classifyObjective(asked, connection.id);
+    // The connection the run is opened on, so the objective is classified in that engine's own terms, and the mode
+    // taken at this click, so it is classified only into a workflow that opens there in that mode. The mode axis is
+    // frozen while the start is held, so the open request carries the same mode.
+    const classification = await classifyObjective(asked, connection.id, mode);
     setClassifying(false);
     hold({
       workflowType: classification.workflowType,
@@ -1870,7 +1895,10 @@ export const AgentRail = React.memo(function AgentRail({
 
     The two coincide whenever no run is open, which is most of the panel's life.
   */
-  const engineLabel = connectionType === null ? "this connection" : getDBConfig(connectionType).label;
+  // The engine's name is its display name as the page's catalog serves it; a type the catalog does not serve is refused
+  // with the server's error.
+  const engineLabel =
+    connectionType === null ? "this connection" : servedEngine(engineCatalog, connectionType).client.displayName;
   /*
     Both axes of the open run's posture ask `runOpen` FIRST, and read the run before they
     read any control. That order is the rule, and it is why these two lines look alike.
@@ -1893,6 +1921,7 @@ export const AgentRail = React.memo(function AgentRail({
     run.openedOn !== null && run.openedOn === connectionId ? connectionRefusalSentence(run.timeline) : null;
   const selectionPosture = agentPosture({
     mode,
+    catalog: engineCatalog,
     engine: connectionType,
     engineLabel,
     // The standing step's tick, and OFF otherwise: nothing has been consented to for a
@@ -1909,7 +1938,7 @@ export const AgentRail = React.memo(function AgentRail({
     not read it, the button stays live, and the run this rail opens is refused by the
     server exactly as it was. A notice that also disabled Start would be this surface
     deciding a question the server decides — and it would be wrong for the operations
-    workflow, which runs on every engine because it sends no statement at all.
+    workflow, which runs without a statement path because it sends no statement at all.
 
     `null` is not one of these engines: nothing has been resolved, so which engine this
     is has not been established, and an amber card about an engine nobody named would be
@@ -1917,7 +1946,9 @@ export const AgentRail = React.memo(function AgentRail({
     state, which is what is true.
   */
   const engineUnsupported =
-    mode === "agent" && connectionType !== null && AGENT_STATEMENT_LANGUAGE[connectionType] === null;
+    mode === "agent" &&
+    connectionType !== null &&
+    servedEngine(engineCatalog, connectionType).grants.statementLanguage === null;
 
   /*
     Whether the amber card above is ALREADY saying what the refused start would say, which
@@ -1941,7 +1972,9 @@ export const AgentRail = React.memo(function AgentRail({
     The run's scaffolding, folded away (item 7 of the redesign).
 
     Three entries of every run say only that it began: the header, the drive starting and
-    the schema capture that grounded it. On a plan run that is three of five lines, and
+    the schema capture that grounded it, unless that capture left a part of the inventory
+    unread, which the run's reader needs before the answer (#3377). On a plan run that is
+    three of five lines, and
     the two that matter — the statement and what the model said about it — start below
     the fold. They are collapsed into one dim summary that expands, and they are still
     rendered in full inside it: nothing is dropped, and the objective quoted under the
@@ -2309,7 +2342,7 @@ export const AgentRail = React.memo(function AgentRail({
           (connection?.reason === "seed-config-unreadable" ? (
             <p data-testid="agent-seed-config-unreadable" data-tone="warning" className="mt-2 text-xs text-warning/80">
               The server could not read its own connection configuration, so it cannot resolve a connection for a run.
-              This is not a problem with {connectionName ?? "this connection"} — the server log says what failed.
+              This is not a problem with {connectionName ?? "this connection"}: the server log says what failed.
             </p>
           ) : (
             <p data-testid="agent-unresolvable-connection" className="mt-2 text-xs text-warning/80">
@@ -2322,8 +2355,10 @@ export const AgentRail = React.memo(function AgentRail({
         {/*
           Next to the status rather than only in the timeline: the timeline scrolls
           and this is the one line that tells a user whether to fix something before
-          starting another run. The words come from the same map the timeline entry
-          uses, so the two can never disagree.
+          starting another run. The words come from the same reader the timeline entry
+          uses, so the two can never disagree: where a provider package stated its own
+          sentence, this line is the reason's heading, and the package's words are quoted
+          on the answer card and in the timeline entry, never here.
         */}
         {failureSentence !== null && (
           <p data-testid="agent-failure-reason" className="mt-2 text-[0.625rem] text-hue-rose-alt">
@@ -2649,7 +2684,7 @@ export const AgentRail = React.memo(function AgentRail({
           (`hero-proof.tsx`), which IS different information. It was not taken: that claim
           describes both modes at once, for a visitor who has selected neither, and here
           one is selected — and reusing it would mean exporting the hero's private
-          `AGENT_MODES` out of a module that also pulls in the distribution and showcase
+          `agentModes` out of a module that also pulls in the distribution and showcase
           catalogs, for a sentence about the mode the user did not pick.
         */}
 
@@ -2851,8 +2886,7 @@ export const AgentRail = React.memo(function AgentRail({
                       The ledger holds no duration for {run.timeline.statementsWithoutDuration} of this run&apos;s
                       charged statements, so that spend is not in the figure above.
                     </>
-                  )}{" "}
-                  On SQLite a statement over its timeout is now killed mid-flight, not refused only once it returns.
+                  )}
                 </span>
               </InfoNote>
             </span>
@@ -2879,7 +2913,7 @@ export const AgentRail = React.memo(function AgentRail({
             ) : (
               <p data-testid="agent-budget-unknown">
                 Every ceiling here is per workflow, and Automatic decides the workflow from your objective when the run
-                opens — so the figures are stated once the run has one, and by the run&apos;s own record.
+                opens, so the figures are stated once the run has one, and by the run&apos;s own record.
               </p>
             )}
             <span className="inline-flex items-center gap-0.5">
@@ -2912,16 +2946,14 @@ export const AgentRail = React.memo(function AgentRail({
           scrolls away like everything else, so a user reading the transcript is not
           reading it under a fixed block that has taken a third of the panel.
 
-          No `capabilities`: this rail is given a connection id and a type, not a provider
-          descriptor, and there is no fetch here to get one — every test in this suite
-          counts the requests this component makes. The card's fallback is the honest one
-          for that state: it tints from the language the LEDGER recorded with the draft
-          (#1089), and in a ledger written before that, from what the guard could read,
+          No `engine`: the card tints from the language the LEDGER recorded with the draft
+          (#1089), a fact about the run rather than about the connection the rail shows
+          now, and in a ledger written before that, from what the guard could read,
           answering "unknown" rather than SQL where nothing said.
 
           The run's grounding is not passed either, and deliberately: the card reads the
           capture off this same timeline. It used to be a second prop beside it, and a
-          claim a caller can forget to pass is a claim that disappears — on MongoDB the
+          claim a caller can forget to pass is a claim that disappears - on a document engine the
           answer showed the amber `not checked` chip alone while the fold two lines below
           said `Schema captured — 5 collections` (L4, measured 2026-08-21).
 

@@ -80,28 +80,3 @@ export async function runInChild(body: string, hardLimitMs = CHILD_HARD_TIMEOUT_
     rmSync(dir, { recursive: true, force: true });
   }
 }
-
-/**
- * Construct the provider `exportName` of the module at `modulePath` on `config`, connect it in a
- * child, and report the error's class and message, or that it connected.
- */
-export function connectInChild(
-  modulePath: string,
-  exportName: string,
-  config: Record<string, unknown>,
-  execution: Record<string, unknown> = {},
-): Promise<ChildOutcome> {
-  return runInChild(
-    [
-      `const { ${exportName}: Provider } = await import(${JSON.stringify(modulePath)});`,
-      `const provider = new Provider(${JSON.stringify(config)}, {}, ${JSON.stringify(execution)});`,
-      "try {",
-      "  await provider.connect();",
-      "  await provider.disconnect();",
-      "  report({ connected: true });",
-      "} catch (error) {",
-      "  report({ connected: false, error: error.constructor.name, message: error.message });",
-      "}",
-    ].join("\n"),
-  );
-}

@@ -1,5 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Gate 5 for the Neo4j provider (#424): the connection dialog offers it, draws its fields, and refuses
@@ -32,8 +33,7 @@ test.describe("Neo4j in the connection dialog", () => {
     await page.goto("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    const sidebarButtons = page.locator("text=LibreDB Studio").locator("..").locator("..").locator("button");
-    await sidebarButtons.last().click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
@@ -79,14 +79,18 @@ test.describe("Neo4j in the connection dialog", () => {
     await dialog.getByRole("button", { name: "Test Connection", exact: true }).click();
 
     const result = dialog.getByTestId("connection-test-result");
-    await expect(result).toContainText("Invalid host: expected a hostname, an IPv4 address or an IPv6 address", {
-      timeout: 15000,
-    });
+    await expect(result).toContainText(
+      "Host takes a name or address only; put the port in Port and choose TLS under SSL / TLS.",
+      {
+        timeout: 15000,
+      },
+    );
   });
 
   test("a neo4j:// URI carrying a user is refused with the user-and-password advice (spec E7)", async ({ page }) => {
     // The control for the test above: the same field reaches a different refusal from the userinfo,
-    // which uri.ts checks first, so the text there is what the scheme produced.
+    // which Studio's open check refuses first (assertHostAndPort in src/lib/db/open-check.ts), in the
+    // words the package's uri.ts also uses, so the text there is what the scheme produced.
     const dialog = page.locator('[role="dialog"]');
     await dialog.getByRole("button", { name: "Neo4j", exact: true }).click();
     await dialog.locator("#host").fill("neo4j://reader:Zq9pw@10.0.0.5");

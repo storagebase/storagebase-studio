@@ -53,7 +53,7 @@ export function renderValue(value: unknown): string {
   // the screen says.
   const bytes = asBytes(value);
   if (bytes !== undefined) return binaryText(bytes);
-  // A JSON column, a Postgres array, a Mongo sub-document: `String(...)` answers
+  // A JSON column, an array column, a document's sub-document: `String(...)` answers
   // `[object Object]` for all of them, which loses the cell entirely. Through
   // `jsonText`, because a bare `JSON.stringify` throws on a bigint or a cycle and
   // would take the whole export with it.
@@ -77,7 +77,7 @@ const FORMULA_LEAD = /^[=+\-@\t\r]/;
  * exponent carries no operator, no call and no cell reference, so there is nothing
  * for a spreadsheet to evaluate but the number itself. `-1+1` and `-1-2` do not
  * match, and are neutralised. The text is tested rather than the JavaScript type
- * because Postgres hands `numeric` back as a string.
+ * because a driver may hand `numeric` back as a string.
  */
 const PLAIN_NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 
@@ -166,7 +166,7 @@ export function resolveColumns(
  * hands back rows that do not share a shape — resolved to an INHERITED member when
  * the name happened to be one. A column called `constructor` wrote
  * "function Object() { [native code] }" into every row that lacked the field. Same
- * guard, and the same reason, as `declaredTypeOf` in `src/components/ResultsGrid.tsx`.
+ * guard, and the same reason, as `declaredTypeOf` in `src/components/results-grid/ResultsGridView.tsx`.
  */
 export function cellOf(row: Record<string, unknown>, column: string): unknown {
   return Object.hasOwn(row, column) ? row[column] : undefined;

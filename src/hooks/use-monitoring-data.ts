@@ -62,8 +62,17 @@ export function useMonitoringData(
   options?: MonitoringOptions,
   /** The database to monitor on a server-level connection (#1530); its panels are that database's. */
   catalog?: string,
+  /**
+   * Whether the hook reads the connection's monitoring panels. False where its engine offers no panel, so there is
+   * nothing for `/api/db/monitoring` to read: no read is sent, now, on refresh or after a run, while the maintenance,
+   * kill and preview actions still run against the connection, each with its toast.
+   */
+  readsPanels = true,
 ): UseMonitoringDataReturn {
-  const [dataState, setData] = useState<MonitoringData | null>(null);
+  // The payload carries the selection that read it, as history does below: a switch reads
+  // as no payload until the new selection's own answer lands, so a connection whose read is
+  // refused shows its own error and never the previous connection's panels under its name.
+  const [dataState, setData] = useState<{ selection: number; data: MonitoringData } | null>(null);
   const [loading, setLoading] = useState(false);
   const [errorState, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -107,6 +116,7 @@ export function useMonitoringData(
   const connectionRef = useRef(connection);
   const catalogRef = useRef(catalog);
   const optionsRef = useRef(options);
+  const readsPanelsRef = useRef(readsPanels);
   const intervalRef = useRef<NodeJS.Timeout | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
@@ -125,6 +135,10 @@ export function useMonitoringData(
   }, [connection]);
 
   useEffect(() => {
+    readsPanelsRef.current = readsPanels;
+  }, [readsPanels]);
+
+  useEffect(() => {
     optionsRef.current = options;
   }, [options]);
 
@@ -140,8 +154,8 @@ export function useMonitoringData(
     const currentConnection = connectionRef.current;
 
     // No state to clear here: with no connection the exposed data and error are
-    // derived as null during render (see the return below).
-    if (!currentConnection) {
+    // derived as null during render (see the return below). A connection whose panels are not read has no payload.
+    if (!currentConnection || !readsPanelsRef.current) {
       return;
     }
 
@@ -187,7 +201,7 @@ export function useMonitoringData(
         result.overview.startTime = new Date(result.overview.startTime);
       }
 
-      setData(result);
+      setData({ selection: selectionSeq, data: result });
       setLastUpdated(new Date());
       setError(null);
 
@@ -208,7 +222,7 @@ export function useMonitoringData(
 
       const errorMessage = err instanceof Error ? err.message : "Unknown error";
       setError(errorMessage);
-      // Don't clear existing data on error, show stale data
+      // This selection's earlier payload is kept, and the dashboard draws this error beside it.
     } finally {
       if (isMountedRef.current) {
         setLoading(false);
@@ -218,7 +232,7 @@ export function useMonitoringData(
 
   // Initial fetch when connection changes
   useEffect(() => {
-    // Nothing is reset here: data and error are derived from `connection`, and
+    // Nothing is reset here: error is derived from `connection`, and data and
     // history from the selection counter renumbered above - all during render,
     // so an emptied or changed selection answers correctly on the very render
     // that changed it.
@@ -244,8 +258,8 @@ export function useMonitoringData(
     if (intervalRef.current) clearInterval(intervalRef.current);
     intervalRef.current = null;
 
-    // Setup new interval if autoRefresh is enabled and we have a connection
-    if (autoRefresh && connection) {
+    // Setup new interval if autoRefresh is enabled and we have a connection whose panels are read
+    if (autoRefresh && connection && readsPanels) {
       intervalRef.current = setInterval(fetchData, refreshInterval);
     }
 
@@ -255,7 +269,7 @@ export function useMonitoringData(
         intervalRef.current = null;
       }
     };
-  }, [autoRefresh, refreshInterval, connection, fetchData]);
+  }, [autoRefresh, refreshInterval, connection, readsPanels, fetchData]);
 
   const refresh = useCallback(async () => {
     await fetchData();
@@ -332,7 +346,7 @@ export function useMonitoringData(
         // A 200 says the statement reached the engine, not that the engine did the work:
         // `MaintenanceResult.success` is the engine's own verdict, and reading only the
         // status code turned every refusal into a green tick. Measured through the real
-        // MySQL provider on 2026-08-25, OPTIMIZE on a table that is not there answers 200
+        // provider of one shipped engine on 2026-08-25, OPTIMIZE on a table that is not there answers 200
         // with `{success:false, message:"OPTIMIZE failed: ... doesn't exist"}` - and
         // `OperationsTab` writes this boolean straight into its operation log, so the
         // whole surface recorded a completed operation. A provider that reports no verdict
@@ -342,7 +356,7 @@ export function useMonitoringData(
           toast.error(refusal);
           setReportState({ selection: selectionSeq, report: null });
           // Refreshed anyway: a refused operation can still have moved part of the state
-          // it was asked about (Oracle rebuilds index by index), so the panels must not
+          // it was asked about (an engine may rebuild index by index), so the panels must not
           // keep showing what was true before the attempt.
           await fetchData();
           return { success: false, error: refusal };
@@ -399,7 +413,7 @@ export function useMonitoringData(
   // Derived rather than reset in the connection effect: with no connection
   // there is nothing to report, and history belongs to one selection only.
   return {
-    data: connection === null ? null : dataState,
+    data: connection !== null && dataState?.selection === selection.seq ? dataState.data : null,
     loading,
     error: connection === null ? null : errorState,
     lastUpdated,

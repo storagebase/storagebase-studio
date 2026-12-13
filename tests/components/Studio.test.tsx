@@ -3,7 +3,12 @@ import "../helpers/mock-sonner";
 import { mockRouterPush } from "../helpers/mock-navigation";
 
 import { describe, test, expect, afterEach, beforeEach, mock } from "bun:test";
-import { render, cleanup, act, fireEvent, waitFor, within } from "@testing-library/react";
+import { cleanup, act, fireEvent, waitFor, within } from "@testing-library/react";
+import { defaultClientCatalog, renderWithEngineCatalog as render } from "../helpers/engine-catalog";
+import { craftedCatalog, engineIn, plantedEditorEngine } from "../helpers/planted-editor-engine";
+import { plantedClientCatalog, publishedPlantedClientCatalog } from "../helpers/planted-client-catalog";
+import { plantedEngineId } from "../helpers/generator-engine";
+import { plantedSqlEngine, withBacktickSqlWriting } from "../helpers/planted-sql-engine";
 import React from "react";
 // What `lazyRetry` throws when a split view's chunk never arrives, so the fixtures below fail the way production does.
 import { ChunkLoadError } from "@/lib/lazy";
@@ -47,11 +52,13 @@ let originalMatchMedia: typeof window.matchMedia;
 const mockHandleLogout = mock(() => {});
 // Connection Manager
 const mockSetConnections = mock(() => {});
-const mockSetActiveConnection = mock(() => {});
+/** The hook's setter answers whether it selected: true for every pick here unless a test refuses one (FND-1). */
+const mockSetActiveConnection = mock<(next: unknown) => boolean>(() => true);
 const mockSetSchema = mock(() => {});
 const mockFetchSchema = mock(() => {});
 const mockLoadObjects = mock(() => {});
 const mockMarkActiveUsed = mock(() => {});
+const mockReadRunControls = mock(() => Promise.resolve());
 const mockActivateFallback = mock(() => {});
 // Tab Manager
 const mockSetTabs = mock(() => {});
@@ -71,6 +78,7 @@ const mockSetPlaygroundMode = mock(() => {});
 // Query Execution
 const mockExecuteQuery = mock(() => {});
 const mockForceExecuteQuery = mock(() => {});
+const mockProceedSafetyCheck = mock(() => {});
 const mockExecuteHandedOverStatement = mock(() => {});
 const mockCancelQuery = mock(() => {});
 const mockSetSafetyCheckQuery = mock(() => {});
@@ -109,6 +117,7 @@ const mockRevokeObjectURL = mock(() => {});
 // test read a changed prop that no real render produces.
 const STABLE_USER = { username: "admin", role: "admin" };
 const EMPTY_SCHEMA: unknown[] = [];
+const NO_UNAVAILABLE_SAMPLES: unknown[] = [];
 const EMPTY_PENDING_CHANGES: unknown[] = [];
 
 // ---- Hook override objects (spread into mock returns per-test) ----
@@ -120,6 +129,7 @@ let editingOverride: Record<string, unknown> = {};
 let capabilitiesOverride: Record<string, unknown> = {};
 let metadataOverride: Record<string, unknown> = {};
 let txnOverride: Record<string, unknown> = {};
+let storageSyncOverride: Record<string, unknown> = {};
 // The split views whose stub throws on render (X5). A throw from the lazy component lands
 // where a rejected import does, at the lazy element, so it reaches the same boundary.
 const failingSplitViews = new Set<"diagram" | "connection-dialog" | "schema-explorer">();
@@ -159,6 +169,7 @@ mock.module("@/hooks/use-connection-manager", () => ({
     markActiveUsed: mockMarkActiveUsed,
     activateFallback: mockActivateFallback,
     customConnections: true,
+    unavailableSamples: NO_UNAVAILABLE_SAMPLES,
     ...connMgrOverride,
   })),
 }));
@@ -183,6 +194,7 @@ mock.module("@/hooks/use-provider-metadata", () => ({
         editorLanguage: "sql",
       },
     },
+    readRunControls: mockReadRunControls,
     ...metadataOverride,
   })),
 }));
@@ -242,6 +254,7 @@ mock.module("@/hooks/use-query-execution", () => ({
     executeQuery: mockExecuteQuery,
     cancelQuery: mockCancelQuery,
     forceExecuteQuery: mockForceExecuteQuery,
+    proceedSafetyCheck: mockProceedSafetyCheck,
     executeHandedOverStatement: mockExecuteHandedOverStatement,
     safetyCheckQuery: null,
     setSafetyCheckQuery: mockSetSafetyCheckQuery,
@@ -278,6 +291,7 @@ mock.module("@/hooks/use-storage-sync", () => ({
     isReady: true,
     lastSyncedAt: null,
     syncError: null,
+    ...storageSyncOverride,
   })),
 }));
 
@@ -412,9 +426,11 @@ mock.module("@/components/CommandPalette", () => ({
   },
 }));
 
+let capturedSchemaDiagramProps: Record<string, unknown> = {};
 mock.module("@/components/SchemaDiagram", () => ({
-  SchemaDiagram: () => {
+  SchemaDiagram: (props: Record<string, unknown>) => {
     if (failingSplitViews.has("diagram")) throw new ChunkLoadError("Loading chunk 7 failed");
+    capturedSchemaDiagramProps = props;
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const React = require("react");
     return React.createElement("div", { "data-testid": "schemadiagram" }, "SchemaDiagram");
@@ -557,9 +573,15 @@ mock.module("@/components/ui/resizable", () => {
 // The dynamic import resolves against the mock registry instead.
 
 const { default: Studio } = await import("@/components/Studio");
+// After the mocks, as Studio: it imports none of the modules mocked above.
+const { PLANTED_CAPABILITY_ENGINES, packageEngineCapabilities } = await import(
+  "../helpers/package-engine-capabilities"
+);
+const { SQL_EXPORT_REFUSED_SENTENCE } = await import("@/lib/export/result-export");
 import type { DatabaseConnection } from "@/lib/types";
 import type { DatabaseObject } from "@/lib/db/types";
 import type { TreeRowActionHandlers } from "@/components/object-tree/row-actions";
+import type { CreateTableNames } from "@/components/CreateTableModal";
 
 // =============================================================================
 // Test data
@@ -628,6 +650,7 @@ describe("Studio", () => {
     capabilitiesOverride = {};
     metadataOverride = {};
     txnOverride = {};
+    storageSyncOverride = {};
     failingSplitViews.clear();
 
     // Clear trackable mocks
@@ -650,6 +673,7 @@ describe("Studio", () => {
     mockSetPlaygroundMode.mockClear();
     mockExecuteQuery.mockClear();
     mockForceExecuteQuery.mockClear();
+    mockProceedSafetyCheck.mockClear();
     mockExecuteHandedOverStatement.mockClear();
     mockCancelQuery.mockClear();
     mockSetSafetyCheckQuery.mockClear();
@@ -733,6 +757,17 @@ describe("Studio", () => {
     const editor = getByTestId("query-editor");
     expect(editor).not.toBeNull();
     expect(editor.textContent).toBe("QueryEditor");
+  });
+
+  test("shows the storage sync error", () => {
+    storageSyncOverride = { syncError: "Value cannot be sealed" };
+    const { getByTestId } = render(<Studio />);
+    expect(getByTestId("storage-sync-error").textContent).toContain("Value cannot be sealed");
+  });
+
+  test("shows no storage sync error without one", () => {
+    const { queryByTestId } = render(<Studio />);
+    expect(queryByTestId("storage-sync-error")).toBeNull();
   });
 
   test("shows query toolbar", () => {
@@ -939,7 +974,7 @@ describe("Studio", () => {
   });
 
   test("confirming the delete dialog removes connection and updates list", () => {
-    const remaining = [{ id: "c2", type: "mysql", name: "MySQL" }];
+    const remaining = [{ id: "c2", type: "libredb", name: "Oracle" }];
     mockStorageGetConnections.mockReturnValue(remaining);
     connMgrOverride = { activeConnection: pgConn, connections: [pgConn, remaining[0]] };
     render(<Studio />);
@@ -977,7 +1012,7 @@ describe("Studio", () => {
   // through the fallback, which does not count as using it; the person's setter would read a connection whose requests
   // resume billed compute with no click.
   test("deleting the open connection makes the first one left active as a fallback, never as a pick", () => {
-    const remaining = [{ id: "c2", type: "databend", name: "Cloud" }];
+    const remaining = [{ id: "c2", type: "libredb", name: "Cloud" }];
     mockStorageGetConnections.mockReturnValue(remaining);
     connMgrOverride = { activeConnection: pgConn, connections: [pgConn, remaining[0]] };
     render(<Studio />);
@@ -987,6 +1022,39 @@ describe("Studio", () => {
 
     expect(mockActivateFallback).toHaveBeenCalledWith(remaining[0]);
     expect(mockSetActiveConnection).not.toHaveBeenCalled();
+  });
+
+  // FND-1: a connection whose type names no provider is never made active by the page, so the fallback skips it.
+  test("deleting the active connection falls back past a connection whose type names no provider", () => {
+    const unknown = { id: "u1", type: "acmefoo", name: "Acme" };
+    const next = { id: "c2", type: "libredb", name: "Oracle" };
+    mockStorageGetConnections.mockReturnValue([unknown, next]);
+    connMgrOverride = { activeConnection: pgConn, connections: [pgConn, unknown, next] };
+    render(<Studio />);
+
+    act(() => (capturedSidebarProps.onDeleteConnection as (id: string) => void)("c1"));
+    fireEvent.click(within(document.body as HTMLElement).getByText("Delete"));
+
+    expect(mockActivateFallback).toHaveBeenCalledWith(next);
+    expect(mockActivateFallback).not.toHaveBeenCalledWith(unknown);
+  });
+
+  // The page's engine catalog decides the fallback, legacy or package alike: a served package engine's connection is
+  // made active, and one of an engine only refused packages name is skipped as an unknown one is.
+  test("deleting the active connection falls back to a connection of a served package engine listed first", () => {
+    const gone = { id: "g1", type: "acmegone", name: "Acme Gone" };
+    const served = { id: "s1", type: "acmebrowse", name: "Acme Browse" };
+    const next = { id: "c2", type: "libredb", name: "Oracle" };
+    mockStorageGetConnections.mockReturnValue([gone, served, next]);
+    connMgrOverride = { activeConnection: pgConn, connections: [pgConn, gone, served, next] };
+    // Planted beside the published engines, so the active PostgreSQL connection is one the catalog serves.
+    render(<Studio />, { catalog: publishedPlantedClientCatalog(["acmebrowse"], ["acmegone"]).client });
+
+    act(() => (capturedSidebarProps.onDeleteConnection as (id: string) => void)("c1"));
+    fireEvent.click(within(document.body as HTMLElement).getByText("Delete"));
+
+    expect(mockActivateFallback).toHaveBeenCalledWith(served);
+    expect(mockActivateFallback).not.toHaveBeenCalledWith(gone);
   });
 
   /**
@@ -1188,7 +1256,7 @@ describe("Studio", () => {
    * The walked database, handed over with the key (the #1095 review).
    *
    * The panel walked ONE numbered database, and the statement that reads the key cannot say which:
-   * Redis has no database-qualified key syntax, so `GET report:daily` run on the session's database
+   * a key-space walk has no database-qualified key syntax, so `GET report:daily` run on the session's database
    * answers `(nil)` for a key that was just on screen. The number must therefore reach the TAB, and
    * the fourth argument is where this shell hands it over - the third stays the type carrier, and an
    * activation that walked nothing passes no number.
@@ -1263,7 +1331,7 @@ describe("Studio", () => {
   /**
    * A key activated where the engine declares a key kind (spec 4.6).
    *
-   * etcd's `key` kind is `enumeratedBy: "key-browser"`: its value and metadata are read through the
+   * A `key` kind declared `enumeratedBy: "key-browser"` (#1089) has its value and metadata read through the
    * object surface, so activating a key opens that kind's Source tab, addressed by the key alone, and
    * generates and runs nothing. Review Focus 1: every key a path strains reaches the tab as its string.
    */
@@ -1586,36 +1654,47 @@ describe("Studio", () => {
     expect(capturedSidebarProps.deferredForBilledCompute).toBe(false);
   });
 
-  // The live bytes-processed estimate runs only where the connection's explain strategy declares its plan request a
-  // free dry run (BigQuery's), and only for a SQL tab; Studio names no explain format of its own.
+  // The live bytes-processed estimate runs only where the engine's catalog entry states its plan request a free dry run
+  // (`ClientFactsEntry.editor.plan.liveEstimate`), for a connection that answers an explain format, and only for a SQL
+  // tab. The PostgreSQL entry's offer is crafted, so the entry decides, never the engine's type id or a format's name.
   describe("the live dry-run estimate", () => {
     const lastEnabled = () => mockUseDryRunEstimate.mock.calls.at(-1)?.[2];
+    /** The published catalog with the PostgreSQL entry's plan asked while the person types where `liveEstimate`. */
+    const liveCatalog = (liveEstimate: boolean) =>
+      craftedCatalog(defaultClientCatalog(), (catalog) => {
+        engineIn(catalog, "postgres").client.editor.plan = { asked: "request", background: false, liveEstimate };
+      });
+    const format = () => `format-${crypto.randomUUID()}`;
 
-    test("is turned on for a connection whose explain format is a free dry run", () => {
+    test("is turned on where the engine's entry states a live estimate and the connection answers a format", () => {
       mockUseDryRunEstimate.mockClear();
-      connMgrOverride = { activeConnection: { ...pgConn, type: "bigquery" } };
-      capabilitiesOverride = { explainFormat: "bigquery-dryrun" };
-      render(<Studio />);
+      connMgrOverride = { activeConnection: pgConn };
+      capabilitiesOverride = { explainFormat: format() };
+      render(<Studio />, { catalog: liveCatalog(true) });
       expect(lastEnabled()).toBe(true);
     });
 
-    test("control: stays off for any other explain format, for none, and for a tab that is not SQL", () => {
-      for (const explainFormat of ["postgres-json", "snowflake-json", undefined]) {
+    test("control: stays off for an entry with no live estimate, a connection with no format, and a tab that is not SQL", () => {
+      for (const [catalog, explainFormat] of [
+        [liveCatalog(false), format()],
+        [defaultClientCatalog(), format()],
+        [liveCatalog(true), undefined],
+      ] as const) {
         cleanup();
         mockUseDryRunEstimate.mockClear();
         connMgrOverride = { activeConnection: pgConn };
         capabilitiesOverride = { explainFormat };
-        render(<Studio />);
+        render(<Studio />, { catalog });
         expect(lastEnabled()).toBe(false);
       }
       cleanup();
       mockUseDryRunEstimate.mockClear();
-      connMgrOverride = { activeConnection: { ...pgConn, type: "bigquery" } };
-      capabilitiesOverride = { explainFormat: "bigquery-dryrun" };
+      connMgrOverride = { activeConnection: pgConn };
+      capabilitiesOverride = { explainFormat: format() };
       tabMgrOverride = {
         currentTab: { id: "tab-1", name: "Query 1", query: "{}", result: null, isExecuting: false, type: "mongodb" },
       };
-      render(<Studio />);
+      render(<Studio />, { catalog: liveCatalog(true) });
       expect(lastEnabled()).toBe(false);
     });
   });
@@ -1664,6 +1743,13 @@ describe("Studio", () => {
       expect(capturedQueryExecParams.onStatementSent).toBe(mockMarkActiveUsed);
     });
 
+    test("a run is handed the metadata hook's controls read", () => {
+      connMgrOverride = { activeConnection: pgConn };
+      render(<Studio />);
+
+      expect(capturedQueryExecParams.readRunControls).toBe(mockReadRunControls);
+    });
+
     test("opening the mobile Schema tab, the tree of the phone layout, uses the connection, and no other tab does", () => {
       connMgrOverride = { activeConnection: pgConn };
       render(<Studio />);
@@ -1685,6 +1771,27 @@ describe("Studio", () => {
     await waitFor(() => expect(capturedConnectionModalProps.isOpen).toBe(true));
     expect(capturedConnectionModalProps.editConnection).toEqual(pgConn);
   });
+
+  test.each(["desktop", "mobile"] as const)(
+    "hands the hook's unavailable samples to the %s connections list",
+    (surface) => {
+      const unavailableSamples = [
+        {
+          seedId: "sqlite-embedded-sample",
+          name: "Sample (Employees)",
+          reason: "asset-missing",
+          sentence: "This sample's file is not in its provider package, so it was not copied.",
+        },
+      ];
+      connMgrOverride = { unavailableSamples };
+      render(<Studio />);
+      if (surface === "mobile") {
+        act(() => (capturedMobileNavProps.onTabChange as (tab: string) => void)("database"));
+      }
+      const props = surface === "mobile" ? capturedConnectionsListProps : capturedSidebarProps;
+      expect(props.unavailableSamples).toBe(unavailableSamples);
+    },
+  );
 
   // --- onAddConnection ---
   test.each(["desktop", "mobile"])("duplicate opens a detached copy in the %s connection editor", (surface) => {
@@ -1984,7 +2091,9 @@ describe("Studio", () => {
   // backslash would close its literal on a dialect that escapes with one and have
   // the rest of the file read as statements (#290).
   test("exportResults sql-insert quotes a cell for the connected dialect", async () => {
-    connMgrOverride = { activeConnection: { ...pgConn, type: "mysql" as const } };
+    // A planted package engine that quotes names in backticks and escapes a literal's backslash.
+    const planted = plantedSqlEngine({ edit: withBacktickSqlWriting });
+    connMgrOverride = { activeConnection: { ...pgConn, type: planted.engine.id } };
     tabMgrOverride = {
       currentTab: {
         id: "tab-1",
@@ -2000,7 +2109,7 @@ describe("Studio", () => {
         type: "sql",
       },
     };
-    render(<Studio />);
+    render(<Studio />, { catalog: planted.catalog });
     const exportFn = capturedBottomPanelProps.onExportResults as (format: string) => void;
     act(() => exportFn("sql-insert"));
 
@@ -2058,6 +2167,76 @@ describe("Studio", () => {
     const exportFn = capturedBottomPanelProps.onExportResults as (format: string) => void;
     act(() => exportFn("csv"));
     expect(mockCreateObjectURL).not.toHaveBeenCalled();
+  });
+
+  /** A planted package engine's connection active in a catalog serving it, with one row of `users` on screen. */
+  function plantedExport(statesSqlWriting: boolean) {
+    const type = plantedEngineId();
+    const edits = statesSqlWriting
+      ? {}
+      : {
+          [type]: (engine: object) => {
+            delete (engine as Record<string, unknown>).sqlWriting;
+            delete (engine as Record<string, unknown>).migrationDdl;
+          },
+        };
+    const catalog = plantedClientCatalog([type], [], edits).client;
+    const connection = { id: `conn-${type}`, type, name: "Acme", createdAt: new Date("2026-01-01") };
+    connMgrOverride = { activeConnection: connection, connections: [connection] };
+    tabMgrOverride = {
+      currentTab: {
+        id: "tab-1",
+        name: "users",
+        query: "SELECT 1",
+        result: { rows: [{ id: 1, name: "it's" }], fields: ["id", "name"], rowCount: 1, executionTime: 1 },
+        isExecuting: false,
+        type: "sql",
+      },
+    };
+    render(<Studio />, { catalog });
+  }
+
+  /** The text of the `index`th blob the export handed the browser, its byte-order mark taken off. */
+  async function blobText(index: number): Promise<string> {
+    const blob = (mockCreateObjectURL.mock.calls[index] as unknown[])[0] as Blob;
+    return (await blob.text()).replace(/^\uFEFF/, "");
+  }
+
+  test("a provider package engine's results export downloads every format, written from its entry's SQL writing", async () => {
+    plantedExport(true);
+    const exportFn = capturedBottomPanelProps.onExportResults as (format: string) => void;
+    for (const format of ["markdown", "html", "json", "csv", "sql-insert", "sql-ddl"]) act(() => exportFn(format));
+    expect(mockCreateObjectURL).toHaveBeenCalledTimes(6);
+    expect(await blobText(0)).toContain("it's");
+    expect(await blobText(1)).toContain("<table");
+    expect(JSON.parse(await blobText(2))).toEqual([{ id: 1, name: "it's" }]);
+    expect(await blobText(3)).toBe("id,name\n1,it's");
+    expect(await blobText(4)).toBe(`INSERT INTO users ("id", "name") VALUES (1, 'it''s');`);
+    expect(await blobText(5)).toBe(`CREATE TABLE users (\n  "id" BIGINT,\n  "name" TEXT\n);`);
+    expect(mockToast).not.toHaveBeenCalled();
+  });
+
+  test("an engine whose entry states no SQL writing is refused its SQL export with Studio's sentence, and no file is written", async () => {
+    const writeText = mock((_text: string) => Promise.resolve());
+    const originalClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, "clipboard");
+    Object.defineProperty(globalThis.navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      plantedExport(false);
+      const exportFn = capturedBottomPanelProps.onExportResults as (format: string) => void;
+      const copyFn = capturedBottomPanelProps.onCopyResults as (format: string) => void;
+      act(() => exportFn("sql-insert"));
+      await act(async () => copyFn("sql-ddl"));
+      expect(mockCreateObjectURL).not.toHaveBeenCalled();
+      expect(writeText).not.toHaveBeenCalled();
+      const refusal = { title: "SQL export refused", description: SQL_EXPORT_REFUSED_SENTENCE, variant: "destructive" };
+      expect(mockToast.mock.calls).toEqual([[refusal], [refusal]]);
+      act(() => exportFn("csv"));
+      expect(mockCreateObjectURL).toHaveBeenCalledTimes(1);
+      expect(await blobText(0)).toBe("id,name\n1,it's");
+    } finally {
+      if (originalClipboard === undefined) Reflect.deleteProperty(globalThis.navigator, "clipboard");
+      else Object.defineProperty(globalThis.navigator, "clipboard", originalClipboard);
+    }
   });
 
   /**
@@ -2413,6 +2592,12 @@ describe("Studio", () => {
     expect(mockHandleDiscardChanges).toHaveBeenCalled();
   });
 
+  test("with no active connection the form is handed no names", () => {
+    connMgrOverride = { activeConnection: null };
+    render(<Studio />);
+    expect(capturedCreateTableProps.names).toBeUndefined();
+  });
+
   // --- Inline-edit capability gate (#269) ---
   test("asks the connection pulse about the active connection once its metadata answers, and shows its answer in both headers", () => {
     connMgrOverride = { activeConnection: pgConn };
@@ -2545,6 +2730,39 @@ describe("Studio", () => {
     expect(typeof capturedQueryToolbarProps.onExecuteQuery).toBe("function");
   });
 
+  test("an active connection of a provider package's engine offers the transaction controls its session declares, and no Explain, Format or inline edit", () => {
+    const { transaction, tree } = PLANTED_CAPABILITY_ENGINES;
+    const catalog = plantedClientCatalog([transaction, tree]).client;
+    // Editing already switched on in the hook: the gate is the composed answer, not the toggle.
+    editingOverride = { editingEnabled: true };
+    for (const [type, offersTransactions] of [
+      [transaction, true],
+      [tree, false],
+    ] as const) {
+      const connection = { id: `conn-${type}`, type, name: "Acme", createdAt: new Date("2026-01-01") };
+      connMgrOverride = { activeConnection: connection, connections: [connection] };
+      metadataOverride = { metadata: { capabilities: packageEngineCapabilities(type) } };
+      const { unmount } = render(<Studio />, { catalog });
+
+      for (const props of [capturedQueryToolbarProps, capturedMobileHeaderProps]) {
+        const handlers = [
+          props.onBeginTransaction,
+          props.onCommitTransaction,
+          props.onRollbackTransaction,
+          props.onTogglePlayground,
+        ].map((handler) => typeof handler);
+        expect([type, handlers]).toEqual([type, Array(4).fill(offersTransactions ? "function" : "undefined")]);
+        expect(props.onToggleEditing).toBeUndefined();
+        expect(props.editingEnabled).toBe(false);
+        expect(typeof props.onExecuteQuery).toBe("function");
+      }
+      expect(capturedQueryEditorProps.onExplain).toBeUndefined();
+      expect(capturedMobileHeaderProps.offersFormat).toBe(false);
+      expect(capturedBottomPanelProps.editingEnabled).toBe(false);
+      unmount();
+    }
+  });
+
   test("withholds the editing affordance while provider metadata is unresolved", () => {
     // metadata is also null when /api/db/provider-meta fails, so unknown must
     // hide the control rather than fall open (the T3 precedent).
@@ -2598,12 +2816,27 @@ describe("Studio", () => {
   });
 
   // --- QuerySafetyDialog ---
-  test("QuerySafetyDialog onProceed calls forceExecuteQuery", () => {
+  test("QuerySafetyDialog onProceed calls proceedSafetyCheck, which holds the run to its connection", () => {
     queryExecOverride = { safetyCheckQuery: "DROP TABLE users" };
     render(<Studio />);
     const fn = capturedSafetyDialogProps.onProceed as () => void;
     act(() => fn());
-    expect(mockForceExecuteQuery).toHaveBeenCalledWith("DROP TABLE users");
+    // A dialog that asked for no typed value hands none on.
+    expect(mockProceedSafetyCheck).toHaveBeenCalledTimes(1);
+    expect(mockProceedSafetyCheck).toHaveBeenCalledWith();
+    expect(mockForceExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("QuerySafetyDialog is handed the safety check's typed confirmation, and its typed value reaches proceedSafetyCheck", () => {
+    const name = crypto.randomUUID();
+    const typedConfirmation = { type: "connection-name", expected: name, targets: [] };
+    queryExecOverride = { safetyCheckQuery: "DROP TABLE users", safetyCheckTypedConfirmation: typedConfirmation };
+    render(<Studio />);
+    expect(capturedSafetyDialogProps.typedConfirmation).toEqual(typedConfirmation);
+    const fn = capturedSafetyDialogProps.onProceed as (typed?: string) => void;
+    act(() => fn(name));
+    expect(mockProceedSafetyCheck).toHaveBeenCalledWith(name);
+    expect(mockForceExecuteQuery).not.toHaveBeenCalled();
   });
 
   test("QuerySafetyDialog is handed the active connection's name, which a typed confirmation of it asks for (#1089)", () => {
@@ -2665,8 +2898,7 @@ describe("Studio", () => {
   // --- profiler/codegen/testdata callbacks ---
   //
   // On the mobile schema tab since the sidebar became the object tree: these four are
-  // what `docs/superpowers/works/task-07-report.md` records as reachable from one surface
-  // only until something re-homes them.
+  // reachable from one surface only until something re-homes them.
   test("onProfileTable opens profiler", () => {
     connMgrOverride = { activeConnection: pgConn };
     const { queryByTestId } = render(<Studio />);
@@ -2714,6 +2946,31 @@ describe("Studio", () => {
     const fn = capturedSidebarProps.onShowDiagram as () => void;
     await act(async () => fn());
     expect(queryByTestId("schemadiagram")).not.toBeNull();
+  });
+
+  // A failed catalog read empties the schema the diagram draws, so the diagram is handed the
+  // read's error and a way to ask again, and does not wait on a read that already ended.
+  test("the diagram is handed the catalog read's error, its loading state and a retry of the read", async () => {
+    connMgrOverride = { activeConnection: pgConn, schemaError: "database is locked", isLoadingSchema: false };
+    render(<Studio />);
+    await act(async () => (capturedSidebarProps.onShowDiagram as () => void)());
+    mockFetchSchema.mockClear();
+
+    expect(capturedSchemaDiagramProps.schemaError).toBe("database is locked");
+    expect(capturedSchemaDiagramProps.isLoadingSchema).toBe(false);
+    act(() => (capturedSchemaDiagramProps.onRetrySchema as () => void)());
+    expect(mockFetchSchema).toHaveBeenCalledTimes(1);
+    expect(mockFetchSchema).toHaveBeenCalledWith(pgConn);
+  });
+
+  test("with no connection active, the diagram's retry reads nothing", async () => {
+    connMgrOverride = { schemaError: "database is locked" };
+    render(<Studio />);
+    await act(async () => (capturedSidebarProps.onShowDiagram as () => void)());
+    mockFetchSchema.mockClear();
+
+    act(() => (capturedSchemaDiagramProps.onRetrySchema as () => void)());
+    expect(mockFetchSchema).not.toHaveBeenCalled();
   });
 
   // A split view whose chunk never arrives must not take the shell down with it (X5).
@@ -2852,30 +3109,40 @@ describe("Studio", () => {
     expect(result[0].type).toBe("sql");
   });
 
-  test("connection-change effect retypes tabs to redis when the provider declares that dialect (#427)", () => {
-    // Redis declares queryLanguage "json"; before #427 the json rung matched
-    // first and the redis arm below it was unreachable dead code.
-    connMgrOverride = { activeConnection: pgConn };
-    capabilitiesOverride = { queryLanguage: "json", queryDialect: "redis" };
-    render(<Studio />);
+  test("connection-change effect retypes tabs to a planted engine's tab type when its provider declares that dialect (#427)", () => {
+    // The engine declares queryLanguage "json" with a dialect of its own; before #427 the json rung matched
+    // first and the dialect's arm below it was unreachable dead code.
+    const planted = plantedEditorEngine();
+    connMgrOverride = { activeConnection: { ...pgConn, type: planted.engine.id } };
+    capabilitiesOverride = { queryLanguage: "json", queryDialect: planted.capabilities.queryDialect };
+    render(<Studio />, { catalog: planted.catalog });
     const updater = (mockSetTabs.mock.calls[0] as unknown[])[0] as (prev: unknown[]) => Array<{ type: string }>;
     const result = updater([
       { id: "tab-1", name: "Query 1", query: "GET k", result: null, isExecuting: false, type: "sql" },
     ]);
-    expect(result[0].type).toBe("redis");
+    expect(result[0].type).toBe(planted.engine.client.editor.tabType);
   });
 
-  test("connection-change effect retypes tabs to etcd when the provider declares that dialect (#1089)", () => {
-    // etcd declares queryLanguage "json" too, with a dialect of its own, so the ladder's etcd rung sits
-    // above the json rung and the tab is not retyped to mongodb.
-    connMgrOverride = { activeConnection: pgConn };
-    capabilitiesOverride = { queryLanguage: "json", queryDialect: "etcd" };
-    render(<Studio />);
+  test("a planted package engine's active connection renders Studio, its tabs typed and rendered by its entry", () => {
+    // The tab type and the editor's Monaco language are read from the served engine's catalog entry, whatever the
+    // declared capabilities say: the SQL capabilities of this file's metadata stub stay as they are.
+    const planted = plantedEditorEngine();
+    // The engine has no row in any table of bundled rows: Studio and its editor draw it from its entry alone.
+    const { tabType } = planted.engine.client.editor;
+    connMgrOverride = { activeConnection: { ...pgConn, id: "p1", type: planted.engine.id } };
+    tabMgrOverride = {
+      currentTab: { id: "tab-1", name: "Query 1", query: "{}", result: null, isExecuting: false, type: tabType },
+    };
+    render(<Studio />, { catalog: planted.catalog });
+
     const updater = (mockSetTabs.mock.calls[0] as unknown[])[0] as (prev: unknown[]) => Array<{ type: string }>;
-    const result = updater([
-      { id: "tab-1", name: "Query 1", query: "get /app/ --prefix", result: null, isExecuting: false, type: "sql" },
+    const retyped = updater([
+      { id: "tab-1", name: "Query 1", query: "SELECT 1", result: null, isExecuting: false, type: "sql" },
     ]);
-    expect(result[0].type).toBe("etcd");
+    expect(retyped[0]?.type).toBe(tabType);
+    expect(capturedQueryEditorProps.language).toBe(planted.engine.client.editor.tabEditor.monacoId);
+    expect(capturedQueryEditorProps.language).toBe("json");
+    expect(capturedQueryEditorProps.databaseType).toBe(planted.engine.id);
   });
 
   // --- exportResults sql-ddl type mapping ---
@@ -2920,6 +3187,19 @@ describe("Studio", () => {
     act(() => selectFn(pgConn));
     expect(mockSetActiveConnection).toHaveBeenCalledWith(pgConn);
     expect(queryByTestId("connections-list")).toBeNull();
+  });
+
+  test("a refused pick keeps the mobile connections list open", () => {
+    const unknown = { id: "u1", type: "acmefoo", name: "Acme" };
+    connMgrOverride = { connections: [pgConn, unknown] };
+    const { queryByTestId } = render(<Studio />);
+    act(() => (capturedMobileNavProps.onTabChange as (tab: string) => void)("database"));
+    mockSetActiveConnection.mockImplementationOnce(() => false);
+
+    act(() => (capturedConnectionsListProps.onSelectConnection as (c: unknown) => void)(unknown));
+
+    expect(mockSetActiveConnection).toHaveBeenCalledWith(unknown);
+    expect(queryByTestId("connections-list")).not.toBeNull();
   });
 
   /*
@@ -3164,6 +3444,14 @@ describe("Studio", () => {
     const fn = capturedQueryEditorProps.onContentChange as (val: string) => void;
     act(() => fn("SELECT 2"));
     expect(mockUpdateTabById).toHaveBeenCalledWith("tab-1", { query: "SELECT 2" });
+  });
+
+  test("QueryEditor, the Test Data dialog and the import dialog are handed the active connection's type, which picks an SQL engine's quoting", () => {
+    connMgrOverride = { activeConnection: { ...pgConn, type: "libredb" } };
+    render(<Studio />);
+    expect(capturedQueryEditorProps.databaseType).toBe("libredb");
+    expect(capturedTestDataProps.databaseType).toBe("libredb");
+    expect(capturedDataImportProps.databaseType).toBe("libredb");
   });
 
   test("QueryEditor onExplain executes explain query", () => {

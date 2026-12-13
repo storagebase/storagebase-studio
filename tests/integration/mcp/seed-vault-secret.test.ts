@@ -2,23 +2,31 @@
  * A seed's `${vault:...}` secret on MCP: read when a tool opens the connection, as the editor and agent routes read it,
  * and never written into an MCP answer, a log line or an audit event.
  *
- * Driven through /api/mcp with a token minted at run time. The Vault answer is a stub and the Postgres open is stopped
- * after it read its password, so the secret is a marker the test can look for everywhere it could land, and the
- * provider's own copy of it is the proof that it was in play.
+ * Driven through /api/mcp with a token minted at run time. The Vault answer is a stub, and PostgreSQL, served from its
+ * provider package (#3177), is served over an implementation whose open is stopped after it read its password
+ * (`stoppedOpenImpl`), so the secret is a marker the test can look for everywhere it could land, and the package's own
+ * copy of it is the proof that it was in play.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test, beforeAll } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as route from "@/app/api/mcp/route";
 import { getServerAuditBuffer } from "@/lib/audit";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
-import { PostgresProvider } from "@/lib/db/providers/sql/postgres";
+import { PROVIDER_TEXT_WITHHELD } from "@/lib/db/operations/provider-text";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { logger } from "@/lib/logger";
 import { resetVaultCache } from "@/lib/seed/vault-client";
 import { pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../../helpers/mcp-fixtures";
+import { servingCommittedPackageOver, stoppedOpenImpl } from "../../helpers/committed-package-catalog";
 import { connectClient, routeServe, type TestClient } from "../../helpers/mcp-harness";
 import { mintTestToken, useMcpChannel } from "../../helpers/mcp-token";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+
+beforeAll(() => installHostCore(createHostCore(), "test"));
+afterAll(forgetHostCore);
 
 pinMcpTestEnvironment();
 
@@ -38,6 +46,22 @@ let session: TestClient | null = null;
 let written: string[] = [];
 let opened: unknown[] = [];
 const spies: { mockRestore(): void }[] = [];
+/** The error the package's open fails with, handed the password it was opened with; a case may state its own. */
+let stop: (password: unknown) => Error;
+const stopHere = () => new Error("the test stopped the open here");
+
+beforeAll(async () =>
+  installServerCatalog(
+    await servingCommittedPackageOver(
+      "provider-postgres",
+      stoppedOpenImpl((ctx) => {
+        opened.push(ctx.connection.password);
+        return stop(ctx.connection.password);
+      }),
+    ),
+  ),
+);
+afterAll(forgetServerCatalog);
 
 function vaultAnswers(status: number, body: unknown): void {
   globalThis.fetch = (async () =>
@@ -90,12 +114,7 @@ beforeEach(async () => {
   written = [];
   opened = [];
   captureOutput();
-  spies.push(
-    spyOn(PostgresProvider.prototype, "connect").mockImplementation(async function (this: PostgresProvider) {
-      opened.push(this.config.password);
-      throw new Error("the test stopped the open here");
-    }),
-  );
+  stop = stopHere;
 });
 
 afterEach(async () => {
@@ -128,6 +147,27 @@ describe("a secret a seed reads from Vault", () => {
     expect(opened).toEqual([MARKER, MARKER]);
     expect(everythingSent(answers)).not.toContain(MARKER);
     expect(written.join("\n")).not.toContain(MARKER);
+  });
+});
+
+describe("a provider's error that echoes the Vault-resolved password", () => {
+  test("a provider's error that echoes the Vault-resolved password is withheld", async () => {
+    const resolved = crypto.randomUUID();
+    vaultAnswers(200, { data: { data: { password: resolved } } });
+    seedWarehouse("${vault:secret/data/mcp/warehouse#password}");
+    stop = (password) => new Error(`password authentication failed for ${String(password)}`);
+
+    const inspected = await call("inspect_schema", { connection_id: "seed:warehouse" });
+    const read = await call("run_read_query", { connection_id: "seed:warehouse", sql: "SELECT 1" });
+
+    // The control: the provider was handed the resolved secret, which the listed connection never holds.
+    expect(opened).toEqual([resolved, resolved]);
+    for (const answer of [inspected, read]) {
+      expect(answer.isError).toBe(true);
+      expect(JSON.stringify(answer)).toContain(PROVIDER_TEXT_WITHHELD);
+    }
+    expect(everythingSent([inspected, read])).not.toContain(resolved);
+    expect(written.join("\n")).not.toContain(resolved);
   });
 });
 

@@ -1,9 +1,9 @@
 /**
  * createNodeTransport's method check.
  *
- * NodeRequest types the method as "GET" | "POST", and the byte transport already checks its own pair at runtime. A
- * method that reaches the text transport past the type, through a cast or a value read from elsewhere, is refused
- * before any socket, so a read-only caller cannot send DELETE by mistake. The listeners count the connections they
+ * NodeRequest types the method as "GET" | "POST" | "DELETE", and the byte transport already checks its own pair at
+ * runtime. A method that reaches the text transport past the type, through a cast or a value read from elsewhere, is
+ * refused before any socket, so a caller cannot send PUT or PATCH by mistake. The listeners count the connections they
  * accept, so "no socket" is measured on the server side.
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -11,9 +11,10 @@ import { DatabaseConfigError } from "@/lib/db/errors";
 import { endpointUrl, httpOrigin } from "@/lib/db/http/endpoint";
 import { createNodeTransport, type NodeRequest, type NodeTransport } from "@/lib/db/http/node-transport";
 import { closeAll, httpListener, jsonAnswer, type Listener } from "../../../helpers/node-transport-fixtures";
+import { ALLOWS_PRIVATE_HOSTS } from "../../../helpers/egress-decisions";
 
 const MIB = 1024 * 1024;
-const INVALID_METHOD = "Invalid method: this transport sends GET and POST only";
+const INVALID_METHOD = "Invalid method: this transport sends GET, POST and DELETE only";
 
 const transports: NodeTransport[] = [];
 afterEach(async () => {
@@ -22,8 +23,14 @@ afterEach(async () => {
 });
 
 function connect(listener: Listener) {
-  const origin = httpOrigin("http", "127.0.0.1", listener.port);
-  const transport = createNodeTransport({ origin, tls: null, maxSockets: 4, headers: {} });
+  const origin = httpOrigin("http", "127.0.0.1", listener.port, ALLOWS_PRIVATE_HOSTS);
+  const transport = createNodeTransport({
+    origin,
+    tls: null,
+    maxSockets: 4,
+    egress: ALLOWS_PRIVATE_HOSTS,
+    headers: {},
+  });
   transports.push(transport);
   return { transport, url: (path: string) => endpointUrl(origin, path) };
 }
@@ -41,9 +48,8 @@ async function failure(run: () => Promise<unknown>): Promise<Error> {
   throw new Error("expected the call to reject");
 }
 
-describe("a method other than GET or POST is refused before any socket", () => {
+describe("a method other than GET, POST or DELETE is refused before any socket", () => {
   test.each([
-    ["DELETE", "DELETE"],
     ["PUT", "PUT"],
     ["PATCH", "PATCH"],
     ["HEAD", "HEAD"],
@@ -63,13 +69,13 @@ describe("a method other than GET or POST is refused before any socket", () => {
     expect(listener.seen).toEqual([]);
   });
 
-  test("the method is checked before the cap and the URL: a DELETE with a zero cap and a foreign URL names the method", async () => {
+  test("the method is checked before the cap and the URL: a PUT with a zero cap and a foreign URL names the method", async () => {
     const listener = await httpListener(jsonAnswer(200, "{}"));
     const { transport } = connect(listener);
     const error = await failure(() =>
       transport.request(
         get(`http://127.0.0.1:${listener.port + 1}/items`, {
-          method: "DELETE" as unknown as NodeRequest["method"],
+          method: "PUT" as unknown as NodeRequest["method"],
           maxResponseBytes: 0,
         }),
       ),

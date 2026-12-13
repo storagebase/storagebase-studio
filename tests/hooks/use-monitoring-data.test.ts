@@ -8,6 +8,8 @@ import { mockGlobalFetch, restoreGlobalFetch } from "../helpers/mock-fetch";
 
 import { useMonitoringData } from "@/hooks/use-monitoring-data";
 import type { DatabaseConnection } from "@/lib/types";
+import path from "node:path";
+import { readFileSync } from "node:fs";
 
 // =============================================================================
 // Test Data
@@ -506,6 +508,44 @@ describe("useMonitoringData", () => {
       outcome = await unselected.current.runMaintenanceOutcome("vacuum");
     });
     expect(outcome).toEqual({ success: false });
+  });
+
+  test("a connection whose panels are not read sends no monitoring read, and still runs its maintenance and kill with their toasts", async () => {
+    const fetchMock = mockGlobalFetch({
+      "/api/db/monitoring": { ok: true, json: mockMonitoringResponse },
+      "/api/db/maintenance": { ok: true, json: { success: true, message: "VACUUM completed" } },
+    });
+    const monitoringReads = () =>
+      fetchMock.mock.calls.filter((call) => typeof call[0] === "string" && call[0].includes("/api/db/monitoring"))
+        .length;
+    const { result } = renderHook(() => useMonitoringData(mockConnection, undefined, undefined, false));
+    await act(async () => {
+      result.current.setRefreshInterval(100);
+      result.current.setAutoRefresh(true);
+    });
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    let outcome: unknown;
+    await act(async () => {
+      outcome = await result.current.runMaintenanceOutcome("vacuum");
+    });
+    expect(outcome).toEqual({ success: true });
+    expect(mockToastSuccess).toHaveBeenCalledWith("VACUUM completed");
+    let killed = false;
+    await act(async () => {
+      killed = await result.current.killSession(7);
+    });
+    expect(killed).toBe(true);
+    expect(mockToastSuccess).toHaveBeenCalledWith("Session 7 terminated successfully");
+
+    expect(monitoringReads()).toBe(0);
+    expect(result.current.data).toBeNull();
+    expect(result.current.loading).toBe(false);
+    act(() => {
+      result.current.setAutoRefresh(false);
+    });
   });
 
   // ── killSession returns false when connection is null ──────────────────
@@ -1104,6 +1144,50 @@ describe("useMonitoringData", () => {
     });
   });
 
+  // ── A switch shows none of the previous connection's payload ──────────
+  // The payload belongs to the selection that read it, as history does: a connection whose read is refused must
+  // answer its own error and no data, never the previous connection's panels under its own name.
+
+  test("a connection switch shows none of the previous connection's data, and a refused read is the new one's error", async () => {
+    const refused: DatabaseConnection = { ...mockConnection, id: "mon-k8s-refused", name: "Refused cluster" };
+
+    let releaseRefused: (() => void) | undefined;
+    const refusedLanded = new Promise<void>((resolve) => {
+      releaseRefused = resolve;
+    });
+
+    mockGlobalFetch({
+      "/api/db/monitoring": async (req) => {
+        const body = (await req.json()) as { connection: DatabaseConnection };
+        if (body.connection.id === refused.id) {
+          await refusedLanded;
+          return { ok: false, status: 400, json: { error: "overview read refused" } };
+        }
+        return { ok: true, json: mockMonitoringResponse };
+      },
+    });
+
+    const { result, rerender } = renderHook(({ conn }) => useMonitoringData(conn), {
+      initialProps: { conn: mockConnection as DatabaseConnection },
+    });
+
+    await waitFor(() => {
+      expect(result.current.data).not.toBeNull();
+    });
+
+    rerender({ conn: refused });
+
+    // The window before the new connection's answer lands holds none of the previous one's payload.
+    expect(result.current.data).toBeNull();
+
+    releaseRefused?.();
+
+    await waitFor(() => {
+      expect(result.current.error).toBe("overview read refused");
+    });
+    expect(result.current.data).toBeNull();
+  });
+
   // ── Returning after a failed excursion starts a fresh chart ───────────
 
   test("returning to a connection after a failed one starts a fresh history", async () => {
@@ -1369,5 +1453,27 @@ describe("useMonitoringData previewMaintenance (spec 3.11)", () => {
 
     await expect(result.current.previewMaintenance("compact", "users")).rejects.toThrow("No connection is selected");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+const ROOT = path.resolve(import.meta.dir, "../..");
+const read = (relative: string): string => readFileSync(path.join(ROOT, relative), "utf8");
+/** Prose is one sentence per line, so a sentence that spans lines is compared with its line breaks read as spaces. */
+const flat = (text: string): string => text.replace(/\s*\n\s*/g, " ");
+
+describe("the kill a refused session gets", () => {
+  test("a refused kill throws the provider's message and shows it as an error toast (cl-ops F2)", () => {
+    const hook = read("src/hooks/use-monitoring-data.ts");
+    expect(hook).toContain('throw new Error(result.error || "Failed to kill session");');
+    expect(hook).toContain("toast.error(errorMessage);");
+  });
+
+  test("the Sessions panel asks before it terminates, and the hook reports the session terminated (U98)", () => {
+    // The panel's copy as the shared UI holds it today; U98 changes both.
+    expect(read("src/components/monitoring/tabs/SessionsTab.tsx")).toContain("Terminate Session?");
+    const dialog =
+      "will forcefully end the connection and may cause data loss if the session has uncommitted transactions";
+    expect(flat(read("src/components/monitoring/tabs/SessionsTab.tsx"))).toContain(dialog);
+    expect(read("src/hooks/use-monitoring-data.ts")).toContain("`Session ${pid} terminated successfully`");
   });
 });

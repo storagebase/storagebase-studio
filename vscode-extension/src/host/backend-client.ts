@@ -9,6 +9,7 @@ import {
   type MessageConnection,
   ResponseError,
 } from "vscode-jsonrpc";
+import type { RunConfirmationOffer } from "@/lib/api/run-confirmation";
 import type {
   BackendApi,
   BackendErrorCode,
@@ -19,6 +20,7 @@ import type {
   ContainersParams,
   CountsParams,
   DescribeParams,
+  EngineCatalog,
   ListParams,
   ParseParams,
   ProviderDescription,
@@ -39,6 +41,8 @@ export class BackendError extends Error {
   readonly retryable?: boolean;
   readonly details?: unknown;
   readonly fixStatement?: string;
+  /** On a CONFIRMATION_REQUIRED only: the offer the run gate answered, which the host asks the person about. */
+  readonly confirmation?: RunConfirmationOffer;
 
   constructor(
     readonly status: number,
@@ -52,6 +56,7 @@ export class BackendError extends Error {
     this.retryable = more.retryable;
     this.details = more.details;
     this.fixStatement = more.fixStatement;
+    this.confirmation = more.confirmation;
   }
 }
 
@@ -71,8 +76,8 @@ export class BackendExitedError extends Error {
 /**
  * The codes of a failed connection/open that offer Enter Credentials, read from data.code only, never the message.
  * CONNECTION_ERROR is here because the v0 providers wrap a refused login in ConnectionError, so a wrong password
- * answers 503 CONNECTION_ERROR on postgres, mssql, mysql and mongodb and the host cannot tell it from an unreachable
- * server; the offer is harmless there. D387 in docs/BACKLOG.md narrows this back to AUTH_ERROR.
+ * answers 503 CONNECTION_ERROR on the engines whose provider does so, and the host cannot tell it from an unreachable
+ * server; the offer is harmless there. D387 in the backlog narrows this back to AUTH_ERROR.
  */
 const CREDENTIALS_OFFER_CODES: ReadonlySet<BackendErrorCode | null> = new Set<BackendErrorCode>([
   "AUTH_ERROR",
@@ -94,6 +99,12 @@ export interface ConnectionSource {
   /** After an open answered AUTH_ERROR or CONNECTION_ERROR: undefined when the profile lists no secretFields, else the read with the values typed again. */
   reask(connectionId: string, error: BackendError): Promise<SourcedConnection | undefined>;
   revision(connectionId: string): number;
+}
+
+/** The catalogue a backend answered engines/list with, and the generation of the child that answered it. */
+export interface ServedCatalog {
+  readonly generation: number;
+  readonly catalog: EngineCatalog;
 }
 
 /** Where and at what a connection was opened: the numbers only, so the host keeps no secret past a call. */
@@ -251,6 +262,16 @@ export class BackendClient implements BackendApi {
   async listEngines(params: Record<string, never>): Promise<Answer<"listEngines">> {
     const { connection } = await this.link.connection();
     return await this.request<Answer<"listEngines">>(connection, METHODS.listEngines, params);
+  }
+
+  /**
+   * engines/list on the current child, with that child's generation: the connection is taken once and the request
+   * sent on it, so the generation is the one of the child that answered, whatever the supervisor does afterwards.
+   */
+  async servedCatalog(): Promise<ServedCatalog> {
+    const { connection, generation } = await this.link.connection();
+    const catalog = await this.request<EngineCatalog>(connection, METHODS.listEngines, {});
+    return { generation, catalog };
   }
 
   /** Reads no connection and records nothing; the text is a credential the host keeps no copy of. */

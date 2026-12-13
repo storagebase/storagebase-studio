@@ -2,22 +2,24 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import ts from "typescript";
-import { SQL_WRITING } from "@/lib/db/sql-writing";
-import { ENGINE_MODULES, ROOT, TYPED_LITERAL_MODULES, type EngineModule } from "./engine-modules";
+import { ENGINE_MODULES, REGISTRY_INDEX, ROOT, TYPED_LITERAL_MODULES, type EngineModule } from "./engine-modules";
 
 /**
- * The seam between one engine's SQL writing module and every other one (spec 5.3).
+ * The seam between one engine's SQL writing functions and every other engine's (spec 5.3).
  *
- * An engine module imports the contract's `types.ts`, `shared.ts` and the engine-neutral
- * export leaf `export-shared.ts` (spec 5.3 [T1]), plus the sibling its typed writer lives in
- * when that is large (spec 5.3), and nothing else, so no module can reach
- * another engine's rules or the registry that holds them all; a type
- * import of `@/lib/types` is allowed because it emits no code. A sibling is held to the
- * same rule and is imported under `src/` by its owner only. The registry imports each
- * engine module once, and the two named specs stay the registry's own. Every module, every
- * sibling and the export leaf also load first in a fresh process without a
- * `ReferenceError` (Review Focus 4), which is what a typed writer or provider importing
- * one directly would do. The export path itself imports no engine's module (spec 5.4).
+ * Each engine's SQL writing row is composed from its declaration, and the registry imports
+ * only the modules that hold a function Studio's SQL writing function table binds for one
+ * engine: the typed writer siblings and the five modules that hold an engine's own function.
+ * Such a module imports the contract's `types.ts`, `shared.ts` and the engine-neutral export
+ * leaf `export-shared.ts` (spec 5.3 [T1]), plus its engine's typed writer sibling, and
+ * nothing else, so no module can reach another engine's functions or the registry that binds
+ * them all; a type import of `@/lib/types` is allowed because it emits no code. A sibling is
+ * held to the same rule and is imported under `src/` by the SQL writing index and its
+ * engine's own function module only. The registry imports each module once, and the named
+ * spec stays the registry's own. Every module, every sibling and the export leaf also load
+ * first in a fresh process without a `ReferenceError` (Review Focus 4), which is what a
+ * typed writer or provider importing one directly would do. The export path itself imports
+ * no engine's module (spec 5.4).
  *
  * Imports are read off the TypeScript AST: static imports and exports, `import("x")` and
  * `require("x")` with a literal specifier.
@@ -28,7 +30,7 @@ const ALLOWED = new Set([
   "@/lib/db/sql-writing/export-shared",
 ]);
 const TYPE_ONLY_ALLOWED = new Set(["@/lib/types"]);
-const NAMED_SPECS = ["@/lib/db/sql-writing/no-connection", "@/lib/db/sql-writing/unknown-type"];
+const NAMED_SPECS = ["@/lib/db/sql-writing/no-connection"];
 
 interface ImportRef {
   readonly specifier: string;
@@ -67,11 +69,11 @@ function importsOf(file: string, text = readFileSync(file, "utf8")): ImportRef[]
   return refs;
 }
 
-/** `src/lib/db/providers/sql/mysql-sql-writing.ts` as the alias `@/lib/db/providers/sql/mysql-sql-writing`. */
+/** `src/lib/db/providers/sql/<id>-sql-writing.ts` as the alias `@/lib/db/providers/sql/<id>-sql-writing`. */
 const aliasOf = (repoPath: string): string => `@/${repoPath.replace(/^src\//, "").replace(/\.ts$/, "")}`;
 
 /**
- * The specifiers an engine module may reach its own typed writer sibling by (spec 5.3):
+ * The specifiers a module may reach its engine's typed writer sibling by (spec 5.3):
  * `./typed-literals` beside a `<id>/sql-writing.ts`, `./<id>-typed-literals` beside an
  * `<id>-sql-writing.ts`, or the sibling's alias. An engine with no sibling has none.
  */
@@ -91,7 +93,15 @@ const forbiddenImports = (file: string, text?: string, own: readonly string[] = 
 
 /** What `types.ts` or `shared.ts` imports beyond a type-only import of the contract's types; both are leaves. */
 const LEAF_TYPE_ONLY_ALLOWED = new Set(["./types", "@/lib/db/sql-writing/types", "@/lib/types", "@/lib/non-finite"]);
-const LEAVES = ["types.ts", "shared.ts"].map((name) => join(ROOT, "src", "lib", "db", "sql-writing", name));
+const TYPES_LEAF = join(ROOT, "src", "lib", "db", "sql-writing", "types.ts");
+const SHARED_LEAF = join(ROOT, "src", "lib", "db", "sql-writing", "shared.ts");
+/**
+ * The SDK's SQL entry, which holds Studio's shared SQL writing functions and imports nothing outside its own directory
+ * (tests/unit/lib/agent/plan-draft-boundary.test.ts): the one module the two leaves take values from besides the
+ * export leaf's non-finite words.
+ */
+const SDK_SQL = "@libredb/provider-sdk/sql";
+const SHARED_LEAF_ALLOWED: ReadonlySet<string> = new Set([SDK_SQL]);
 
 const leafViolations = (file: string, text?: string, valueAllowed: ReadonlySet<string> = new Set()): string[] =>
   importsOf(file, text)
@@ -101,11 +111,17 @@ const leafViolations = (file: string, text?: string, valueAllowed: ReadonlySet<s
     .map(({ specifier, typeOnly }) => (typeOnly ? `type ${specifier}` : specifier));
 
 /**
- * The engine-neutral export helpers (spec 5.3): a leaf one level up, which may also take
- * values from `shared.ts` and `@/lib/non-finite`, and still nothing from the export path.
+ * The engine-neutral export helpers (spec 5.3): a leaf beside `shared.ts`, which takes values
+ * from the SDK's SQL entry and `@/lib/non-finite` alone, and nothing from the export path.
  */
 const EXPORT_LEAF = join(ROOT, "src", "lib", "db", "sql-writing", "export-shared.ts");
-const EXPORT_LEAF_ALLOWED = new Set(["./shared", "@/lib/db/sql-writing/shared", "@/lib/non-finite"]);
+const EXPORT_LEAF_ALLOWED: ReadonlySet<string> = new Set([SDK_SQL, "@/lib/non-finite"]);
+
+/** The modules a leaf takes values from, in the order it imports them. */
+const valueImports = (file: string): string[] =>
+  importsOf(file)
+    .filter(({ typeOnly }) => !typeOnly)
+    .map(({ specifier }) => specifier);
 
 const SRC = join(ROOT, "src");
 
@@ -152,17 +168,28 @@ const importersOf = (target: string): string[] =>
 
 describe("SQL writing seam", () => {
   // Every engine module may import these two, so an import here reaches every engine transitively.
-  for (const leaf of LEAVES) {
-    test(`${leaf.slice(ROOT.length + 1)}: imports nothing but types`, () => {
-      expect(leafViolations(leaf)).toEqual([]);
-    });
-  }
+  test("src/lib/db/sql-writing/types.ts: imports nothing but types", () => {
+    expect(leafViolations(TYPES_LEAF)).toEqual([]);
+  });
+
+  test("src/lib/db/sql-writing/shared.ts: takes its values from the SDK's SQL entry alone, and types beside them", () => {
+    expect(leafViolations(SHARED_LEAF, undefined, SHARED_LEAF_ALLOWED)).toEqual([]);
+    expect(valueImports(SHARED_LEAF)).toEqual([SDK_SQL]);
+  });
 
   test("a planted import in a leaf is caught", () => {
-    const shared = LEAVES[1];
-    expect(leafViolations(shared, `import { quoteIdentifier } from "@/lib/sql/identifier";\n`)).toEqual([
-      "@/lib/sql/identifier",
-    ]);
+    const shared = SHARED_LEAF;
+    expect(
+      leafViolations(shared, `import { quoteIdentifier } from "@/lib/sql/identifier";\n`, SHARED_LEAF_ALLOWED),
+    ).toEqual(["@/lib/sql/identifier"]);
+    // Another SDK entry is not the SQL entry: the manifest entry carries the validator and its dependency.
+    expect(
+      leafViolations(
+        shared,
+        `import { validateManifest } from "@libredb/provider-sdk/manifest";\n`,
+        SHARED_LEAF_ALLOWED,
+      ),
+    ).toEqual(["@libredb/provider-sdk/manifest"]);
     expect(leafViolations(shared, `import type { X } from "@/lib/export/result-export";\n`)).toEqual([
       "type @/lib/export/result-export",
     ]);
@@ -170,8 +197,9 @@ describe("SQL writing seam", () => {
     expect(leafViolations(shared, `import type { SqlWritingSpec } from "./types";\n`)).toEqual([]);
   });
 
-  test("export-shared.ts: imports only the shared leaf, the non-finite words and types", () => {
+  test("export-shared.ts: takes its values from the SDK's SQL entry and the non-finite words alone, and types beside them", () => {
     expect(leafViolations(EXPORT_LEAF, undefined, EXPORT_LEAF_ALLOWED)).toEqual([]);
+    expect(valueImports(EXPORT_LEAF).sort()).toEqual([SDK_SQL, "@/lib/non-finite"].sort());
   });
 
   test("a planted import in the export leaf is caught", () => {
@@ -182,32 +210,29 @@ describe("SQL writing seam", () => {
         EXPORT_LEAF_ALLOWED,
       ),
     ).toEqual(["@/lib/export/result-export"]);
+    expect(leafViolations(EXPORT_LEAF, `import { literalBackslash } from "./shared";\n`, EXPORT_LEAF_ALLOWED)).toEqual([
+      "./shared",
+    ]);
   });
 
-  test("the modules on disk are the registry's rows", () => {
-    expect(ENGINE_MODULES.map(({ id }) => id).sort()).toEqual(Object.keys(SQL_WRITING).sort());
+  test("the registry imports no engine's function module", () => {
+    // PostgreSQL's typed literals, the last module of an engine's own, left with its move into its provider package
+    // (#3177): an engine's SQL writing functions are its package's.
+    expect(ENGINE_MODULES.map(({ repoPath }) => repoPath)).toEqual([]);
   });
 
   for (const engine of ENGINE_MODULES) {
-    test(`${engine.id}: imports only the contract's types and shared building blocks`, () => {
+    test(`${engine.repoPath}: imports only the contract's types and shared building blocks`, () => {
       expect({
-        id: engine.id,
+        path: engine.repoPath,
         forbidden: forbiddenImports(engine.absPath, undefined, ownTypedLiterals(engine)),
-      }).toEqual({ id: engine.id, forbidden: [] });
+      }).toEqual({ path: engine.repoPath, forbidden: [] });
     });
   }
 
-  test("the typed writer siblings on disk and their owners", () => {
-    expect(TYPED_LITERAL_MODULES.map(({ ownerId }) => ownerId)).toEqual([
-      "cassandra",
-      "clickhouse",
-      "databend",
-      "duckdb",
-      "postgres",
-      "snowflake",
-      "spark",
-      "trino",
-    ]);
+  test("no typed writer sibling is on disk: an engine's typed writer is its provider package's", () => {
+    // PostgreSQL's and DuckDB's, the last, left with their moves into their provider packages (#3177).
+    expect(TYPED_LITERAL_MODULES.map(({ ownerId }) => ownerId)).toEqual([]);
   });
 
   for (const sibling of TYPED_LITERAL_MODULES) {
@@ -218,9 +243,18 @@ describe("SQL writing seam", () => {
       });
     });
 
-    test(`${sibling.repoPath}: is imported under src/ by ${sibling.ownerId}'s module only`, () => {
-      const owners = ENGINE_MODULES.filter(({ id }) => id === sibling.ownerId).map(({ repoPath }) => repoPath);
-      expect(importersOf(sibling.absPath)).toEqual(owners);
+    test(`${sibling.repoPath}: is imported under src/ by the SQL writing index and ${sibling.ownerId}'s own function module only`, () => {
+      const allowed = [
+        REGISTRY_INDEX.slice(ROOT.length + 1)
+          .split("\\")
+          .join("/"),
+        ...ENGINE_MODULES.filter(({ id, absPath }) => id === sibling.ownerId && absPath !== sibling.absPath).map(
+          ({ repoPath }) => repoPath,
+        ),
+      ];
+      const importers = importersOf(sibling.absPath);
+      expect(importers).toContain(allowed[0]);
+      expect(importers.filter((file) => !allowed.includes(file))).toEqual([]);
     });
   }
 
@@ -246,67 +280,61 @@ describe("SQL writing seam", () => {
       ({ specifier }) => specifier,
     );
     for (const engine of ENGINE_MODULES) {
-      expect({ id: engine.id, count: specifiers.filter((s) => s === aliasOf(engine.repoPath)).length }).toEqual({
-        id: engine.id,
-        count: 1,
-      });
+      expect({ path: engine.repoPath, count: specifiers.filter((s) => s === aliasOf(engine.repoPath)).length }).toEqual(
+        { path: engine.repoPath, count: 1 },
+      );
     }
   });
 
   test("a planted cross-engine import is caught", () => {
-    const mysql = ENGINE_MODULES.find(({ id }) => id === "mysql");
-    if (mysql === undefined) throw new Error("mysql module not found");
-    const planted = `import { POSTGRES_SQL_WRITING } from "@/lib/db/providers/sql/postgres-sql-writing";\n${readFileSync(mysql.absPath, "utf8")}`;
-    expect(forbiddenImports(mysql.absPath, planted)).toEqual(["@/lib/db/providers/sql/postgres-sql-writing"]);
-    expect(forbiddenImports(mysql.absPath, `import { SQL_WRITING } from "@/lib/db/sql-writing";\n`)).toEqual([
+    // A planted engine module with no typed writer sibling, whose text each case below plants: Oracle's module was the
+    // one this case read until Oracle moved into its provider package.
+    const repoPath = "src/lib/db/providers/sql/acmewriting-sql-writing.ts";
+    const planted: EngineModule = {
+      id: "acmewriting",
+      exportNames: [],
+      specifier: aliasOf(repoPath),
+      absPath: join(ROOT, repoPath),
+      repoPath,
+    };
+    const own = ownTypedLiterals(planted);
+    const text = `import { SNOWFLAKE_DECLARE_FROM_SAMPLE } from "@/lib/db/providers/sql/snowflake/sql-writing";\nimport type { SqlWritingSpec } from "@/lib/db/sql-writing/types";\nimport { placeholderColon } from "@/lib/db/sql-writing/shared";\n`;
+    expect(forbiddenImports(planted.absPath, text)).toEqual(["@/lib/db/providers/sql/snowflake/sql-writing"]);
+    expect(forbiddenImports(planted.absPath, `import { SQL_WRITING } from "@/lib/db/sql-writing";\n`)).toEqual([
       "@/lib/db/sql-writing",
     ]);
-    expect(forbiddenImports(mysql.absPath, `export * from "@/lib/sql/values";\n`)).toEqual(["@/lib/sql/values"]);
-    expect(forbiddenImports(mysql.absPath, `const v = await import("@/lib/sql/identifier");\n`)).toEqual([
+    expect(forbiddenImports(planted.absPath, `export * from "@/lib/sql/values";\n`)).toEqual(["@/lib/sql/values"]);
+    expect(forbiddenImports(planted.absPath, `const v = await import("@/lib/sql/identifier");\n`)).toEqual([
       "@/lib/sql/identifier",
     ]);
-    expect(forbiddenImports(mysql.absPath, `import { type X, Y } from "@/lib/types";\n`)).toEqual(["@/lib/types"]);
-    expect(forbiddenImports(mysql.absPath, `import type { DatabaseType } from "@/lib/types";\n`)).toEqual([]);
+    expect(forbiddenImports(planted.absPath, `import { type X, Y } from "@/lib/types";\n`)).toEqual(["@/lib/types"]);
+    expect(forbiddenImports(planted.absPath, `import type { DatabaseConnection } from "@/lib/types";\n`)).toEqual([]);
     // Only the engine's own sibling is allowed: another engine's typed writer is not.
     expect(
-      forbiddenImports(
-        mysql.absPath,
-        `import { postgresLiteral } from "./postgres-typed-literals";\n`,
-        ownTypedLiterals(mysql),
-      ),
+      forbiddenImports(planted.absPath, `import { postgresLiteral } from "./postgres-typed-literals";\n`, own),
     ).toEqual(["./postgres-typed-literals"]);
     expect(
       forbiddenImports(
-        mysql.absPath,
+        planted.absPath,
         `import { postgresLiteral } from "@/lib/db/providers/sql/postgres-typed-literals";\n`,
-        ownTypedLiterals(mysql),
+        own,
       ),
     ).toEqual(["@/lib/db/providers/sql/postgres-typed-literals"]);
     expect(
-      forbiddenImports(
-        mysql.absPath,
-        `import { buildResultExport } from "@/lib/export/result-export";\n`,
-        ownTypedLiterals(mysql),
-      ),
+      forbiddenImports(planted.absPath, `import { buildResultExport } from "@/lib/export/result-export";\n`, own),
     ).toEqual(["@/lib/export/result-export"]);
-    const cassandra = ENGINE_MODULES.find(({ id }) => id === "cassandra");
-    if (cassandra === undefined) throw new Error("cassandra module not found");
-    expect(
-      forbiddenImports(
-        cassandra.absPath,
-        `import { cassandraLiteral } from "@/lib/db/providers/sql/cassandra/typed-literals";\n`,
-        ownTypedLiterals(cassandra),
-      ),
-    ).toEqual([]);
+    // No legacy engine keeps its SQL writing module in a directory beside its own typed writer since Apache Cassandra's
+    // move into its provider package, so the allowed sibling import has no legacy subject (backlog PP393).
   });
 
-  test("an importer is found by either spelling of the sibling", () => {
-    const sibling = TYPED_LITERAL_MODULES.find(({ ownerId }) => ownerId === "postgres");
-    if (sibling === undefined) throw new Error("postgres typed writer sibling not found");
-    const mysql = join(SRC, "lib", "db", "providers", "sql", "mysql-sql-writing.ts");
-    expect(resolvedPath(mysql, "./postgres-typed-literals")).toBe(sibling.absPath);
-    expect(resolvedPath(mysql, "@/lib/db/providers/sql/postgres-typed-literals")).toBe(sibling.absPath);
-    expect(resolvedPath(mysql, "typescript")).toBeUndefined();
+  test("an importer is found by either spelling of a module beside it", () => {
+    // PostgreSQL's typed writer, the one `<id>-typed-literals.ts` sibling beside the SQL engines' modules, left with
+    // PostgreSQL for its provider package (#3177), so the module beside the importer is the shared SQL base.
+    const beside = join(SRC, "lib", "db", "providers", "sql", "sql-base.ts");
+    const importer = join(SRC, "lib", "db", "providers", "sql", "acmewriting-sql-writing.ts");
+    expect(resolvedPath(importer, "./sql-base")).toBe(beside);
+    expect(resolvedPath(importer, "@/lib/db/providers/sql/sql-base")).toBe(beside);
+    expect(resolvedPath(importer, "typescript")).toBeUndefined();
   });
 
   // Spec 5.4: the inline editor reads its key column kinds and bound edits from the registry,
@@ -324,8 +352,10 @@ describe("SQL writing seam", () => {
   });
 
   const loadsFirst = [
-    ...ENGINE_MODULES.map(({ id, absPath }) => ({ id, absPath })),
-    ...TYPED_LITERAL_MODULES.map(({ repoPath, absPath }) => ({ id: repoPath, absPath })),
+    ...ENGINE_MODULES.map(({ repoPath, absPath }) => ({ id: repoPath, absPath })),
+    ...TYPED_LITERAL_MODULES.filter(({ absPath }) => !ENGINE_MODULES.some((engine) => engine.absPath === absPath)).map(
+      ({ repoPath, absPath }) => ({ id: repoPath, absPath }),
+    ),
     { id: EXPORT_LEAF.slice(ROOT.length + 1), absPath: EXPORT_LEAF },
   ];
   for (const { id, absPath } of loadsFirst) {

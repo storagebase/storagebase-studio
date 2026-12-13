@@ -1,6 +1,6 @@
 /**
  * createNodeTransport over TLS: the material of the SSL / TLS panel reaches the handshake, and the certificate is
- * checked against the connection's identity (vector-family spec 3.7, the TLS matrix of R32 9, etcd E5).
+ * checked against the connection's identity (vector-family spec 3.7, the TLS matrix of R32 9, #1089 E5).
  *
  * The certificates are made with openssl when this file starts and never committed (makeCertificates in
  * tests/helpers/node-transport-fixtures.ts). A tunnel-shaped connection is the local forward, 127.0.0.1, dialled with
@@ -19,6 +19,7 @@ import {
   makeCertificates,
   type TransportCertificates,
 } from "../../../helpers/node-transport-fixtures";
+import { ALLOWS_PRIVATE_HOSTS } from "../../../helpers/egress-decisions";
 
 let certificates: TransportCertificates;
 beforeAll(() => {
@@ -36,11 +37,12 @@ const KEY_HEADER = "tls-secret-key";
 
 /** One GET through a new connection to `host` on the listener's port, with the panel `ssl` and the identity `identity`. */
 async function call(host: string, listener: Listener, ssl: SSLConfig, identity = host, path = "/") {
-  const origin = httpOrigin("https", host, listener.port);
+  const origin = httpOrigin("https", host, listener.port, ALLOWS_PRIVATE_HOSTS);
   const transport = createNodeTransport({
     origin,
     tls: nodeTlsMaterial(ssl, identity),
     maxSockets: 2,
+    egress: ALLOWS_PRIVATE_HOSTS,
     headers: { "api-key": KEY_HEADER },
   });
   transports.push(transport);
@@ -100,7 +102,7 @@ describe("the panel's material reaches the handshake", () => {
   });
 });
 
-describe("the identity the certificate is checked against (R32 9, etcd E5)", () => {
+describe("the identity the certificate is checked against (R32 9, #1089 E5)", () => {
   const TLS_FAILURE = /^The TLS connection failed \([A-Z][A-Z0-9_]*\)$/;
 
   async function refused(run: () => Promise<unknown>): Promise<TransportError> {
@@ -166,8 +168,8 @@ describe("the identity the certificate is checked against (R32 9, etcd E5)", () 
 
   test("a tunnel to a far end by name verifies the far end's name, never 127.0.0.1", async () => {
     const listener = await httpsListener(certificates.farName, ok);
-    expect((await call("127.0.0.1", listener, verifyFull(certificates.ca), "qdrant.test")).status).toBe(200);
-    expect(listener.seen[0].servername).toBe("qdrant.test");
+    expect((await call("127.0.0.1", listener, verifyFull(certificates.ca), "far-name.test")).status).toBe(200);
+    expect(listener.seen[0].servername).toBe("far-name.test");
   });
 
   test("a tunnel to a far end by address verifies the far end's IP SAN with no server name", async () => {

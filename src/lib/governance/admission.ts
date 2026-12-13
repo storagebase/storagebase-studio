@@ -8,16 +8,27 @@
  *
  * 1. `connection_id` has the published format, and no other row has the same id. Every row of a repeated id is
  *    skipped, because Studio cannot tell which one the control plane meant.
- * 2. The engine is a Studio type id that opens no file on Studio's host (`OPENS_LOCAL_FILE`), and
- *    `GOVERNANCE_ALLOWED_ENGINES` names it.
- * 3. An engine whose provider reaches the whole server without a database (`OPENS_SERVER_LEVEL_WITHOUT_DATABASE`) has
- *    one, because a server-level connection opens a session to every database its credential reaches.
+ * 2. The engine is one an admitted provider package serves (its engine record in the installed catalog, `serverEngine`
+ *    in src/lib/db/server-catalog.ts), opens no file on Studio's host and keeps no single handle per file (its record's
+ *    `grants.opensLocalFile` and `grants.singleWriterFile`), and `GOVERNANCE_ALLOWED_ENGINES` names it, skipped in that
+ *    order as PROVIDER_UNKNOWN, ENGINE_UNSUPPORTED and ENGINE_NOT_ALLOWED. An engine only a refused package names is
+ *    served by none, so it is PROVIDER_UNKNOWN. A single-writer engine is refused because its sessions are shared by
+ *    every caller (`providerOwner` in src/lib/db/provider-cache-key.ts), so a per-user provider could not keep one
+ *    governed user's session from another's.
+ * 3. An engine whose provider reaches the whole server when the field that selects its database is empty (its engine
+ *    record's `grants.serverLevelAtAdmission`) has that field set, skipped as SERVER_LEVEL_NOT_ALLOWED at the field,
+ *    because a server-level connection opens a session to every database its credential reaches. Where the record
+ *    names no such field, its engine's request stating none while its row or the lack of one grants the level, no
+ *    definition can be told scoped to one database, so every row of it is skipped, with no path.
  * 4. The definition holds only keys of the contract's allowlist, each with a value in its domain: `DEFINITION_ALLOWLIST`,
  *    which the manifest publishes, so a control plane that builds its connection form from it never writes a row
  *    Studio skips. A credential in the definition is told apart from any other key, because it belongs in an envelope.
  * 5. The read envelope opens, and the record merged from the row and its credentials
- *    (docs/GOVERNANCE.md#sealed-credentials-lsb1) passes `SeedConnectionSchema.strict()`, Studio's own validation of a
- *    configured connection.
+ *    (docs/GOVERNANCE.md#sealed-credentials-lsb1) passes `LiteralSeedEntrySchema`, the validation an operator's seed
+ *    entry read in literal mode passes: the engine's own seed schema, which refuses by name each key its package
+ *    declares no field for, and runs the package's field rules, declared choices and seed check over values as written.
+ *    A seed check is package code run on Studio's server: it is handed the non-secret fields and only the names of the
+ *    secrets that are set, and its sentence never reaches a skip, which carries the field and the code alone.
  * 6. A write envelope, when the row has one, opens and merges the same way; when it does not, the row is kept with read
  *    access only.
  *
@@ -30,17 +41,10 @@
  * the function that opens an envelope, which is `openGovernedSecret` in the snapshot loader.
  */
 import type { z } from "zod";
-import {
-  MCP_AGENT_CREDENTIAL_REQUIRED,
-  MCP_EXPOSABLE,
-  OPENS_LOCAL_FILE,
-  OPENS_SERVER_LEVEL_WITHOUT_DATABASE,
-  READ_ROOTS_REQUIRED,
-  SHIPPED_DATABASE_TYPES,
-} from "@/lib/db/compatibility";
+import type { EngineGrants } from "@/lib/db/claim-grants";
+import { serverEngine } from "@/lib/db/server-catalog";
 import { filterByRoles } from "@/lib/seed/connection-filter";
-import { type ManagedConnection, SeedConnectionSchema } from "@/lib/seed/types";
-import type { DatabaseType } from "@/lib/types";
+import { isSeedConnection, LiteralSeedEntrySchema, type ManagedConnection } from "@/lib/seed/types";
 import { DEFINITION_ALLOWLIST, PLAINTEXT_KEYS, type SkippedItemSchema, type SNAPSHOT_READS } from "./contract";
 import type { EnvelopeCode } from "./hpke";
 import { byCodeUnits } from "./jcs";
@@ -111,10 +115,6 @@ export interface AdmissionResult {
 /** The format of `connection_id`, the rule the contract publishes for the column (docs/GOVERNANCE.md#row-semantics). */
 const CONNECTION_ID = /^[a-z0-9-]{1,64}$/;
 
-const KNOWN_ENGINES: ReadonlySet<string> = new Set(SHIPPED_DATABASE_TYPES);
-
-const isDatabaseType = (engine: string): engine is DatabaseType => KNOWN_ENGINES.has(engine);
-
 /**
  * A definition path by its segments, as a lookup key. A key that holds a dot is one segment, so a top-level key named
  * `ssl.mode` never passes for the `mode` of the `ssl` object.
@@ -146,9 +146,6 @@ const SECRET_PATHS: ReadonlySet<string> = new Set(
     pathKey(path.split(".")),
   ),
 );
-
-/** A merged record must be exactly a configured connection: an undeclared key is refused rather than stripped. */
-const STRICT_SEED_CONNECTION = SeedConnectionSchema.strict();
 
 const UNOPENABLE: Readonly<Record<Level, SkipCode>> = {
   read: "READ_SECRET_UNOPENABLE",
@@ -210,11 +207,13 @@ function definitionFault(definition: Readonly<Record<string, unknown>>): Fault |
   return invalid === undefined ? undefined : { path: invalid.segments.join("."), code: "DEFINITION_INVALID" };
 }
 
-/** What admission knows of a row once its id, engine and definition are admitted. */
+/** What admission knows of a row once its id, engine and definition are admitted, with its engine record's grants. */
 interface RowContext {
   readonly row: ConnectionRow;
   readonly id: string;
-  readonly engine: DatabaseType;
+  /** The id of the engine record admission read, which is the row's `engine`. */
+  readonly engine: string;
+  readonly grants: EngineGrants;
   readonly definition: Readonly<Record<string, unknown>>;
 }
 
@@ -226,7 +225,10 @@ const present = (key: string, value: unknown): Readonly<Record<string, unknown>>
  * The record merged from a row and one credential set (docs/GOVERNANCE.md#sealed-credentials-lsb1): the row's columns,
  * the definition and the credential, whose TLS client key and certificate join the definition's `ssl` object.
  */
-function mergedRecord({ row, id, engine, definition }: RowContext, secret: OpenedSecret): Record<string, unknown> {
+function mergedRecord(
+  { row, id, engine, grants, definition }: RowContext,
+  secret: OpenedSecret,
+): Record<string, unknown> {
   const { sslClientKey, sslClientCert, ...credential } = secret;
   const clientTls = { ...present("clientKey", sslClientKey), ...present("clientCert", sslClientCert) };
   const tls = definition.ssl as Readonly<Record<string, unknown>> | undefined;
@@ -242,7 +244,7 @@ function mergedRecord({ row, id, engine, definition }: RowContext, secret: Opene
     // Only where the product offers the engine to MCP clients (#246): elsewhere the seed schema refuses the opt-in.
     // An engine MCP reads only under a seed agent credential, or only beneath read roots a seed declares, is left off
     // too, since a governed record carries neither.
-    ...(MCP_EXPOSABLE[engine] && !MCP_AGENT_CREDENTIAL_REQUIRED[engine] && !READ_ROOTS_REQUIRED[engine]
+    ...(grants.exposable && !grants.agentCredentialRequired && !grants.readRootsRequired
       ? { mcp: row.mcp_enabled }
       : {}),
     ...definition,
@@ -269,10 +271,12 @@ function openEnvelope(
   }
 }
 
-/** Where a validation issue is, as a skip path. Zod reports an undeclared key at its parent, so the key is added. */
+/**
+ * Where a validation issue is, as a skip path: the field it names. The seed schema reports a key its engine declares
+ * no field for at the key itself.
+ */
 function pathOf(issue: z.core.$ZodIssue): { readonly path?: string } {
-  const segments = issue.code === "unrecognized_keys" ? [...issue.path, issue.keys[0]] : issue.path;
-  const path = segments.map(String).join(".");
+  const path = issue.path.map(String).join(".");
   return path === "" ? {} : { path };
 }
 
@@ -293,11 +297,18 @@ function levelRecord(
     const item: SkippedItem = { kind: "connection", id, level, code: UNOPENABLE[level] };
     return { skip: { item, envelopeCode: opening.envelopeCode } };
   }
-  const parsed = STRICT_SEED_CONNECTION.safeParse(mergedRecord(context, opening.secret));
+  const parsed = LiteralSeedEntrySchema.safeParse(mergedRecord(context, opening.secret));
   if (!parsed.success) {
     return {
       skip: { item: { kind: "connection", id, level, ...pathOf(parsed.error.issues[0]), code: "DEFINITION_INVALID" } },
     };
+  }
+  // The engine's record is served, so the seed schema parsed the record by that engine's schema: an entry of a type
+  // that names no provider here is a defect of the seed schema, not of the row.
+  if (!isSeedConnection(parsed.data)) {
+    throw new Error(
+      `Governance admission: the seed schema parsed a record of the served engine ${engine} as no connection`,
+    );
   }
   const [record] = filterByRoles([parsed.data], ["*"]);
   return { record: Object.assign(record, { literal: true as const }), envelope: opening.envelope };
@@ -316,26 +327,37 @@ interface RowOutcome {
 
 const skipOf = (id: string, fault: Fault): RowOutcome => ({ skip: { item: { kind: "connection", id, ...fault } } });
 
+/**
+ * The outcome of one row, by the rules of the module docblock in order. The engine's record is read once, from the
+ * server's catalog (`serverEngine` in src/lib/db/server-catalog.ts): a row whose engine is not text, names no engine,
+ * or names one only refused packages name is PROVIDER_UNKNOWN, and every rule after it reads that one record, so an
+ * engine of any admitted package, the distribution's or an operator's, is admitted by its record's grants alone.
+ */
 function admitRow(row: ConnectionRow, repeated: ReadonlySet<unknown>, options: AdmissionOptions): RowOutcome {
   const id = row.connection_id;
   if (typeof id !== "string" || !CONNECTION_ID.test(id) || repeated.has(id)) {
     return skipOf(rowName(id), { path: "connection_id", code: "DEFINITION_INVALID" });
   }
-  const engine = row.engine;
-  if (typeof engine !== "string" || !isDatabaseType(engine) || OPENS_LOCAL_FILE[engine]) {
-    return skipOf(id, { code: "ENGINE_UNSUPPORTED" });
-  }
+  const served = serverEngine(row.engine);
+  if (served.kind !== "served") return skipOf(id, { code: "PROVIDER_UNKNOWN" });
+  const { id: engine, grants } = served.engine;
+  if (grants.opensLocalFile || grants.singleWriterFile) return skipOf(id, { code: "ENGINE_UNSUPPORTED" });
   if (!options.allowedEngines.includes(engine)) return skipOf(id, { code: "ENGINE_NOT_ALLOWED" });
   const definition = row.definition;
   if (!isPlainObject(definition)) return skipOf(id, { path: "definition", code: "DEFINITION_INVALID" });
-  // The provider's own rule (`serverLevel` in providers/sql/postgres.ts): an empty or absent database is the server.
-  if (OPENS_SERVER_LEVEL_WITHOUT_DATABASE[engine] && !definition.database) {
-    return skipOf(id, { path: "database", code: "SERVER_LEVEL_NOT_ALLOWED" });
+  // An empty or absent value of the field the engine's server level names is the whole server.
+  const serverLevel = grants.serverLevelAtAdmission;
+  if (serverLevel !== null) {
+    const { field } = serverLevel;
+    if (field === null) return skipOf(id, { code: "SERVER_LEVEL_NOT_ALLOWED" });
+    if (!(Object.hasOwn(definition, field) && definition[field])) {
+      return skipOf(id, { path: field, code: "SERVER_LEVEL_NOT_ALLOWED" });
+    }
   }
   const fault = definitionFault(definition);
   if (fault !== undefined) return skipOf(id, fault);
 
-  const context: RowContext = { row, id, engine, definition };
+  const context: RowContext = { row, id, engine, grants, definition };
   const read = levelRecord(context, "read", row.read_secret, options);
   if ("skip" in read) return read;
   const readOnly: AdmittedConnection = { id, read: read.record, envelopes: { read: read.envelope } };

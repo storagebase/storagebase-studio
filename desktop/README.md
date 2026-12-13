@@ -36,7 +36,10 @@ desktop/
    `node server.js` from the bundled payload with `STORAGE_PROVIDER=sqlite` and
    `STORAGE_SQLITE_PATH` inside the per-user data directory
    (`$XDG_DATA_HOME/org.libredb.Studio` on Linux, `~/.var/app/org.libredb.Studio/data/...`
-   inside Flatpak).
+   inside Flatpak), and `LIBREDB_BUNDLED_PROVIDERS_DIR` at the payload's `providers` directory
+   ([DISTRIBUTION.md](../docs/DISTRIBUTION.md#bundled-providers-directory)).
+   A `LIBREDB_BUNDLED_PROVIDERS_DIR` the shell inherits, the empty one included, is refused
+   before any of this: the splash shows the one sentence naming it and no server starts.
 3. It polls `GET /api/db/health` until it answers 200 (30 s budget).
 4. It reads the admin password the server's zero-config first run (#109) wrote to
    `auth-bootstrap.json` in that data directory and navigates the webview to `/`.
@@ -63,6 +66,7 @@ Notes on the choices, since they are easy to get wrong later:
 - **The sidecar cannot outlive the shell.** Window close and app exit both run a
   SIGTERM-then-SIGKILL shutdown, `Drop` repeats it, and on Linux the child gets
   `PR_SET_PDEATHSIG` so even a killed shell takes the server with it.
+  The shell starts the server with `NEXT_MANUAL_SIG_HANDLE=true` and gives it 30 s between SIGTERM and SIGKILL, over the 25 s Studio's shutdown handler may take (docs/DISTRIBUTION.md, "Stopping the server").
 - **No shell plugin, no IPC surface.** The child process is spawned from Rust
   with `std::process`, so the webview has no command it could invoke.
 - **`productName` stays space-free.** It names the bundled resource directory
@@ -135,7 +139,7 @@ cd desktop/src-tauri && cargo test
   pins `ubuntu-22.04` and `tests/unit/desktop-appimage-portability.test.ts`
   refuses any floating label. The same applies to AppImageHub, whose review CI
   runs the submitted AppImage on 22.04. arm64 is still on 24.04-arm; see REL2 in
-  [`docs/BACKLOG.md`](../docs/BACKLOG.md).
+  the backlog.
 - **The bundled Node sidecar is named `libredb-studio-node`, not `node`.** The
   .deb installs it into the real `/usr/bin`, where `node` is owned by the distro
   `nodejs` package and dpkg would refuse the install. `externalBin` in

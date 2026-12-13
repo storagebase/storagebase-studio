@@ -1,8 +1,9 @@
 /**
  * Google OAuth2 access tokens with no Google SDK: jose signs the service-account assertion, the token endpoint is one
  * form POST to the fixed token URL, a refresh grant carries no scope, and the metadata server hands out the workload's
- * token. The scope, the provider label, the response cap, the clock, the deadline and the transport factory come in
- * as GoogleTokenSourceDeps; the lane options come from authLaneOptions, never from the caller.
+ * token. The scope, the provider label, the response cap, the clock, the deadline, the transport factory and the
+ * egress decision the token endpoint's origin is checked against come in as GoogleTokenSourceDeps; the lane options
+ * come from authLaneOptions, never from the caller.
  *
  * One cached token per source, held by the shared refreshing value (../refresh.ts): refreshed 60 seconds before it
  * expires; concurrent callers share one refresh, which runs on its own 30-second deadline so no caller's abort fails
@@ -12,10 +13,10 @@
  */
 import { importPKCS8, SignJWT } from "jose";
 import { AuthenticationError } from "@/lib/db/errors";
+import type { EgressDecision } from "@/lib/db/http/egress-policy";
 import { endpointUrl, httpOrigin } from "@/lib/db/http/endpoint";
 import type { NodeResponse, NodeTransport, NodeTransportOptions } from "@/lib/db/http/node-transport";
 import { secretForms, serverText } from "@/lib/db/utils/server-text";
-import type { DatabaseType } from "@/lib/types";
 import { type AuthLaneSpec, authLaneOptions } from "../lanes";
 import { createRefreshingValue, type Expiring, type RefreshRun } from "../refresh";
 import {
@@ -38,13 +39,15 @@ export interface GoogleTokenSource {
 
 export interface GoogleTokenSourceDeps {
   readonly scope: string;
-  readonly provider: DatabaseType | undefined;
+  readonly provider: string | undefined;
   /** The cap on a token or metadata answer, in bytes. */
   readonly maxResponseBytes: number;
   now(): number;
   timeoutSignal(ms: number): AbortSignal;
   /** createNodeTransport in production; called at most once per lane kind, with options from authLaneOptions. */
   createTransport(options: NodeTransportOptions, lane: GoogleAuthLane): NodeTransport;
+  /** The egress decision the provider was built with, which the token endpoint's origin is checked against. */
+  readonly egress: EgressDecision;
 }
 
 export const GOOGLE_TOKEN_SOURCE_SENTENCES = Object.freeze({
@@ -79,7 +82,10 @@ type Strategy<K extends RefreshingKind> = (
 ) => Promise<NodeResponse>;
 
 function tokenLane(context: StrategyContext): NodeTransport {
-  return context.lane("token", () => ({ origin: httpOrigin("https", new URL(GOOGLE_TOKEN_URL).hostname, 443) }));
+  return context.lane("token", () => ({
+    origin: httpOrigin("https", new URL(GOOGLE_TOKEN_URL).hostname, 443, context.deps.egress),
+    egress: context.deps.egress,
+  }));
 }
 
 /** A grant to the token endpoint, once its form is built: close() may have landed while it was. */
@@ -144,6 +150,7 @@ const metadataToken: Strategy<"metadata"> = async (credentials, context) => {
     origin,
     headers: { "metadata-flavor": "Google" },
     linkLocalEndpoint: true,
+    egress: context.deps.egress,
   }));
   return lane.request({
     method: "GET",

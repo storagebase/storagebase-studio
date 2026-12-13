@@ -1,22 +1,27 @@
 import { NextRequest, NextResponse } from "next/server";
+import { ApiErrorCode } from "@/lib/api/error-codes";
 import { INVALID_REQUEST_BODY, readJsonObject } from "@/lib/api/json-object-body";
-import { createDatabaseProvider, getOrCreateProvider } from "@/lib/db";
 import { createErrorResponse } from "@/lib/api/errors";
-import { resolveConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
+import { connectionTextScrub, type ProviderTextScrub } from "@/lib/db/operations/provider-text";
+import { resolveServedConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
 import { guardRoute } from "@/lib/api/require-session";
 import { requestCatalog } from "@/lib/db/catalog-scope";
-import { editorProvider } from "@/lib/api/editor-provider";
+import { assertEditorFieldsOffered, editorTarget } from "@/lib/api/editor-provider";
 import { readBoundParams } from "@/lib/api/bound-params";
-import { checkEditorQuery, runEditorQuery } from "@/lib/api/editor-query";
+import { checkEditorQuery, openWithinBudget, runEditorQuery } from "@/lib/api/editor-query";
+import { isPackageFailure, packageFailureAnswer } from "@/lib/api/package-errors";
+import type { EngineConnection, EngineRecord } from "@/lib/db/server-catalog";
+import { packageConnectBudget } from "@/lib/provider-host/open-context";
 import { ObjectRouteError, objectRouteErrorBody, optionalDatabase } from "@/lib/api/object-route";
-import { containerDepth } from "@/lib/db/object-kinds";
-import { getExplainStrategy, type ExplainMode } from "@/lib/explain";
+import type { PlanMode } from "@libredb/provider-sdk/plan";
+import { classifySelectPrefix } from "@/lib/sql/select-prefix";
+import { planGrammar, planOf, planOfferOf, planStatementOf } from "@/lib/plan/server-plan";
 import { countCodeStatements } from "@/lib/sql/statement-splitter";
 import { hasLoneCarriageReturnInLineComment, hasUnterminatedSpan } from "@/lib/sql/spans";
-import { readsSqlText, resolveSqlGrammar } from "@/lib/sql/grammar";
-import type { ExplainFormat, QueryPrepareOptions } from "@/lib/db/types";
-import type { DatabaseConnection } from "@/lib/types";
+import type { QueryPrepareOptions } from "@/lib/db/types";
 import { admitQueryExecution } from "@/lib/query-events/admission";
+import { gateRun } from "@/lib/api/run-confirmation";
+import { runConfirmationIssuerForSession } from "@/lib/api/run-confirmation-token";
 import { queryEventStart } from "@/lib/query-events/build";
 import {
   queryEventRequest,
@@ -25,6 +30,9 @@ import {
   requestedConnectionId,
 } from "@/lib/query-events/route-events";
 
+/** The label this route's failures and late failures are logged under. */
+const ROUTE = "api/db/query";
+
 /**
  * The error an unreadable `explain` field gets. It names the whole allowed shape
  * rather than what was sent, the way `BOUND_PARAMS_MESSAGE` does.
@@ -32,19 +40,16 @@ import {
 const EXPLAIN_REQUEST_MESSAGE = 'explain must be { "mode": "estimate" } or { "mode": "analyze" }';
 
 type ExplainRequestResult =
-  | { valid: true; explain: { mode: ExplainMode } | undefined }
+  | { valid: true; explain: { mode: PlanMode } | undefined }
   | { valid: false; message: string };
 
 /**
  * Read a request's `explain` field: the ASK for a plan, not a statement (#574).
  *
  * The EXPLAIN statement is built on this side because the accepted form is not
- * always knowable before connecting. Measured 2026-09-06 over the MySQL wire
- * protocol (mysql2 3.24.2, text protocol): `EXPLAIN FORMAT=JSON SELECT 1` is
- * refused by TiDB v8.5.1 (errno 1105, "explain format 'json' is not supported
- * now"), Apache Doris 4.1.3 (errno 1105, "mismatched input '='"), StarRocks
- * 3.3.22 and SingleStore (both errno 1064), while a plain `EXPLAIN SELECT 1` is
- * accepted on every one of them. `POST /api/db/provider-meta` never connects
+ * always knowable before connecting. Measured 2026-09-06 over one wire
+ * protocol: `EXPLAIN FORMAT=JSON SELECT 1` is refused by four wire-compatible
+ * servers, while a plain `EXPLAIN SELECT 1` is accepted on every one of them. `POST /api/db/provider-meta` never connects
  * (#457), so the client cannot be told which form to build; it asks for a mode
  * and the connected provider's capabilities decide the rest.
  */
@@ -56,6 +61,38 @@ function readExplainRequest(value: unknown): ExplainRequestResult {
   if (mode !== "estimate" && mode !== "analyze") return { valid: false, message: EXPLAIN_REQUEST_MESSAGE };
 
   return { valid: true, explain: { mode } };
+}
+
+/** The sentence of a declined plan whose builder gives no reason of its own. */
+const NOT_A_QUERY = "Only SELECT statements can be explained";
+
+/**
+ * The sentence of an explain that binds `params` where the engine's plan statement is not the statement asked behind a
+ * prefix, so its placeholders could not be the ones the values were written for.
+ */
+const PARAMS_NOT_PREFIXED =
+  "A statement with bound values is explained only where the engine's plan statement is that statement behind a prefix.";
+
+/**
+ * The answer to an explain of a statement the engine does not explain: 400 `PLAN_DECLINED`, with the builder's
+ * sentence as `reason` and as `error`, or `reason` null and `error` saying only that a SELECT is explained.
+ */
+function planDeclined(reason: string | null): NextResponse {
+  return NextResponse.json({ error: reason ?? NOT_A_QUERY, code: ApiErrorCode.PLAN_DECLINED, reason }, { status: 400 });
+}
+
+/**
+ * How `engine`'s plan is asked, for an explain request that passed `assertEditorFieldsOffered`, which refuses an explain
+ * on an engine whose record offers no plan.
+ *
+ * @throws {Error} Naming the engine, a host defect, for a record with no plan offer.
+ */
+function offeredPlan(engine: EngineRecord): NonNullable<ReturnType<typeof planOfferOf>> {
+  const offer = planOfferOf(engine);
+  if (offer === null) {
+    throw new Error(`An explain request on ${engine.id} passed the field check, and its record offers no plan`);
+  }
+  return offer;
 }
 
 export async function POST(req: NextRequest) {
@@ -71,10 +108,15 @@ export async function POST(req: NextRequest) {
   const started = queryEventStart();
   const events = queryEventRequest("editor", guard.session, req);
   let requestedId: string | undefined;
-  let connection: DatabaseConnection | undefined;
+  let connection: EngineConnection | undefined;
+  // Core's scrub of the resolved connection, for the run and the `catch` below: before the connection resolves no
+  // provider ran.
+  let scrub: ProviderTextScrub | undefined;
   let submitted: string | null = null;
-  let explainMode: ExplainMode | undefined;
+  let explainMode: PlanMode | undefined;
   let stage: "request" | "admission" | "execution" = "request";
+  // Whether the failure the `catch` below answers was logged already, as a provider package's (`answeredFailure`).
+  const failure = { logged: false };
 
   try {
     // A body that is not a JSON object is a malformed request, refused before any connection resolves.
@@ -87,7 +129,16 @@ export async function POST(req: NextRequest) {
     requestedId = requestedConnectionId(body);
     submitted = typeof sql === "string" ? sql : null;
 
-    connection = await resolveConnection(body, guard.session);
+    // An engine of an admitted provider package is served too: its connection resolves with every guard of every route,
+    // with the server catalog's record of its engine, whose offers decide each step below that differs between engines,
+    // and every engine opens through one open and runs through one run (`editorTarget`, `runEditorQuery`).
+    const { connection: named, engine } = await resolveServedConnection(body, guard.session);
+    // The connection as the engine-neutral readers of its fields take it (the scrub, the gate, the events), which read
+    // no row keyed by its type, so a package's connection is read as any other. The scrub is core's scrub of any
+    // record's connection, as Test Connection's is: a `database` the route applies below is no secret, so it is the
+    // scrub of the connection that runs.
+    connection = named;
+    scrub = connectionTextScrub(named, undefined, "any");
 
     // A `sql` that is present but not a string, a falsy one (0, false) included, is refused in words: a truthy one
     // reached the provider and answered 500 with its own TypeError. A missing (null) or empty one keeps its answer.
@@ -98,13 +149,19 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Connection and query are required" }, { status: 400 });
     }
     // The id a provider tracks the run under and the cancel route names it by: a provider
-    // sends it on to the engine (ClickHouse) or keys a Map with it, so only a string (#1364).
+    // sends it on to the engine or keys a Map with it, so only a string (#1364).
     if (queryId !== undefined && typeof queryId !== "string") {
       return NextResponse.json({ error: "queryId must be a string" }, { status: 400 });
     }
 
-    // The page bounds and the console text bound, before any provider resolves (`src/lib/api/editor-query.ts`).
-    const refusal = checkEditorQuery({ statement: sql, type: connection.type, options });
+    // The page bounds, the connection's statement timeout and the console text bound the engine's statement language
+    // row states, where it states one, before any open (`src/lib/api/editor-query.ts`).
+    const refusal = checkEditorQuery({
+      statement: sql,
+      engine,
+      options,
+      queryTimeout: connection.queryTimeout,
+    });
     if (refusal !== null) {
       return NextResponse.json({ error: refusal.error }, { status: refusal.status });
     }
@@ -125,30 +182,35 @@ export async function POST(req: NextRequest) {
 
     // AN EXPLAIN PREFIXES ONE STATEMENT (#1311). Handed `SELECT 1 AS a; INSERT ...` it
     // explained the SELECT and the simple-query protocol then RAN the INSERT as a
-    // statement of its own: measured on Materialize 26.44.1, AlloyDB Omni 17.9 and
-    // Cloudberry 2.1.0, one RUN of that text applied the INSERT twice, once in the run
+    // statement of its own: measured on three wire-compatible servers, one RUN of that
+    // text applied the INSERT twice, once in the run
     // and once in its background plan request. A plan of several statements is not a
     // plan of anything, so the text is refused before a provider is opened. It is read
-    // under the connection's own grammar, the one the editor splits a run with, so a
+    // under the engine record's statement grammar, the one the editor splits a run with, so a
     // `;` inside a quote or a comment is not a second statement, and neither is a note
     // after the final `;` (a fragment of comments only is not counted). A text with a
     // run the grammar cannot close is refused too: the splitter finds no boundary in
-    // it, yet `SELECT E'\''; INSERT ...` is two statements to PostgreSQL. So is a text whose
-    // line comment holds a lone carriage return, which ends the comment on PostgreSQL and
-    // not on CockroachDB, so the code after it is a second statement to one. Only SQL text
-    // is counted: an engine whose text is not SQL enforces one statement in its own
-    // parser (Firestore's provider refuses a second statement), and the SQL counter
-    // would read a `;` in its comment as a boundary.
-    const explainGrammar = resolveSqlGrammar(connection.type);
-    if (
-      explain.explain &&
-      typeof sql === "string" &&
-      readsSqlText(connection.type) &&
-      (countCodeStatements(sql, explainGrammar) > 1 ||
-        hasUnterminatedSpan(sql, explainGrammar) ||
-        hasLoneCarriageReturnInLineComment(sql, explainGrammar))
-    ) {
-      return NextResponse.json({ error: "Only a single statement can be explained" }, { status: 400 });
+    // it, yet `SELECT E'\''; INSERT ...` is two statements to an engine with escape strings. So is a text whose
+    // line comment holds a lone carriage return, which ends the comment on one engine and
+    // not on a wire-compatible one, so the code after it is a second statement to one. Only SQL text
+    // is counted, as the record's grants read it, never as a declaration states it: an engine
+    // whose text Studio reads as not SQL enforces one statement in its own parser (its
+    // provider refuses a second statement), and the SQL counter would read a `;` in its comment
+    // as a boundary; a provider package's engine whose plan Studio builds is offered one only
+    // where Studio reads its text as SQL, so its text is always counted, and one whose plan is
+    // asked by request may read as not SQL, its own parser then holding it to one statement.
+    // Read only where the engine's record offers a plan: any other engine's explain is refused
+    // by name below.
+    if (explain.explain && engine.offers.explain && engine.grants.readsSqlText) {
+      const explainGrammar = planGrammar(engine);
+      if (
+        typeof sql === "string" &&
+        (countCodeStatements(sql, explainGrammar) > 1 ||
+          hasUnterminatedSpan(sql, explainGrammar) ||
+          hasLoneCarriageReturnInLineComment(sql, explainGrammar))
+      ) {
+        return NextResponse.json({ error: "Only a single statement can be explained" }, { status: 400 });
+      }
     }
 
     // The database one RUN should reach. A key lives in exactly one numbered database and
@@ -169,110 +231,120 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(objectRouteErrorBody(error), { status: error.status });
     }
 
+    // An editor statement or a field the engine's record does not offer is refused by name, 400 not-sent, after every
+    // malformed field's 400 and before the gate, so nothing is classified, opened or run for it
+    // (`assertEditorFieldsOffered`).
+    assertEditorFieldsOffered(engine, {
+      connection,
+      body,
+      explain: explain.explain !== undefined,
+      database,
+      unlimited: options.unlimited === true,
+    });
+
+    // How the plan is asked: by a statement the server builds of the engine's own language, or by sending the editor's
+    // statement with the execute request field `plan` (`planOfferOf`). The gate reads it, and a built plan is asked only
+    // of a text that leads with SELECT or WITH under the engine record's grammar: any other is declined before the gate
+    // and the open, so nothing is classified, opened or sent for it.
+    const offer = explain.explain === undefined ? null : offeredPlan(engine);
+    if (offer?.asked === "statement" && classifySelectPrefix(sql, planGrammar(engine)) === null) {
+      return planDeclined(null);
+    }
+
     if (database !== undefined) {
       /*
-       * APPLIED AFTER THE SEED IS RESOLVED, and gated on the walk being declared.
-       *
-       * `resolveConnection` discards a caller's connection fields when the id claims the `seed:`
-       * namespace (GHSA-3wh2-8x78), which is exactly why the number cannot ride on the connection
-       * object: for a managed connection it would be dropped on the way in and the read would run in
-       * the SESSION's database while the key tab claims it read another — the defect this field
-       * closes. A field of its own, applied to what the OPERATOR's config produced, touches nothing
-       * that decides which connection is opened or as whom, so the role filter is unchanged.
-       *
-       * The gate is `keyScan` for a reason and not a taste: this field carries the database a KEY was
-       * walked in, because Redis has no database-qualified key syntax. On an engine whose statements
-       * can name their own database the same field would be a per-run override of an
-       * operator-pinned `database` with no walk to justify it, so it is refused here in words rather
-       * than quietly honoured or quietly ignored.
-       *
-       * READ FROM THE DECLARATION, BEFORE ANY SOCKET. Capabilities are type-driven, so the
-       * unconnected provider `POST /api/db/provider-meta` reads them from (#457) answers the same
-       * question. Checked after `getOrCreateProvider`, an unreachable Postgres answered 503 for a
-       * request that was never valid, and a reachable one was connected only to be refused.
+       * A key-space `database`: the record's offer answered whether its walk names a numbered database and its grant
+       * opens no local file the field would name instead (`packageDatabaseOffer` in src/lib/db/server-catalog-compose.ts),
+       * and `assertEditorFieldsOffered` above refused the field where it does not hold. Applied after the seed resolve
+       * and to what it answered, touching that one member, before the gate, so a token binds the connection that runs,
+       * and before the open, whose open check and open context read the connection with the number applied.
        */
-      const declared = await createDatabaseProvider(connection);
-      const capabilities = declared.getCapabilities();
-      if (capabilities.keyScan === undefined) {
-        return NextResponse.json(
-          {
-            error:
-              `${connection.type} declares no key-space walk: "database" names the database a ` +
-              `key was walked in, and only an engine that needs such a name accepts it`,
-          },
-          { status: 400 },
-        );
-      }
-      /*
-       * AND ONLY WHERE THERE IS A DATABASE TO NAME (spec 3.4). A walk declared with no container level
-       * is one key space per connection (etcd), so a number here names nothing the engine has. It is
-       * refused from the same unconnected declaration, before `getOrCreateProvider`, so no provider, SSH
-       * forward or channel is opened or cached for it; `containerDepth` is the rule the Keys panel
-       * applies before it sends one at all.
-       */
-      if (containerDepth(capabilities) === 0) {
-        return NextResponse.json(
-          {
-            error:
-              `${connection.type} walks one key space and declares no database level: "database" names the ` +
-              `numbered database a key was walked in, and this engine has none to name`,
-          },
-          { status: 400 },
-        );
-      }
       connection = { ...connection, database: String(database) };
     }
 
-    // Before the provider: a request the gate refuses opens nothing and runs nothing.
+    // The server's confirmation gate, one for every engine, reading the statement with the reader the engine's record
+    // offers: after every field check and after the database override, so a token binds the connection that runs, and
+    // before the admission gate and any open, so a request it answers opens nothing, runs nothing and records no
+    // query event.
+    const gate = await gateRun({
+      route: "query",
+      issuer: runConfirmationIssuerForSession(guard.session),
+      connection,
+      engine,
+      catalog: requestCatalog(body),
+      sql,
+      params: bound.params,
+      confirmation: body.confirmation,
+      explain: offer === null ? false : offer.asked === "statement" ? "built" : "by-request",
+    });
+    if (gate.kind === "answer") return NextResponse.json(gate.body, { status: gate.status });
+
+    // Before the open: a request the gate refuses opens nothing and runs nothing.
     stage = "admission";
     admitQueryExecution();
     stage = "execution";
 
-    // The DuckDB editor file-access posture rides on the server-derived execution context: an
-    // admin keeps the full editor reach, every other role opens with external access off, and so
-    // does every role on a seed a non-admin role can use, whose one handle they share (non-admin DuckDB file access).
-    const provider = await editorProvider(guard.session, connection, requestCatalog(body));
+    // THE OPEN, ONE FOR EVERY ENGINE: the editor's session of the connection's record in the factory's editor cache
+    // (`editorTarget`), a provider package's session. The editor
+    // file-access posture rides on the server-derived execution context: an admin keeps the full editor reach, every
+    // other role opens with external access off, and so does every role on a seed a non-admin role can use, whose one
+    // handle they share (non-admin file access to an embedded engine). The open is waited for within the connect budget the engine's
+    // record states (`packageConnectBudget`) and while the request stays (`openWithinBudget`): a wait that ends answers
+    // 504 or 499, not-sent, and the open goes on for the next request. A failure is answered in the words the record
+    // offers (`answeredFailure`). `opening` holds the connection narrowed for the callback, which TypeScript does not
+    // narrow `connection` in.
+    const opening = connection;
+    const target = await openWithinBudget(req.signal, packageConnectBudget(engine), (wait) =>
+      editorTarget(guard.session, opening, engine, requestCatalog(body), wait),
+    ).catch(answeredFailure(engine, "open", scrub, failure));
 
-    // The statement that actually runs. For an explain request it is the one the
-    // CONNECTED provider's strategy builds, never the caller's own SQL: falling
-    // back to that would execute e.g. an UPDATE the user only asked to see (#201).
+    // The statement that actually runs. For an explain request whose plan is a statement it is the one the server's plan
+    // seam builds in the format the console target supports, under the engine record's grammar, never the caller's own
+    // SQL: falling back to that would execute e.g. an UPDATE the user only asked to see (#201). A statement the builder
+    // declines is answered `PLAN_DECLINED` with its sentence, and nothing is sent. It is marked as a statement Studio
+    // composed, so a provider package's session is sent it as built, every row as its page. A plan asked by request is
+    // the one exception: the caller's own statement is sent with the execute request field `plan`, as written and every
+    // row as its page, to a session whose execute honours `plan` (`packagePlanOffer`), and only once the gate above
+    // found that it runs without asking (`PLAN_BY_REQUEST_REFUSAL`).
     //
-    // Bound `params` may come with it and are bound to the BUILT statement: every
-    // strategy only prefixes the statement, so the placeholders are the same ones
-    // in the same order, which is what the background plan request of PR #304
-    // relies on. Refusing them would take the plan away from every generated
-    // statement that sends its values separately (#290).
+    // Bound `params` may come with it and are bound to the BUILT statement only where it is the statement asked behind a
+    // prefix, so the placeholders are the same ones in the same order, which is what the background plan request of PR
+    // #304 relies on; refusing them there would take the plan away from every generated statement that sends its values
+    // separately (#290). A plan statement that rewrites the statement (cuts a clause, wraps it) is sent only for a
+    // request that states no `params`, and one that states them is answered `PLAN_DECLINED` with `PARAMS_NOT_PREFIXED`,
+    // nothing sent: the SDK's `plan-statement` form does not hold a prefix, since a plan statement may rewrite the
+    // statement where nothing is bound to it.
     let statement = sql;
-    let explainFormat: ExplainFormat | undefined;
-    if (explain.explain) {
-      const capabilities = provider.getCapabilities();
-      // `getExplainStrategy` indexes a Record, so a format outside this build's union
-      // (an external implementer of the published interface can declare anything)
-      // comes back undefined rather than null; a strict null check let that reach
-      // `strategy.buildSql` and surface as a TypeError 500 instead of this 400.
-      const strategy = capabilities.supportsExplain ? getExplainStrategy(capabilities.explainFormat) : null;
-      if (!strategy) {
+    let planFormat: string | undefined;
+    if (explain.explain && offer !== null) {
+      // Only an engine whose record offers a plan reaches here (`assertEditorFieldsOffered`): a provider package's
+      // session's, the format its open stated or else its record's, the format provider-meta names for the same session.
+      const capabilities = target.explainSupport();
+      if (!capabilities.supportsExplain || capabilities.explainFormat === undefined) {
         return NextResponse.json({ error: "This server does not support EXPLAIN" }, { status: 400 });
       }
-      const built = strategy.buildSql(sql, explain.explain.mode);
-      if (built === null) {
-        return NextResponse.json({ error: "Only SELECT statements can be explained" }, { status: 400 });
+      planFormat = capabilities.explainFormat;
+      if (offer.asked === "statement") {
+        const built = planStatementOf(engine, planFormat, sql, explain.explain.mode);
+        if ("declined" in built) return planDeclined(built.declined);
+        if (bound.params !== undefined && !built.statement.endsWith(sql)) return planDeclined(PARAMS_NOT_PREFIXED);
+        statement = built.statement;
       }
-      statement = built;
-      // Named in the response so the client stores the plan under the format that
-      // really produced it, rather than under the static one provider-meta gave it.
-      explainFormat = strategy.format;
     }
 
-    // The run itself, the steps the VS Code extension's backend child runs too (`src/lib/api/editor-query.ts`).
-    const { body: answered } = await runEditorQuery(provider, {
+    // The run itself, one for every engine, the steps the VS Code extension's backend child runs too
+    // (`src/lib/api/editor-query.ts`), on what the open answered.
+    const { body: answered } = await runEditorQuery(target, {
       statement,
+      ...(planFormat !== undefined && offer?.asked === "statement" && { composed: true as const }),
+      ...(planFormat !== undefined && offer?.asked === "request" && { plan: true as const }),
       options,
       params: bound.params,
       queryId,
       signal: req.signal,
-      route: "api/db/query",
-    });
+      route: ROUTE,
+      scrub,
+    }).catch(answeredFailure(engine, "execute", scrub, failure));
     recordExecutedUnit(events, {
       connection,
       statement: submitted,
@@ -280,11 +352,17 @@ export async function POST(req: NextRequest) {
       explain: explainMode,
       ended: { rowCount: answered.rowCount },
     });
-    return NextResponse.json({ ...answered, ...(explainFormat !== undefined && { explainFormat }) });
+    return NextResponse.json({
+      ...answered,
+      // The plan drawn on the server from the rows the plan request answered, or null for rows its reader cannot read;
+      // the browser draws it as it arrives and reads no format.
+      ...(planFormat !== undefined && { plan: planOf(engine, planFormat, answered.rows) }),
+      ...(gate.unconfirmed && { confirmation: "unconfirmed" }),
+    });
   } catch (error) {
     if (stage === "execution") {
       recordExecutedUnit(events, {
-        connection: connection as DatabaseConnection,
+        connection: connection as EngineConnection,
         statement: submitted,
         started,
         explain: explainMode,
@@ -293,6 +371,28 @@ export async function POST(req: NextRequest) {
     } else if (stage === "admission" || (connection === undefined && error instanceof SeedConnectionError)) {
       recordRefusedRequest(events, { requestedId, connection, statement: submitted, started, error });
     }
-    return createErrorResponse(error, { route: "api/db/query" });
+    // Once the connection resolved, a provider may have run: its error answers with the connection's scrub, and a
+    // package's failure `answeredFailure` logged gets no second line.
+    return createErrorResponse(error, { route: ROUTE, scrub, logged: failure.logged });
   }
+}
+
+/**
+ * How a failure of the editor's `call` on `engine` reaches the client: the one answer of a provider package's failure,
+ * as Test Connection reads it (`packageFailureAnswer` in src/lib/api/package-errors.ts).
+ * Studio's own failure is answered as raised, through the connection's scrub; a package's open
+ * failure as a not-sent error of the kind it raised or else a not-sent connection error; a refusal of
+ * what a package answered as the package's defect; and a package's own words only where its register row grants them, through core's `scrub`. A package's failure is logged
+ * there once (`isPackageFailure`), which `failure.logged` records for the route's answer, so it writes no second line.
+ */
+function answeredFailure(
+  engine: EngineRecord,
+  call: "open" | "execute",
+  scrub: ProviderTextScrub,
+  failure: { logged: boolean },
+): (error: unknown) => never {
+  return (error) => {
+    failure.logged = isPackageFailure(error);
+    throw packageFailureAnswer(engine, call, error, scrub, ROUTE);
+  };
 }

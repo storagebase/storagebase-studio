@@ -39,6 +39,16 @@ playwright*.config.ts
 # it would fail the image build's type check the same way. It is a developer
 # tool that no image runs.
 scripts/generate-governance-vectors.ts
+# The isolation ratchet reads the inward import allowlist under tests/, so it
+# would fail the image build's type check the same way. It is a developer and CI
+# tool that no image runs.
+scripts/isolation-ratchet.ts
+# The switch classifier imports the isolation ratchet, so it would fail the same
+# way. It is a developer tool that no image runs.
+scripts/switch-files.ts
+# The core engine prose guard imports the isolation ratchet, so it would fail the
+# same way. It is a developer and CI tool that no image runs.
+scripts/core-engine-prose.ts
 playwright-report
 test-results
 data-e2e-offline
