@@ -145,12 +145,12 @@ function carrierFor(entryId: string, value: string): SeedConnection {
 
 /** One fork field value through upstream's env resolver, under the carrier. */
 function resolveSeedEnvValue(entryId: string, value: string): string {
-  return resolveConnectionCredentials(carrierFor(entryId, value)).host ?? value;
+  return resolveConnectionCredentials(carrierFor(entryId, value), ["host"]).host ?? value;
 }
 
 /** One fork field value through upstream's vault resolver, under the carrier. */
 async function resolveSeedVaultValue(entryId: string, value: string): Promise<string> {
-  return (await resolveVaultCredentials(carrierFor(entryId, value))).host ?? value;
+  return (await resolveVaultCredentials(carrierFor(entryId, value), ["host"])).host ?? value;
 }
 
 /** One entry's fields, every `${ENV}` reference resolved at load time. */

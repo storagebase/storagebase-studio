@@ -1,5 +1,5 @@
 import type { SSLConfig } from "@/lib/types";
-import { loadPlatformatic } from "@/lib/db/providers/stream/kafka/platformatic-client";
+import { loadPlatformatic } from "../../../../../packages/provider-kafka/src/platformatic-client";
 import { ResourceConfigError } from "../../errors";
 
 /**

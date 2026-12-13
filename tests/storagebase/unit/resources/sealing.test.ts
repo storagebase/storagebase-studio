@@ -93,9 +93,9 @@ describe("sealResourceConnection", () => {
 
 describe("sealResourceSecretFields", () => {
   test("seals only the values it is given — the update path's untouched envelopes pass as they are", () => {
-    const sealed = sealResourceSecretFields({ token: "fresh-token", clientSecret: "" });
+    const sealed = sealResourceSecretFields("res_1", { token: "fresh-token", clientSecret: "" });
     expect(Object.keys(sealed)).toEqual(["token"]);
-    expect(sealed.token).toMatch(/^v1:/);
+    expect(sealed.token).toMatch(/^v2:/);
   });
 });
 

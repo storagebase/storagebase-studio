@@ -1,4 +1,6 @@
-import { encryptSecret, readSecret } from "@/lib/storage/encryption";
+import { openSecret, sealSecret } from "@/lib/storage/encryption";
+import { connectionBinding } from "@/lib/storage/envelope-binding";
+import type { SecretFieldRecord } from "@/lib/storage/secret-fields";
 import { ResourceConfigError } from "./errors";
 import { SECRET_RESOURCE_FIELDS, type ResourceConnectionField } from "./ui-config";
 import type { ResourceConnection, ResourceConnectionRow, ResourcePermission } from "./types";
@@ -28,13 +30,20 @@ export const SEALABLE_FIELDS: readonly ResourceConnectionField[] = [...SECRET_RE
  * is no credential, and storing `""` (or an envelope of it) would make the
  * "has credential" marker a lie.
  */
+/** The field bindings of one connection record, so a sealed envelope opens only under its own record's binding. */
+function bindingsFor(id: string) {
+  return connectionBinding(id, { id } as SecretFieldRecord, null);
+}
+
 export function sealResourceSecretFields(
+  id: string,
   values: Partial<Record<ResourceConnectionField, string>>,
 ): Partial<Record<ResourceConnectionField, string>> {
   const sealed: Partial<Record<ResourceConnectionField, string>> = {};
+  const bindings = bindingsFor(id);
   for (const field of SEALABLE_FIELDS) {
     const value = values[field];
-    if (typeof value === "string" && value !== "") sealed[field] = encryptSecret(value);
+    if (typeof value === "string" && value !== "") sealed[field] = sealSecret(value, bindings.field(field));
   }
   return sealed;
 }
@@ -47,7 +56,7 @@ export function sealResourceSecretFields(
 export function sealResourceConnection(connection: ResourceConnection): ResourceConnection {
   const sealed: ResourceConnection = { ...connection };
   for (const field of SEALABLE_FIELDS) delete sealed[field];
-  return { ...sealed, ...sealResourceSecretFields(connection) };
+  return { ...sealed, ...sealResourceSecretFields(connection.id, connection) };
 }
 
 /**
@@ -62,12 +71,13 @@ export function sealResourceConnection(connection: ResourceConnection): Resource
  */
 export function openSealedResourceConnection(record: ResourceConnection): ResourceConnection {
   const opened: ResourceConnection = { ...record };
+  const bindings = bindingsFor(record.id);
   for (const field of SEALABLE_FIELDS) {
     const value = opened[field];
     if (typeof value !== "string" || value === "") continue;
-    const read = readSecret(value);
+    const read = openSecret(value, bindings.field(field));
     if (read.kind === "plaintext") continue;
-    if (read.kind === "decrypted") {
+    if (read.kind === "v1" || read.kind === "v2") {
       opened[field] = read.value;
       continue;
     }
