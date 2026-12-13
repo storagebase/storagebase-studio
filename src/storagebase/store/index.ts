@@ -3,7 +3,6 @@ import { SqlForkStore, type SqlDriver } from "./sql-store";
 import type { ForkStore } from "./types";
 
 export type { ForkStore } from "./types";
-export { MAX_AUDIT_PAGE_SIZE } from "./types";
 
 /**
  * The fork store for this process (StorageBase fork), backed by whichever server storage
