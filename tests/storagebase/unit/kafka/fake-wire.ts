@@ -264,6 +264,5 @@ export function fakeLibrary(state: FakeWireState): ForkKafkaLibrary {
         return consumer;
       }
     } as unknown as ForkKafkaLibrary["Consumer"],
-    loggers: { enabled: true },
   };
 }

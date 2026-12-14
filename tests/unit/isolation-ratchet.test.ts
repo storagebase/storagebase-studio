@@ -1751,7 +1751,10 @@ describe("stamped required members", () => {
     };
 
     const under = measureStamped(files, [], schema, [LANGUAGE_SEGMENT, POLICY]);
-    expect({ stamped: under.stamped, stale: under.stale }).toEqual({ stamped: [], stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"] });
+    expect({ stamped: under.stamped, stale: under.stale }).toEqual({
+      stamped: [],
+      stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"],
+    });
     expect(measureStamped(files, [], schema).stamped).toEqual([
       "STAMPED_MEMBERS: engines[].policy.x is a required member 2 shipped engines or packages hold only at its none value false, and 1 state it; no entry names it: make it optional under the rule in $defs/engineDeclaration's description, or name it in STAMPED_MEMBERS with the rule test it fails and its probe",
     ]);
@@ -3178,7 +3181,10 @@ describe("the command line", () => {
     };
     return { io, out };
   }
-  const SDK_ONLY: Files = { "packages/provider-sdk/src/index.ts": "", "packages/storagebase-deps/package.json": "{}\n" };
+  const SDK_ONLY: Files = {
+    "packages/provider-sdk/src/index.ts": "",
+    "packages/storagebase-deps/package.json": "{}\n",
+  };
   /**
    * The engines the real exceptions name, declared or served by a provider package as the tree serves them, every real
    * exception's line planted in its file, and every real path exception's file.
@@ -3471,7 +3477,7 @@ describe("the working tree", () => {
       files: measured.baseline.counters["coreHandwritten.filesNamingAnEngine"],
       ids: measured.baseline.counters["coreHandwritten.distinctEngineIds"],
       paths: measured.baseline.counters["coreSource.filesWithEngineInPath"],
-    // StorageBase fork (SEAMS.md S44): the fork's own namespace names the engines it adds; the floor rises to them.
+      // StorageBase fork (SEAMS.md S44): the fork's own namespace names the engines it adds; the floor rises to them.
     }).toEqual({ lines: 14, files: 9, ids: 4, paths: 32 });
   }, 10_000);
 

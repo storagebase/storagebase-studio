@@ -102,7 +102,9 @@ async function resolveKafkaConnection(
 ): Promise<DatabaseConnection | ResourceConnection> {
   const connectionId = body.connectionId as string | undefined;
   if (connectionId === undefined) {
-    return (await resolveServedConnection({ connection: body.connection as DatabaseConnection | undefined }, session as never)).connection;
+    return (
+      await resolveServedConnection({ connection: body.connection as DatabaseConnection | undefined }, session as never)
+    ).connection;
   }
   try {
     return (await resolveServedConnection({ connectionId }, session as never)).connection;
