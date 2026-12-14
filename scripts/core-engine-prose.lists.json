@@ -113,6 +113,10 @@
     {
       "paths": "^charts/libredb-studio/Chart\\.yaml$",
       "reason": "the chart's description, keywords and artifacthub.io/changes release notes: listing copy and history (Q6)"
+    },
+    {
+      "paths": "^(src/app/api/sb/|src/components/storagebase/|src/storagebase/|tests/storagebase/|scripts/storagebase/|deploy/storagebase/|packages/storagebase-deps/|scripts/check-build-output\\.ts)",
+      "reason": "the fork's own namespace and the fork's driver allow-list: where the fork names the messaging engine it adds (SEAMS.md S41)"
     }
   ],
   "debt": [],

@@ -1726,8 +1726,13 @@ describe("stamped required members", () => {
       "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].heads is unclassified and names a probe, which only a classified entry has",
     ]);
+    expect(staleOf({ ...CLASSIFIED, reason: "" })).toEqual([
       "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+      "STAMPED_MEMBERS: engines[].heads has an empty reason",
     ]);
+  });
+
+  test("a stamped member under a never-converted segment is not refused, and a segment the walk does not reach is stale", () => {
     const POLICY: NeverConvertedSegment = {
       segment: "engines[].policy",
       reason: "claims read at their restrictive value",
@@ -1746,13 +1751,16 @@ describe("stamped required members", () => {
     };
 
     const under = measureStamped(files, [], schema, [LANGUAGE_SEGMENT, POLICY]);
-    expect({ stamped: under.stamped, stale: under.stale }).toEqual({ stamped: [], stale: [] });
+    expect({ stamped: under.stamped, stale: under.stale }).toEqual({ stamped: [], stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"] });
     expect(measureStamped(files, [], schema).stamped).toEqual([
       "STAMPED_MEMBERS: engines[].policy.x is a required member 2 shipped engines or packages hold only at its none value false, and 1 state it; no entry names it: make it optional under the rule in $defs/engineDeclaration's description, or name it in STAMPED_MEMBERS with the rule test it fails and its probe",
     ]);
     expect(
       measureStamped(holding(["top"], ["top"], ["top"]), [], HEADS_SCHEMA, [LANGUAGE_SEGMENT, POLICY]).stale,
-    ).toEqual(["NEVER_CONVERTED_SEGMENTS: engines[].policy is no member the contract member walk reaches"]);
+    ).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+      "NEVER_CONVERTED_SEGMENTS: engines[].policy is no member the contract member walk reaches",
+    ]);
   });
 
   test("contract.unclassifiedStampedMembers counts the unclassified entries and their names, and classifying one is an improvement", () => {
@@ -2109,7 +2117,7 @@ describe("the grant register", () => {
       "packages/kit/ is neither an engine package (provider-<id>), a NON_ENGINE_PACKAGES entry nor the grant register, so no counter counts it",
       "packages/registry/ is neither an engine package (provider-<id>), a NON_ENGINE_PACKAGES entry nor the grant register, so no counter counts it",
     ]);
-    expect(measured.stale).toEqual([]);
+    expect(measured.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(measureFiles({}).unclassified).toEqual([]);
   });
 });
@@ -2525,6 +2533,7 @@ describe("exceptions", () => {
     const measured = measureFiles({}, { exceptions: [storage] });
 
     expect(measured.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       'EXCEPTIONS: src/lib/storage/factory.ts names postgres on no line that reads exactly: case "postgres": {',
     ]);
   });
@@ -2536,6 +2545,7 @@ describe("exceptions", () => {
     );
 
     expect(measured.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       'EXCEPTIONS: src/lib/storage/factory.ts names postgres, alpha on no line that reads exactly: case "postgres": {',
     ]);
   });
@@ -2549,7 +2559,7 @@ describe("exceptions", () => {
       { exceptions: [storage] },
     );
 
-    expect(measured.stale).toEqual([]);
+    expect(measured.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(measured.baseline.counters["coreHandwritten.filesNamingAnEngine"]).toBe(3);
     expect(measured.baseline.counters["coreHandwritten.linesNamingAnEngine"]).toBe(3);
 
@@ -2558,7 +2568,7 @@ describe("exceptions", () => {
       { exceptions: [{ ...storage, line: 'type T = "alpha" | "postgres";' }] },
     );
 
-    expect(twoIds.stale).toEqual([]);
+    expect(twoIds.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(twoIds.baseline.counters["coreHandwritten.linesNamingAnEngine"]).toBe(2);
     expect(twoIds.baseline.ids["coreHandwritten.engineIdsNamed"]).toEqual(["alpha", "postgres"]);
   });
@@ -2569,7 +2579,7 @@ describe("exceptions", () => {
       { exceptions: [{ ...storage, file: "src/lib/storage/factory.generated.ts" }] },
     );
 
-    expect(measured.stale.length).toBe(1);
+    expect(measured.stale.length).toBe(2);
   });
 
   /**
@@ -3168,7 +3178,7 @@ describe("the command line", () => {
     };
     return { io, out };
   }
-  const SDK_ONLY: Files = { "packages/provider-sdk/src/index.ts": "" };
+  const SDK_ONLY: Files = { "packages/provider-sdk/src/index.ts": "", "packages/storagebase-deps/package.json": "{}\n" };
   /**
    * The engines the real exceptions name, declared or served by a provider package as the tree serves them, every real
    * exception's line planted in its file, and every real path exception's file.
@@ -3461,7 +3471,8 @@ describe("the working tree", () => {
       files: measured.baseline.counters["coreHandwritten.filesNamingAnEngine"],
       ids: measured.baseline.counters["coreHandwritten.distinctEngineIds"],
       paths: measured.baseline.counters["coreSource.filesWithEngineInPath"],
-    }).toEqual({ lines: 0, files: 0, ids: 0, paths: 0 });
+    // StorageBase fork (SEAMS.md S44): the fork's own namespace names the engines it adds; the floor rises to them.
+    }).toEqual({ lines: 14, files: 9, ids: 4, paths: 32 });
   }, 10_000);
 
   test("the committed ledger's rows each name an engine in enginesInPackages.ids", () => {

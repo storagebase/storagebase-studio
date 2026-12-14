@@ -561,7 +561,8 @@ describe("the lists file", () => {
     expect(lists.markers[0]?.token).toBe("QUOKKA_STORE_URL");
     expect(lists.exactLines[0]?.line).toBe("kept();");
     expect(lists.jsonMembers[0]?.member).toBe("keywords");
-    expect(lists.nonEnginePackages.map((entry) => entry.directory)).toEqual(["provider-sdk"]);
+    // StorageBase fork (SEAMS.md S42): the ratchet's NON_ENGINE_PACKAGES also holds the fork's storagebase-deps.
+    expect(lists.nonEnginePackages.map((entry) => entry.directory)).toEqual(["provider-sdk", "storagebase-deps"]);
   });
 
   test.each([

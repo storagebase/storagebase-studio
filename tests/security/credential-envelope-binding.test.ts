@@ -363,6 +363,8 @@ describe("no seal or open site bypasses the binding", () => {
       "src/lib/storage/connection-secrets.ts",
       "src/lib/storage/encrypting-provider.ts",
       "src/lib/storage/reseal.ts",
+      // StorageBase fork (SEAMS.md S40): the fork's resource sealing module opens and seals envelope-bound fields.
+      "src/storagebase/resources/sealing.ts",
     ]);
   }, 60_000);
 

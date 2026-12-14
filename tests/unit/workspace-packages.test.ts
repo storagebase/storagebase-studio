@@ -84,7 +84,8 @@ describe("workspacePackageDirectories", () => {
 
   test("the repository lists its workspace packages: the provider SDK, the grant register and its provider packages", () => {
     expect(workspacePackageDirectories(repositoryRoot)).toEqual(
-      ["packages/grant-register", "packages/provider-sdk", ...providerPackageDirectories(repositoryRoot)].sort(),
+      // StorageBase fork (SEAMS.md S39): the fork's dependency package is one more workspace package.
+      ["packages/grant-register", "packages/provider-sdk", "packages/storagebase-deps", ...providerPackageDirectories(repositoryRoot)].sort(),
     );
   });
 });
@@ -150,7 +151,8 @@ describe("workspacePackageNames", () => {
           .name,
     );
     expect(workspacePackageNames(repositoryRoot)).toEqual(
-      ["@libredb/grant-register", "@libredb/provider-sdk", ...providers].sort(),
+      // StorageBase fork (SEAMS.md S39): the fork's dependency package is one more workspace package.
+      ["@libredb/grant-register", "@libredb/provider-sdk", "@storagebase/deps", ...providers].sort(),
     );
   });
 });

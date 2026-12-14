@@ -124,3 +124,48 @@ Access: **public** needs nothing, **session** needs a signed-in user, **admin** 
 | `/api/storage` | GET | session | All of the user's stored collections. |
 | `/api/storage/[collection]` | PUT | session | Replaces one stored collection. |
 | `/api/storage/migrate` | POST | session | Moves the browser's stored collections to the server. |
+
+<!-- StorageBase fork (SEAMS.md S43): the fork's resource routes, one row per route file. -->
+| `/api/sb/admin/audit` | POST | session | Reads the fork's buffered audit events. |
+| `/api/sb/blob/delete` | POST | session | Deletes a fork resource blob. |
+| `/api/sb/blob/download` | POST | session | Downloads a fork resource blob. |
+| `/api/sb/blob/meta` | POST | session | Reads a fork resource blob's metadata. |
+| `/api/sb/blob/preview` | POST | session | Previews a fork resource blob. |
+| `/api/sb/blob/upload` | POST | session | Uploads a fork resource blob. |
+| `/api/sb/kafka/cluster` | POST | session | Reads the Kafka cluster state. |
+| `/api/sb/kafka/group` | POST | session | Reads a Kafka consumer group. |
+| `/api/sb/kafka/group/delete` | POST | session | Deletes a Kafka consumer group. |
+| `/api/sb/kafka/group/reset-offsets` | POST | session | Resets a Kafka consumer group's offsets. |
+| `/api/sb/kafka/groups` | POST | session | Lists the Kafka consumer groups. |
+| `/api/sb/kafka/groups/lag` | POST | session | Reads the Kafka consumer groups' lag. |
+| `/api/sb/kafka/messages` | POST | session | Reads Kafka topic messages. |
+| `/api/sb/kafka/produce` | POST | session | Produces a Kafka message. |
+| `/api/sb/kafka/topic` | POST | session | Reads a Kafka topic. |
+| `/api/sb/kafka/topic/config` | POST | session | Reads a Kafka topic's config. |
+| `/api/sb/kafka/topic/create` | POST | session | Creates a Kafka topic. |
+| `/api/sb/kafka/topic/delete` | POST | session | Deletes a Kafka topic. |
+| `/api/sb/kafka/topic/partitions` | POST | session | Reads a Kafka topic's partitions. |
+| `/api/sb/kafka/topics` | POST | session | Lists the Kafka topics. |
+| `/api/sb/kafka/topics/counts` | POST | session | Reads the Kafka topics' message counts. |
+| `/api/sb/resources/connections` | POST | session | Lists the fork's resource connections. |
+| `/api/sb/resources/connections/[id]` | POST | session | Reads or edits one fork resource connection. |
+| `/api/sb/resources/health` | POST | session | Checks a fork resource's health. |
+| `/api/sb/resources/meta` | POST | session | Reads a fork resource's metadata. |
+| `/api/sb/resources/test` | POST | session | Tests a fork resource connection. |
+| `/api/sb/resources/tree` | POST | session | Reads a fork resource's tree. |
+| `/api/sb/secret/browse` | POST | session | Browses the fork's secret store. |
+| `/api/sb/secret/publish` | POST | session | Publishes a fork secret. |
+| `/api/sb/secret/purge` | POST | session | Purges a fork secret. |
+| `/api/sb/vault/certificate/import` | POST | session | Imports a certificate into the fork's Vault. |
+| `/api/sb/vault/deleted` | POST | session | Lists the fork's Vault deleted objects. |
+| `/api/sb/vault/deleted/purge` | POST | session | Purges a fork Vault deleted object. |
+| `/api/sb/vault/deleted/recover` | POST | session | Recovers a fork Vault deleted object. |
+| `/api/sb/vault/key/create` | POST | session | Creates a fork Vault key. |
+| `/api/sb/vault/object` | POST | session | Reads a fork Vault object. |
+| `/api/sb/vault/object/delete` | POST | session | Deletes a fork Vault object. |
+| `/api/sb/vault/objects` | POST | session | Lists the fork's Vault objects. |
+| `/api/sb/vault/secret/delete` | POST | session | Deletes a fork Vault secret. |
+| `/api/sb/vault/secret/read` | POST | session | Reads a fork Vault secret. |
+| `/api/sb/vault/secret/reveal` | POST | session | Reveals a fork Vault secret. |
+| `/api/sb/vault/secret/save` | POST | session | Saves a fork Vault secret. |
+| `/api/sb/vault/secret/write` | POST | session | Writes a fork Vault secret. |

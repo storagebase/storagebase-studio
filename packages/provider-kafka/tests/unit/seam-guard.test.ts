@@ -95,8 +95,6 @@ const SOURCE_FILE = /\.(c|m)?(t|j)sx?$/;
 
 /** The only file in the package that may import the library: the adapter. */
 const IMPORTERS = ["src/platformatic-client.ts"];
-// StorageBase fork (SEAMS.md S12): the separate write-capable client is one more importer.
-IMPORTERS.push("src/storagebase/resources/providers/messaging/kafka-client.ts");
 /**
  * The files outside the provider that take the adapter's loader, loadPlatformatic(), and so the
  * real library: the adapter's own tests, the real TLS handshakes, the write-reach test's recording
@@ -105,8 +103,6 @@ IMPORTERS.push("src/storagebase/resources/providers/messaging/kafka-client.ts");
  * that no longer takes it.
  */
 const LOADER_TAKERS = [
-  // StorageBase fork (SEAMS.md S12): the fork's client takes the loader to mute the protocol log.
-  "src/storagebase/resources/providers/messaging/kafka-client.ts",
   "tests/unit/platformatic-client.test.ts",
   "tests/unit/tls-handshake.test.ts",
   "tests/unit/write-reach.test.ts",
