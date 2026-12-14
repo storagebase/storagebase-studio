@@ -313,9 +313,10 @@ export async function loadForkKafka(
   load: () => Promise<ForkKafkaLibrary> = () => import("@platformatic/kafka") as unknown as Promise<ForkKafkaLibrary>,
 ): Promise<ForkKafkaLibrary> {
   const lib = await load();
-  const protocolLog = (lib as unknown as { loggers?: { protocol?: { enabled?: boolean } } }).loggers?.protocol;
+  // In @platformatic/kafka the whole `loggers` export is the protocol logger itself.
+  const protocolLog = (lib as unknown as { loggers?: { enabled?: boolean } }).loggers;
   if (protocolLog === undefined)
-    throw new Error("@platformatic/kafka no longer exports loggers.protocol; re-check the fork's kafka-client");
+    throw new Error("@platformatic/kafka no longer exports loggers; re-check the fork's kafka-client");
   protocolLog.enabled = false;
   return lib;
 }

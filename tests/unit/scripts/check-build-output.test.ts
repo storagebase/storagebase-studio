@@ -659,7 +659,12 @@ describe("the build output check", () => {
   test("with no core importer of a declared driver the exception list is empty, and an entry is refused as stale", () => {
     // The repository holds provider packages, and core imports none of their drivers, so no importer is listed.
     expect(providerPackageDirectories(ROOT).length).toBeGreaterThan(0);
-    expect(check.CORE_IMPORTED_DRIVERS).toEqual([]);
+    // StorageBase fork (SEAMS.md S46): the fork's own redis-sentinel options and write-capable
+    // kafka client import the two drivers the fork names here; nothing else does.
+    expect(check.CORE_IMPORTED_DRIVERS).toEqual([
+      { driver: "ioredis", importer: "src/storagebase/redis-sentinel/options.ts" },
+      { driver: "@platformatic/kafka", importer: "src/storagebase/resources/providers/messaging/kafka-client.ts" },
+    ]);
     // A driver a provider package declares, named for a core module that imports none of it, excepts nothing: the
     // check every run makes refuses it naming it.
     const declaring = providerPackageDirectories(ROOT).filter(
