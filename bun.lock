@@ -565,6 +565,7 @@
         "@azure/keyvault-keys": "^4.10.2",
         "@azure/keyvault-secrets": "^4.11.2",
         "@azure/storage-blob": "^12.33.0",
+        "@platformatic/kafka": "2.14.0",
       },
     },
   },

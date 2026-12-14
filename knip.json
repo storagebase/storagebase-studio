@@ -136,7 +136,8 @@
         "@azure/keyvault-certificates",
         "@azure/keyvault-keys",
         "@azure/keyvault-secrets",
-        "@azure/storage-blob"
+        "@azure/storage-blob",
+        "@platformatic/kafka"
       ]
     }
   },
