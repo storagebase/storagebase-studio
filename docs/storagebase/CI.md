@@ -56,3 +56,4 @@ SonarCloud (the `sonarcloud` job of ci.yml) is excluded from the fork's concern:
 ## How the owner switches an excluded workflow off
 
 GitHub repo **Settings > Actions > the workflow > Disable**, or `gh workflow disable <name>`. This is the owner's action to take: the fork must not change repository settings, and disabling a workflow leaves its file untouched (P6), so the upstream merge never re-enables anything by conflict.
+
