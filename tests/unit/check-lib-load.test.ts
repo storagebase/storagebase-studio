@@ -357,7 +357,9 @@ describe("workspaceDependencyFailures", () => {
     expect(
       workspaceDependencyFailures(
         manifest,
-        workspacePackageManifests(REPOSITORY_ROOT),
+        // StorageBase fork (SEAMS.md S36): the fork's node-only SDK workspace carries its own
+        // closure by design (P8: the root manifest never gains a fork dependency).
+        workspacePackageManifests(REPOSITORY_ROOT).filter(({ directory }) => directory !== "packages/storagebase-deps"),
         providerPackageDirectories(REPOSITORY_ROOT),
       ),
     ).toEqual([]);

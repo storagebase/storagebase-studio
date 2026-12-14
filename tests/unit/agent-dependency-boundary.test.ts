@@ -148,7 +148,16 @@ describe("the knip ignore list stays bounded", () => {
    * ratified set is what stops a wired-in package from quietly returning to the
    * list, which would hide it from the unused-dependency check for good.
    */
-  const ALLOWED_IGNORED_DEPENDENCIES = new Set(["tailwindcss", "@workflow/world-postgres", "@ai-sdk/anthropic"]);
+  // StorageBase fork (SEAMS.md S34): the fork's own redis-sentinel options and write-capable
+  // kafka client import `ioredis` and `@platformatic/kafka` directly; 2.0.0 moved both out of the
+  // root manifest into the provider packages, so the fork's ignores name them here.
+  const ALLOWED_IGNORED_DEPENDENCIES = new Set([
+    "tailwindcss",
+    "@workflow/world-postgres",
+    "@ai-sdk/anthropic",
+    "ioredis",
+    "@platformatic/kafka",
+  ]);
 
   test("ignores no dependency beyond tailwindcss and the ratified runtime", () => {
     const knip: { ignoreDependencies?: string[] } = JSON.parse(

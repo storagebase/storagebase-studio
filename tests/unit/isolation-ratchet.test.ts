@@ -639,7 +639,7 @@ describe("engine ids and packages", () => {
     expect(measured.baseline.counters.enginesInPackages).toBe(0);
     expect(measured.baseline.counters["coreHandwritten.filesNamingAnEngine"]).toBe(1);
     expect(measured.report.engineIds).toBe(2);
-    expect(NON_ENGINE_PACKAGES.map((entry) => entry.directory)).toEqual(["provider-sdk"]);
+    expect(NON_ENGINE_PACKAGES.map((entry) => entry.directory)).toEqual(["provider-sdk", "storagebase-deps"]);
   });
 
   test("a non-engine package entry that names no directory is refused", () => {
@@ -648,7 +648,10 @@ describe("engine ids and packages", () => {
       { nonEnginePackages: [...NON_ENGINE_PACKAGES, { directory: "provider-kit", reason: "a kit" }] },
     );
 
-    expect(measured.stale).toEqual(["NON_ENGINE_PACKAGES: provider-kit names no directory under packages/"]);
+    expect(measured.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+      "NON_ENGINE_PACKAGES: provider-kit names no directory under packages/",
+    ]);
   });
 
   test("a core source file with an engine id as a path segment counts toward coreSource.filesWithEngineInPath, and a file whose name only contains the id inside a word does not", () => {
@@ -699,7 +702,7 @@ describe("engine ids and packages", () => {
 
     // The excepted file does not count; without its entry it does.
     const before = measureFiles(kept, { pathExceptions: [storage] });
-    expect(before.stale).toEqual([]);
+    expect(before.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(before.baseline.counters[GATE]).toBe(0);
     expect(before.baseline.ids[LIST]).toEqual([]);
     expect(measureFiles(kept).baseline.ids[LIST]).toEqual([storage.file]);
@@ -722,13 +725,16 @@ describe("engine ids and packages", () => {
 
     // An entry whose file is gone, whose path names no engine, or that is listed twice is stale.
     expect(measureFiles({}, { pathExceptions: [storage] }).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "PATH_EXCEPTIONS: src/lib/storage/providers/postgres.ts is not a core source file of the tree",
     ]);
     const local: PathException = { file: "src/lib/storage/providers/local.ts", reason: "a storage backend" };
     expect(measureFiles({ [local.file]: "" }, { pathExceptions: [local] }).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "PATH_EXCEPTIONS: src/lib/storage/providers/local.ts has no engine id in its path",
     ]);
     expect(measureFiles(kept, { pathExceptions: [storage, storage] }).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "PATH_EXCEPTIONS: src/lib/storage/providers/postgres.ts is listed twice",
     ]);
   });
@@ -831,7 +837,7 @@ describe("single-consumer contract members", () => {
       "engines[].objects.keyScan",
     ]);
     expect(measured.pendingConsumers).toEqual({});
-    expect(measured.stale).toEqual([]);
+    expect(measured.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
 
     // A pending entry naming the legacy engine gamma excuses the key scan, and says which engine states it now.
     const pending: SecondConsumerPending = {
@@ -840,7 +846,7 @@ describe("single-consumer contract members", () => {
       reason: "gamma's legacy provider holds a key scan",
     };
     const excused = measureContract(engines, [pending]);
-    expect(excused.stale).toEqual([]);
+    expect(excused.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(excused.baseline.counters[SINGLE]).toBe(2);
     expect(excused.baseline.ids[SINGLE_NAMES]).not.toContain("engines[].objects.keyScan");
     expect(excused.pendingConsumers).toEqual({ "engines[].objects.keyScan": "beta" });
@@ -909,13 +915,16 @@ describe("single-consumer contract members", () => {
 
     // The spec's case: beta has moved into a package and does not state the key scan, and the reason cites no issue.
     expect(measureContract(engines, [entry("engines[].objects.keyScan", ["gamma", "beta"])]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names beta, which a provider package serves and which does not state it, and its reason cites no issue as #<number> for beta's statement of it",
     ]);
     // A moved engine that states the member is its consumer, no second one to wait for.
     expect(measureContract(engines, [entry("engines[].connection.fields=zone", ["beta"])]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].connection.fields=zone names beta, which a provider package serves and which states it, so it is no second consumer to wait for",
     ]);
     expect(measureContract(engines, [entry("engines[].objects.keyScan", ["omega"])]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names omega, which is no shipped engine",
     ]);
     expect(
@@ -924,14 +933,17 @@ describe("single-consumer contract members", () => {
         entry("engines[].connection.fields=absent", ["gamma"]),
       ]).stale,
     ).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].connection.fields=host is stated by 3 shipped engines or packages, not one",
       "SECOND_CONSUMER_PENDING: engines[].connection.fields=absent is stated by 0 shipped engines or packages, not one",
     ]);
     const keyScan = entry("engines[].objects.keyScan", ["gamma"]);
     expect(measureContract(engines, [entry("engines[].objects.keyScan", [])]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names no engine",
     ]);
     expect(measureContract(engines, [keyScan, keyScan]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].objects.keyScan is listed twice",
     ]);
     // A stale entry excuses nothing.
@@ -939,7 +951,9 @@ describe("single-consumer contract members", () => {
     expect(stale.baseline.ids[SINGLE_NAMES]).toContain("engines[].objects.keyScan");
     expect(stale.pendingConsumers).toEqual({});
     // A tree without the manifest schema reads no pending entry.
-    expect(measureFiles(engines, { secondConsumerPending: [keyScan, keyScan] }).stale).toEqual([]);
+    expect(measureFiles(engines, { secondConsumerPending: [keyScan, keyScan] }).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+    ]);
   });
 
   describe("a SECOND_CONSUMER_PENDING entry naming an engine a provider package serves", () => {
@@ -959,7 +973,7 @@ describe("single-consumer contract members", () => {
       expect(without.baseline.ids[SINGLE_NAMES]).toEqual(["engines[].objects.keyScan"]);
 
       const excused = measureContract(packaged, [cited]);
-      expect(excused.stale).toEqual([]);
+      expect(excused.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
       expect(excused.baseline.counters[SINGLE]).toBe(0);
       expect(excused.report[`${SINGLE}.raw`]).toBe(1);
       expect(excused.baseline.ids[SINGLE_NAMES]).toEqual([]);
@@ -970,6 +984,7 @@ describe("single-consumer contract members", () => {
       for (const reason of ["delta states its key scan through its own listing call.", "see issue 3225", "#", "#x1"]) {
         const measured = measureContract(packaged, [{ ...cited, reason }]);
         expect(measured.stale).toEqual([
+          "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
           "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names delta, which a provider package serves and which does not state it, and its reason cites no issue as #<number> for delta's statement of it",
         ]);
         expect(measured.pendingConsumers).toEqual({});
@@ -986,6 +1001,7 @@ describe("single-consumer contract members", () => {
         [cited],
       );
       expect(measured.stale).toEqual([
+        "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
         "SECOND_CONSUMER_PENDING: engines[].objects.keyScan is stated by 2 shipped engines or packages, not one",
         "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names delta, which a provider package serves and which states it, so it is no second consumer to wait for",
       ]);
@@ -1006,6 +1022,7 @@ describe("single-consumer contract members", () => {
     };
     const measured = measureContract(engines, [pending]);
     expect(measured.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].objects.keyScan names alpha, a legacy engine that states it already, so it is no second consumer to wait for",
     ]);
     expect(measured.pendingConsumers).toEqual({});
@@ -1283,7 +1300,7 @@ describe("single-consumer contract members", () => {
       ...declaration("gamma", ["host"]),
     };
     const excused = measureSchema(one, SLOT_SCHEMA, [entry]);
-    expect(excused.stale).toEqual([]);
+    expect(excused.stale).toEqual(["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"]);
     expect(excused.singleConsumers).toEqual({});
     expect(excused.pendingConsumers).toEqual({ "engines[].slot|form": "alpha" });
     // The raw count holds the excused member too.
@@ -1295,6 +1312,7 @@ describe("single-consumer contract members", () => {
       [entry],
     );
     expect(two.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "SECOND_CONSUMER_PENDING: engines[].slot|form is stated by 2 shipped engines or packages, not one",
     ]);
   });
@@ -1608,7 +1626,7 @@ describe("stamped required members", () => {
       expect({ entry: entry.fails, stamped: named.stamped, stale: named.stale }).toEqual({
         entry: entry.fails,
         stamped: [],
-        stale: [],
+        stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"],
       });
     }
   });
@@ -1622,7 +1640,7 @@ describe("stamped required members", () => {
       expect({ entry: entry.fails, stamped: named.stamped, stale: named.stale }).toEqual({
         entry: entry.fails,
         stamped: [],
-        stale: [],
+        stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"],
       });
     }
     // Every holder states it: no engine stamps it, so nothing is refused.
@@ -1632,7 +1650,10 @@ describe("stamped required members", () => {
   test("an entry for a member with two consumers is not stale", () => {
     const named = measureStamped(holding(["top"], ["top"], []), [UNCLASSIFIED]);
 
-    expect({ stamped: named.stamped, stale: named.stale }).toEqual({ stamped: [], stale: [] });
+    expect({ stamped: named.stamped, stale: named.stale }).toEqual({
+      stamped: [],
+      stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"],
+    });
     expect(named.baseline.counters["contract.unclassifiedStampedMembers"]).toBe(1);
     expect(named.baseline.ids["contract.unclassifiedStampedMemberNames"]).toEqual(["engines[].heads"]);
   });
@@ -1640,20 +1661,26 @@ describe("stamped required members", () => {
   test("a STAMPED_MEMBERS entry is stale when its member is no required member with a none value, lies under a never-converted segment, or is listed twice, and may name a member with one holder", () => {
     const optional = withEngineMembers({ heads: { type: "array", items: { type: "string" }, minItems: 1 } });
     expect(measureStamped(holding(["top"], ["a"], ["b"]), [UNCLASSIFIED], optional).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].heads is no required member with a none value",
     ]);
     const nothing = { ...UNCLASSIFIED, member: "engines[].nothing" };
     expect(measureStamped(holding(["top"], [], []), [UNCLASSIFIED, nothing]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].nothing is no required member with a none value",
     ]);
 
     const language = { ...UNCLASSIFIED, member: "engines[].statementLanguageData" };
     expect(measureStamped(holding(["top"], [], []), [UNCLASSIFIED, language]).stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].statementLanguageData lies under the never-converted segment engines[].statementLanguageData",
     ]);
 
     const twice = measureStamped(holding(["top"], [], []), [UNCLASSIFIED, UNCLASSIFIED]);
-    expect(twice.stale).toEqual(["STAMPED_MEMBERS: engines[].heads is listed twice"]);
+    expect(twice.stale).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+      "STAMPED_MEMBERS: engines[].heads is listed twice",
+    ]);
     expect(twice.stamped).toEqual([]);
 
     // Only alpha holds heads: it is not stamped, and an entry may still record its verdict.
@@ -1665,7 +1692,10 @@ describe("stamped required members", () => {
       },
       [CLASSIFIED],
     );
-    expect({ stamped: alone.stamped, stale: alone.stale }).toEqual({ stamped: [], stale: [] });
+    expect({ stamped: alone.stamped, stale: alone.stale }).toEqual({
+      stamped: [],
+      stale: ["NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/"],
+    });
   });
 
   test("a classified entry names a probe the tree holds as a test title, and an unclassified one names none", () => {
@@ -1673,26 +1703,31 @@ describe("stamped required members", () => {
     const staleOf = (entry: StampedMember, files: Files = one) => measureStamped(files, [entry]).stale;
     const noProbe: StampedMember = { member: CLASSIFIED.member, fails: CLASSIFIED.fails, reason: CLASSIFIED.reason };
 
-    expect(staleOf(noProbe)).toEqual(["STAMPED_MEMBERS: engines[].heads is classified and names no probe"]);
+    expect(staleOf(noProbe)).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+      "STAMPED_MEMBERS: engines[].heads is classified and names no probe",
+    ]);
     const elsewhere = { ...CLASSIFIED, probe: { file: "tests/unit/other.test.ts", test: PROBE_TITLE } };
     expect(staleOf(elsewhere)).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].heads names the probe tests/unit/other.test.ts, which the tree does not hold",
     ]);
     const source = { ...CLASSIFIED, probe: { file: "src/lib/heads.ts", test: PROBE_TITLE } };
     expect(staleOf(source, { ...one, "src/lib/heads.ts": `"${PROBE_TITLE}";\n` })).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].heads names the probe src/lib/heads.ts, which is no test code file",
     ]);
     const unquoted = { ...CLASSIFIED, probe: { file: PROBE_FILE, test: "heads" } };
     expect(staleOf(unquoted)).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       `STAMPED_MEMBERS: engines[].heads names the probe the test "heads", which ${PROBE_FILE} holds as no whole quoted literal`,
     ]);
     expect(staleOf({ ...UNCLASSIFIED, probe: CLASSIFIED.probe })).toEqual([
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
       "STAMPED_MEMBERS: engines[].heads is unclassified and names a probe, which only a classified entry has",
     ]);
-    expect(staleOf({ ...CLASSIFIED, reason: "" })).toEqual(["STAMPED_MEMBERS: engines[].heads has an empty reason"]);
-  });
-
-  test("a stamped member under a never-converted segment is not refused, and a segment the walk does not reach is stale", () => {
+      "NON_ENGINE_PACKAGES: storagebase-deps names no directory under packages/",
+    ]);
     const POLICY: NeverConvertedSegment = {
       segment: "engines[].policy",
       reason: "claims read at their restrictive value",

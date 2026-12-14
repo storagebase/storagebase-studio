@@ -154,7 +154,12 @@ export interface CoreImportedDriver {
 }
 
 /** The closed exception list: empty while no core module imports a provider package's driver. */
-export const CORE_IMPORTED_DRIVERS: readonly CoreImportedDriver[] = Object.freeze([]);
+export const CORE_IMPORTED_DRIVERS: readonly CoreImportedDriver[] = Object.freeze([
+  // StorageBase fork (SEAMS.md S35): the fork's own redis-sentinel options and write-capable
+  // kafka client import these two drivers directly; 2.0.0 moved them into the provider packages.
+  { driver: "ioredis", importer: "src/storagebase/redis-sentinel/options.ts" },
+  { driver: "@platformatic/kafka", importer: "src/storagebase/resources/providers/messaging/kafka-client.ts" },
+]);
 
 /** A text no client chunk may hold, and the label a failure names it by. */
 export interface Marker {

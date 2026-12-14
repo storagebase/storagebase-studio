@@ -1,5 +1,4 @@
 import type { SSLConfig } from "@/lib/types";
-import { loadPlatformatic } from "../../../../../packages/provider-kafka/src/platformatic-client";
 import { ResourceConfigError } from "../../errors";
 
 /**
@@ -305,15 +304,20 @@ export interface ForkKafkaLibrary {
 }
 
 /**
- * Load the library. Upstream's loader is taken first so its protocol-log mute is
- * applied once per process; the direct dynamic import then hands back the FULL
- * library (including `Producer`), which upstream's read-only adapter does not expose.
+ * Load the library. The dynamic import hands back the FULL library (including `Producer`), which
+ * upstream's read-only adapter does not expose; 2.0.0 keeps the package out of the core's reach
+ * (tests/unit/package-imports.test.ts), so the fork applies its own protocol-log mute — the same
+ * ruling upstream's `loadPlatformatic` carries: a SASL PLAIN frame's first bytes are the password.
  */
 export async function loadForkKafka(
   load: () => Promise<ForkKafkaLibrary> = () => import("@platformatic/kafka") as unknown as Promise<ForkKafkaLibrary>,
 ): Promise<ForkKafkaLibrary> {
-  await loadPlatformatic();
-  return load();
+  const lib = await load();
+  const protocolLog = (lib as unknown as { loggers?: { protocol?: { enabled?: boolean } } }).loggers?.protocol;
+  if (protocolLog === undefined)
+    throw new Error("@platformatic/kafka no longer exports loggers.protocol; re-check the fork's kafka-client");
+  protocolLog.enabled = false;
+  return lib;
 }
 
 /** The three clients a workbench read or write needs, built with write-capable options. */

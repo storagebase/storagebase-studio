@@ -190,6 +190,12 @@ const ALLOWED: Readonly<Record<string, { readonly names: readonly string[]; read
   "src/lib/ssh/tunnel.ts": { names: ["authMethod"], reason: SSH_TUNNEL },
   "src/lib/storage/secret-fields.ts": { names: ["authMethod"], reason: SSH_TUNNEL },
   "src/lib/types.ts": { names: ["authMethod"], reason: SSH_TUNNEL },
+  // StorageBase fork (SEAMS.md): the fork's write-capable kafka client sets the library's TLS
+  // server-name option, a field the kafka engine's declaration names.
+  "src/storagebase/resources/providers/messaging/kafka-client.ts": {
+    names: ["tlsServerName"],
+    reason: "the fork's write-capable kafka client maps its TLS option to the library's tlsServerName",
+  },
 };
 
 /** The property names of the object literal a module's top-level `const` of that name is set to, read from its source. */

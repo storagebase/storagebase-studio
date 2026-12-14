@@ -579,6 +579,8 @@ export const SMALLEST_MANIFEST_FILE = "packages/provider-sdk/src/manifest/smalle
 
 export const NON_ENGINE_PACKAGES: readonly NonEnginePackage[] = [
   { directory: "provider-sdk", reason: "the contract SDK that providers build against, not an engine" },
+  // StorageBase fork (SEAMS.md S38): the fork's node-only SDK workspace (P8), not an engine.
+  { directory: "storagebase-deps", reason: "the fork's node-only SDK workspace, not an engine" },
 ];
 
 const STORAGE_VALUE = "a STORAGE_PROVIDER value naming the storage backend, not the engine";
