@@ -1,4 +1,4 @@
-import { DEFAULT_STORAGE_SQLITE_PATH } from "@/lib/data-dir";
+import { getStorageSqlitePath } from "@/lib/data-dir";
 import type { SqlDriver } from "./sql-store";
 
 /**
@@ -69,7 +69,7 @@ function perStatementDriver(open: () => SqliteDatabaseLike): SqlDriver {
 
 /** Opens the configured SQLite storage file for the fork store. */
 export async function openSqliteDriver(dbPath?: string): Promise<SqlDriver> {
-  const path = dbPath || process.env.STORAGE_SQLITE_PATH || DEFAULT_STORAGE_SQLITE_PATH;
+  const path = dbPath || getStorageSqlitePath();
   const [{ default: Database }, { dirname }, { existsSync, mkdirSync }] = await Promise.all([
     import("better-sqlite3"),
     import("node:path"),

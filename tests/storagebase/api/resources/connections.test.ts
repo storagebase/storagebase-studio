@@ -188,7 +188,7 @@ describe("POST /api/sb/resources/connections (list + create)", () => {
     expect(JSON.stringify(row)).not.toContain("hvs.root-token");
 
     const stored = records.get(row.id as string) as StoredResourceConnection;
-    expect(stored.token).toMatch(/^v1:/);
+    expect(stored.token).toMatch(/^v2:/);
     expect(stored.permission).toBe("read");
     expect(stored.updatedBy).toBe("admin");
     expect(JSON.stringify(stored)).not.toContain("hvs.root-token");

@@ -37,10 +37,12 @@ export const upstreamConnection = {
   readOnly: false,
 };
 
-export const mockResolveConnection = mock(async () => upstreamConnection);
+// 2.0.0 renamed the resolver to `resolveServedConnection`, which answers { connection, engine };
+// the workbench only reads the connection half.
+export const mockResolveConnection = mock(async () => ({ connection: upstreamConnection }) as never);
 mock.module("@/lib/seed/resolve-connection", () => ({
   ...realResolve,
-  resolveConnection: mockResolveConnection,
+  resolveServedConnection: mockResolveConnection,
 }));
 
 export interface ProviderCall {
@@ -132,6 +134,6 @@ export function resetHarness(): void {
   reads.length = 0;
   writes.length = 0;
   for (const key of Object.keys(responses)) delete responses[key];
-  mockResolveConnection.mockImplementation(async () => upstreamConnection);
+  mockResolveConnection.mockImplementation(async () => ({ connection: upstreamConnection }) as never);
   mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));
 }

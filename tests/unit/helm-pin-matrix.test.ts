@@ -1,6 +1,7 @@
 /**
  * Unit tests for the Helm CLI version matrix pinned across the seven workflows
- * that run `azure/setup-helm` (nine sites in total).
+ * that run `azure/setup-helm` (ten sites in total, the tenth added by the
+ * StorageBase re-fork's `.github/workflows/storagebase-ci.yml`).
  *
  * This exists because of #434. Its NOTES.txt assertions used
  * `helm install --dry-run=client`, which is green on Helm 4 (the maintainer's
@@ -12,8 +13,10 @@
  * from drifting away from what contributors run locally.
  *
  * The matrix is deliberately NOT uniform, and the asymmetry is the point:
- *   - Seven sites run Helm 4, so the test suite, the lint job and every
+ *   - Eight sites run Helm 4, so the test suite, the lint job and every
  *     byte-producing release step use the client the project develops against.
+ *     The re-fork's `storagebase-ci.yml:test` joins them here: it runs the
+ *     same Helm-touching suite on the fork's CI and must track the same pin.
  *   - `helm-release.yml` -> lint-test stays on Helm 3.16, because its two
  *     `ct install` runs are the only place in this repo where a Helm 3 client
  *     installs the chart into a cluster at all, and our users install with Helm
@@ -244,9 +247,9 @@ describe("jobCommandLines", () => {
   });
 });
 
-describe("the nine setup-helm sites", () => {
-  test("there are exactly nine, and every one is classified", () => {
-    expect(ALL_PINS).toHaveLength(9);
+describe("the ten setup-helm sites", () => {
+  test("there are exactly ten, and every one is classified", () => {
+    expect(ALL_PINS).toHaveLength(10);
     expect([...BY_SITE.keys()].sort()).toEqual(Object.keys(EXPECTED_PINS).sort());
   });
 

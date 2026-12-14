@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
   flushStoragebaseAuditEvents,
@@ -8,6 +8,13 @@ import {
 import { closeForkStore } from "@/storagebase/store";
 import { sqliteDriver, type SqliteDatabaseLike } from "@/storagebase/store/sqlite-driver";
 import type { QueryEventInput } from "@/lib/query-events/types";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// The 2.0.0 catalog model: an engine id resolves only through the installed server catalog.
+const SERVED = servingCommittedPackages("provider-postgres");
+beforeAll(() => installServerCatalog(SERVED));
+afterAll(forgetServerCatalog);
 
 /**
  * Threat: a value a user queried with reaching the fork audit trail. The S2 seam hands the fork

@@ -35,7 +35,14 @@ interface RecordedImporter {
 }
 
 /** The core files that may bind value names from `yaml`, each with exactly those names and why. */
-const RECORDED_IMPORTERS: Readonly<Record<string, RecordedImporter>> = {};
+const RECORDED_IMPORTERS: Readonly<Record<string, RecordedImporter>> = {
+  // StorageBase fork (SEAMS.md): the fork's resource-seed YAML loader parses the operator's
+  // file itself, exactly as upstream's seed loader does.
+  "src/storagebase/resources/seed.ts": {
+    names: ["parseDocument", "YAMLError"],
+    reason: "the fork's resource seed file is YAML the fork parses, like upstream's seed config",
+  },
+};
 
 interface YamlImport {
   readonly specifier: string;
