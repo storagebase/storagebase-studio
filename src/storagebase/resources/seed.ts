@@ -200,7 +200,8 @@ export async function loadResourceSeedEntries(): Promise<ResourceSeedEntry[]> {
   const path = resourceSeedPath();
   let raw: string;
   try {
-    raw = await readFile(path, "utf-8");
+    // turbopackIgnore: an operator's path, not a project file; storageLocation (src/lib/data-dir.ts) says why.
+    raw = await readFile(/* turbopackIgnore: true */ path, "utf-8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") {
