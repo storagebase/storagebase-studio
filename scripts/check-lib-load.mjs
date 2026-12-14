@@ -672,7 +672,9 @@ function check(root, temp) {
 
   const failures = workspaceDependencyFailures(
     manifest,
-    workspacePackageManifests(root),
+    // StorageBase fork (SEAMS.md S47): the fork's node-only SDK workspace carries its own closure
+    // by design (P8: the root manifest never gains a fork dependency), so the check skips it (as S36 does in the test).
+    workspacePackageManifests(root).filter(({ directory }) => directory !== "packages/storagebase-deps"),
     providerPackageDirectories(root),
   );
   const scan = undeclaredSpecifiers(path.join(packageDir, "dist"), manifest);
