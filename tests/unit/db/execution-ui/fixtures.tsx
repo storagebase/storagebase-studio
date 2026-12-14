@@ -3,15 +3,19 @@ import { mockToastDefault, mockToastError, mockToastLoading, mockToastSuccess } 
 import "../../../helpers/mock-navigation";
 
 import { mock } from "bun:test";
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import {
+  renderHookWithEngineCatalog as renderHook,
+  renderWithEngineCatalog as render,
+} from "../../../helpers/engine-catalog";
 import userEvent from "@testing-library/user-event";
 
 import { ConsentCard } from "@/components/agent/ConsentCard";
-import { type ExplainPlanResult, VisualExplain } from "@/components/VisualExplain";
+import { VisualExplain } from "@/components/VisualExplain";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
+import type { Plan } from "@libredb/provider-sdk/plan";
 import { useQueryExecution } from "@/hooks/use-query-execution";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
-import type { DatabaseConnection, DatabaseType, QueryTab } from "@/lib/types";
+import type { DatabaseConnection, QueryTab } from "@/lib/types";
 
 import { mockGlobalFetch, restoreGlobalFetch } from "../../../helpers/mock-fetch";
 
@@ -19,23 +23,15 @@ import { mockGlobalFetch, restoreGlobalFetch } from "../../../helpers/mock-fetch
  * Today's execution UI per engine, through the real hook and the real components: the keyword the rolled-back
  * transaction notice names (as `tests/hooks/use-query-execution.test.ts` drives it), the hand-over consent chips and
  * SQLite deadline sentence (as `tests/components/agent/ConsentCard.test.tsx` renders it), and the engine hint the AI
- * explain request carries (as `tests/components/VisualExplain.test.tsx` sends it). Every engine id, then the inputs
- * that are no engine: no connection, the empty string, two prototype keys and an unknown id.
+ * explain request carries (as `tests/components/VisualExplain.test.tsx` sends it). Every engine id, then the one key
+ * that is no engine: no connection. Every other value outside the type-id union is refused by name (FND-1), which the
+ * registry census pins.
  */
-export const GOLDEN_KEYS: readonly string[] = Object.freeze([
-  ...EXTERNAL_DATABASE_TYPES,
-  "libredb",
-  "no-connection",
-  "empty-string",
-  "constructor",
-  "__proto__",
-  "not-an-engine",
-]);
+export const GOLDEN_KEYS: readonly string[] = Object.freeze(["no-connection"]);
 
 /** `undefined` is no connection at all; every other key is the engine string the code is handed. */
 function engineOf(key: string): string | undefined {
   if (key === "no-connection") return undefined;
-  if (key === "empty-string") return "";
   return key;
 }
 
@@ -133,7 +129,7 @@ async function commitLine(engine: string | undefined): Promise<string> {
   mockGlobalFetch({
     "/api/db/query": { ok: true, json: { ...mockQueryResult, openTransaction: "rolled-back" } },
   });
-  const connection = engine === undefined ? null : { ...mockConnection, type: engine as DatabaseType };
+  const connection = engine === undefined ? null : { ...mockConnection, type: engine };
   const { result, unmount } = renderHook(() => useQueryExecution(createDefaultParams(connection)));
   try {
     await act(async () => {
@@ -155,7 +151,7 @@ function consentLine(engine: string | undefined, autoExecute: boolean): string {
       workflowType="data-analysis"
       workflowLabel="Analyze"
       connectionName="Sales"
-      engine={engine === undefined ? null : (engine as DatabaseType)}
+      engine={engine === undefined ? null : engine}
       language="sql"
       autoExecute={autoExecute}
       onAutoExecuteChange={() => {}}
@@ -165,7 +161,7 @@ function consentLine(engine: string | undefined, autoExecute: boolean): string {
     />,
   );
   try {
-    const sentenceNode = screen.queryByTestId("agent-auto-execute-sqlite");
+    const sentenceNode = screen.queryByTestId("agent-auto-execute-deadline");
     const sentence = sentenceNode === null ? null : sentenceNode.textContent;
     if (!autoExecute) return JSON.stringify({ sentence });
     const chips = Array.from(screen.getByTestId("agent-consent-bounds").children).map((span) => span.textContent);
@@ -175,34 +171,26 @@ function consentLine(engine: string | undefined, autoExecute: boolean): string {
   }
 }
 
-const samplePlan: ExplainPlanResult[] = [
-  {
-    Plan: {
-      "Node Type": "Seq Scan",
-      "Relation Name": "users",
-      "Actual Rows": 15000,
-      "Plan Rows": 100,
-      "Actual Total Time": 42.5,
-      "Total Cost": 120,
-      "Shared Hit Blocks": 80,
-      "Shared Read Blocks": 5,
-      Filter: "status = active",
-      Plans: [
-        {
-          "Node Type": "Index Scan",
-          "Relation Name": "orders",
-          "Actual Rows": 200,
-          "Plan Rows": 200,
-          "Actual Total Time": 1.2,
-          "Total Cost": 10,
-          "Index Name": "idx_orders_user_id",
-        },
-      ],
-    },
-    "Execution Time": 42.5,
-    "Planning Time": 0.8,
+/** A costed plan of one step: the AI tab sends whatever plan it is handed, and only the engine hint is read here. */
+const samplePlan: Plan = {
+  root: {
+    label: "Seq Scan",
+    target: "users",
+    role: "full-scan",
+    metrics: { estRows: 100, estCost: 120 },
+    children: [],
   },
-];
+  raw: [{ Plan: { "Node Type": "Seq Scan", "Relation Name": "users" } }],
+  costing: {
+    executed: false,
+    plannedRows: 100,
+    executionTimeMs: 0,
+    totalRows: 0,
+    totalCost: 120,
+    findings: [],
+    insights: [],
+  },
+};
 
 function mockFetchStream(body: string) {
   const encoder = new TextEncoder();

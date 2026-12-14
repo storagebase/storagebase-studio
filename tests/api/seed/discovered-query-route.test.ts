@@ -6,35 +6,55 @@
  * listener that records every request, so "nothing was sent" is measured on the server side. A seed-file connection
  * with a reference, opened through the same route, is the control that shows the fake Vault is wired and answers.
  *
- * Only the session and the provider cache are replaced; the seed loader, the discovery loader, resolveConnection
+ * Only the session and the provider cache are replaced; the seed loader, the discovery loader, resolveServedConnection
  * and the Vault client are the real ones.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import * as actualDb from "@/lib/db";
+import type { CachedSession } from "@/lib/db/factory";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { resetCache } from "@/lib/seed";
 import { resetDiscoveryCache } from "@/lib/seed/discovery-loader";
 import { resetVaultCache } from "@/lib/seed/vault-client";
 import type { DatabaseConnection } from "@/lib/types";
 import { postgresService, writeDiscoveryExport, type DiscoveryExportFixture } from "../../helpers/discovery-fixture";
-import { createMockProvider } from "../../helpers/mock-provider";
+import { createMockProvider, servingMockProvider } from "../../helpers/mock-provider";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
 import { closeAll, httpListener, jsonAnswer, type Listener } from "../../helpers/node-transport-fixtures";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+
+const mockProvider = createMockProvider();
+// PostgreSQL, the connection type the cases here name, is served by its committed provider package (#3177), its session
+// the provider double (`servingMockProvider`), opened by the real factory through the host core. The double ran
+// through the legacy bridge before LibreDB, the last legacy engine, moved into its provider package (#3182).
+const fileCatalog = await servingMockProvider(mockProvider, "provider-postgres");
+beforeAll(() => installServerCatalog(fileCatalog));
+afterAll(forgetServerCatalog);
+
+// The editor query reads the process's host core (src/lib/provider-host/instance.ts), so this file composes its own.
+beforeAll(() => installHostCore(createHostCore(), "test"));
+afterAll(forgetHostCore);
 
 const VAULT_REFERENCE = "${vault:secret/data/a#b}";
 
-const mockProvider = createMockProvider();
-const mockGetOrCreateProvider = mock<(connection: DatabaseConnection) => Promise<typeof mockProvider>>(
-  async () => mockProvider,
+/** The editor's open: the real one, recorded so a case reads the connection it was handed. */
+const mockGetOrCreateEditorSession = mock<
+  (connection: DatabaseConnection, ...rest: unknown[]) => Promise<CachedSession>
+>((connection, ...rest) =>
+  actualFactory.getOrCreateEditorSession(
+    connection,
+    ...(rest as Parameters<typeof actualFactory.getOrCreateEditorSession> extends [unknown, ...infer R] ? R : never),
+  ),
 );
 const mockGetSession = mock(
   async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
 );
 
-// The spread form, not a hand-written stub: only getSession is replaced (BACKLOG D85).
+// The spread form, not a hand-written stub: only getSession is replaced (backlog D85).
 const realAuth = await import("@/lib/auth");
 mock.module("@/lib/auth", () => ({
   ...realAuth,
@@ -44,7 +64,8 @@ mock.module("@/lib/auth", () => ({
     return s ? { kind: "authenticated", session: s } : { kind: "anonymous" };
   }),
 }));
-mock.module("@/lib/db", () => ({ ...actualDb, getOrCreateProvider: mockGetOrCreateProvider }));
+const actualFactory = { ...(await import("@/lib/db/factory")) };
+mock.module("@/lib/db/factory", () => ({ ...actualFactory, getOrCreateEditorSession: mockGetOrCreateEditorSession }));
 
 const { POST } = await import("@/app/api/db/query/route");
 
@@ -60,7 +81,7 @@ async function query(connectionId: string): Promise<{ status: number; data: Reco
 }
 
 function passwordGivenToProvider(): string | undefined {
-  return mockGetOrCreateProvider.mock.calls[0]?.[0]?.password;
+  return mockGetOrCreateEditorSession.mock.calls[0]?.[0]?.password;
 }
 
 beforeEach(async () => {
@@ -68,7 +89,7 @@ beforeEach(async () => {
   resetCache();
   resetDiscoveryCache();
   resetVaultCache();
-  mockGetOrCreateProvider.mockClear();
+  mockGetOrCreateEditorSession.mockClear();
   mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));
 
   vault = await httpListener(jsonAnswer(200, JSON.stringify({ data: { data: { b: "from-vault" } } })));
@@ -140,7 +161,7 @@ describe("POST /api/db/query on a discovered connection", () => {
     expect(unknown.status).toBe(404);
     expect(discovered.data).toEqual({ error: 'Seed connection "caprover-x" not found', statusCode: 404 });
     expect(unknown.data).toEqual({ error: 'Seed connection "caprover-none" not found', statusCode: 404 });
-    expect(mockGetOrCreateProvider).not.toHaveBeenCalled();
+    expect(mockGetOrCreateEditorSession).not.toHaveBeenCalled();
     expect(vault.seen).toEqual([]);
   });
 });

@@ -4,7 +4,9 @@ import type { CsvDelimiter } from "@/lib/export/csv";
 
 import React, { useState, useEffect, useImperativeHandle, useRef, useMemo, useCallback } from "react";
 import { createPortal } from "react-dom";
+import { TriangleAlert } from "lucide-react";
 import { Sidebar } from "@/components/sidebar";
+import { Button } from "@/components/ui/button";
 import { type TreeRowActionHandlers } from "@/components/object-tree";
 import { ObjectSourceView, type ObjectSourcePatch } from "@/components/object-source";
 // MobileNav and mobile tab panels excluded in embedded mode — platform provides its own navigation
@@ -12,22 +14,43 @@ import { QueryEditor, QueryEditorRef } from "@/components/QueryEditor";
 import { StudioTabBar, QueryToolbar, BottomPanel } from "@/components/studio/index";
 import { StudioModals } from "@/components/studio/StudioModals";
 import { DEFAULT_MASKING_CONFIG, type MaskingConfig } from "@/lib/data-masking";
-import type { DatabaseObject } from "@/lib/db/types";
+import type { DatabaseObject, ObjectRequestInput, SqlWritingInput } from "@/lib/db/types";
 import { activationRowActionForKind, findKind, kindHasSource, relationKindIds } from "@/lib/db/object-kinds";
 import { objectPathLabel } from "@/lib/db/object-path";
 import { useToast } from "@/hooks/use-toast";
-import { useTabManager } from "@/hooks/use-tab-manager";
+import {
+  SERVER_REQUEST_UNAVAILABLE_SENTENCE,
+  type ServerRequestWriter,
+  type ServerRowActionWriter,
+  useTabManager,
+} from "@/hooks/use-tab-manager";
 import { useTabSummaries } from "@/hooks/use-tab-summaries";
 import { useStableCallback } from "@/hooks/use-stable-callback";
 import { useConnectionAdapter } from "@/workspace/hooks/use-connection-adapter";
+import { LIBRARY_CATALOG } from "@/workspace/library-catalog";
+import { EngineCatalogValue, useEngineCatalog } from "@/hooks/use-client-catalog";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { generatorRefusalFor } from "@/lib/query-generators";
+import { requestWrittenOnServer } from "@/lib/db/query-generators";
 import { useQueryAdapter } from "@/workspace/hooks/use-query-adapter";
 import { type StudioWorkspaceProps, DEFAULT_WORKSPACE_FEATURES } from "@/workspace/types";
 import { cn } from "@/lib/utils";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { ChunkBoundary, ViewLoading } from "@/components/LazyView";
 import { lazyRetry } from "@/lib/lazy";
-import { editorLanguageForTabType, resolveTabType } from "@/lib/editor/tab-language";
-import { buildResultExport, type ResultExportFormat, type ResultExportSource } from "@/lib/export/result-export";
+import { editorLanguageOfTabType, tabTypeOf } from "@/lib/catalog/editor-facts";
+import {
+  buildResultExport,
+  type ResultExportFile,
+  type ResultExportFormat,
+  type ResultExportSource,
+} from "@/lib/export/result-export";
+import {
+  buildResultFileWith,
+  SQL_WRITING_BODY_MAX_BYTES,
+  sqlExportWrittenOnServer,
+  withResultFile,
+} from "@/lib/export/sql-export-chunks";
 import { writeToClipboard } from "@/components/copy-button";
 import { downloadText } from "@/lib/export/download";
 
@@ -157,10 +180,35 @@ const NOOP_MASKING_CONFIG: MaskingConfig = {
   },
 };
 
-export function StudioWorkspace({
+/**
+ * Why a request the host answered opened no tab: an object apply was in flight when the answer arrived, and opening a
+ * tab would close its dialog before the apply reports (D82). The shell draws its apply refusal line for it.
+ */
+const REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE =
+  "The request was answered while an object apply was in flight, so no tab was opened.";
+
+/** Why the import dialog ran nothing: no connection is open. Shown in the dialog, which stays open with its mapping. */
+export const IMPORT_WITHOUT_CONNECTION_SENTENCE =
+  "Nothing was imported: no connection is open. Open the connection the data is meant for and import it again.";
+
+/**
+ * The embedded workspace a host renders: `StudioWorkspaceView` inside the engine catalog the library serves
+ * (`LIBRARY_CATALOG`, the bundled catalog and the packages its build carries), so every reader under it decides a connection's engine
+ * with the same store the standalone Studio reads from GET /api/engines.
+ */
+export function StudioWorkspace(props: StudioWorkspaceProps) {
+  return (
+    <EngineCatalogValue catalog={LIBRARY_CATALOG}>
+      <StudioWorkspaceView {...props} />
+    </EngineCatalogValue>
+  );
+}
+
+function StudioWorkspaceView({
   connections: externalConnections,
   currentUser,
   onQueryExecute,
+  onStatementVerdict,
   onSchemaFetch,
   onObjectsFetch,
   onSaveQuery: onSaveQueryProp,
@@ -171,6 +219,7 @@ export function StudioWorkspace({
 }: StudioWorkspaceProps) {
   const queryEditorRef = useRef<QueryEditorRef>(null);
   const { toast } = useToast();
+  const engineCatalog = useEngineCatalog();
 
   // Merge feature flags with defaults
   const features = useMemo(() => ({ ...DEFAULT_WORKSPACE_FEATURES, ...featuresProp }), [featuresProp]);
@@ -182,17 +231,109 @@ export function StudioWorkspace({
     onObjectsFetch,
   });
 
+  /**
+   * Whether the Source pane has an apply in flight: sent, and no answer back yet (D82).
+   *
+   * The pane publishes it and this shell only mirrors it, because the shell cannot see it: the
+   * plan, the round trip and the dialog all live inside the pane. `src/components/Studio.tsx`
+   * mirrors the same callback into the same shape, and the two are deliberately one spelling.
+   *
+   * Declared HERE, above the tab manager and the handlers that read it, rather than beside the
+   * mirror below: every tab-opening gesture is refused on it, the request writer handed to the tab
+   * manager included, and a `const` cannot be read before it is bound.
+   */
+  const [applyInFlight, setApplyInFlight] = useState(false);
+  /**
+   * The same window as of the latest change, read when a request the host answered arrives: the
+   * writer was built in an earlier render, so its own `applyInFlight` is the one of that render.
+   */
+  const applyInFlightNow = useRef(false);
+  /** Whether a tab-opening gesture was refused in the window that is still open (D82). */
+  const [refusedWhileApplying, setRefusedWhileApplying] = useState(false);
+
+  /**
+   * Why the last request of a provider package engine's object opened nothing, on the connection it
+   * was asked on: the host's sentence for a refused request, the seam's own for an answer it could
+   * not read, or `SERVER_REQUEST_UNAVAILABLE_SENTENCE` for a host that writes none. Drawn by this
+   * shell, since no toast is (the NO TOAST paragraph at `handleApplied`). Cleared by its Dismiss, by
+   * the next request, and by a connection change, below.
+   */
+  const [requestRefusal, setRequestRefusal] = useState<{ connectionId: string; sentence: string } | null>(null);
+  const openConnectionId = conn.activeConnection?.id;
+  /*
+   * A line about any connection but the open one is dropped, adjusted during render as React documents for state that
+   * follows a prop: so a connection change clears it, and a refusal that settles after the host's list switched the
+   * open connection is never drawn.
+   */
+  if (requestRefusal !== null && requestRefusal.connectionId !== openConnectionId) setRequestRefusal(null);
+
+  /**
+   * What the tab manager asks for the text of a request on an engine whose provider package writes
+   * its requests (`requestWrittenOnServer`): the host's `writeObjectRequest`, through the adapter's
+   * `requestWriter`, for the open connection, with no read-only mode, which the host's server reads
+   * from the connection it passes. `writeServerRequest` asks a tree click's or Generate Query's, with
+   * the scope's `namesKey` and readable pieces as the input states them; `writeServerRowAction` asks a
+   * row action's, with the `rowAction` form, the object's path, the action's id and the object's kind,
+   * which the host's server checks against the engine's object model before the package is called.
+   * Both are `undefined` where no connection is open or the host declares none; the shell then refuses
+   * those gestures itself, below. Built in one memo, around the one `ask` both share.
+   *
+   * A refusal is drawn as `requestRefusal`, keyed to the connection that asked, so it is drawn only
+   * while that connection is the open one, and rethrown, so the tab manager opens nothing. An answer that arrives while an object apply is
+   * in flight raises the apply refusal and rejects, so no tab is opened or activated under the
+   * dialog: the gesture was taken before the apply began, and only its answer is late (D82).
+   */
+  const { requestWriter } = conn;
+  const requestingConnection = conn.activeConnection;
+  const { writeServerRequest, writeServerRowAction } = useMemo<{
+    readonly writeServerRequest?: ServerRequestWriter;
+    readonly writeServerRowAction?: ServerRowActionWriter;
+  }>(() => {
+    if (requestingConnection === null || requestWriter === undefined) return {};
+    const ask = async (input: ObjectRequestInput): Promise<string> => {
+      setRequestRefusal(null);
+      let text: string;
+      try {
+        text = await requestWriter(requestingConnection, input);
+      } catch (error) {
+        // The seam rejects with an `Error` only; anything else is raised as it came.
+        if (!(error instanceof Error)) throw error;
+        setRequestRefusal({ connectionId: requestingConnection.id, sentence: error.message });
+        throw error;
+      }
+      if (applyInFlightNow.current) {
+        setRefusedWhileApplying(true);
+        throw new Error(REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE);
+      }
+      return text;
+    };
+    return {
+      writeServerRequest: (form, path, columns, scope) =>
+        ask({
+          form,
+          path,
+          columns,
+          ...(scope.namesKey ? { namesKey: true as const } : {}),
+          ...(scope.readRanges === undefined ? {} : { readRanges: scope.readRanges }),
+        }),
+      writeServerRowAction: (path, action) => ask({ form: "rowAction", path, action: action.id, kind: action.kind }),
+    };
+  }, [requestingConnection, requestWriter]);
+
   // 2. Tab Manager (pure UI state, reused as-is)
   const tabMgr = useTabManager({
     activeConnection: conn.activeConnection,
     metadata: conn.metadata,
     schema: conn.schema,
+    writeServerRequest,
+    writeServerRowAction,
   });
 
   // 3. Query Adapter (platform-delegated execution)
   const queryExec = useQueryAdapter({
     activeConnection: conn.activeConnection,
     onQueryExecute,
+    onStatementVerdict,
     tabs: tabMgr.tabs,
     activeTabId: tabMgr.activeTabId,
     currentTab: tabMgr.currentTab,
@@ -209,7 +350,8 @@ export function StudioWorkspace({
     if (conn.activeConnection) {
       conn.fetchSchema(conn.activeConnection);
     } else {
-      conn.setSchema([]);
+      // Supersedes the read in flight too, so the closed connection's late answer cannot land while nothing is open.
+      conn.clearSchema();
     }
     // Keyed on the ID, not the object: `activeConnection` is derived from the
     // host's `connections` prop, so a host that passes a fresh array on every
@@ -219,23 +361,34 @@ export function StudioWorkspace({
   }, [conn.activeConnection?.id]);
 
   /*
-   * Every open tab takes the type the connection's declared language asks for (#1085).
+   * Every open tab takes the tab type the connection's engine entry in the page's catalog states (#1085),
+   * whatever capabilities the host declares, so the tabs are typed before any capabilities arrive.
    *
    * The tab manager starts from one SQL tab and types only the tabs it creates afterwards, so a
-   * host connection declaring `queryLanguage: "promql"` opened Query 1 as an SQL tab: SQL
+   * host connection declaring a metrics query language opened Query 1 as an SQL tab: SQL
    * highlighting, SQL completions, and a Format button whose SQL formatter rewrote `up == 0` as
-   * `up = = 0`. The same SQL Query 1 met every Redis, LibreDB and MongoDB host.
-   * `src/components/Studio.tsx` retypes the open tabs in its connection-change effect, and this
-   * is the same rule.
+   * `up = = 0`. The same SQL Query 1 met every key-value and document engine host.
+   * `src/components/Studio.tsx` retypes the open tabs from its active engine's entry in an effect
+   * of its own, and this is the same rule.
    *
-   * Keyed on the id and the resolved type, not on the objects, for the reason the effect above
+   * Keyed on the id and the entry's type, not on the objects, for the reason the effect above
    * gives: both are rebuilt from the host's `connections` prop, so a host passing a fresh array
    * on every render would otherwise write the tabs on every render. Declared after
    * `useTabManager`, so a connection switch types the tabs that hook restores for the new
    * connection. And the updater hands back the same list when no tab differs, so a connection
    * whose tabs already carry its type costs no state change and nothing to persist.
    */
-  const tabType = resolveTabType(conn.metadata?.capabilities);
+  const activeEngine = useMemo(
+    () => (conn.activeConnection === null ? null : servedEngine(engineCatalog, conn.activeConnection.type)),
+    [engineCatalog, conn.activeConnection],
+  );
+  const tabType = tabTypeOf(activeEngine);
+  /**
+   * Whether the open engine's requests are written by its provider package and the host declares no
+   * request writer: B76's rule then offers no Generate Query and answers a tree click and a row action
+   * with the reason, rather than asking a method that is not there.
+   */
+  const requestUnavailable = requestWrittenOnServer(activeEngine ?? undefined) && requestWriter === undefined;
   useEffect(() => {
     if (!conn.activeConnection) return;
     tabMgr.setTabs((previous) =>
@@ -248,9 +401,22 @@ export function StudioWorkspace({
 
   // === Modal / overlay state ===
   const [showDiagram, setShowDiagram] = useState(false);
-  const [isSaveQueryModalOpen, setIsSaveQueryModalOpen] = useState(false);
+  /**
+   * What the Save Query dialog was opened on: the open connection's type and the current tab's text; null while it is
+   * closed. Both are taken when the dialog opens, and the dialog shows and saves these and not what is open when Save
+   * Query is pressed, since the host's list can close or retype the open connection while the dialog is open. Closing
+   * it loads another connection's workspace into the tabs, so the current tab is then another text.
+   */
+  const [saveQueryDraft, setSaveQueryDraft] = useState<{ type: string; query: string } | null>(null);
+  /** The open connection's type, which the toolbar's Save hands the dialog; undefined while none is open. */
+  const activeType = conn.activeConnection?.type;
   const [savedKey, setSavedKey] = useState(0);
-  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  /**
+   * What the Import dialog was opened on: the id of the connection open then, undefined where none was; null while it is
+   * closed. Its statement runs only on that connection (`executeDialogStatement`), since the host's list can close or
+   * replace the open connection while the dialog is open and the shell then falls back to another one.
+   */
+  const [importOpenedOn, setImportOpenedOn] = useState<{ connectionId: string | undefined } | null>(null);
   // ADDRESSES, not labels, for the reason `src/components/Studio.tsx` gives at the same
   // three lines: a label is not unique within a connection (#789, Task 35).
   /**
@@ -290,19 +456,27 @@ export function StudioWorkspace({
   useImperativeHandle(ref, () => ({ catalogChanged }), [catalogChanged]);
   const [profilerPath, setProfilerPath] = useState<readonly string[] | null>(null);
   const [codeGenPath, setCodeGenPath] = useState<readonly string[] | null>(null);
-  const [testDataPath, setTestDataPath] = useState<readonly string[] | null>(null);
+  /**
+   * What the Test Data dialog was opened on: the object's path and the id of the connection open then, undefined where
+   * none was; null while it is closed. Its statement runs only on that connection, for the reason `importOpenedOn` gives.
+   */
+  const [testDataDraft, setTestDataDraft] = useState<{
+    path: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
 
   // === Save query handler ===
   const handleSaveQuery = useStableCallback(async (name: string, description: string, tags: string[]) => {
-    if (!conn.activeConnection) return;
+    // The dialog is drawn only while it holds what it was opened on, so this is a caller that bypassed it.
+    if (saveQueryDraft === null) throw new Error("The Save Query dialog saved without being opened for a connection.");
 
     if (onSaveQueryProp) {
       try {
         await onSaveQueryProp({
           name,
-          query: tabMgr.currentTab.query,
+          query: saveQueryDraft.query,
           description,
-          connectionType: conn.activeConnection.type,
+          connectionType: saveQueryDraft.type,
           tags,
         });
         setSavedKey((prev) => prev + 1);
@@ -315,16 +489,46 @@ export function StudioWorkspace({
   });
 
   // === Modal handlers (handed to `StudioModals`) ===
-  const closeSaveQuery = useCallback(() => setIsSaveQueryModalOpen(false), []);
-  const closeImport = useCallback(() => setIsImportModalOpen(false), []);
+  const closeSaveQuery = useCallback(() => setSaveQueryDraft(null), []);
+  const closeImport = useCallback(() => setImportOpenedOn(null), []);
   const closeSafety = useCallback(() => queryExec.setSafetyCheckQuery(null), [queryExec.setSafetyCheckQuery]);
-  const proceedSafety = useCallback(() => {
-    if (queryExec.safetyCheckQuery) queryExec.forceExecuteQuery(queryExec.safetyCheckQuery);
-  }, [queryExec.safetyCheckQuery, queryExec.forceExecuteQuery]);
+  // Bound to the connection the statement was confirmed for: the adapter runs nothing on another one.
+  const proceedSafety = queryExec.proceedSafetyCheck;
   const closeProfiler = useCallback(() => setProfilerPath(null), []);
   const closeCodeGen = useCallback(() => setCodeGenPath(null), []);
-  const closeTestData = useCallback(() => setTestDataPath(null), []);
-  const runModalStatement = useCallback((sql: string) => queryExec.executeQuery(sql), [queryExec.executeQuery]);
+  const closeTestData = useCallback(() => setTestDataDraft(null), []);
+  /**
+   * The import dialog's run. While no connection is open, the host's list having closed the one the dialog was opened
+   * on, the import is refused through the dialog's failure channel, so the dialog stays open and says why rather than
+   * closing as if the rows landed. Otherwise the adapter runs it only on the connection the dialog was opened on and
+   * answers its outcome: a run the host failed or the adapter refused, another connection being the open one included,
+   * hands the dialog its sentence through `onFailure`, so the dialog stays open with the words and the mapping, and any
+   * other run closes it.
+   */
+  const runImport = useCallback(
+    async (sql: string, onFailure: (message: string) => void) => {
+      // The dialog is drawn only while it holds what it was opened on, so this is a caller that bypassed it.
+      if (importOpenedOn === null) throw new Error("The Import dialog ran a statement without being opened.");
+      if (conn.activeConnection === null) {
+        onFailure(IMPORT_WITHOUT_CONNECTION_SENTENCE);
+        return false;
+      }
+      return queryExec.executeDialogStatement(sql, importOpenedOn.connectionId, onFailure);
+    },
+    [importOpenedOn, conn.activeConnection, queryExec.executeDialogStatement],
+  );
+  /**
+   * The Test Data dialog's run, only on the connection the dialog was opened on. The dialog closes on Execute by its
+   * own contract, so a statement the adapter refuses says why on the tab it closes onto.
+   */
+  const runTestData = useCallback(
+    (sql: string) => {
+      // The dialog is drawn only while it holds what it was opened on, so this is a caller that bypassed it.
+      if (testDataDraft === null) throw new Error("The Test Data dialog ran a statement without being opened.");
+      return queryExec.executeDialogStatement(sql, testDataDraft.connectionId);
+    },
+    [testDataDraft, queryExec.executeDialogStatement],
+  );
   // The embedded shell never talks to the AI safety route; it answers its own analysis.
   const analyzeSafety = useCallback(
     async () => ({
@@ -356,28 +560,54 @@ export function StudioWorkspace({
       query: tabMgr.currentTab.resultQuery,
       // Was missing from this callback's dependencies, so a SQL export written
       // after the host switched connections quoted its literals for whichever
-      // engine happened to be active on the first render.
-      dialect: conn.activeConnection?.type,
+      // engine happened to be active on the first render. A SQL form of an engine
+      // whose package writes its SQL is asked of the host's server, or refused
+      // where the host declares no SQL writer (`buildResultFile` below).
+      engine: activeEngine ?? undefined,
       // The host's own declared column types (`use-query-adapter` carries them),
       // which the DDL form prefers over a type guessed from a value.
       columnTypes: tabMgr.currentTab.result.columnTypes,
     };
-  }, [tabMgr.currentTab, conn.activeConnection?.type]);
+  }, [tabMgr.currentTab, activeEngine]);
 
+  /**
+   * The file `format` writes of the tab's rows, or null where there is none. A SQL form of an engine whose provider
+   * package writes its typed cells or column types (`sqlExportWrittenOnServer`) is asked of the host's server through
+   * its `writeEngineSql` (the adapter's `sqlWriter`), in row chunks of at most `SQL_WRITING_BODY_MAX_BYTES` of JSON
+   * each, and answered as a promise; where the host declares no SQL writer, or its server refuses, the toast carries
+   * the sentence and nothing is written. Every other file is written in the browser at once, as before.
+   */
+  const { sqlWriter } = conn;
   const buildResultFile = useCallback(
-    (format: ResultExportFormat, csvDelimiter?: CsvDelimiter) => {
+    (
+      format: ResultExportFormat,
+      csvDelimiter?: CsvDelimiter,
+    ): ResultExportFile | null | Promise<ResultExportFile | null> => {
       const source = buildExportSource();
       if (source === null) return null;
-      return buildResultExport(format, { ...source, csvDelimiter });
+      if (!sqlExportWrittenOnServer(format, source)) return buildResultExport(format, { ...source, csvDelimiter });
+      const connection = conn.activeConnection;
+      const writer =
+        sqlWriter === undefined || connection === null
+          ? undefined
+          : { write: (input: SqlWritingInput) => sqlWriter(connection, input), inputBytes: SQL_WRITING_BODY_MAX_BYTES };
+      return buildResultFileWith(format, { ...source, csvDelimiter }, writer).catch((error: unknown) => {
+        toast({
+          title: "SQL export refused",
+          description: error instanceof Error ? error.message : String(error),
+          variant: "destructive",
+        });
+        return null;
+      });
     },
-    [buildExportSource],
+    [buildExportSource, sqlWriter, conn.activeConnection, toast],
   );
 
   const exportResults = useCallback(
     (format: ResultExportFormat, _hydrated?: unknown, csvDelimiter?: CsvDelimiter) => {
-      const file = buildResultFile(format, csvDelimiter);
-      if (file === null) return;
-      downloadText(file.content, file.mimeType, `query_result_export.${file.extension}`);
+      withResultFile(buildResultFile(format, csvDelimiter), (file) =>
+        downloadText(file.content, file.mimeType, `query_result_export.${file.extension}`),
+      );
     },
     [buildResultFile],
   );
@@ -396,34 +626,20 @@ export function StudioWorkspace({
    */
   const copyResults = useCallback(
     (format: ResultExportFormat, _hydrated?: unknown, csvDelimiter?: CsvDelimiter) => {
-      const file = buildResultFile(format, csvDelimiter);
-      if (file === null) return;
-      void writeToClipboard(file.content).then((copied) => {
-        if (copied) toast({ title: `Copied ${file.extension.toUpperCase()} to clipboard` });
-        else
-          toast({
-            title: "Could not copy to clipboard",
-            description: "Select the text and copy it yourself, or export the result as a file.",
-            variant: "destructive",
-          });
+      withResultFile(buildResultFile(format, csvDelimiter), (file) => {
+        void writeToClipboard(file.content).then((copied) => {
+          if (copied) toast({ title: `Copied ${file.extension.toUpperCase()} to clipboard` });
+          else
+            toast({
+              title: "Could not copy to clipboard",
+              description: "Select the text and copy it yourself, or export the result as a file.",
+              variant: "destructive",
+            });
+        });
       });
     },
     [buildResultFile, toast],
   );
-
-  /**
-   * Whether the Source pane has an apply in flight: sent, and no answer back yet (D82).
-   *
-   * The pane publishes it and this shell only mirrors it, because the shell cannot see it: the
-   * plan, the round trip and the dialog all live inside the pane. `src/components/Studio.tsx`
-   * mirrors the same callback into the same shape, and the two are deliberately one spelling.
-   *
-   * Declared HERE, above the two handlers that read it, rather than beside the mirror below: both
-   * tab-opening gestures are refused on it and a `const` cannot be read before it is bound.
-   */
-  const [applyInFlight, setApplyInFlight] = useState(false);
-  /** Whether a tab-opening gesture was refused in the window that is still open (D82). */
-  const [refusedWhileApplying, setRefusedWhileApplying] = useState(false);
 
   /**
    * The one rule every tab-opening gesture in this shell is refused by, in one place (D82).
@@ -440,6 +656,17 @@ export function StudioWorkspace({
     setRefusedWhileApplying(true);
     return true;
   }, [applyInFlight]);
+
+  /**
+   * The refusal of a tree click, of Generate Query and of a row action on an engine whose requests
+   * the host cannot write (`requestUnavailable`): drawn in the request line, and `true` means the
+   * caller returns without doing anything, as `refuseWhileApplying` does.
+   */
+  const refuseUnwritableRequest = useCallback((): boolean => {
+    if (!requestUnavailable || openConnectionId === undefined) return false;
+    setRequestRefusal({ connectionId: openConnectionId, sentence: SERVER_REQUEST_UNAVAILABLE_SENTENCE });
+    return true;
+  }, [openConnectionId, requestUnavailable]);
 
   // === Table click handler ===
   /**
@@ -462,10 +689,11 @@ export function StudioWorkspace({
    */
   const onTableClick = useCallback(
     (path: readonly string[]) => {
+      if (refuseUnwritableRequest()) return;
       if (refuseWhileApplying()) return;
       tabMgr.handleTableClick(path, queryExec.executeQuery);
     },
-    [refuseWhileApplying, tabMgr, queryExec.executeQuery],
+    [refuseUnwritableRequest, refuseWhileApplying, tabMgr, queryExec.executeQuery],
   );
 
   /**
@@ -486,11 +714,12 @@ export function StudioWorkspace({
       }
       /*
        * A NON-RELATION row whose kind declares an ACTIVATING row action runs it, ahead of its source,
-       * as `src/components/Studio.tsx` does: a Kubernetes pod runs its Logs. Refused on the same rule
+       * as `src/components/Studio.tsx` does: a pod row runs its Logs. Refused on the same rules
        * as the menu's row action, because it opens and activates a tab too.
        */
       const activation = activationRowActionForKind(capabilities, object.kind);
       if (activation !== undefined) {
+        if (refuseUnwritableRequest()) return;
         if (refuseWhileApplying()) return;
         tabMgr.activateRowAction(object, activation.id, queryExec.executeQuery);
         return;
@@ -516,7 +745,15 @@ export function StudioWorkspace({
         tabMgr.openSourceTab(object);
       }
     },
-    [conn.metadata, conn.sourceReader, onTableClick, queryExec.executeQuery, refuseWhileApplying, tabMgr],
+    [
+      conn.metadata,
+      conn.sourceReader,
+      onTableClick,
+      queryExec.executeQuery,
+      refuseUnwritableRequest,
+      refuseWhileApplying,
+      tabMgr,
+    ],
   );
 
   /**
@@ -586,9 +823,9 @@ export function StudioWorkspace({
    * onto a tab whose pane shows a read-only definition, and `use-tab-manager` persists it.
    *
    * `DataImportModal` and `TestDataGenerator` are deliberately NOT gated, on the same reasoning
-   * the standalone shell states: they call `executeQuery(sql)` with THEIR OWN statement aimed at
-   * an object the reader picked, an override never writes the tab's `query`, and the result
-   * lands in the panel below the definition.
+   * the standalone shell states: they run THEIR OWN statement aimed at an object the reader
+   * picked, through the adapter's `executeDialogStatement`, which never writes the tab's `query`,
+   * and the result lands in the panel below the definition.
    */
   const runsTheActiveTab = sourceTab === undefined;
 
@@ -681,6 +918,7 @@ export function StudioWorkspace({
    * waiting is not left reading advice about a dialog that is gone.
    */
   const onApplyInFlightChange = useCallback((inFlight: boolean) => {
+    applyInFlightNow.current = inFlight;
     setApplyInFlight(inFlight);
     if (!inFlight) setRefusedWhileApplying(false);
   }, []);
@@ -717,6 +955,12 @@ export function StudioWorkspace({
    * `onObjectClick` shares. Each is driven under the overlay in
    * `tests/components/studio/embedded-source.test.tsx`, by a DOM click on a row the Radix modal
    * has aria-hidden and covered, which is the one path that still reaches them.
+   *
+   * ONE OPEN IS DEFERRED PAST ITS GESTURE: on an engine whose provider package writes its requests,
+   * `handleTableClick`, `handleGenerateSelect` and the row actions open their tab only when the host's
+   * request writer answers, which can be after an apply began. That answer is refused by the same rule,
+   * in `writeServerRequest` and `writeServerRowAction` above, which raise this refusal and open nothing;
+   * `tests/components/studio/embedded-object-request.test.tsx` drives it.
    *
    * THE TAB STRIP'S OWN TWO ARE DELIBERATELY NOT REFUSED, and this is a decision with a cost
    * rather than a door nobody looked at. `onSetActiveTabId` and `onCloseTab` on `StudioTabBar`
@@ -797,6 +1041,11 @@ export function StudioWorkspace({
    * shells, which is a change to those hooks rather than to this line.
    */
   const objectActions: TreeRowActionHandlers = {
+    // Why Studio writes no generated statement for the active engine's objects, or null: the row menu draws Generate
+    // Query and Generate Count Query disabled with it.
+    statementsRefused: requestUnavailable
+      ? SERVER_REQUEST_UNAVAILABLE_SENTENCE
+      : generatorRefusalFor(activeEngine, conn.metadata?.capabilities),
     /*
      * REFUSED while an apply is in flight, like every other gesture that moves the active tab
      * (D82). `handleGenerateSelect` mints a `Query: <object>` tab and activates it, and this row
@@ -805,6 +1054,7 @@ export function StudioWorkspace({
      * set a path this shell renders a modal from, and the Source pane stays mounted behind it.
      */
     onGenerateSelect: (object) => {
+      if (refuseUnwritableRequest()) return;
       if (refuseWhileApplying()) return;
       tabMgr.handleGenerateSelect(object.path);
     },
@@ -814,7 +1064,9 @@ export function StudioWorkspace({
     },
     onProfileObject: features.codeGenerator ? (object) => setProfilerPath(object.path) : undefined,
     onGenerateCode: features.codeGenerator ? (object) => setCodeGenPath(object.path) : undefined,
-    onGenerateTestData: features.testDataGenerator ? (object) => setTestDataPath(object.path) : undefined,
+    onGenerateTestData: features.testDataGenerator
+      ? (object) => setTestDataDraft({ path: object.path, connectionId: conn.activeConnection?.id })
+      : undefined,
     /*
      * Passed ONLY where the host declared a source read (#789 Phase 2). An absent handler is an
      * item the tree does not draw, which is the rule the two handlers above this file already
@@ -831,9 +1083,11 @@ export function StudioWorkspace({
     /*
      * A row action the provider declared on the row's kind (Describe, Logs) runs in a tab of its own
      * through the host's query callback, like a tree click. It moves the active tab, so it is refused
-     * while an apply is in flight, as the two gestures above are.
+     * while an apply is in flight, as the two gestures above are; and, as a tree click is, on an
+     * engine whose requests the host cannot write (`refuseUnwritableRequest`).
      */
     onRowAction: (object, actionId) => {
+      if (refuseUnwritableRequest()) return;
       if (refuseWhileApplying()) return;
       tabMgr.runRowAction(object, actionId, queryExec.executeQuery);
     },
@@ -903,6 +1157,57 @@ export function StudioWorkspace({
           <div className="flex-1 flex flex-col min-w-0 h-full bg-surface">
             {/* No desktop/mobile headers — platform provides its own */}
 
+            {/*
+              The adapter's refusal of a host connection whose type names no provider (FND-1): a pick of
+              one, a host list that gave the open connection such a type, or a host list with nothing a
+              provider can open while it holds such a connection. Drawn here and not toasted,
+              because this shell mounts no Toaster (the NO TOAST paragraph above), in the style of the
+              Saved tab's import line. In the body rather than the sidebar, so it is shown below the
+              mobile breakpoint too, where no sidebar is drawn and only a host list can raise it.
+            */}
+            {conn.connectionRefusal !== null && (
+              <output
+                data-testid="workspace-connection-refusal"
+                className="flex items-start gap-2 border-b border-hairline bg-warning-tint/10 px-3 py-1.5 text-warning"
+              >
+                <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span className="min-w-0 text-xs break-words">
+                  <span className="font-medium">{conn.connectionRefusal.title}</span>
+                  <span className="block text-fg-muted">{conn.connectionRefusal.description}</span>
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-5 px-1.5 ml-auto text-xs text-warning hover:text-fg-bright"
+                  onClick={conn.dismissConnectionRefusal}
+                >
+                  Dismiss
+                </Button>
+              </output>
+            )}
+
+            {/*
+              Why the last request of a provider package engine's object opened nothing (`requestRefusal`
+              above), drawn here and not toasted for the same reason as the line above it, and in its style.
+            */}
+            {requestRefusal !== null && (
+              <output
+                data-testid="workspace-request-refusal"
+                className="flex items-start gap-2 border-b border-hairline bg-warning-tint/10 px-3 py-1.5 text-warning"
+              >
+                <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                <span className="min-w-0 text-xs break-words">{requestRefusal.sentence}</span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-5 px-1.5 ml-auto text-xs text-warning hover:text-fg-bright"
+                  onClick={() => setRequestRefusal(null)}
+                >
+                  Dismiss
+                </Button>
+              </output>
+            )}
+
             <StudioTabBar
               tabs={tabBarTabs}
               activeTabId={tabMgr.activeTabId}
@@ -956,10 +1261,11 @@ export function StudioWorkspace({
                           the third door onto the same hazard (#789 fix round 1). It read
                           `|| conn.activeConnection === null`, on a docblock arguing the state
                           was admitted by the type and not reached by the product. It is
-                          reached: `use-connection-adapter.ts` auto-selects whenever the host's
-                          list is non-empty, so a null active connection is exactly "the host
-                          handed an empty connections array", which a host does when a person
-                          deletes the last connection in its own UI while a Source tab is open.
+                          reached: a null active connection is a host that handed an empty
+                          connections array, which a host does when a person deletes the last
+                          connection in its own UI while a Source tab is open, and, since FND-1,
+                          also a list in which no connection's type names a provider, or one that
+                          retyped the open connection (`use-connection-adapter.ts`).
                           The tab then came back labelled `Source: <name>` over an EMPTY,
                           EDITABLE buffer with a live Run button. The viewer now takes a
                           nullable connection and refuses in its own grammar, so the pane stays
@@ -977,7 +1283,13 @@ export function StudioWorkspace({
                               // Withheld, not `noop`: a host that wired no save has
                               // nowhere to save to, and `noop` put a dead Save button
                               // on every embedded surface (U7).
-                              onSaveQuery={onSaveQueryProp ? () => setIsSaveQueryModalOpen(true) : undefined}
+                              // Withheld too while no connection is open, as RUN is disabled then:
+                              // a saved query records its connection's type.
+                              onSaveQuery={
+                                onSaveQueryProp && activeType !== undefined
+                                  ? () => setSaveQueryDraft({ type: activeType, query: tabMgr.currentTab.query })
+                                  : undefined
+                              }
                               onExecuteQuery={() => queryExec.executeQuery()}
                               onCancelQuery={queryExec.cancelQuery}
                               // Withheld, not `noop`: this shell runs no transaction,
@@ -994,7 +1306,11 @@ export function StudioWorkspace({
                               onRollbackTransaction={undefined}
                               onTogglePlayground={undefined}
                               onToggleEditing={undefined}
-                              onImport={features.dataImport ? () => setIsImportModalOpen(true) : undefined}
+                              onImport={
+                                features.dataImport
+                                  ? () => setImportOpenedOn({ connectionId: conn.activeConnection?.id })
+                                  : undefined
+                              }
                             />
 
                             <div className="flex-1 relative min-h-0">
@@ -1003,7 +1319,7 @@ export function StudioWorkspace({
                                 value={tabMgr.currentTab.query}
                                 documentId={tabMgr.currentTab.id}
                                 onContentChange={(val) => tabMgr.updateTabById(tabMgr.currentTab.id, { query: val })}
-                                language={editorLanguageForTabType(tabMgr.currentTab.type)}
+                                language={editorLanguageOfTabType(engineCatalog, tabMgr.currentTab.type)}
                                 databaseType={conn.activeConnection?.type}
                                 schemaContext={conn.schemaContext}
                                 capabilities={conn.metadata?.capabilities}
@@ -1078,7 +1394,7 @@ export function StudioWorkspace({
                                 one: this shell's declaration is the HOST's own, per connection,
                                 and nothing type-checks a host. MEASURED with a stub host during
                                 this phase's browser probe: the host declared `package`, the shell
-                                drew a `Packages 1` folder for it, and the connected MariaDB had
+                                drew a `Packages 1` folder for it, and the connected server had
                                 no such thing. The affordance travels with the READ instead, on
                                 the part, from whoever answered it.
                               */
@@ -1150,15 +1466,16 @@ export function StudioWorkspace({
         databaseType={conn.activeConnection?.type}
         connectionName={conn.activeConnection?.name}
         showSaveQuery={!!onSaveQueryProp}
-        saveQueryModalOpen={isSaveQueryModalOpen}
+        saveQueryModalOpen={saveQueryDraft !== null}
         onCloseSaveQuery={closeSaveQuery}
         onSaveQuery={handleSaveQuery}
-        defaultQuery={tabMgr.currentTab.query}
+        defaultQuery={saveQueryDraft?.query ?? ""}
         showImport={features.dataImport}
-        importModalOpen={isImportModalOpen}
+        importModalOpen={importOpenedOn !== null}
         onCloseImport={closeImport}
-        onImport={runModalStatement}
+        onImport={runImport}
         safetyCheckQuery={queryExec.safetyCheckQuery}
+        safetyCheckTypedConfirmation={queryExec.safetyCheckTypedConfirmation}
         onCloseSafety={closeSafety}
         onProceedSafety={proceedSafety}
         onAnalyzeSafety={analyzeSafety}
@@ -1172,9 +1489,9 @@ export function StudioWorkspace({
         codeGenPath={codeGenPath}
         onCloseCodeGen={closeCodeGen}
         showTestDataGenerator={features.testDataGenerator}
-        testDataPath={testDataPath}
+        testDataPath={testDataDraft?.path ?? null}
         onCloseTestData={closeTestData}
-        onExecuteTestData={runModalStatement}
+        onExecuteTestData={runTestData}
         unlimitedWarningOpen={queryExec.unlimitedWarningOpen}
         onUnlimitedWarningChange={queryExec.setUnlimitedWarningOpen}
         onLoadAll={queryExec.handleUnlimitedQuery}

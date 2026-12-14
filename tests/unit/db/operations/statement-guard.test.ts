@@ -1,5 +1,6 @@
 import { describe, test, expect } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
+import ts from "typescript";
 import {
   admitComposedStatement,
   agentPlanExecutionSqlInput,
@@ -61,6 +62,33 @@ describe("inspectAgentStatement — text the engines read differently", () => {
     ["a dollar-quoted code block", "DO $$ BEGIN PERFORM 1; END $$"],
   ])("denies %s rather than picking a dialect", (_label, sql) => {
     expect(inspectAgentStatement(sql)).toBe("DIALECT_AMBIGUOUS_TEXT");
+  });
+
+  // An executable comment is read as the code it is: a comment here and on most engines, and code on the servers
+  // that run it, so the engines disagree about what the statement does. Both spellings, on every dialect.
+  test.each([
+    ["SELECT 1 /*! ; DROP TABLE t */"],
+    ["SELECT 1 /*!80000 ; DELETE FROM t */"],
+    ["SELECT 1 /*M! ; DELETE FROM t */"],
+    ["SELECT * FROM t /*! INTO OUTFILE '/tmp/x' */"],
+    ["/*! CREATE TABLE x AS */ SELECT 1"],
+    ["SELECT 1 --/*! 1 INTO OUTFILE '/tmp/x' */"],
+    ["SELECT 1 --/*! ; DELETE FROM t */"],
+    ["SELECT $a$ /*! INTO OUTFILE '/tmp/x' */ FROM t WHERE $a$ = 1"],
+    ["SELECT 1 /*T! , sleep(1) */"],
+    ["SELECT 1 /*T![auto_rand] , sleep(1) */"],
+  ])("denies the executable comment in %s", (sql) => {
+    expect(inspectAgentStatement(sql)).toBe("DIALECT_AMBIGUOUS_TEXT");
+  });
+
+  test.each([
+    ["a lowercase m spelling, which is a plain comment", "SELECT 1 /*m! ; DELETE FROM t */"],
+    ["an optimizer hint", "SELECT /*+ SET_VAR(x=1) */ 1"],
+    ["a plain block comment", "SELECT 1 /* x */"],
+    ["a lowercase t spelling, which is a plain comment", "SELECT 1 /*t! , sleep(1) */"],
+    ["a line comment whose dashes a space follows", "SELECT 1 -- /*! DROP TABLE t */"],
+  ])("still allows %s", (_label, sql) => {
+    expect(inspectAgentStatement(sql)).toBeNull();
   });
 });
 
@@ -363,12 +391,38 @@ describe("a composed statement admitted by identity", () => {
   });
 });
 
-test("only the catalog read mints an admission", () => {
+/** The innermost named function around every call of `callee` in `file`, read from the syntax tree. */
+function callersOf(file: string, callee: string): string[] {
+  const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+  const callers: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === callee) {
+      let name = "(top level)";
+      for (let at: ts.Node | undefined = node.parent; at !== undefined; at = at.parent) {
+        if (ts.isFunctionDeclaration(at) && at.name !== undefined) {
+          name = at.name.text;
+          break;
+        }
+      }
+      callers.push(name);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return callers;
+}
+
+test("only the catalog read mints an admission, for the catalog statement itself or for its statistics kind", () => {
   const minting = readdirSync("src", { recursive: true, encoding: "utf8" })
     .map((file) => `src/${file.replaceAll("\\", "/")}`)
     .filter((file) => /\.tsx?$/.test(file) && readFileSync(file, "utf8").includes("admitComposedStatement("))
     .sort();
   expect(minting).toEqual(["src/lib/agent/tools.ts", "src/lib/db/operations/statement-guard.ts"]);
-  const tools = readFileSync("src/lib/agent/tools.ts", "utf8");
-  expect(tools.split("admitComposedStatement(").length - 1).toBe(1);
+  // One mint site, and the helper holding it is called only where a composed catalog read is sent: `readCatalog`, and
+  // `readStatisticsForGrounding` for the catalog read's statistics kind. A third caller is a second mint site.
+  expect(callersOf("src/lib/agent/tools.ts", "admitComposedStatement")).toEqual(["catalogReadAdmission"]);
+  expect(callersOf("src/lib/agent/tools.ts", "catalogReadAdmission").sort()).toEqual([
+    "readCatalog",
+    "readStatisticsForGrounding",
+  ]);
 });

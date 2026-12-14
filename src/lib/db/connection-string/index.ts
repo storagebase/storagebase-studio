@@ -1,220 +1,137 @@
-import { BIGQUERY_CONNECTION_STRING } from "@/lib/db/providers/sql/bigquery/connection-string";
-import { CASSANDRA_CONNECTION_STRING } from "@/lib/db/providers/sql/cassandra/connection-string";
-import { CLICKHOUSE_CONNECTION_STRING } from "@/lib/db/providers/sql/clickhouse/connection-string";
-import { COUCHBASE_CONNECTION_STRING } from "@/lib/db/providers/document/couchbase/connection-string";
-import { DATABEND_CONNECTION_STRING } from "@/lib/db/providers/sql/databend/connection-string";
-import { DB2_CONNECTION_STRING } from "@/lib/db/providers/sql/db2/connection-string";
-import { DRUID_CONNECTION_STRING } from "@/lib/db/providers/sql/druid/connection-string";
-import { DUCKDB_CONNECTION_STRING } from "@/lib/db/providers/sql/duckdb/connection-string";
-import { ELASTICSEARCH_CONNECTION_STRING } from "@/lib/db/providers/sql/search/elasticsearch-connection-string";
-import { ETCD_CONNECTION_STRING } from "@/lib/db/providers/keyvalue/etcd/connection-string";
-import { FIRESTORE_CONNECTION_STRING } from "@/lib/db/providers/document/firestore/connection-string";
-import { INFLUXDB_CONNECTION_STRING } from "@/lib/db/providers/timeseries/influxdb/influxdb-connection-string";
-import { INFLUXDB3_CONNECTION_STRING } from "@/lib/db/providers/timeseries/influxdb/influxdb3-connection-string";
-import { KAFKA_CONNECTION_STRING } from "@/lib/db/providers/stream/kafka/connection-string";
-import { KUBERNETES_CONNECTION_STRING } from "@/lib/db/providers/platform/kubernetes/connection-string";
-import { LIBREDB_CONNECTION_STRING } from "@/lib/db/providers/embedded/libredb-connection-string";
-import { LIBSQL_CONNECTION_STRING } from "@/lib/db/providers/sql/libsql/connection-string";
-import { MILVUS_CONNECTION_STRING } from "@/lib/db/providers/vector/milvus/connection-string";
-import { MODBUS_CONNECTION_STRING } from "@/lib/db/providers/industrial/modbus/connection-string";
-import { MONGODB_CONNECTION_STRING } from "@/lib/db/providers/document/mongodb/connection-string";
-import { MQTT_CONNECTION_STRING } from "@/lib/db/providers/keyvalue/mqtt/connection-string";
-import { MSSQL_CONNECTION_STRING } from "@/lib/db/providers/sql/mssql-connection-string";
-import { MTCONNECT_CONNECTION_STRING } from "@/lib/db/providers/industrial/mtconnect/connection-string";
-import { MYSQL_CONNECTION_STRING } from "@/lib/db/providers/sql/mysql-connection-string";
-import { NEO4J_CONNECTION_STRING } from "@/lib/db/providers/graph/neo4j/connection-string";
-import { NETCONF_CONNECTION_STRING } from "@/lib/db/providers/network/netconf/connection-string";
-import { OPCUA_CONNECTION_STRING } from "@/lib/db/providers/industrial/opcua/connection-string";
-import { OPENSEARCH_CONNECTION_STRING } from "@/lib/db/providers/sql/search/opensearch-connection-string";
-import { ORACLE_CONNECTION_STRING } from "@/lib/db/providers/sql/oracle-connection-string";
-import { OXIA_CONNECTION_STRING } from "@/lib/db/providers/keyvalue/oxia/connection-string";
-import { POSTGRES_CONNECTION_STRING } from "@/lib/db/providers/sql/postgres-connection-string";
-import { PROMETHEUS_CONNECTION_STRING } from "@/lib/db/providers/timeseries/prometheus/connection-string";
-import { QDRANT_CONNECTION_STRING } from "@/lib/db/providers/vector/qdrant/connection-string";
-import { WEAVIATE_CONNECTION_STRING } from "@/lib/db/providers/vector/weaviate/connection-string";
-import { RABBITMQ_CONNECTION_STRING } from "@/lib/db/providers/stream/rabbitmq/connection-string";
-import { REDIS_CONNECTION_STRING } from "@/lib/db/providers/keyvalue/redis-connection-string";
-import { S3_CONNECTION_STRING } from "@/lib/db/providers/objectstore/s3/connection-string";
-import { SNMP_CONNECTION_STRING } from "@/lib/db/providers/network/snmp/connection-string";
-import { SNOWFLAKE_CONNECTION_STRING } from "@/lib/db/providers/sql/snowflake/connection-string";
-import { SPARK_CONNECTION_STRING } from "@/lib/db/providers/sql/spark/connection-string";
-import { SPARKPLUG_CONNECTION_STRING } from "@/lib/db/providers/industrial/sparkplug/connection-string";
-import { SQLITE_CONNECTION_STRING } from "@/lib/db/providers/sql/sqlite-connection-string";
-import { TRINO_CONNECTION_STRING } from "@/lib/db/providers/sql/trino/connection-string";
-import type { DatabaseType } from "@/lib/types";
-import { NO_CONNECTION_CONNECTION_STRING } from "./no-connection";
-import type { ConnectionStringPaste, ConnectionStringSpec } from "./types";
-import { UNKNOWN_TYPE_CONNECTION_STRING } from "./unknown-type";
+import type { ConnectionStringEntry } from "@/lib/db/engine-catalog/projection";
+import { type ComposedPaste, composeStringEntry } from "@/lib/db/connection-compose";
+import type { ConnectionStringPaste, ConnectionStringPasteReader, ParsedConnection, ServerReadPaste } from "./types";
+import { urlFormReader } from "./url-form";
 
 /**
- * Each engine's connection string facts, one row per type id, each declared beside its provider. A missing id is a
- * compile error here, so a new engine cannot ship without saying whether it has a scheme, URL TLS or seed checks.
+ * The three operations of `paste`, engine `type`'s declared paste composed (`composeStringEntry` in
+ * ../connection-compose), read in the browser: Studio's reader over its URL form (`urlFormReader`) where
+ * it states one, and null where it names a reader, which its provider package exports and Studio's server runs
+ * (`composeServerPaste`), since no package function runs in a browser.
+ *
+ * @throws {Error} Naming the engine, for a paste that states neither reading or both, which the manifest validator
+ * refuses (`paste-reading-not-one`), so no admitted declaration reaches this.
  */
-export const CONNECTION_STRING: Readonly<Record<DatabaseType, ConnectionStringSpec>> = Object.freeze({
-  bigquery: BIGQUERY_CONNECTION_STRING,
-  cassandra: CASSANDRA_CONNECTION_STRING,
-  clickhouse: CLICKHOUSE_CONNECTION_STRING,
-  couchbase: COUCHBASE_CONNECTION_STRING,
-  databend: DATABEND_CONNECTION_STRING,
-  db2: DB2_CONNECTION_STRING,
-  druid: DRUID_CONNECTION_STRING,
-  duckdb: DUCKDB_CONNECTION_STRING,
-  elasticsearch: ELASTICSEARCH_CONNECTION_STRING,
-  etcd: ETCD_CONNECTION_STRING,
-  firestore: FIRESTORE_CONNECTION_STRING,
-  influxdb: INFLUXDB_CONNECTION_STRING,
-  influxdb3: INFLUXDB3_CONNECTION_STRING,
-  kafka: KAFKA_CONNECTION_STRING,
-  kubernetes: KUBERNETES_CONNECTION_STRING,
-  libredb: LIBREDB_CONNECTION_STRING,
-  libsql: LIBSQL_CONNECTION_STRING,
-  milvus: MILVUS_CONNECTION_STRING,
-  modbus: MODBUS_CONNECTION_STRING,
-  mongodb: MONGODB_CONNECTION_STRING,
-  mqtt: MQTT_CONNECTION_STRING,
-  mssql: MSSQL_CONNECTION_STRING,
-  mtconnect: MTCONNECT_CONNECTION_STRING,
-  mysql: MYSQL_CONNECTION_STRING,
-  neo4j: NEO4J_CONNECTION_STRING,
-  netconf: NETCONF_CONNECTION_STRING,
-  opcua: OPCUA_CONNECTION_STRING,
-  opensearch: OPENSEARCH_CONNECTION_STRING,
-  oracle: ORACLE_CONNECTION_STRING,
-  oxia: OXIA_CONNECTION_STRING,
-  postgres: POSTGRES_CONNECTION_STRING,
-  prometheus: PROMETHEUS_CONNECTION_STRING,
-  qdrant: QDRANT_CONNECTION_STRING,
-  rabbitmq: RABBITMQ_CONNECTION_STRING,
-  redis: REDIS_CONNECTION_STRING,
-  s3: S3_CONNECTION_STRING,
-  snmp: SNMP_CONNECTION_STRING,
-  snowflake: SNOWFLAKE_CONNECTION_STRING,
-  spark: SPARK_CONNECTION_STRING,
-  sparkplug: SPARKPLUG_CONNECTION_STRING,
-  sqlite: SQLITE_CONNECTION_STRING,
-  trino: TRINO_CONNECTION_STRING,
-  weaviate: WEAVIATE_CONNECTION_STRING,
-});
+function pasteReaderOf(type: ParsedConnection["type"], paste: ComposedPaste): ConnectionStringPasteReader | null {
+  if (paste.reader === null && paste.urlForm !== undefined) return urlFormReader(type, paste.urlForm);
+  if (paste.reader !== null && paste.urlForm === undefined) return null;
+  throw new Error(`${type} states a paste that does not state exactly one reading, a named reader or a URL form.`);
+}
 
-/**
- * The engines whose row reads a pasted connection string, in the order the parser offers a paste to them: the first
- * row that claims the text parses it. This is the one place that order is kept, and it matters in two cases only.
- * ClickHouse's `http://` and `https://` are a catch-all, so it comes last, after Snowflake, which claims an `https://`
- * URL on a Snowflake host as its own. And a bare Snowflake host claims any text with no space, `/`, `:`, `?`, `#` or
- * `@` before its suffix, so Databend's `BENDSQL_DSN=` shell line comes before it and SQL Server's `Server=` keyword
- * form after it, as each always has. Each such pair is declared in `CONNECTION_STRING_PASTE_OVERLAPS` below; every
- * other text is claimed by one row alone, which `tests/unit/db/connection-string/paste.test.ts` holds for every text
- * the parser tests paste.
- */
-export const CONNECTION_STRING_PASTE_ORDER: readonly DatabaseType[] = Object.freeze([
-  "databend",
-  "spark",
-  "snowflake",
-  "mongodb",
-  "postgres",
-  "mysql",
-  "redis",
-  "oracle",
-  "mssql",
-  "db2",
-  "couchbase",
-  "libsql",
-  "clickhouse",
-]);
-
-/** Two rows that may both claim one text, `first` walked first and so taking it from `second`, with a text both claim. */
-export interface PasteOverlap {
-  readonly first: DatabaseType;
-  readonly second: DatabaseType;
-  readonly text: string;
+/** `paste`'s row: its composed catch-all flag, its formats, and `reader`'s three operations by identity, frozen. */
+function composedPaste(paste: ComposedPaste, reader: ConnectionStringPasteReader): ConnectionStringPaste {
+  return Object.freeze({
+    catchAll: paste.catchAll,
+    claims: reader.claims,
+    names: reader.names,
+    parse: reader.parse,
+    formats: paste.formats,
+  });
 }
 
 /**
- * The only pairs of rows that may both claim a text; the paste order above decides each. A text two rows claim that is
- * not a pair here is a row taking another engine's text, and the paste tests fail on it by name, a catch-all included:
- * a new row that claims ClickHouse's `http://` is a pair nobody declared.
+ * What a served engine's paste is composed from: its id and the connection string of its client facts
+ * (`ClientFactsEntry` in ../engine-catalog/projection), as an engine of the page's catalog (`ClientEngine` in
+ * src/lib/catalog/client-catalog.ts) and a served record of the VS Code extension's backend hold them. Stated here rather than imported from the catalog module, whose type
+ * graph reaches the server catalog.
  */
-export const CONNECTION_STRING_PASTE_OVERLAPS: readonly PasteOverlap[] = Object.freeze([
-  { first: "databend", second: "snowflake", text: "BENDSQL_DSN=x.snowflakecomputing.com" },
-  { first: "snowflake", second: "mssql", text: "Server=x.snowflakecomputing.com" },
-  { first: "snowflake", second: "clickhouse", text: "https://x.snowflakecomputing.com" },
-]);
-
-/** One engine's paste reader, with the type it belongs to. */
-export interface PasteRow {
-  readonly type: DatabaseType;
-  readonly paste: ConnectionStringPaste;
-}
-
-/** The paste reader of each type in `order`, from `rows`, in that order; a listed row that reads no paste is refused. */
-export function pasteRows(
-  order: readonly DatabaseType[],
-  rows: Readonly<Record<DatabaseType, ConnectionStringSpec>>,
-): readonly PasteRow[] {
-  return Object.freeze(
-    order.map((type) => {
-      const paste = rows[type].paste;
-      if (paste === null) throw new Error(`the paste order lists ${type}, whose row reads no paste`);
-      return { type, paste };
-    }),
-  );
-}
-
-/** Each row's paste reader with its type, in `CONNECTION_STRING_PASTE_ORDER`: the rows the parser walks. */
-export const CONNECTION_STRING_PASTES: readonly PasteRow[] = pasteRows(
-  CONNECTION_STRING_PASTE_ORDER,
-  CONNECTION_STRING,
-);
-
-/**
- * The spec for a connection's type: `NO_CONNECTION_CONNECTION_STRING` without one, the engine's row for a shipped
- * id, otherwise `UNKNOWN_TYPE_CONNECTION_STRING`. `Object.hasOwn`, so `"constructor"` or `"__proto__"` never reaches
- * an Object.prototype member.
- */
-export function connectionStringFor(type: string | undefined): ConnectionStringSpec {
-  if (type === undefined) return NO_CONNECTION_CONNECTION_STRING;
-  return Object.hasOwn(CONNECTION_STRING, type)
-    ? CONNECTION_STRING[type as DatabaseType]
-    : UNKNOWN_TYPE_CONNECTION_STRING;
+export interface PasteSource {
+  readonly id: string;
+  readonly client: { readonly connectionString: ConnectionStringEntry };
 }
 
 /**
- * The canonical URI scheme each engine is reachable by, for the engines that HAVE one.
- * Built from the `scheme` of each engine's row in `CONNECTION_STRING` above, declared beside its provider, so a
- * scheme is added there. Its key order is `CONNECTION_STRING`'s and carries no meaning: readers look a type up by
- * key, and the login signature orders by the engine list.
- *
- * Deliberately partial, and the gaps are the point: SQLite is a file path, LibreDB is
- * embedded in the process, and Druid is reached over plain HTTP through the form. Inventing
- * `sqlite://` or `druid://` to make the map look complete would put a scheme on the login
- * page that no row's `paste` reads - a claim the product does not honour,
- * which is the class of defect issue #425 exists to remove.
- *
- * Cassandra is absent for a different reason again, and a stronger one: its driver needs
- * a REQUIRED `localDataCenter` alongside the contact points (measured on 4.9.0 - it
- * refuses to construct a client without one), and no URI convention in use carries that
- * field. A `cassandra://host:9042/keyspace` form would therefore parse into a connection
- * that cannot open, which is worse than no paste at all.
- *
- * Trino is the sharpest version of that gap, and worth naming because it looks like it
- * belongs here: it HAS a canonical URL, `jdbc:trino://host:port/catalog/schema`. That is
- * a JDBC URL and not a URI - `new URL()` reads its scheme as `jdbc:` - and stripping the
- * prefix to make one would invent a `trino://` form no Trino tool emits. So the id is
- * absent, its capabilities say `supportsConnectionString: false`, and its form offers no
- * paste toggle. Pinned by tests/unit/lib/connection-string-parser.test.ts.
- *
- * Apache Spark is absent on purpose too, though its `sc://` address is pasted and decomposed (`parseSparkConnectUri`):
- * the login signature prints every scheme here with the tail `user@db.internal:<port>/app`, and Spark's grammar
- * refuses both a user part and a path, so the hero would show an address the product refuses.
- *
- * Aliases the parser also accepts (`postgresql://`, `mongodb+srv://`, `rediss://`,
- * `sqlserver://`, `couchbases://`, and ClickHouse's `http(s)://`) are not listed: this map
- * answers "what is the one scheme to show a reader for this engine", not "what will parse".
- *
- * `tests/unit/lib/connection-string-parser.test.ts` pins the entries against the parser
- * itself - every scheme here must round-trip to its own `DatabaseType` - so the map cannot
- * drift away from the rows' paste claims without failing CI.
+ * One served engine's paste, with the id it belongs to: read where it is claimed (`reads: "browser"`), by Studio's
+ * reader over a URL form, or on Studio's server by the reader its provider package exports (`reads: "server"`), claimed
+ * by its declared prefixes.
  */
-export const ENGINE_URI_SCHEMES: Partial<Record<DatabaseType, string>> = Object.fromEntries(
-  Object.entries(CONNECTION_STRING).flatMap(([type, spec]) => (spec.scheme === null ? [] : [[type, spec.scheme]])),
-);
+export type ServedPasteRow =
+  | { readonly type: string; readonly reads: "browser"; readonly paste: ConnectionStringPaste }
+  | { readonly type: string; readonly reads: "server"; readonly paste: ServerReadPaste };
+
+/**
+ * Whether one of `claims`, a paste's declared prefixes, each lower-case, claims `text`, the trimmed paste with its
+ * scheme lower-cased: whether `text` starts with it, its first characters compared without letter case, so a claim of
+ * a keyword form (`server=`) claims it however the person wrote it. The one reading of declared claims, for the
+ * browser's and the VS Code backend's rows and Studio's server alike.
+ */
+export function claimsText(claims: readonly string[], text: string): boolean {
+  return claims.some((claim) => text.slice(0, claim.length).toLowerCase() === claim);
+}
+
+/** A bare dotted host name and nothing else: no scheme, port, path, user, query or white space. */
+const BARE_HOST = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)+$/i;
+
+/** `text`, the trimmed paste, as the `https://` URL of the bare dotted host name it is, or null where it is none. */
+export function bareHostUrl(text: string): string | null {
+  return BARE_HOST.test(text) ? `https://${text}` : null;
+}
+
+/**
+ * `engine`'s paste read in the browser, composed from its catalog entry: null where the entry reads no paste; Studio's
+ * reader over its URL form where it states one; and null where it names a reader, since no package
+ * function runs in a browser: `composeServerPaste` composes that row, read on
+ * Studio's server. Frozen.
+ *
+ * The served id is handed to the reader as the parsed connection's `type`, which the dialog reads as a served id.
+ *
+ * @throws {Error} As `pasteReaderOf` throws, for a paste that states neither reading or both.
+ */
+export function composeServedPaste(engine: PasteSource): ConnectionStringPaste | null {
+  const { paste } = composeStringEntry(engine.client.connectionString);
+  if (paste === null) return null;
+  const reader = pasteReaderOf(engine.id, paste);
+  return reader === null ? null : composedPaste(paste, reader);
+}
+
+/**
+ * `engine`'s paste where it names a reader its provider package exports, read on Studio's server: null where the entry
+ * reads no paste or states a URL form (`composeServedPaste` reads that one in the browser); otherwise the composed
+ * catch-all flag (`composeStringEntry`), the declared formats, and a claim of the declared prefixes alone
+ * (`claimsText`). It loads no package code.
+ * Frozen.
+ *
+ * @throws {Error} Naming the engine, for a named reader that states no claims, which the manifest validator refuses
+ * (`paste-claims-missing`), so no admitted declaration reaches this.
+ */
+export function composeServerPaste(engine: PasteSource): ServerReadPaste | null {
+  const { paste } = composeStringEntry(engine.client.connectionString);
+  if (paste === null || paste.reader === null) return null;
+  const { claims } = paste;
+  if (claims === undefined) {
+    throw new Error(`${engine.id} names a paste reader with no claims, the prefixes of the texts it reads.`);
+  }
+  return Object.freeze({
+    catchAll: paste.catchAll,
+    claims: (text: string) => claimsText(claims, text),
+    formats: paste.formats,
+  });
+}
+
+/** `engine`'s served paste row, read in the browser (`composeServedPaste`) or on Studio's server (`composeServerPaste`). */
+function servedPasteRow(engine: PasteSource): ServedPasteRow | null {
+  const browser = composeServedPaste(engine);
+  if (browser !== null) return { type: engine.id, reads: "browser", paste: browser };
+  const server = composeServerPaste(engine);
+  return server === null ? null : { type: engine.id, reads: "server", paste: server };
+}
+
+/**
+ * The paste rows of a served catalog, `engines`: each engine's paste composed
+ * from its entry (`servedPasteRow`: in the browser by `composeServedPaste`, else on Studio's server by
+ * `composeServerPaste`), an engine that reads none left out, in one order of two keys. Every catch-all comes after
+ * every other row, and within each half the rows keep the catalog's order. So a pasted text is offered to the declared
+ * claims and URL forms, then to every catch-all. Frozen; composed on each call, with no cache.
+ */
+export function servedPasteRows(engines: Iterable<PasteSource>): readonly ServedPasteRow[] {
+  const rows = [...engines].flatMap((engine, position) => {
+    const row = servedPasteRow(engine);
+    return row === null ? [] : [{ row, position }];
+  });
+  const keyed = ({ row, position }: (typeof rows)[number]) => [row.paste.catchAll ? 1 : 0, position] as const;
+  rows.sort((a, b) => {
+    const [x, y] = [keyed(a), keyed(b)];
+    return x[0] - y[0] || x[1] - y[1];
+  });
+  return Object.freeze(rows.map(({ row }) => Object.freeze(row)));
+}

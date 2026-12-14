@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { adminRequiredResponse, guardRoute } from "@/lib/api/require-session";
-import { resolveConnection } from "@/lib/seed/resolve-connection";
+import { resolveServedConnection } from "@/lib/seed/resolve-connection";
 import type { DatabaseConnection } from "@/lib/types";
 import { resolveStoredResourceWithGrant } from "../../connections";
 import { openSeededResourceConnection } from "../../seed";
@@ -102,10 +102,12 @@ async function resolveKafkaConnection(
 ): Promise<DatabaseConnection | ResourceConnection> {
   const connectionId = body.connectionId as string | undefined;
   if (connectionId === undefined) {
-    return await resolveConnection({ connection: body.connection as DatabaseConnection | undefined }, session as never);
+    return (
+      await resolveServedConnection({ connection: body.connection as DatabaseConnection | undefined }, session as never)
+    ).connection;
   }
   try {
-    return await resolveConnection({ connectionId }, session as never);
+    return (await resolveServedConnection({ connectionId }, session as never)).connection;
   } catch (upstreamError) {
     const seeded = await openSeededResourceConnection(session, connectionId);
     if (seeded !== null) return { ...seeded.connection, permission: seeded.permission };

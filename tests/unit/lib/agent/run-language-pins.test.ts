@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,23 +10,33 @@ import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
 import { runInvestigation } from "@/lib/agent/investigation";
 import { AgentRepairLedger } from "@/lib/agent/repair-ledger";
 import { AgentRunService } from "@/lib/agent/run-service";
-import { AgentRunStore } from "@/lib/agent/run-store";
+import { AgentRunStore, AgentRunUnavailableError } from "@/lib/agent/run-store";
 import { type AgentToolContext, groundsUnderExecutionProfile, recommendChangeTool } from "@/lib/agent/tools";
 import type { AgentRunEvent, AgentRunMode, AgentRunWorkflowType } from "@/lib/agent/types";
 import { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
 import { createCanonicalOperationRegistry } from "@/lib/db/operations/descriptors";
 import { createTargetScope } from "@/lib/db/operations/policy";
-import type { DatabaseProvider, ProviderCapabilities } from "@/lib/db/types";
+import type { ProviderCapabilities } from "@/lib/db/types";
 import type { DatabaseConnection, QueryResult } from "@/lib/types";
 import { TABLE_LABELS } from "../../../fixtures/provider-labels";
 import { answersProse, modelOver, scriptedModel } from "../../../isolated/fixtures/agent-scripted-model";
+import { REFUSED_RUN_SESSIONS } from "../../../helpers/agent-engine-sessions";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
+
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 /**
- * What a run reads off its persisted statement language, pinned as it was before the run resolver: the truth table of
- * `groundsUnderExecutionProfile`, the first error of a run whose record persists a language no pack serves, in agent
- * and in planning mode, and every refusal of the SQL statement card in the order it gives them, with and without the
- * worked call a model may be given.
+ * What a run reads off its persisted statement language. Pinned as it was before the run resolver: the truth table of
+ * `groundsUnderExecutionProfile`, and every refusal of the SQL statement card in the order it gives them, with and
+ * without the worked call a model may be given. The case of a run whose header persists a language no pack serves no
+ * longer pins a pre-resolver error: it pins the FND-1 read-time refusal (`AgentRunUnavailableError`, from
+ * `runHeaderRefusal` in `run-ledger-ids.ts`) that such a run meets when its ledger is read, in agent and in planning
+ * mode.
  */
 
 const dataDirs: string[] = [];
@@ -49,7 +59,7 @@ describe("groundsUnderExecutionProfile", () => {
     const table = Object.fromEntries(
       MODES.flatMap((mode) =>
         WORKFLOWS.flatMap((workflowType) =>
-          ([undefined, "sql", "mongo", "kubectl"] as const).map((statementLanguage) => [
+          ([undefined, "sql", "mongo", "acmeread"] as const).map((statementLanguage) => [
             `${mode}/${workflowType}/${statementLanguage ?? "absent"}`,
             groundsUnderExecutionProfile({
               mode,
@@ -60,21 +70,21 @@ describe("groundsUnderExecutionProfile", () => {
         ),
       ),
     );
-    // Only the context's language is read, never its family: an explicit sql answers as mongo and kubectl do,
-    // because the run store copies a persisted header as it is.
+    // Only the context's language is read, never its family: an explicit sql answers as mongo and the planted declared
+    // language acmeread do, because the run store copies a persisted header as it is.
     expect(Object.keys(table).filter((key) => table[key])).toEqual([
       "agent/investigation/sql",
       "agent/investigation/mongo",
-      "agent/investigation/kubectl",
+      "agent/investigation/acmeread",
       "agent/query-optimization/sql",
       "agent/query-optimization/mongo",
-      "agent/query-optimization/kubectl",
+      "agent/query-optimization/acmeread",
       "agent/database-assessment/sql",
       "agent/database-assessment/mongo",
-      "agent/database-assessment/kubectl",
+      "agent/database-assessment/acmeread",
       "agent/data-analysis/sql",
       "agent/data-analysis/mongo",
-      "agent/data-analysis/kubectl",
+      "agent/data-analysis/acmeread",
     ]);
     expect(Object.keys(table)).toHaveLength(MODES.length * WORKFLOWS.length * 4);
   });
@@ -106,18 +116,6 @@ async function firstError(
   forgetHeldSnapshots();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-run-language-pins-"));
   dataDirs.push(dataDir);
-  const provider = {
-    queryReadOnly: async (): Promise<QueryResult> => ({
-      rows: [{ n: 1 }],
-      fields: ["n"],
-      rowCount: 1,
-      executionTime: 1,
-    }),
-    listContainers: async () => [],
-    countObjects: async () => ({}),
-    listObjects: async () => [],
-    describeObjects: async () => ({ details: [] }),
-  } as unknown as DatabaseProvider;
   const store = new AgentRunStore({ world: createLocalWorld({ dataDir, recoverActiveRuns: false }) });
   const tracker = new ExecutionBudgetTracker();
   const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 16 });
@@ -145,7 +143,7 @@ async function firstError(
         artifacts,
         deadline: new AgentRunDeadline(AGENT_WORKFLOW_BUDGETS[workflowType].runDeadlineMs, () => 10_000),
         repairs: new AgentRepairLedger(),
-        acquireProvider: async () => provider,
+        sessions: REFUSED_RUN_SESSIONS,
       },
     });
   } catch (error) {
@@ -154,21 +152,23 @@ async function firstError(
   return { error: undefined, turns: script.turns.length };
 }
 
-describe("a run whose record persists a statement language no pack serves", () => {
+describe("a run whose header persists a statement language no pack serves", () => {
   test.each([
     ["agent", "investigation"],
     ["agent", "operations"],
     ["planning", "investigation"],
     ["planning", "operations"],
-  ] as const)("in %s mode, %s, fails first where it fails today, before any model turn", async (mode, workflowType) => {
-    const { error, turns } = await firstError(mode, workflowType, "cobol");
+  ] as const)(
+    "in %s mode, %s, is refused when its ledger is read, before any model turn",
+    async (mode, workflowType) => {
+      const { error, turns } = await firstError(mode, workflowType, "cobol");
 
-    if (!(error instanceof Error)) throw new Error(`expected an error, got ${String(error)}`);
-    expect(`${error.constructor.name}: ${error.message}`).toBe(
-      mode === "agent" ? "AgentManifestError: unknown statement language cobol" : "Error: no server adapter for cobol",
-    );
-    expect(turns).toBe(0);
-  });
+      if (!(error instanceof AgentRunUnavailableError))
+        throw new Error(`expected the read's refusal, got ${String(error)}`);
+      expect(error.refusal).toMatchObject({ field: "statementLanguage", reason: "unknown", id: "cobol" });
+      expect(turns).toBe(0);
+    },
+  );
 });
 
 /** A context on PostgreSQL, whose record persists no language, for `modelId`. */
@@ -188,9 +188,7 @@ function sqlContext(modelId: string): AgentToolContext {
     artifacts: new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 16 }),
     deadline: new AgentRunDeadline(AGENT_WORKFLOW_BUDGETS["query-optimization"].runDeadlineMs, () => 10_000),
     repairs: new AgentRepairLedger(),
-    acquireProvider: async () => {
-      throw new Error("a recommendation reaches no database");
-    },
+    sessions: REFUSED_RUN_SESSIONS,
   };
 }
 

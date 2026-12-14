@@ -15,6 +15,7 @@ import type { AgentRunEvent, AgentRunRecord, AgentRunWorkflowType } from "@/lib/
 import { createCanonicalOperationRegistry } from "@/lib/db/operations/descriptors";
 import { OperationRegistry } from "@/lib/db/operations/registry";
 import type { RegistrableOperationDescriptor } from "@/lib/db/operations/types";
+import { BUNDLED_CLIENT_PACKS } from "../helpers/bundled-agent-registry";
 
 /**
  * The four policy gates, stated as gates (#330 T4).
@@ -47,9 +48,8 @@ const WORKFLOWS: readonly AgentRunWorkflowType[] = [
 /*
   This gate was "planning mode performs zero database operations" until 2026-08-15,
   and its assertions are unchanged — but its NAME was a wider claim than they ever
-  checked, and the plan-mode grounding design
-  (`docs/superpowers/specs/2026-08-15-plan-mode-sql-generator-design.md`) made the
-  wider claim false: the SERVER now reads this connection's catalog before a planning
+  checked, and the plan-mode grounding design of 2026-08-15 made the wider claim
+  false: the SERVER now reads this connection's catalog before a planning
   run's first turn.
 
   What these two tests actually pin is the half that did not move and must not: the
@@ -247,7 +247,7 @@ describe("GATE — every final finding carries a citation", () => {
     // The gate as the verifier sees it: prose is not a finding, and a report resting
     // only on empty results has cited nothing that says anything.
     const uncited = run([{ kind: "closing-statement", atMs: 1, text: "Everything looks fine." }]);
-    expect(verifyRunGoal(uncited).outcome).toBe("unanswered");
+    expect(verifyRunGoal(uncited, BUNDLED_CLIENT_PACKS).outcome).toBe("unanswered");
 
     const hollow = run([
       { kind: "tool-completed", atMs: 1, stepId: "s", artifact: artifact("c1", 0) },
@@ -257,7 +257,7 @@ describe("GATE — every final finding carries a citation", () => {
         claims: [{ claim: "Nothing exists.", evidence: [{ source: "artifact", correlationId: "c1" }] }],
       },
     ]);
-    expect(verifyRunGoal(hollow).unmet).toEqual(["empty-evidence"]);
+    expect(verifyRunGoal(hollow, BUNDLED_CLIENT_PACKS).unmet).toEqual(["empty-evidence"]);
   });
 
   test("every workflow is held to the citation bar, whatever else it adds", () => {
@@ -267,6 +267,7 @@ describe("GATE — every final finding carries a citation", () => {
           [{ kind: "closing-statement", atMs: 1, text: "A confident summary with nothing behind it." }],
           workflowType,
         ),
+        BUNDLED_CLIENT_PACKS,
       );
       expect(verdict.outcome, workflowType).toBe("unanswered");
       expect(verdict.unmet, workflowType).toContain("no-report");

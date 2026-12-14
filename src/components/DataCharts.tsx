@@ -533,7 +533,7 @@ export function aggregateData(
 }
 
 export function groupByDate(dateStr: string, grouping: DateGrouping): string {
-  // A bare ISO date ("2026-09-01", how PostgreSQL hands over a `date`) parses as UTC
+  // A bare ISO date ("2026-09-01", how a driver may hand over a `date`) parses as UTC
   // midnight, the previous evening west of UTC, while the local getters below read the
   // viewer's zone. Spelling it as local midnight keeps the calendar day it names.
   const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? `${dateStr}T00:00:00` : dateStr);
@@ -577,7 +577,7 @@ export function DataCharts({
     [saved, analysis],
   );
 
-  // No config handed in falls back to the SAVED one, as ResultsGrid (`maskingConfig ??
+  // No config handed in falls back to the SAVED one, as ResultsGridView (`maskingConfig ??
   // loadMaskingConfig()`) and the DataProfiler already do: undefined used to read as no
   // masking, and the chart plotted numbers the grid was hiding (#1939, PR #1957 review).
   const resolvedMaskingConfig = maskingConfig ?? loadMaskingConfig();

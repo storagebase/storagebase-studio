@@ -10,14 +10,30 @@
  * alone, in files that have nothing to do with objects. One definition, reachable from both
  * sides, with no route in the path.
  *
- * It reads `listContainers` straight off the provider. It used to take the method as an argument,
+ * It reads `listContainers` straight off its source. It used to take the method as an argument,
  * because the object surface was optional through the phase that landed it one provider at a time
  * and the route had to turn an absent method into a 501 naming the engine. The method is required
  * now, so there is no absence to report and no reason for this to know what an HTTP status is.
+ *
+ * It reads a `ContainerSource`: the object model of the session it walks, for the depth and whether
+ * containers name their kinds, and that session's container listing. The object tree's caller
+ * facade (`objectTree` in src/lib/api/object-tree.ts) is one, its model the one its package session
+ * states, through which the object routes read each listing as a host core tree call under a
+ * deadline of its own; a caller holding a provider builds one from its capabilities and its listing.
  */
-import { containerDepth } from "@/lib/db/object-kinds";
+import { absentReading } from "@libredb/provider-sdk/absent-readings";
+import { containerDepth, type ObjectModelView } from "@/lib/db/object-kinds";
 import { pathKey } from "@/lib/db/object-path";
-import type { Container, DatabaseProvider, ProviderCapabilities } from "@/lib/db/types";
+import type { Container, ProviderCapabilities } from "@/lib/db/types";
+
+/**
+ * What a walk reads: the engine's object model, for the depth and whether its containers name their
+ * kinds, and its container listing. The object tree's caller facade is one.
+ */
+export interface ContainerSource {
+  readonly objectModel: ObjectModelView;
+  listContainers(parent?: readonly string[]): Promise<readonly Container[]>;
+}
 
 /**
  * What one walk of the container tree answered.
@@ -48,8 +64,8 @@ export interface ContainerEnumeration {
 /**
  * Every container that can hold an object, walked one level at a time down to the declared depth.
  *
- * An engine with no container level answers a single empty path rather than an empty list: SQLite
- * and friends address every object by a bare name, so there IS one container to scan and it is the
+ * An engine with no container level answers a single empty path rather than an empty list: an embedded
+ * engine and its like address every object by a bare name, so there IS one container to scan and it is the
  * connection itself. An empty list there would inventory nothing at all. That single container is
  * also the session's, trivially, being the only one there is.
  *
@@ -60,11 +76,11 @@ export interface ContainerEnumeration {
  * container at the deepest level is a provider defect, and it is answered as no default rather
  * than by picking one.
  */
-export async function enumerateContainers(provider: DatabaseProvider): Promise<ContainerEnumeration> {
-  const depth = containerDepth(provider.getCapabilities());
+export async function enumerateContainers(source: ContainerSource): Promise<ContainerEnumeration> {
+  const depth = containerDepth(source.objectModel);
   if (depth === 0) return { containers: [[]], defaultContainer: [] };
 
-  const listContainers = provider.listContainers.bind(provider);
+  const listContainers = source.listContainers.bind(source);
   let level = await listContainers();
   for (let below = 1; below < depth; below++) {
     const next: Container[] = [];
@@ -126,12 +142,9 @@ export interface NamedContainers {
  * The distinct parents `describeNamedContainers` lists for a set of named paths, in first-seen order,
  * or none on an engine it does not ask.
  */
-function namedParents(
-  provider: DatabaseProvider,
-  named: readonly (readonly string[])[],
-): readonly (readonly string[])[] {
-  const capabilities = provider.getCapabilities();
-  if (capabilities.containersNameKinds !== true || containerDepth(capabilities) === 0) return [];
+function namedParents(source: ContainerSource, named: readonly (readonly string[])[]): readonly (readonly string[])[] {
+  const model = source.objectModel;
+  if (model.containersNameKinds !== true || containerDepth(model) === 0) return [];
   const parents = new Map<string, readonly string[]>();
   for (const path of named) {
     const parent = path.slice(0, -1);
@@ -146,14 +159,14 @@ function namedParents(
  * without issuing any, so a caller can refuse a body before its first round trip. One on an engine with
  * one container level, one per distinct parent below that, and none on an engine that is not asked.
  */
-export function namedContainerListings(provider: DatabaseProvider, named: readonly (readonly string[])[]): number {
-  return namedParents(provider, named).length;
+export function namedContainerListings(source: ContainerSource, named: readonly (readonly string[])[]): number {
+  return namedParents(source, named).length;
 }
 
 /**
  * The containers a caller NAMED, with the kinds the provider answers for each.
  *
- * Only on an engine that declares `ProviderCapabilities.containersNameKinds`: one `listContainers`
+ * Only on an engine whose object model states `containersNameKinds`: one `listContainers`
  * call per distinct parent of the named paths, which is one call on an engine with one container
  * level, because the kinds of a container are the provider's answer and never the caller's. Every
  * other engine is not asked, and its named containers are read for every enumerable kind exactly as
@@ -162,17 +175,17 @@ export function namedContainerListings(provider: DatabaseProvider, named: readon
  * first with `namedContainerListings` and refuses a body that would issue too many.
  */
 export async function describeNamedContainers(
-  provider: DatabaseProvider,
+  source: ContainerSource,
   named: readonly (readonly string[])[],
 ): Promise<NamedContainers> {
-  const parents = namedParents(provider, named);
+  const parents = namedParents(source, named);
   if (parents.length === 0) return { enumeration: { containers: named }, unlisted: [] };
   const answered = new Map<string, Container>();
   // Sequential on purpose, and the `no-await-in-loop` warning is accepted here, as in
   // `enumerateContainers`: one parent at a time, so a body naming many parents never opens as many
   // concurrent listings.
   for (const parent of parents) {
-    const listed = await (parent.length === 0 ? provider.listContainers() : provider.listContainers(parent));
+    const listed = await (parent.length === 0 ? source.listContainers() : source.listContainers(parent));
     for (const container of listed) {
       const listedKey = JSON.stringify(container.path);
       if (!answered.has(listedKey)) answered.set(listedKey, container);
@@ -208,14 +221,15 @@ export function sessionDefaultContainer(level: readonly Container[]): readonly s
 /**
  * The containers an agent walk reads under a provider's `agentWalkScope`, and how many it leaves out.
  *
- * No scope keeps the enumeration whole. A scope keeps the session-default container and every container
- * `alsoWalk` names, in the enumeration's own order, with each kept container's kinds beside it; a path `alsoWalk`
- * names that the enumeration does not hold is not invented. The default is carried unchanged, since it is a fact
- * about the session and not about what was read.
+ * No scope keeps the enumeration whole. A session-default scope keeps the session-default container and every
+ * container `alsoWalk` names, in the enumeration's own order, with each kept container's kinds beside it; a path
+ * `alsoWalk` names that the enumeration does not hold is not invented. The default is carried unchanged, since it is a
+ * fact about the session and not about what was read.
  *
  * `parentDefault` is the session default the level above the deepest marks, read by `sessionDefaultContainer` off
  * that level. It counts only where the scope declares `whenNoDefault` and the deepest level has no default: then
- * the parent's children are kept as well, minus each one whose name the scope skips.
+ * the parent's children are kept as well, minus each one whose name the scope skips. A scope of `none` never reaches
+ * the walk: the agent's capture answers first (`readInventory` in src/lib/agent/context-snapshot.ts).
  */
 export function scopeGroundingContainers(
   enumeration: ContainerEnumeration,
@@ -226,7 +240,7 @@ export function scopeGroundingContainers(
   const wanted = new Set(
     [
       ...(enumeration.defaultContainer === undefined ? [] : [enumeration.defaultContainer]),
-      ...(scope.alsoWalk ?? []),
+      ...(scope.alsoWalk ?? absentReading("engines[].objects.agentWalkScope.alsoWalk")),
     ].map(pathKey),
   );
   const fallback = enumeration.defaultContainer === undefined ? scope.whenNoDefault : undefined;
@@ -255,14 +269,17 @@ export function scopeGroundingContainers(
  * Whether an agent walk under `scope` reads anything below `parent`, a container above the deepest level, decided
  * before its children are listed.
  *
- * No scope reads below every parent. A scope reads below a parent marked `isSessionDefault`, since a provider marks
- * every level and the deepest default sits below the parent marked at the level above, which is also the parent whose
- * children `whenNoDefault` reads. It reads below each parent on the path of a container `alsoWalk` names, matched
- * segment by segment. Below any other parent it reads nothing, so the agent's grounding walk can name such a parent as
- * not read when its listing fails, rather than lose the whole capture over containers it would never read.
+ * No scope reads below every parent. A session-default scope reads below a parent marked `isSessionDefault`, since a
+ * provider marks every level and the deepest default sits below the parent marked at the level above, which is also
+ * the parent whose children `whenNoDefault` reads. It reads below each parent on the path of a container `alsoWalk`
+ * names, matched segment by segment. Below any other parent it reads nothing, so the agent's grounding walk names such
+ * a parent whose listing fails as a parent it left out, apart from the parts it could not read below a parent it
+ * would have read. A scope of `none` never reaches the walk, as for `scopeGroundingContainers`.
  */
 export function scopeReadsUnder(scope: ProviderCapabilities["agentWalkScope"], parent: Container): boolean {
   if (scope === undefined || parent.isSessionDefault === true) return true;
   const key = pathKey(parent.path);
-  return (scope.alsoWalk ?? []).some((path) => pathKey(path.slice(0, parent.path.length)) === key);
+  return (scope.alsoWalk ?? absentReading("engines[].objects.agentWalkScope.alsoWalk")).some(
+    (path) => pathKey(path.slice(0, parent.path.length)) === key,
+  );
 }

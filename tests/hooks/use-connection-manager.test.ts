@@ -3,7 +3,11 @@ import { mockToastSuccess, mockToastError } from "../helpers/mock-sonner";
 import "../helpers/mock-navigation";
 
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { renderHook, act, waitFor } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
+import { renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
+import { PLANTED_REFUSAL_CODE, plantedClientCatalog } from "../helpers/planted-client-catalog";
+import { PLANTED_CAPABILITY_ENGINES, packageEngineCapabilities } from "../helpers/package-engine-capabilities";
+import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
 import { mockGlobalFetch, restoreGlobalFetch, type MockFetchResponse } from "../helpers/mock-fetch";
 
 import {
@@ -17,11 +21,14 @@ import { useTabManager } from "@/hooks/use-tab-manager";
 import { logger } from "@/lib/logger";
 import { storage } from "@/lib/storage";
 import type { DatabaseConnection } from "@/lib/types";
+import { ABSENT_TYPE_SENTENCE, unknownTypeSentence } from "@/lib/db/type-id";
 import { rowWritableObjects } from "@/lib/db/detailed-object";
-import { S3_OBJECT_KINDS } from "@/lib/db/providers/objectstore/s3/objects";
-import { s3CompletionBucketsOf } from "@/lib/db/providers/objectstore/s3/editor-completions";
 import type { ObjectReadRange, ProviderCapabilities } from "@/lib/db/types";
 import { SAMPLED_MARKER } from "../fixtures/sampled-schema";
+import { PLANTED_SAMPLE_NAME, PLANTED_SAMPLE_SEED_ID } from "../helpers/planted-declared-sample";
+
+/** A built-in sample's seed id, of an engine the bundled catalog serves. */
+const SAMPLE_SEED_ID = "duckdb-embedded-sample";
 
 // ── Test Data ───────────────────────────────────────────────────────────────
 
@@ -378,6 +385,49 @@ describe("useConnectionManager", () => {
     expect(mockToastError).not.toHaveBeenCalled();
   });
 
+  test("a connection of a package engine whose session offers no object tree reads no object list and reports no schema error", async () => {
+    const { tree, noTree } = PLANTED_CAPABILITY_ENGINES;
+    const planted = plantedClientCatalog([tree, noTree]).client;
+    const packageConnection = (type: string) =>
+      ({ ...makeConnection({ id: `conn-${type}`, name: "Acme" }), type }) as unknown as DatabaseConnection;
+    const metaOf = (type: string) => ({ ok: true, json: { capabilities: packageEngineCapabilities(type) } });
+    /** The paths `fetchMock` was asked for. */
+    const pathsOf = (fetchMock: ReturnType<typeof mockGlobalFetch>) =>
+      fetchMock.mock.calls.map((call) => new URL(String(call[0]), "http://localhost").pathname);
+
+    // The session states a model and offers no tree: nothing of its objects is read, and nothing fails.
+    const withheld = mockGlobalFetch({ "/api/db/provider-meta": metaOf(noTree) });
+    const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+    await act(async () => {
+      await result.current.fetchSchema(packageConnection(noTree));
+    });
+    expect(pathsOf(withheld).filter((path) => path.startsWith("/api/db/"))).toEqual(["/api/db/provider-meta"]);
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.schemaError).toBeNull();
+    expect(result.current.isLoadingSchema).toBe(false);
+    expect(mockToastError).not.toHaveBeenCalled();
+    restoreGlobalFetch();
+
+    // The same model where the session offers the tree: the relation kinds are read as for any engine, so the gate is
+    // the offer and not the engine's source.
+    const bodies: { kinds?: string[]; includeColumns?: boolean }[] = [];
+    const items: InventoryObject[] = [{ name: "crate", kind: "item", path: ["shelf", "crate"] }];
+    const offered = mockGlobalFetch({
+      "/api/db/provider-meta": metaOf(tree),
+      "/api/db/objects/inventory": inventoryRoute(items, bodies, {}, [{ id: "item" }], []),
+    });
+    await act(async () => {
+      await result.current.fetchSchema(packageConnection(tree));
+    });
+    expect(pathsOf(offered).filter((path) => path.startsWith("/api/db/"))).toEqual([
+      "/api/db/provider-meta",
+      "/api/db/objects/inventory",
+    ]);
+    expect(bodies.map((body) => body.kinds)).toEqual([["item"]]);
+    expect(result.current.schema.map((object) => object.name)).toEqual(["crate"]);
+    expect(result.current.schemaError).toBeNull();
+  });
+
   test("an inventory body that is not a list of objects is refused rather than rendered", async () => {
     mockGlobalFetch({
       "/api/db/provider-meta": providerMeta(),
@@ -486,7 +536,7 @@ describe("useConnectionManager", () => {
   });
 
   /**
-   * etcd spec 3.4 and E13: a group's readable ranges are the connection's own grants, and a piece
+   * #1089 3.4 and E13: a group's readable ranges are the connection's own grants, and a piece
    * can be a single key. The schema keeps them, because the two generators read them off the
    * schema entry, and `schemaContext` is what the AI panels post to the model, so it is the same
    * JSON with the ranges left out.
@@ -922,13 +972,15 @@ describe("useConnectionManager", () => {
 
   // ── Async seed poll (pendingSeeds) ─────────────────────────────────────────
 
+  // A built-in sample of an engine the bundled catalog serves: LibreDB's, this case's sample until its move into its
+  // provider package (#3182), is served by its package.
   const sampleSeed = () =>
     makeManagedConnection({
-      id: "seed:sqlite-embedded-sample",
+      id: `seed:${SAMPLE_SEED_ID}`,
       managed: false,
-      seedId: "sqlite-embedded-sample",
-      name: "Sample (Employees)",
-      type: "sqlite",
+      seedId: SAMPLE_SEED_ID,
+      name: "Sample (DuckDB)",
+      type: "duckdb",
     });
 
   const managedCallCount = (fetchMock: ReturnType<typeof mockGlobalFetch>) =>
@@ -943,7 +995,7 @@ describe("useConnectionManager", () => {
       "/api/connections/managed": () => {
         managedCalls += 1;
         return managedCalls === 1
-          ? { ok: true, json: { connections: [], pendingSeeds: ["sqlite-embedded-sample"] } }
+          ? { ok: true, json: { connections: [], pendingSeeds: [SAMPLE_SEED_ID] } }
           : { ok: true, json: { connections: [sampleSeed()], pendingSeeds: [] } };
       },
       "/api/db/health": { ok: true, json: { status: "healthy" } },
@@ -953,11 +1005,11 @@ describe("useConnectionManager", () => {
 
       await waitFor(
         () => {
-          expect(result.current.connections.some((c) => c.seedId === "sqlite-embedded-sample")).toBe(true);
+          expect(result.current.connections.some((c) => c.seedId === SAMPLE_SEED_ID)).toBe(true);
         },
         { timeout: 3000 },
       );
-      expect(result.current.activeConnection?.seedId).toBe("sqlite-embedded-sample");
+      expect(result.current.activeConnection?.seedId).toBe(SAMPLE_SEED_ID);
 
       // The poll must stop once nothing is pending.
       const callsWhenFound = managedCallCount(fetchMock);
@@ -976,7 +1028,7 @@ describe("useConnectionManager", () => {
       "/api/connections/managed": () => {
         managedCalls += 1;
         return managedCalls === 1
-          ? { ok: true, json: { connections: [inUse], pendingSeeds: ["sqlite-embedded-sample"] } }
+          ? { ok: true, json: { connections: [inUse], pendingSeeds: [SAMPLE_SEED_ID] } }
           : { ok: true, json: { connections: [sampleSeed(), inUse], pendingSeeds: [] } };
       },
       "/api/db/health": { ok: true, json: { status: "healthy" } },
@@ -989,7 +1041,7 @@ describe("useConnectionManager", () => {
 
       await waitFor(
         () => {
-          expect(result.current.connections.some((c) => c.seedId === "sqlite-embedded-sample")).toBe(true);
+          expect(result.current.connections.some((c) => c.seedId === SAMPLE_SEED_ID)).toBe(true);
         },
         { timeout: 3000 },
       );
@@ -1005,8 +1057,7 @@ describe("useConnectionManager", () => {
     mockGlobalFetch({
       "/api/connections/managed": () => {
         managedCalls += 1;
-        if (managedCalls === 1)
-          return { ok: true, json: { connections: [], pendingSeeds: ["sqlite-embedded-sample"] } };
+        if (managedCalls === 1) return { ok: true, json: { connections: [], pendingSeeds: [SAMPLE_SEED_ID] } };
         if (managedCalls === 2) return { status: 503, json: { error: "warming up" } };
         return { ok: true, json: { connections: [sampleSeed()], pendingSeeds: [] } };
       },
@@ -1019,7 +1070,7 @@ describe("useConnectionManager", () => {
       // keeps going and the sample lands on the next successful tick.
       await waitFor(
         () => {
-          expect(result.current.connections.some((c) => c.seedId === "sqlite-embedded-sample")).toBe(true);
+          expect(result.current.connections.some((c) => c.seedId === SAMPLE_SEED_ID)).toBe(true);
         },
         { timeout: 3000 },
       );
@@ -1051,16 +1102,61 @@ describe("useConnectionManager", () => {
     }
   });
 
+  // An entry whose type names no provider is listed managed whatever the file says (FND-1), so the dismissal a user
+  // recorded by deleting their copy of it is kept while it is listed so: it would otherwise come back as an
+  // Unavailable row the user cannot delete. A dismissed seed the operator lists managed with a known type is kept.
+  test("skips a dismissed seed listed managed because its type names no provider", async () => {
+    storage.saveConnection(makeConnection({ id: "dismiss-me", seedId: "seed-dismissed" }));
+    storage.deleteConnection("dismiss-me");
+    storage.saveConnection(makeConnection({ id: "dismiss-known", seedId: "seed-dismissed-known" }));
+    storage.deleteConnection("dismiss-known");
+
+    mockGlobalFetch({
+      "/api/connections/managed": {
+        ok: true,
+        json: {
+          connections: [
+            makeManagedConnection({
+              id: "seed:seed-dismissed",
+              managed: true,
+              seedId: "seed-dismissed",
+              type: "acmefoo" as never,
+            }),
+            makeManagedConnection({
+              id: "seed:seed-kept",
+              managed: true,
+              seedId: "seed-kept",
+              type: "acmefoo" as never,
+            }),
+            makeManagedConnection({
+              id: "seed:seed-dismissed-known",
+              managed: true,
+              seedId: "seed-dismissed-known",
+              type: "postgres",
+            }),
+          ],
+        },
+      },
+      "/api/db/health": { ok: true, json: { status: "healthy" } },
+    });
+
+    const { result } = renderHook(() => useConnectionManager(true));
+
+    await waitFor(() => {
+      expect(result.current.connections.map((c) => c.id)).toEqual(["seed:seed-kept", "seed:seed-dismissed-known"]);
+    });
+  });
+
   test("does not poll for a seed the user has dismissed", async () => {
     process.env.NEXT_PUBLIC_MANAGED_POLL_MS = "25";
     // Deleting a seed copy records the dismissal.
-    storage.saveConnection(makeConnection({ id: "dismiss-me", seedId: "sqlite-embedded-sample" }));
+    storage.saveConnection(makeConnection({ id: "dismiss-me", seedId: SAMPLE_SEED_ID }));
     storage.deleteConnection("dismiss-me");
 
     const fetchMock = mockGlobalFetch({
       "/api/connections/managed": {
         ok: true,
-        json: { connections: [], pendingSeeds: ["sqlite-embedded-sample"] },
+        json: { connections: [], pendingSeeds: [SAMPLE_SEED_ID] },
       },
       "/api/db/health": { ok: true, json: { status: "healthy" } },
     });
@@ -1082,7 +1178,7 @@ describe("useConnectionManager", () => {
     const fetchMock = mockGlobalFetch({
       "/api/connections/managed": {
         ok: true,
-        json: { connections: [], pendingSeeds: ["sqlite-embedded-sample"] },
+        json: { connections: [], pendingSeeds: [SAMPLE_SEED_ID] },
       },
       "/api/db/health": { ok: true, json: { status: "healthy" } },
     });
@@ -1106,7 +1202,7 @@ describe("useConnectionManager", () => {
     const fetchMock = mockGlobalFetch({
       "/api/connections/managed": {
         ok: true,
-        json: { connections: [], pendingSeeds: ["sqlite-embedded-sample"] },
+        json: { connections: [], pendingSeeds: [SAMPLE_SEED_ID] },
       },
       "/api/db/health": { ok: true, json: { status: "healthy" } },
     });
@@ -1933,6 +2029,451 @@ describe("useConnectionManager", () => {
       }
     });
   });
+
+  // The engines the page's catalog serves decide availability, legacy or package alike: a connection of a served
+  // package engine is opened like any other, and one of an engine only refused packages name is listed and refused.
+  describe("a connection of an engine the served catalog names", () => {
+    const planted = plantedClientCatalog(["acmebrowse"], ["acmegone"]).client;
+    const served = () =>
+      ({
+        ...makeConnection({ id: "served-1", name: "Acme Browse" }),
+        type: "acmebrowse",
+      }) as unknown as DatabaseConnection;
+    const gone = () =>
+      ({
+        ...makeConnection({ id: "gone-1", name: "Acme Gone" }),
+        type: "acmegone",
+      }) as unknown as DatabaseConnection;
+
+    test("a connection of a served package engine is available and activated", async () => {
+      storage.saveConnection(served());
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("served-1");
+      });
+      let selected: boolean | undefined;
+      act(() => {
+        selected = result.current.setActiveConnection(result.current.activeConnection);
+      });
+      expect(selected).toBe(true);
+      expect(result.current.activeConnection?.id).toBe("served-1");
+      expect(mockToastError).not.toHaveBeenCalledWith("Connection unavailable", expect.anything());
+    });
+
+    test("a saved active id naming a connection of a served package engine opens it", async () => {
+      storage.saveConnection(makeConnection({ id: "plain-1", name: "Plain" }));
+      storage.saveConnection(served());
+      storage.setActiveConnectionId("served-1");
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("served-1");
+      });
+      expect(mockToastError).not.toHaveBeenCalled();
+    });
+
+    test("a connection of an engine only refused packages name is listed, never activated, and its pick names the refusal codes and no package", async () => {
+      storage.saveConnection(gone());
+      storage.setActiveConnectionId("gone-1");
+      mockGlobalFetch({ "/api/db/health": healthy });
+      const sentence = unavailableTypeSentence("acmegone", [PLANTED_REFUSAL_CODE]);
+
+      const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+          description: `Acme Gone: ${sentence}`,
+        });
+      });
+      expect(result.current.activeConnection).toBeNull();
+      expect(result.current.connections.map((c) => c.id)).toEqual(["gone-1"]);
+
+      const target = result.current.connections.find((c) => c.id === "gone-1");
+      let selected: boolean | undefined;
+      act(() => {
+        selected = result.current.setActiveConnection(target ?? null);
+      });
+      expect(selected).toBe(false);
+      expect(result.current.activeConnection).toBeNull();
+      expect(mockToastError).toHaveBeenLastCalledWith("Connection unavailable", {
+        description: `Acme Gone: ${sentence}`,
+      });
+      expect(sentence).toContain(PLANTED_REFUSAL_CODE);
+      expect(sentence).not.toContain("acme-refused-");
+    });
+
+    describe("in the managed list", () => {
+      const servedSeed = (seedId: string) =>
+        makeManagedConnection({
+          id: `seed:${seedId}`,
+          name: "Acme Browse",
+          managed: true,
+          seedId,
+          type: "acmebrowse" as never,
+        });
+
+      afterEach(() => {
+        delete process.env.NEXT_PUBLIC_MANAGED_POLL_MS;
+        delete process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS;
+      });
+
+      // A dismissal is dropped only for a seed listed managed because no provider serves its type: a served package
+      // engine's seed the operator lists managed is listed like a bundled one.
+      test("a dismissed seed of a served package engine listed managed stays listed", async () => {
+        storage.saveConnection(makeConnection({ id: "dismiss-served", seedId: "seed-served" }));
+        storage.deleteConnection("dismiss-served");
+        expect(storage.getDismissedSeeds()).toContain("seed-served");
+        mockGlobalFetch({
+          "/api/connections/managed": { ok: true, json: { connections: [servedSeed("seed-served")] } },
+          "/api/db/health": healthy,
+        });
+
+        const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+        await waitFor(() => {
+          expect(result.current.activeConnection?.id).toBe("seed:seed-served");
+        });
+        expect(result.current.connections.map((c) => c.id)).toEqual(["seed:seed-served"]);
+      });
+
+      test("the pending-seed poll makes a seed of a served package engine active when nothing is", async () => {
+        process.env.NEXT_PUBLIC_MANAGED_POLL_MS = "25";
+        let managedCalls = 0;
+        mockGlobalFetch({
+          "/api/connections/managed": () => {
+            managedCalls += 1;
+            return managedCalls === 1
+              ? { ok: true, json: { connections: [], pendingSeeds: ["acme-sample"] } }
+              : { ok: true, json: { connections: [servedSeed("acme-sample")], pendingSeeds: [] } };
+          },
+          "/api/db/health": healthy,
+        });
+
+        const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+        await waitFor(
+          () => {
+            expect(result.current.connections.map((c) => c.id)).toEqual(["seed:acme-sample"]);
+          },
+          { timeout: 3000 },
+        );
+        await waitFor(() => {
+          expect(result.current.activeConnection?.id).toBe("seed:acme-sample");
+        });
+        expect(mockToastError).not.toHaveBeenCalled();
+      });
+
+      // The refresh keeps the active object while its refreshed record is available, and the list carries that same
+      // object, so nothing downstream resets: the same holds for a served package engine as for a bundled one.
+      test("a managed refresh keeps the active connection of a served package engine, as the same object, and says nothing", async () => {
+        process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS = "60000";
+        storage.saveConnection(makeConnection({ id: "plain-1", name: "Plain" }));
+        let managedCalls = 0;
+        mockGlobalFetch({
+          "/api/connections/managed": () => {
+            managedCalls += 1;
+            return { ok: true, json: { connections: [servedSeed("acme-live")] } };
+          },
+          "/api/db/health": healthy,
+        });
+
+        const { result } = renderHook(() => useConnectionManager(true), { catalog: planted });
+        await waitFor(() => {
+          expect(result.current.activeConnection?.id).toBe("seed:acme-live");
+        });
+        const active = result.current.activeConnection;
+
+        focusWindow();
+        await waitFor(() => {
+          expect(managedCalls).toBe(2);
+        });
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(result.current.activeConnection).toBe(active);
+        expect(result.current.connections.find((c) => c.id === "seed:acme-live")).toBe(active ?? undefined);
+        expect(mockToastError).not.toHaveBeenCalled();
+        expect(mockToastSuccess).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  // FND-1: a stored connection whose type names no provider is listed, never made active, and a pick of it is refused
+  // by name. The record in storage stays as it was saved.
+  describe("a connection whose type names no provider", () => {
+    const unknown = () =>
+      ({
+        ...makeConnection({ id: "unknown-1", name: "Acme Store" }),
+        type: "acmefoo",
+      }) as unknown as DatabaseConnection;
+    const plain = () => makeConnection({ id: "plain-1", name: "Plain" });
+    const storedUnknown = () => storage.getConnections().find((c) => c.id === "unknown-1");
+
+    afterEach(() => {
+      delete process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS;
+    });
+
+    test("the first load makes the first available connection active, not the unknown one", async () => {
+      storage.saveConnection(unknown());
+      storage.saveConnection(plain());
+      const before = storedUnknown();
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      expect(result.current.connections.map((c) => c.id)).toEqual(["unknown-1", "plain-1"]);
+      expect(storedUnknown()).toEqual(before);
+    });
+
+    test("a saved active id naming the unknown connection is refused by name, and the first available one opens", async () => {
+      storage.saveConnection(unknown());
+      storage.saveConnection(plain());
+      storage.setActiveConnectionId("unknown-1");
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      // The connection the reader had open last time is not replaced in silence.
+      expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+        description: `Acme Store: ${unknownTypeSentence("acmefoo")}`,
+      });
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+    });
+
+    test("a saved active id naming the unknown connection is refused by name when nothing else is available", async () => {
+      storage.saveConnection(unknown());
+      storage.setActiveConnectionId("unknown-1");
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+          description: `Acme Store: ${unknownTypeSentence("acmefoo")}`,
+        });
+      });
+      expect(mockToastError).toHaveBeenCalledTimes(1);
+      expect(result.current.activeConnection).toBeNull();
+      expect(storage.getActiveConnectionId()).toBe("unknown-1");
+    });
+
+    test("a saved active id naming nothing listed opens the first available one with no toast", async () => {
+      storage.saveConnection(plain());
+      storage.setActiveConnectionId("gone-1");
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      expect(mockToastError).not.toHaveBeenCalled();
+    });
+
+    test("a pick of the unknown connection is refused by name and changes nothing", async () => {
+      storage.saveConnection(unknown());
+      storage.saveConnection(plain());
+      const before = storedUnknown();
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      const active = result.current.activeConnection;
+      // A pick of the available connection first, so it is used: a refused pick must not move the used id.
+      act(() => {
+        result.current.setActiveConnection(active);
+      });
+      expect(result.current.activeAwaitsUse).toBe(false);
+      const target = result.current.connections.find((c) => c.id === "unknown-1");
+      expect(target).toBeDefined();
+
+      let selected: boolean | undefined;
+      act(() => {
+        selected = result.current.setActiveConnection(target ?? null);
+      });
+
+      expect(selected).toBe(false);
+      expect(result.current.activeConnection).toBe(active);
+      expect(result.current.activeAwaitsUse).toBe(false);
+      expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+        description: `Acme Store: ${unknownTypeSentence("acmefoo")}`,
+      });
+      expect(storage.getActiveConnectionId()).toBe("plain-1");
+      expect(storedUnknown()).toEqual(before);
+    });
+
+    test("a pick of an available connection answers that it selected", async () => {
+      storage.saveConnection(plain());
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+
+      const target = result.current.connections.find((c) => c.id === "plain-1");
+      expect(target).toBeDefined();
+      let selected: boolean | undefined;
+      act(() => {
+        selected = result.current.setActiveConnection(target ?? null);
+      });
+      expect(selected).toBe(true);
+      expect(result.current.activeConnection?.id).toBe("plain-1");
+
+      act(() => {
+        selected = result.current.setActiveConnection(null);
+      });
+      expect(selected).toBe(true);
+      expect(result.current.activeConnection).toBeNull();
+    });
+
+    test("a pick of a connection with no name and no type is refused as this connection", async () => {
+      const nameless = { id: "nameless-1", createdAt: new Date("2026-01-01") } as unknown as DatabaseConnection;
+      storage.saveConnection(nameless);
+      storage.saveConnection(plain());
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      const target = result.current.connections.find((c) => c.id === "nameless-1");
+      act(() => {
+        result.current.setActiveConnection(target ?? null);
+      });
+      expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+        description: `This connection: ${ABSENT_TYPE_SENTENCE}`,
+      });
+    });
+
+    test("a pick of a connection with an empty name is refused as this connection", async () => {
+      storage.saveConnection({ ...unknown(), name: "" });
+      storage.saveConnection(plain());
+      mockGlobalFetch({ "/api/db/health": healthy });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      const target = result.current.connections.find((c) => c.id === "unknown-1");
+      act(() => {
+        result.current.setActiveConnection(target ?? null);
+      });
+      expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+        description: `This connection: ${unknownTypeSentence("acmefoo")}`,
+      });
+    });
+
+    test("a managed refresh that withdraws the active seed falls back past the unknown connection", async () => {
+      process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS = "60000";
+      storage.saveConnection(unknown());
+      storage.saveConnection(plain());
+      let managedCalls = 0;
+      mockGlobalFetch({
+        "/api/connections/managed": () => {
+          managedCalls += 1;
+          return { ok: true, json: { connections: managedCalls === 1 ? [firstManaged()] : [] } };
+        },
+        "/api/db/health": healthy,
+      });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("managed-1");
+      });
+
+      focusWindow();
+      await waitFor(() => {
+        expect(result.current.connections.map((c) => c.id)).toEqual(["unknown-1", "plain-1"]);
+      });
+      expect(result.current.activeConnection?.id).toBe("plain-1");
+    });
+
+    // A seed entry whose type names no provider is listed by the server as a managed connection of that type (FND-1):
+    // the browser lists it, draws it Unavailable from its type, never opens it and never stores a copy of it.
+    test("a managed seed whose type names no provider is listed, never made active and never stored", async () => {
+      const acme = makeManagedConnection({
+        id: "seed:acme",
+        name: "Acme Store",
+        type: "acmefoo",
+        managed: true,
+        seedId: "acme",
+        host: undefined,
+        port: undefined,
+        database: undefined,
+        user: undefined,
+        password: undefined,
+      } as unknown as Partial<ManagedConnectionPayload>);
+      const pg = makeManagedConnection({ id: "seed:pg", name: "PG", managed: true, seedId: "pg" });
+      mockGlobalFetch({
+        "/api/connections/managed": { ok: true, json: { connections: [acme, pg] } },
+        "/api/db/health": healthy,
+      });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("seed:pg");
+      });
+      expect(result.current.connections.map((c) => c.id)).toEqual(["seed:acme", "seed:pg"]);
+      expect(storage.getConnections()).toEqual([]);
+      expect(mockToastError).not.toHaveBeenCalled();
+    });
+
+    test("a refresh that finds the active seed's type names no provider moves to the first available connection and says why by name", async () => {
+      process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS = "60000";
+      storage.saveConnection(plain());
+      const pg = makeManagedConnection({ id: "seed:pg", name: "PG", managed: true, seedId: "pg" });
+      let managedCalls = 0;
+      mockGlobalFetch({
+        "/api/connections/managed": () => {
+          managedCalls += 1;
+          return {
+            ok: true,
+            json: { connections: [managedCalls === 1 ? pg : { ...pg, type: "acmefoo" }] },
+          };
+        },
+        "/api/db/health": healthy,
+      });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("seed:pg");
+      });
+
+      focusWindow();
+      await waitFor(() => {
+        expect(result.current.activeConnection?.id).toBe("plain-1");
+      });
+      expect(result.current.connections.find((c) => c.id === "seed:pg")?.type).toBe("acmefoo" as never);
+      expect(mockToastError).toHaveBeenCalledWith("Connection unavailable", {
+        description: `PG: ${unknownTypeSentence("acmefoo")}`,
+      });
+      expect(mockToastSuccess).not.toHaveBeenCalledWith("Connection removed", expect.anything());
+    });
+
+    test("a managed refresh with nothing active never picks the unknown connection", async () => {
+      process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS = "60000";
+      storage.saveConnection(unknown());
+      mockGlobalFetch({
+        "/api/connections/managed": { ok: true, json: { connections: [] } },
+        "/api/db/health": healthy,
+      });
+
+      const { result } = renderHook(() => useConnectionManager(true));
+      await waitFor(() => {
+        expect(result.current.connections.map((c) => c.id)).toEqual(["unknown-1"]);
+      });
+      focusWindow();
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(result.current.activeConnection).toBeNull();
+    });
+  });
 });
 
 // =============================================================================
@@ -2167,7 +2708,7 @@ describe("a restore of a connection whose requests resume billed compute", () =>
   });
 
   const BILLED_ID = "billed";
-  const billed = makeConnection({ id: BILLED_ID, name: "Cloud", type: "databend", port: 443 });
+  const billed = makeConnection({ id: BILLED_ID, name: "Cloud", type: "postgres", port: 443 });
   const plain = makeConnection({ id: "plain", name: "Local" });
 
   /** The declaration read: the billed connection declares the capability, any other does not. */
@@ -2474,11 +3015,16 @@ describe("the object inventory the explorer reads", () => {
     expect(requestPaths(fetchMock)).toEqual(["/api/db/provider-meta"]);
   });
 
-  test("an S3 connection declares no relation kind, so its schema holds no bucket for the editor's completion", async () => {
+  test("a connection whose engine declares no relation kind is not asked for an inventory, and its schema is empty", async () => {
+    // Planted object kinds of no relation role: a container listed by itself and an entry listed elsewhere.
+    const objectKinds = [
+      { id: "acmecontainer", role: "config", label: "Container", labelPlural: "Containers", countIsListing: true },
+      { id: "acmeentry", role: "config", label: "Entry", labelPlural: "Entries", enumeratedBy: "key-browser" },
+    ];
     const fetchMock = mockGlobalFetch({
       "/api/db/provider-meta": {
         ok: true,
-        json: { capabilities: { queryLanguage: "json", queryDialect: "s3", objectKinds: S3_OBJECT_KINDS }, labels: {} },
+        json: { capabilities: { queryLanguage: "json", objectKinds }, labels: {} },
       },
       "/api/db/objects/inventory": inventoryRoute(OBJECTS),
     });
@@ -2486,13 +3032,12 @@ describe("the object inventory the explorer reads", () => {
     const { result } = renderHook(() => useConnectionManager(true));
 
     await act(async () => {
-      await result.current.fetchSchema(makeConnection({ type: "s3", port: 9000, database: "" }));
+      await result.current.fetchSchema(makeConnection());
     });
 
     expect(requestPaths(fetchMock)).toEqual(["/api/db/provider-meta"]);
     expect(result.current.schema).toEqual([]);
     expect(result.current.schemaContext).toBe("[]");
-    expect(s3CompletionBucketsOf(JSON.parse(result.current.schemaContext))).toEqual([]);
   });
 
   test("the inventory is addressed the way the object routes require, never as a bare body", async () => {
@@ -3279,5 +3824,150 @@ describe("useConnectionManager on a server-level connection (#1530)", () => {
     });
     expect(result.current.activeCatalog).toBeUndefined();
     expect(storage.getActiveCatalog("conn-1")).toBeNull();
+  });
+});
+
+// =============================================================================
+// A built-in sample whose copy failed
+// =============================================================================
+
+describe("built-in samples listed unavailable", () => {
+  const plantedFailed = {
+    seedId: PLANTED_SAMPLE_SEED_ID,
+    name: PLANTED_SAMPLE_NAME,
+    reason: "asset-missing" as const,
+    sentence: "This sample's file is not in its provider package, so it was not copied.",
+  };
+  const secondFailed = {
+    seedId: SAMPLE_SEED_ID,
+    name: "Sample (DuckDB)",
+    reason: "copy-failed" as const,
+    sentence: "This sample could not be copied into the server's data directory (EACCES).",
+  };
+  const focus = () => {
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+  };
+  const managedCalls = (fetchMock: ReturnType<typeof mockGlobalFetch>) =>
+    fetchMock.mock.calls.filter((c) => String(c[0]).includes("/api/connections/managed")).length;
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    restoreGlobalFetch();
+    delete process.env.NEXT_PUBLIC_MANAGED_POLL_MS;
+    delete process.env.NEXT_PUBLIC_MANAGED_REFRESH_FLOOR_MS;
+  });
+
+  test("keeps the server's unavailable samples without the dismissed ones", async () => {
+    // Dismiss the LibreDB sample through the public API: deleting a seed copy records the dismissal.
+    storage.saveConnection(makeConnection({ id: "dismissed-sample", seedId: SAMPLE_SEED_ID }));
+    storage.deleteConnection("dismissed-sample");
+    mockGlobalFetch({
+      "/api/connections/managed": {
+        ok: true,
+        json: { connections: [], pendingSeeds: [], unavailableSamples: [plantedFailed, secondFailed] },
+      },
+      "/api/db/health": { ok: true, json: { status: "healthy" } },
+    });
+
+    const { result } = renderHook(() => useConnectionManager(true));
+
+    await waitFor(() => {
+      expect(result.current.unavailableSamples).toEqual([plantedFailed]);
+    });
+    // Never a connection.
+    expect(result.current.connections.some((c) => c.seedId === PLANTED_SAMPLE_SEED_ID)).toBe(false);
+  });
+
+  test("an answer without the field, or with a field that is not a list, reads as none", async () => {
+    // Rows, then an answer without the field, then rows again, then a field that is not a list.
+    const answers = [
+      { connections: [], pendingSeeds: [], unavailableSamples: [plantedFailed] },
+      { connections: [], pendingSeeds: [] },
+      { connections: [], pendingSeeds: [], unavailableSamples: [plantedFailed] },
+      { connections: [], pendingSeeds: [], unavailableSamples: "none" },
+    ];
+    let calls = 0;
+    mockGlobalFetch({
+      "/api/connections/managed": () => {
+        calls += 1;
+        return { ok: true, json: answers[Math.min(calls, answers.length) - 1] };
+      },
+      "/api/db/health": { ok: true, json: { status: "healthy" } },
+    });
+    const { result } = renderHook(() => useConnectionManager(true));
+    await waitFor(() => {
+      expect(result.current.unavailableSamples).toEqual([plantedFailed]);
+    });
+    focus();
+    await waitFor(() => {
+      expect(calls).toBe(2);
+      expect(result.current.unavailableSamples).toEqual([]);
+    });
+    focus();
+    await waitFor(() => {
+      expect(result.current.unavailableSamples).toEqual([plantedFailed]);
+    });
+    focus();
+    await waitFor(() => {
+      expect(calls).toBe(4);
+      expect(result.current.unavailableSamples).toEqual([]);
+    });
+  });
+
+  test("the pending-seed poll shows a sample whose copy failed", async () => {
+    process.env.NEXT_PUBLIC_MANAGED_POLL_MS = "25";
+    let calls = 0;
+    const fetchMock = mockGlobalFetch({
+      "/api/connections/managed": () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: true, json: { connections: [], pendingSeeds: [PLANTED_SAMPLE_SEED_ID] } }
+          : { ok: true, json: { connections: [], pendingSeeds: [], unavailableSamples: [plantedFailed] } };
+      },
+      "/api/db/health": { ok: true, json: { status: "healthy" } },
+    });
+
+    const { result } = renderHook(() => useConnectionManager(true));
+    expect(result.current.unavailableSamples).toEqual([]);
+
+    await waitFor(
+      () => {
+        expect(result.current.unavailableSamples).toEqual([plantedFailed]);
+      },
+      { timeout: 3000 },
+    );
+    expect(managedCalls(fetchMock)).toBeGreaterThanOrEqual(2);
+  });
+
+  test("a quiet refresh that fails keeps the unavailable samples it had", async () => {
+    let calls = 0;
+    const fetchMock = mockGlobalFetch({
+      "/api/connections/managed": () => {
+        calls += 1;
+        return calls === 1
+          ? { ok: true, json: { connections: [], pendingSeeds: [], unavailableSamples: [plantedFailed] } }
+          : { status: 500, json: { error: "Failed to load managed connections" } };
+      },
+      "/api/db/health": { ok: true, json: { status: "healthy" } },
+    });
+    const { result } = renderHook(() => useConnectionManager(true));
+    await waitFor(() => {
+      expect(result.current.unavailableSamples).toEqual([plantedFailed]);
+    });
+    const before = result.current.unavailableSamples;
+
+    focus();
+    await waitFor(() => {
+      expect(managedCalls(fetchMock)).toBe(2);
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(result.current.unavailableSamples).toBe(before);
   });
 });

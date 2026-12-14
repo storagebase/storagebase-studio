@@ -1,10 +1,19 @@
-import { afterAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { resetCache as resetSeedCache } from "@/lib/seed";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL, the connection type the cases here name, is served by its provider package (#3177), so the file installs
+// the catalog serving it.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 /**
  * An inline connection without an id is answered 400 CONFIG_ERROR, "Connection ID is required", by
@@ -19,9 +28,13 @@ import { resetCache as resetSeedCache } from "@/lib/seed";
  *
  * Unlike the other api/db tests, this file does NOT mock `@/lib/db`: the refusal is raised by the
  * real factory ahead of its cache key, and only `getSession` is mocked, to answer as an admin. The
- * session, `resolveConnection` and the factory are the real ones, per the acceptance criteria; the
+ * session, `resolveServedConnection` and the factory are the real ones, per the acceptance criteria; the
  * connection is an inline PostgreSQL record whose refusal happens before any socket is opened.
  */
+
+// The editor query and the multi-query script read the process's host core, so this file composes its own.
+beforeAll(() => installHostCore(createHostCore(), "test"));
+afterAll(forgetHostCore);
 
 const realAuth = await import("@/lib/auth");
 mock.module("@/lib/auth", () => ({
@@ -38,6 +51,7 @@ const { POST: healthPost } = await import("@/app/api/db/health/route");
 const { POST: multiQueryPost } = await import("@/app/api/db/multi-query/route");
 const { POST: testConnectionPost } = await import("@/app/api/db/test-connection/route");
 const { clearProviderCache, getProviderCacheStats } = await import("@/lib/db/factory");
+const { PACKAGE_STAND_IN } = await import("../../helpers/fake-package-provider");
 
 const workDir = mkdtempSync(join(tmpdir(), "libredb-inline-id-"));
 const previousSeedConfigPath = process.env.SEED_CONFIG_PATH;
@@ -104,10 +118,6 @@ describe("an inline connection without an id is refused with 400 CONFIG_ERROR (#
     });
   }
 
-  test("test-connection keeps the same 400 it already answered", async () => {
-    const { status, body } = await post(testConnectionPost as unknown as Handler, bodyWithoutId());
-    expect(status).toBe(400);
-    expect(body.error).toBe("Connection ID is required");
-    expect(body.code).toBe("CONFIG_ERROR");
-  });
+  // "test-connection keeps the same 400 it already answered" left with LibreDB's legacy provider, the last legacy engine
+  // (#3182; backlog PP398): it read a legacy provider's own `validate()`, which no package engine's open has.
 });

@@ -28,10 +28,13 @@
  * E2E job, which runs `e2e/embedded-samples.spec.ts` (it waits on
  * `.monaco-editor`) against every variant this workflow pushes.
  */
-import { describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, posix } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { isSourcePath, moduleSpecifiers, resolveSpecifier } from "./lib/db/provider-imports/scan";
 
 const ROOT = join(import.meta.dir, "..", "..");
 
@@ -77,6 +80,142 @@ function commands(dockerfile: string): string[] {
     .filter(Boolean);
 }
 
+/** The names next.config.ts lists in serverExternalPackages, which Next.js leaves to Node's require at run time. */
+function serverExternalPackages(): string[] {
+  const listed = /serverExternalPackages:\s*\[([^\]]*)\]/.exec(readRepoFile("next.config.ts"))?.[1];
+  if (listed === undefined) throw new Error("next.config.ts has no serverExternalPackages array");
+  return [...listed.matchAll(/"([^"]+)"/g)].map((match) => match[1] as string);
+}
+
+/** The packages this repository builds itself: the root's `file:` and `workspace:` dependencies, by name. */
+function localPackageNames(): string[] {
+  const manifest = JSON.parse(readRepoFile("package.json")) as Record<string, Record<string, string> | undefined>;
+  return ["dependencies", "devDependencies", "optionalDependencies"]
+    .flatMap((field) => Object.entries(manifest[field] ?? {}))
+    .filter(([, specifier]) => specifier.startsWith("file:") || specifier.startsWith("workspace:"))
+    .map(([name]) => name);
+}
+
+/** The package a bare specifier names: `@scope/name` or `name`, without a subpath. */
+function packageOf(specifier: string): string {
+  const segments = specifier.split("/");
+  return (specifier.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1)).join("/");
+}
+
+/**
+ * Every package the server's boot reaches: the bare specifiers of `src/instrumentation.ts` and of every `src` file it
+ * reaches through `@/` and relative imports, static or dynamic, read with the scanner of
+ * `tests/unit/lib/db/provider-imports/scan.ts`.
+ */
+function packagesReachedFromInstrumentation(): Set<string> {
+  const listed = new Set(
+    readdirSync(join(ROOT, "src"), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && isSourcePath(entry.name))
+      .map((entry) =>
+        posix.join(
+          "src",
+          posix.relative(join(ROOT, "src").split("\\").join("/"), entry.parentPath.split("\\").join("/")),
+          entry.name,
+        ),
+      ),
+  );
+  const packages = new Set<string>();
+  const seen = new Set<string>();
+  const queue = ["src/instrumentation.ts"];
+  for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
+    if (seen.has(file)) continue;
+    seen.add(file);
+    for (const specifier of moduleSpecifiers(readRepoFile(file))) {
+      const resolution = resolveSpecifier(file, specifier, listed);
+      if (resolution.kind === "package") packages.add(packageOf(specifier));
+      else if (resolution.kind === "file") queue.push(resolution.path);
+    }
+  }
+  return packages;
+}
+
+/** The bundled step's RUN instruction, capturing its `--out` directory. */
+const BUNDLED_STEP = /^RUN .*\bbun scripts\/bundled-providers\.ts --out (\S+)/;
+
+/** A Dockerfile's stages in order: each `FROM <base> AS <name>` and its instruction lines after it. */
+function dockerStages(dockerfile: string): { base: string; name: string; lines: string[] }[] {
+  const stages: { base: string; name: string; lines: string[] }[] = [];
+  for (const line of instructions(dockerfile)) {
+    const from = /^FROM\s+(?:--platform=\S+\s+)?(\S+)\s+AS\s+(\S+)$/i.exec(line);
+    if (from) stages.push({ base: from[1] as string, name: from[2] as string, lines: [] });
+    else stages.at(-1)?.lines.push(line);
+  }
+  return stages;
+}
+
+/** The last WORKDIR among instruction lines, the directory a relative destination resolves against. */
+function workdirOf(lines: string[]): string {
+  const workdir = lines
+    .filter((line) => /^WORKDIR\s/.test(line))
+    .map((line) => line.replace(/^WORKDIR\s+/, ""))
+    .at(-1);
+  if (workdir === undefined) throw new Error("the stage sets no WORKDIR");
+  return workdir;
+}
+
+/**
+ * The paths a Dockerfile's stages before the runner delete, with a `for root in ...` loop's `$root/<x>` expanded to
+ * each tree the loop names.
+ */
+function deletedBeforeRunner(dockerfile: string): string[] {
+  const before = dockerfile.split(/^FROM .* AS runner$/m)[0] ?? "";
+  const roots = /for root in ([^;]+);/.exec(instructions(before).join("\n"))?.[1]?.trim().split(/\s+/) ?? [];
+  return commands(before)
+    .map((command) => command.replace(/^(?:RUN|do)\s+/, ""))
+    .filter((command) => /^rm\s/.test(command))
+    .flatMap((command) =>
+      command
+        .split(/\s+/)
+        .slice(1)
+        .filter((token) => !token.startsWith("-")),
+    )
+    .map((token) => token.replace(/^"|"$/g, ""))
+    .flatMap((token) =>
+      token.startsWith("$root/") ? roots.map((root) => `${root}/${token.slice("$root/".length)}`) : [token],
+    );
+}
+
+/**
+ * Whether a Dockerfile's runner holds `node_modules/<name>`: either the runner COPYs the package there itself, or it
+ * copies the standalone tree, into which Next.js traces each external package, and no earlier stage deletes the traced
+ * copy or a directory above it.
+ */
+function runnerCarries(dockerfile: string, name: string): boolean {
+  const runner = instructions(dockerfile.split(/^FROM .* AS runner$/m)[1] ?? "");
+  const destination = `./node_modules/${name}`;
+  if (runner.some((line) => line.startsWith("COPY ") && line.split(/\s+/).at(-1) === destination)) return true;
+  if (!runner.some((line) => /^COPY .*\/usr\/src\/app\/\.next\/standalone \.\/$/.test(line))) return false;
+  const traced = `.next/standalone/node_modules/${name}`;
+  return !deletedBeforeRunner(dockerfile).some((path) => traced === path || traced.startsWith(`${path}/`));
+}
+
+/**
+ * The drivers the bundled provider packages declare: the `dependencies` of each package
+ * `distribution/bundled-providers.json` lists. A bundled package's build carries its driver inside its own output, which
+ * the bundled step packs into `providers/`, so no image has a reason to copy one into `node_modules` by hand.
+ */
+function bundledPackageDrivers(): string[] {
+  const listed = JSON.parse(readRepoFile("distribution/bundled-providers.json")) as { packages: string[] };
+  return listed.packages.flatMap((directory) =>
+    Object.keys(
+      (JSON.parse(readRepoFile(`${directory}/package.json`)) as { dependencies?: Record<string, string> })
+        .dependencies ?? {},
+    ),
+  );
+}
+
+/** The local packages in serverExternalPackages that the server's boot reaches. */
+function bootExternals(): string[] {
+  const reached = packagesReachedFromInstrumentation();
+  const local = new Set(localPackageNames());
+  return serverExternalPackages().filter((name) => local.has(name) && reached.has(name));
+}
+
 interface DockerWorkflow {
   on: unknown;
   jobs: Record<
@@ -106,6 +245,20 @@ function matrixVariants(): { variant: string; dockerfile: string; suffix: string
   const table = /VARIANTS='(\[[^']*\])'/.exec(step?.run ?? "")?.[1];
   if (!table) throw new Error("prepare has no `variants` step declaring a VARIANTS='[...]' table");
   return JSON.parse(table) as { variant: string; dockerfile: string; suffix: string }[];
+}
+
+const STUB_USAGE = "Usage: stub lock usage";
+const wrapperScratches: string[] = [];
+
+afterAll(() => {
+  for (const directory of wrapperScratches) rmSync(directory, { recursive: true, force: true });
+});
+
+/** A temporary directory for the image wrapper and its stub lock module, removed after the file. */
+function wrapperScratch(): string {
+  const directory = mkdtempSync(join(tmpdir(), "image-wrapper-"));
+  wrapperScratches.push(directory);
+  return directory;
 }
 
 describe("published image variants", () => {
@@ -168,6 +321,107 @@ describe("published image variants", () => {
     expect(lines.filter((line) => line.includes("docker/discover-kubernetes.mjs"))).toEqual([
       "COPY docker/discover-kubernetes.mjs /usr/local/lib/libredb-studio/discover-kubernetes.mjs",
     ]);
+  });
+
+  test.each(VARIANTS)("%s sets the bundled providers directory the exporters read", (variant) => {
+    // Both exporters read the engine facts they forward and request from the bundled packages' manifests under
+    // LIBREDB_BUNDLED_PROVIDERS_DIR, and stop with exit code 2 without it. They run from this image with its
+    // runner stage's environment, so that stage must copy the directory and name it.
+    const runner = instructions(readRepoFile(variant).split(/^FROM .* AS runner$/m)[1] ?? "");
+    const workdirs = runner.filter((line) => /^WORKDIR\s/.test(line));
+    expect(workdirs.at(-1)).toBe("WORKDIR /app");
+    // The Alpine variants copy it owned by the web user; the exporters run in containers of their own, each with its
+    // own copy of the image's files, so no process of Studio's container reaches the files an exporter reads.
+    const copies = runner.filter((line) => line.includes("/usr/src/bundled-providers"));
+    expect(copies).toHaveLength(1);
+    expect(copies[0]).toMatch(
+      /^COPY (?:--chown=\S+ )?--from=bundled-providers \/usr\/src\/bundled-providers \.\/providers$/,
+    );
+    expect(runner.filter((line) => line.includes("LIBREDB_BUNDLED_PROVIDERS_DIR"))).toEqual([
+      "ENV LIBREDB_BUNDLED_PROVIDERS_DIR=/app/providers",
+    ]);
+  });
+
+  test.each(VARIANTS)("%s carries the lock module and a wrapper that runs only providers lock", (variant) => {
+    const [builderText, runnerText] = readRepoFile(variant).split(/^FROM .* AS runner$/m);
+    const builder = instructions(builderText ?? "");
+    const nextBuild = builder.findIndex((line) => line.includes("npx next build"));
+    expect(nextBuild).toBeGreaterThanOrEqual(0);
+    expect(builder.indexOf("RUN node scripts/build-lock-module.mjs")).toBeGreaterThan(nextBuild);
+
+    // Root-owned, with no --chown: a uid 1001 process must not rewrite what an operator runs.
+    const runner = instructions(runnerText ?? "");
+    expect(runner.filter((line) => line.includes("providers-lock.mjs"))).toEqual([
+      "COPY --from=builder /usr/src/app/dist/providers-lock.mjs /usr/local/lib/libredb-studio/providers-lock.mjs",
+    ]);
+    const wrapper = runner.filter((line) => line.startsWith("COPY ") && line.includes("docker/libredb-studio.mjs"));
+    const chmod = commands(runnerText ?? "").filter((command) =>
+      /^(?:RUN\s+)?chmod \S+ \/usr\/local\/lib\/libredb-studio\/libredb-studio\.mjs$/.test(command),
+    );
+    // Executable in the file's own style: Debian runs chmod, as for its entrypoint; the Alpine files COPY --chmod.
+    expect([...wrapper, ...chmod]).toEqual(
+      wrapper[0]?.startsWith("COPY --chmod=")
+        ? ["COPY --chmod=755 docker/libredb-studio.mjs /usr/local/lib/libredb-studio/libredb-studio.mjs"]
+        : [
+            "COPY docker/libredb-studio.mjs /usr/local/lib/libredb-studio/libredb-studio.mjs",
+            expect.stringMatching(/chmod 755 \/usr\/local\/lib\/libredb-studio\/libredb-studio\.mjs$/),
+          ],
+    );
+    expect(commands(runnerText ?? "")).toContainEqual(
+      expect.stringMatching(
+        /^(?:RUN\s+)?ln -s \/usr\/local\/lib\/libredb-studio\/libredb-studio\.mjs \/usr\/local\/bin\/libredb-studio$/,
+      ),
+    );
+  });
+
+  test("the image wrapper runs the lock module's main for providers lock only, and answers anything else with its usage, exit 2", () => {
+    const source = join(ROOT, "docker", "libredb-studio.mjs");
+    expect(existsSync(source)).toBe(true);
+    expect(readFileSync(source, "utf8").split("\n")[0]).toBe("#!/usr/bin/env node");
+    const directory = wrapperScratch();
+    copyFileSync(source, join(directory, "libredb-studio.mjs"));
+    writeFileSync(
+      join(directory, "providers-lock.mjs"),
+      [
+        `export const USAGE = ${JSON.stringify(STUB_USAGE)};`,
+        "export function main(argv) {",
+        "  console.log(JSON.stringify(argv));",
+        '  return argv.includes("--stub-fails") ? 1 : 0;',
+        "}",
+        "",
+      ].join("\n"),
+    );
+    // The node on PATH, with a bounded heap and a timeout; a child's lines end with CRLF on Windows.
+    const run = (...args: string[]) => {
+      const result = spawnSync("node", ["--max-old-space-size=256", join(directory, "libredb-studio.mjs"), ...args], {
+        encoding: "utf8",
+        timeout: 60_000,
+      });
+      if (result.error) throw result.error;
+      const lines = (text: string) => text.split(/\r?\n/).filter(Boolean);
+      return { code: result.status, out: lines(result.stdout), err: lines(result.stderr) };
+    };
+    const target = join(directory, "providers");
+
+    expect(run("providers", "lock", "--dir", target)).toEqual({
+      code: 0,
+      out: [JSON.stringify(["--dir", target])],
+      err: [],
+    });
+    expect(run("providers", "lock", "--dir", target, "--stub-fails")).toEqual({
+      code: 1,
+      out: [JSON.stringify(["--dir", target, "--stub-fails"])],
+      err: [],
+    });
+    for (const args of [[], ["start"], ["--help"], ["providers"], ["providers", "key"], ["lock", "providers"]]) {
+      expect([args, run(...args)]).toEqual([args, { code: 2, out: [], err: [STUB_USAGE] }]);
+    }
+  });
+
+  test("the image wrapper imports only the lock module beside it", () => {
+    const source = join(ROOT, "docker", "libredb-studio.mjs");
+    expect(existsSync(source)).toBe(true);
+    expect([...moduleSpecifiers(readFileSync(source, "utf8"))]).toEqual(["./providers-lock.mjs"]);
   });
 
   test.each(VARIANTS)("%s starts as root so the entrypoint can chown the volume and drop privileges", (variant) => {
@@ -240,10 +494,10 @@ describe("published image variants", () => {
   );
 
   test.each(VARIANTS)("%s prunes the repo tree out of the payload it ships", (variant) => {
-    // Next's output file tracing sweeps the repository root into
-    // `.next/standalone`, which the runner unpacks onto /app, so without this
-    // step every image carries `src/`, `scripts/`, the lockfile, the tooling
-    // configs and its own Dockerfiles. Shipping application source in a
+    // Next's output file tracing copies into `.next/standalone`, which the
+    // runner unpacks onto /app, the project files whose path matches a file
+    // read of the server, so without this step every image carries `src/`,
+    // `packages/`, `bin/` and the other entries the prune names. Shipping application source in a
     // production image is a security property before it is a size one, and the
     // deny-list already exists for the release tarballs (issue #124) - the
     // images invoke it rather than reimplementing it, so one list serves both
@@ -266,12 +520,13 @@ describe("published image variants", () => {
     const cmds = commands(readRepoFile(variant));
     const removes = (needle: RegExp) => cmds.some((line) => needle.test(line) && /\brm\b|-delete\b/.test(line));
 
-    // Measured in the published Debian image on 2026-09-18: 71 MB of musl
-    // DuckDB bindings, 19 MB of musl libvips and six unloadable better-sqlite3
-    // prebuilds, none of which any process in a glibc image can open. Neither
-    // DuckDB bindings package declares a libc field, so bun installs both
-    // whatever the stage runs on, and sharp ships the same way.
-    expect(removes(/@duckdb/)).toBe(true);
+    // Measured in the published Debian image on 2026-09-18: 19 MB of musl
+    // libvips and six unloadable better-sqlite3 prebuilds, none of which any
+    // process in a glibc image can open. sharp's libvips packages declare no
+    // libc field, so bun installs both whatever the stage runs on. A provider
+    // package's native files are that package's: each variant's bundled step
+    // keeps the ones its libc and arch load
+    // (tests/unit/packaging-native-addons.test.ts holds it).
     expect(removes(/@img/)).toBe(true);
     expect(removes(/better-sqlite3\/prebuilds/)).toBe(true);
     // The SQLite amalgamation the package would COMPILE from. better-sqlite3 13
@@ -295,58 +550,178 @@ describe("published image variants", () => {
     }
   });
 
-  // db2-node (#786) is one package with eight addons at its root, and file
-  // tracing copies all eight into the standalone tree, so every variant prunes
-  // that tree to the one addon its libc and arch can load, then proves it.
-  const db2Libc = (variant: string) => (variant === "Dockerfile" ? "gnu" : "musl");
-
-  test.each(VARIANTS)("%s prunes db2-node to the addon it loads", (variant) => {
-    const cmds = commands(readRepoFile(variant));
-    const keep = `! -name "db2-node.linux-\${ARCH}-${db2Libc(variant)}.node" -delete`;
-
-    expect(cmds.some((line) => line.includes(".next/standalone/node_modules/db2-node") && line.includes(keep))).toBe(
-      true,
-    );
-  });
-
-  test.each(VARIANTS)("%s asserts the one db2-node addon in the standalone tree", (variant) => {
-    const cmds = commands(readRepoFile(variant));
-
-    // The standalone path, not the builder's own node_modules: that is the tree
-    // the runner copies, and asserting the other one proves nothing about it.
-    expect(cmds).toContain(
-      `test -f ".next/standalone/node_modules/db2-node/db2-node.linux-\${ARCH}-${db2Libc(variant)}.node"`,
-    );
-    expect(cmds).toContain(`test "$(find .next/standalone/node_modules/db2-node -name '*.node' | wc -l)" -eq 1`);
-  });
-
-  test.each(VARIANTS)("%s load-probes db2-node with the runtime that serves it", (variant) => {
-    const lines = instructions(readRepoFile(variant));
-    if (variant === "Dockerfile.alpine-slim") {
-      // The runner is alpine with Alpine's own nodejs, not the builder's node
-      // image, so only a probe in the runner proves the addon's libgcc_s.
-      const copy = lines.findIndex((line) => line.includes("/usr/src/app/.next/standalone ./"));
-      const probe = lines.indexOf(`RUN node -e "require('/app/node_modules/db2-node')"`);
-      expect(copy).toBeGreaterThan(-1);
-      expect(probe).toBeGreaterThan(copy);
-    } else {
-      expect(commands(readRepoFile(variant))).toContain(
-        `node -e "require('/usr/src/app/.next/standalone/node_modules/db2-node')"`,
-      );
-    }
-  });
-
-  test.each(VARIANTS)("%s names no per-arch db2-node addon", (variant) => {
-    for (const line of instructions(readRepoFile(variant))) {
-      expect(line).not.toMatch(/db2-node\.linux-(x64|arm64)/);
-    }
-  });
-
   test.each(VARIANTS)("%s ships the third-party notices", (variant) => {
-    // The db2-node tarball carries no notices for the crates in its addons.
+    // The web client's chunks bundle elkjs, whose files carry no license header (scripts/generate-elkjs-notice.mjs).
     expect(instructions(readRepoFile(variant))).toContainEqual(
       expect.stringMatching(/^COPY .*\/usr\/src\/app\/THIRD_PARTY_NOTICES\.txt \.\/THIRD_PARTY_NOTICES\.txt$/),
     );
+  });
+
+  test.each(VARIANTS)("%s ships the license and the README", (variant) => {
+    // The MIT notice travels with every copy. Both used to arrive inside `.next/standalone` through
+    // file tracing and no longer do, so the runner copies them by name, as the payload script does.
+    expect(instructions(readRepoFile(variant))).toContainEqual(
+      expect.stringMatching(/^COPY .*\/usr\/src\/app\/LICENSE \/usr\/src\/app\/README\.md \.\/$/),
+    );
+  });
+
+  test.each(VARIANTS)(
+    "%s packs and locks the listed provider packages in a stage built on its deps stage, outside the source tree",
+    (variant) => {
+      // The bundled step runs under Bun on the workspace install (scripts/bundled-providers.ts), which only the deps
+      // stage has, and writes into an existing empty directory outside the repository (docs/DISTRIBUTION.md, "Bundled
+      // providers directory").
+      const stages = dockerStages(readRepoFile(variant));
+      const running = stages.filter((stage) => stage.lines.some((line) => BUNDLED_STEP.test(line)));
+      expect(running.map((stage) => stage.name)).toHaveLength(1);
+      const [stage] = running;
+      const deps = stages.find((candidate) => candidate.name === "deps");
+      expect(deps?.base).toMatch(/^oven\/bun:/);
+      expect(stage.base).toBe("deps");
+
+      const stepIndex = stage.lines.findIndex((line) => BUNDLED_STEP.test(line));
+      expect(stage.lines.slice(0, stepIndex)).toContain("COPY . .");
+      const step = stage.lines[stepIndex];
+      const out = BUNDLED_STEP.exec(step)?.[1] ?? "";
+      expect(posix.isAbsolute(out)).toBe(true);
+      const workdir = workdirOf(deps!.lines.concat(stage.lines));
+      expect(out === workdir || out.startsWith(`${workdir}/`)).toBe(false);
+      expect(step.split(/;|&&/).map((command) => command.replace(/^RUN\s+/, "").trim())).toContain(`mkdir ${out}`);
+    },
+  );
+
+  test.each(VARIANTS)(
+    "%s sets LIBREDB_BUNDLED_PROVIDERS_DIR to the directory its runner stage copies the bundled providers into",
+    (variant) => {
+      // The server reads Studio's bundled providers directory from LIBREDB_BUNDLED_PROVIDERS_DIR (docs/DISTRIBUTION.md,
+      // "Bundled providers directory"); the chart and the operator inherit the image's ENV. The runner gets no Bun.
+      const stages = dockerStages(readRepoFile(variant));
+      const runner = stages.find((stage) => stage.name === "runner");
+      expect(runner).toBeDefined();
+      expect(runner!.base).not.toMatch(/^oven\/bun\b/);
+      const bundled = stages.find((stage) => stage.lines.some((line) => BUNDLED_STEP.test(line)));
+      expect(bundled).toBeDefined();
+      const out = BUNDLED_STEP.exec(bundled!.lines.find((line) => BUNDLED_STEP.test(line)) ?? "")?.[1];
+
+      const copyFlags = (line: string) =>
+        line
+          .split(/\s+/)
+          .slice(1)
+          .filter((word) => word.startsWith("--") && !word.startsWith("--from="));
+      // The same ownership as the server payload the runner unpacks.
+      const payloadCopy = runner!.lines.find((line) => /^COPY .*\/usr\/src\/app\/\.next\/standalone\s+\S+$/.test(line));
+      const providersCopies = runner!.lines.filter((line) => line.includes(`--from=${bundled!.name}`));
+      expect(providersCopies).toHaveLength(1);
+      const copy = providersCopies[0];
+      const words = copy.split(/\s+/);
+      expect(words.at(-2)).toBe(out);
+      expect(payloadCopy).toBeDefined();
+      expect(copyFlags(copy)).toEqual(copyFlags(payloadCopy ?? ""));
+      const expected = posix.resolve(workdirOf(runner!.lines), words.at(-1) ?? "");
+      expect(expected).toBe("/app/providers");
+
+      const settings = (lines: string[]) => lines.filter((line) => /^ENV\s+LIBREDB_BUNDLED_PROVIDERS_DIR\b/.test(line));
+      expect(settings(runner!.lines)).toEqual([`ENV LIBREDB_BUNDLED_PROVIDERS_DIR=${expected}`]);
+      expect(stages.filter((stage) => stage !== runner).flatMap((stage) => settings(stage.lines))).toEqual([]);
+    },
+  );
+
+  test.each(VARIANTS)(
+    "%s sets NEXT_MANUAL_SIG_HANDLE=true in its runner stage, so Studio's shutdown handler owns the exit",
+    (variant) => {
+      // With the variable set, Next.js installs no signal handler and Studio's own drains the requests in flight,
+      // inserts the queued query events and closes the providers before it exits (docs/DISTRIBUTION.md,
+      // "Stopping the server"). Only the runner stage runs the server, so no other stage sets it.
+      const [before, runner] = readRepoFile(variant).split(/^FROM .* AS runner$/m);
+      const settings = (text: string) =>
+        instructions(text ?? "").filter((line) => /^ENV\s+NEXT_MANUAL_SIG_HANDLE\b/.test(line));
+
+      expect(settings(runner)).toEqual(["ENV NEXT_MANUAL_SIG_HANDLE=true"]);
+      expect(settings(before)).toEqual([]);
+    },
+  );
+
+  /**
+   * The variants whose runner stage runs on musl: an alpine base. The others run on glibc, which reads
+   * GLIBC_TUNABLES at process start (mallopt(3), M_MMAP_THRESHOLD); musl never reads it.
+   */
+  const runsOnMusl = (variant: string) =>
+    /alpine/.test(dockerStages(readRepoFile(variant)).find((stage) => stage.name === "runner")?.base ?? "");
+  const tunablesSettings = (text: string) => instructions(text).filter((line) => /^ENV\s+GLIBC_TUNABLES\b/.test(line));
+
+  test("the glibc runner stage fixes glibc's mmap threshold for the server", () => {
+    // glibc's own initial threshold, 128 KiB, which switches off its dynamic raise: freed large blocks are returned
+    // instead of staying resident, so the server's idle memory is lower and steadier. Only the runner stage runs
+    // the server, so no other stage sets it.
+    const glibcVariants = VARIANTS.filter((variant) => !runsOnMusl(variant));
+    expect(glibcVariants).toEqual(["Dockerfile"]);
+    for (const variant of glibcVariants) {
+      const [before, runner] = readRepoFile(variant).split(/^FROM .* AS runner$/m);
+      expect(tunablesSettings(runner ?? "")).toEqual(["ENV GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072"]);
+      expect(tunablesSettings(before ?? "")).toEqual([]);
+    }
+  });
+
+  test("the musl variants set no GLIBC_TUNABLES", () => {
+    // musl never reads the variable, so a line there would be a setting with no effect.
+    const muslVariants = VARIANTS.filter(runsOnMusl);
+    expect(muslVariants).toEqual(["Dockerfile.alpine", "Dockerfile.alpine-slim"]);
+    for (const variant of muslVariants) expect(tunablesSettings(readRepoFile(variant))).toEqual([]);
+  });
+
+  test("the server's boot reaches a package this repository builds and Next.js leaves to Node's require", () => {
+    // Without one the check below holds nothing: the provider loader is that package today, reached through
+    // src/lib/provider-host/boot.ts (docs/TOOLCHAIN.md, "The provider loader").
+    expect(bootExternals()).toContain("@libredb/provider-loader");
+  });
+
+  test.each(VARIANTS)(
+    "%s carries into its runner every local package the boot reaches that Next.js leaves to Node's require",
+    (variant) => {
+      // An external package is required by name at run time, so a runner without it boots to "Cannot find module":
+      // on PR 2530 the -alpine-slim image deleted the traced @libredb scope to drop a duplicate @libredb/libredb, took
+      // the provider loader with it, and never answered /api/db/health.
+      const dockerfile = readRepoFile(variant);
+
+      expect(bootExternals().filter((name) => !runnerCarries(dockerfile, name))).toEqual([]);
+    },
+  );
+
+  test.each(VARIANTS)(
+    "%s names no driver a bundled provider package declares, since that package's build carries its driver",
+    (variant) => {
+      // A hand copy of such a driver would ship a second copy no code loads, and a prune of its traced copy would name
+      // a path the standalone tree no longer holds, since no core module imports the driver.
+      const drivers = bundledPackageDrivers();
+      expect(drivers.length).toBeGreaterThan(0);
+      const lines = instructions(readRepoFile(variant));
+
+      expect(
+        drivers.filter((name) => lines.some((line) => new RegExp(`node_modules/${name}(?:[\\s/"']|$)`).test(line))),
+      ).toEqual([]);
+    },
+  );
+
+  test("the runner check names a package whose traced copy a builder prune deletes", () => {
+    const planted = [
+      "FROM node AS builder",
+      "RUN set -eux; \\",
+      "    for root in node_modules .next/standalone/node_modules; do \\",
+      '      rm -rf "$root/@duckdb"; \\',
+      "    done; \\",
+      "    rm -rf .next/standalone/node_modules/better-sqlite3 .next/standalone/node_modules/@libredb",
+      "FROM alpine AS runner",
+      "COPY --from=builder /usr/src/app/.next/standalone ./",
+      "COPY --from=builder /usr/src/app/node_modules/better-sqlite3 ./node_modules/better-sqlite3",
+    ].join("\n");
+
+    expect(runnerCarries(planted, "@libredb/provider-loader")).toBe(false);
+    expect(runnerCarries(planted, "better-sqlite3")).toBe(true);
+    expect(runnerCarries(planted, "@duckdb/node-api")).toBe(false);
+    expect(runnerCarries(planted, "pg")).toBe(true);
+    expect(
+      runnerCarries(planted.replace(" .next/standalone/node_modules/@libredb", ""), "@libredb/provider-loader"),
+    ).toBe(true);
   });
 
   test("the Docker build matrix builds every variant, and only those", () => {
@@ -367,6 +742,17 @@ describe("published image variants", () => {
 
     expect(built).toContain("needs.prepare.outputs.variants");
     expect(tested).toBe(built);
+  });
+
+  test("every variant the bundled list states is an image variant the build matrix publishes", () => {
+    // A variant of distribution/bundled-providers.json is one image's packing policy, which its Dockerfile states by
+    // the matrix's name for it (`--variant <name>`); a name no image carries would be a policy nothing applies.
+    const listed = Object.keys(
+      (JSON.parse(readRepoFile("distribution/bundled-providers.json")) as { variants?: object }).variants ?? {},
+    );
+    const published = matrixVariants().map((entry) => entry.variant);
+
+    expect(listed.filter((name) => !published.includes(name))).toEqual([]);
   });
 
   test("each variant publishes under its own tag suffix, cached in its own scope", () => {
@@ -408,10 +794,11 @@ describe("published image variants", () => {
   test("the payload deny-list drops every root Dockerfile, not just the default one", () => {
     const prune = readRepoFile("scripts/lib/prune-standalone-payload.sh");
 
-    // Next's output file tracing sweeps the repo root into `.next/standalone`,
-    // so each of these ships inside every payload-derived artifact (release
-    // tarballs, .deb/.rpm, snap, npx cache) unless the deny-list covers it. A
-    // literal `Dockerfile` entry covered one of three.
+    // Next's output file tracing used to copy the whole checkout into
+    // `.next/standalone`, Dockerfiles included, and a root file it copies in
+    // ships inside every payload-derived artifact (release tarballs,
+    // .deb/.rpm, snap, npx cache) unless the deny-list covers it. A literal
+    // `Dockerfile` entry covered one of three.
     expect(prune).toContain('"$PAYLOAD_DIR"/Dockerfile*');
   });
 });

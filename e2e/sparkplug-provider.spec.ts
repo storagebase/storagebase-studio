@@ -1,6 +1,7 @@
 import { connect } from "node:net";
 import { expect, test } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Sparkplug B in the browser (#1720).
@@ -8,10 +9,10 @@ import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
  * The unit, integration and live layers drive the provider directly, so they say the code is
  * right and nothing about whether a user can reach it. What a new type-id needs in order to be
  * SELECTABLE lives outside the provider - the picker, the dialog's fields, the labels and the
- * read-only declaration are all `DatabaseUIConfig` and `READ_ONLY_ENFORCED` - which is why this
+ * read-only declaration are all `DatabaseUIConfig` and the engine record's `grants.readOnlyEnforced` - which is why this
  * runs in a browser.
  *
- * ONE of these tests reaches the fixture of `docker/sparkplug/compose-service.yml` on
+ * ONE of these tests reaches the fixture of `packages/provider-sparkplug/tests/fixtures/docker/compose-service.yml` on
  * 127.0.0.1:1884, and it names its reason and SKIPS where no broker is listening: CI's "E2E
  * Tests" job starts no compose service, so a case that needs one cannot pass in the job it runs
  * in. The live connection itself is measured where a broker is actually started, in
@@ -62,7 +63,7 @@ test.describe("Sparkplug B in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    await page.getByRole("button", { name: "New connection", exact: true }).click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
@@ -70,6 +71,22 @@ test.describe("Sparkplug B in the connection dialog", () => {
     await expect(
       page.locator('[role="dialog"]').getByRole("button", { name: "Sparkplug B", exact: true }),
     ).toBeVisible();
+  });
+
+  test("its picker option draws the icon and colour its package's presentation declares, not the neutral icon", async ({
+    page,
+  }) => {
+    const option = page.locator('[role="dialog"]').getByRole("button", { name: "Sparkplug B", exact: true });
+    await expect(option.locator("svg.lucide-database")).toHaveCount(0);
+    // The legacy mark the manifest states: a node carrying a tag, with the two it defines under it, in Studio's own
+    // 24-unit frame.
+    const mark = option.locator('svg[viewBox="0 0 24 24"]');
+    await expect(mark.locator("circle")).toHaveCount(3);
+    await expect(mark.locator("rect")).toHaveCount(1);
+    await expect(mark.locator("path")).toHaveCount(4);
+    // Chosen, the option draws its declared identity colour.
+    await option.click();
+    await expect(mark).toHaveClass(/(^|\s)text-hue-olive(\s|$)/);
   });
 
   test("prefills 1883, the MQTT port Sparkplug runs over, and offers no connection string", async ({ page }) => {
@@ -107,7 +124,7 @@ test.describe("Sparkplug B in the connection dialog", () => {
    *
    * WHAT IT PINS. The panel is offered because TLS is a real capability of this transport: 8883 is
    * the IANA TLS port for MQTT, and since #1720's TLS wiring the provider reads every one of these
-   * three fields (`tests/integration/db/sparkplug-provider.test.ts`, the four SSL / TLS cases).
+   * three fields (`packages/provider-sparkplug/tests/integration/sparkplug-provider.test.ts`, the SSL / TLS cases).
    * Hiding the panel would hide a working capability, so its disappearance should fail here.
    */
   test("the SSL / TLS panel, once opened, draws the three boxes the provider reads", async ({ page }) => {
@@ -189,7 +206,7 @@ test.describe("Sparkplug B in the connection dialog", () => {
     // is a third state beside passed and failed: it says this case MEASURED NOTHING here, which is
     // the honest answer in a job that starts no fixture, and it is not a quiet one - the runner
     // prints the reason. Where the fixture IS up, `docker compose -f
-    // docker/sparkplug/compose-service.yml up -d`, the case runs and must pass; that arm is the
+    // packages/provider-sparkplug/tests/fixtures/docker/compose-service.yml up -d`, the case runs and must pass; that arm is the
     // canary for this skip.
     const reachable = await brokerIsUp();
     // THE REASON IS PRINTED, not only recorded. MEASURED with the `list` reporter: a skipped case

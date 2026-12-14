@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { test, expect } from "@playwright/test";
 import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Gate 2 and gate 5 for the Apache Kafka provider (#1088).
@@ -11,7 +13,7 @@ import { READ_ONLY_FIXED_HINT } from "../src/lib/db-ui-config";
  *
  * The assertions specific to this engine are the absent Database box and SSH Tunnel panel, and the
  * SASL mechanism select: Kafka is the first engine whose dialog renders a select from
- * `DatabaseUIConfig.fieldOptions` and hides the tunnel through `showSshTunnel: false`. The refusal a
+ * `DatabaseUIConfig.fieldOptions` and hides the tunnel through Studio's grant of Kafka's tunnel claim. The refusal a
  * mechanism without TLS gets is checked through Test Connection, which the server answers before any
  * socket opens, so no broker is needed; it is asserted by its own text, because the refusal of a user
  * with no mechanism would also appear if the select's value never reached the connection.
@@ -25,8 +27,7 @@ test.describe("Apache Kafka in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    const sidebarButtons = page.locator("text=LibreDB Studio").locator("..").locator("..").locator("button");
-    await sidebarButtons.last().click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
@@ -36,12 +37,40 @@ test.describe("Apache Kafka in the connection dialog", () => {
     ).toBeVisible();
   });
 
+  test("its picker option draws the icon and colour its package's presentation declares, not the neutral icon", async ({
+    page,
+  }) => {
+    const option = page.locator('[role="dialog"]').getByRole("button", { name: "Apache Kafka", exact: true });
+    await expect(option.locator("svg.lucide-database")).toHaveCount(0);
+    // The legacy mark the manifest states: five circles and four paths, in Studio's own 24-unit frame.
+    const mark = option.locator('svg[viewBox="0 0 24 24"]');
+    await expect(mark.locator("circle")).toHaveCount(5);
+    await expect(mark.locator("path")).toHaveCount(4);
+    // Chosen, the option draws its declared identity colour.
+    await option.click();
+    await expect(mark).toHaveClass(/(^|\s)text-hue-green(\s|$)/);
+  });
+
   test("selecting Apache Kafka prefills port 9092 and offers no connection string", async ({ page }) => {
     const dialog = page.locator('[role="dialog"]');
     await dialog.getByRole("button", { name: "Apache Kafka", exact: true }).click();
 
     await expect(dialog.locator('input[value="9092"]')).toBeVisible();
     await expect(dialog.getByText("Connection String", { exact: true })).toHaveCount(0);
+  });
+
+  test("selecting Apache Kafka shows Redpanda from the package's record, with its tested version and four notes", async ({
+    page,
+  }) => {
+    const dialog = page.locator('[role="dialog"]');
+    await dialog.getByRole("button", { name: "Apache Kafka", exact: true }).click();
+
+    // The relative is the one Kafka's manifest declares, served from its record through the page's catalog.
+    const hint = dialog.getByTestId("wire-compat-hint");
+    await expect(hint).toBeVisible();
+    await expect(hint).toContainText("Redpanda");
+    await expect(hint).toContainText("(tested on 26.2.2)");
+    await expect(hint.getByTestId("wire-compat-notes-Redpanda").getByRole("listitem")).toHaveCount(4);
   });
 
   test("renders no Database box and no SSH Tunnel toggle, while its own fields and the TLS panel are there", async ({
@@ -76,7 +105,8 @@ test.describe("Apache Kafka in the connection dialog", () => {
     await dialog.getByRole("button", { name: "Apache Kafka", exact: true }).click();
     await dialog.locator("select#saslMechanism").selectOption("SCRAM-SHA-512");
     await dialog.locator("#user").fill("reader");
-    await dialog.locator("#password").fill("x");
+    // A generated password: a one-character secret's forms occur in almost any sentence, and Studio withholds such text.
+    await dialog.locator("#password").fill(randomUUID());
     await dialog.getByRole("button", { name: "Test Connection", exact: true }).click();
 
     const result = dialog.getByTestId("connection-test-result");
@@ -90,7 +120,8 @@ test.describe("Apache Kafka in the connection dialog", () => {
     const dialog = page.locator('[role="dialog"]');
     await dialog.getByRole("button", { name: "Apache Kafka", exact: true }).click();
     await dialog.locator("#user").fill("reader");
-    await dialog.locator("#password").fill("x");
+    // A generated password: a one-character secret's forms occur in almost any sentence, and Studio withholds such text.
+    await dialog.locator("#password").fill(randomUUID());
     await dialog.getByRole("button", { name: "Test Connection", exact: true }).click();
 
     const result = dialog.getByTestId("connection-test-result");

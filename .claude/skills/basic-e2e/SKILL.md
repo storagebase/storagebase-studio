@@ -86,7 +86,7 @@ BUILD=$(dirname "$CHECKOUT")/wt-basic-e2e-build
 avail=$(awk '/MemAvailable/ {print int($2/1048576)}' /proc/meminfo); [ "$avail" -ge 14 ] || { echo "only ${avail} GiB free"; exit 1; }
 flock "$CHECKOUT/.team/fullsuite.lock" \
   systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 \
-  bash -c 'cd "$1" && bun install --frozen-lockfile && NODE_OPTIONS=--max-old-space-size=6144 bun run build' _ "$BUILD"
+  bash -c 'cd "$1" && bun install --frozen-lockfile && bun run build' _ "$BUILD"
 ```
 
 Drop the `flock` when the checkout has no `.team/` directory.
@@ -152,7 +152,7 @@ Never drive a lane with the shared Playwright MCP browser or the Chrome DevTools
 The agent can only run on a **seed** connection.
 `resolveAgentRunConnectionId` (`src/hooks/use-connection-payload.ts`) answers `browser-only` for any connection without a `seedId`, whatever `STORAGE_PROVIDER` is, and the rail then disables Start with "cannot be rebuilt on the server".
 So steps 1 to 3 use the connection typed into the dialog, and steps 4 and 5 use the lane's seed connection to the same database, signed in as `libredb_agent`.
-That principal is least-privilege on purpose: each engine's agent profile refuses a superuser, owner or `db_owner` login with `PROFILE_PRIVILEGES_TOO_BROAD` (the recipes are in `docs/providers/<type-id>.md`, section 12 or "Setting up the agent's user").
+That principal is least-privilege on purpose: each engine's agent profile refuses a superuser, owner or `db_owner` login with `PROFILE_PRIVILEGES_TOO_BROAD` (the recipe is the engine's provider package document, `packages/provider-<name>/docs/<type-id>.md`, where the package has one).
 The seed is `roles: ["admin"]`, because a SQLite seed shared with any other role is refused outright, agent runs included.
 
 The seeded data is the same on every engine (`CUSTOMERS` and `ORDERS` in `providers.mjs`): ten customers, Istanbul has four of them and no city ties it, and the five shipped orders total 4321.
@@ -185,19 +185,19 @@ Passes when the run id is real, the status is `succeeded`, the ledger shows at l
 
 An HTTP 200 from any agent route is never evidence of a pass on its own.
 
-The auto-execute outcome differs by engine, and these are documented behaviours, not defects (`docs/AGENT.md`, "Handing the answer to the editor (auto-execute)"):
+The auto-execute outcome differs by engine: `docs/AGENT.md`, "Handing the answer to the editor (auto-execute)", states the three conditions, and the rows below are what each engine measured against them, not defects:
 
 | Engine | Checkbox | Hand-over the lane accepts | Why |
 | --- | --- | --- | --- |
 | PostgreSQL | offered | `applied` or `auto-executed` | The gate weighs PostgreSQL plans, but a 10-row table always plans a sequential scan, so the answer is placed unrun with "the plan reads the whole table". |
 | MySQL | offered | `applied` only | The gate never fires on MySQL. |
-| SQL Server | offered | `applied` only | The gate never fires on SQL Server (BACKLOG A6). |
+| SQL Server | offered | `applied` only | The gate never fires on SQL Server (backlog A6). |
 | MongoDB | absent | `none`, `autoExecute: false` | Not offered on MongoDB (B118). |
 | SQLite | offered | aggregate `applied` or `auto-executed`; probe `auto-executed` | The uncosted rule needs every plan step to be a SEARCH. |
 
 Every `applied` hand-over must carry the gate's warning.
 SQLite is the lane that proves the hand-over itself: a second Agent run asks "What are the name and city of the customer whose id is 8?", whose plan is a primary-key SEARCH, and passes only when the hand-over is `auto-executed`, `POST /api/agent/runs/<id>/handover` answers 200 and its rows hold Marco Rossi.
-If MySQL, SQL Server or MongoDB ever reports `auto-executed`, the lane fails on purpose: the documented behaviour changed and `docs/AGENT.md` and `providers.mjs` have to change with it.
+If MySQL, SQL Server or MongoDB ever reports `auto-executed`, the lane fails on purpose: the measured behaviour changed, so `providers.mjs` changes with it.
 
 ## Evidence and secrets
 
@@ -228,9 +228,9 @@ A failed check is a finding until it is classified:
    Deduplicate across providers.
 
 Never fix product code inside the run.
-Record each defect where the project tracks work (`docs/BACKLOG.md` or an issue, the issue as a draft for the owner to approve), so none is left unrecorded and none grows the change under test.
+Record each defect where the project tracks work (the backlog or an issue, the issue as a draft for the owner to approve), so none is left unrecorded and none grows the change under test.
 
-Known, recorded as D413 in `docs/BACKLOG.md` (PR #2108), and not a reason to fail a lane: the embedded "Sample (Employees)" can show "database is locked" on the very first load of a fresh data dir (five concurrent provider creations); "Try again" clears it.
+Known, recorded as D413 in the backlog (PR #2108), and not a reason to fail a lane: the embedded "Sample (Employees)" can show "database is locked" on the very first load of a fresh data dir (five concurrent provider creations); "Try again" clears it.
 Row badges on PostgreSQL and MySQL tables are catalog estimates and do not move after an INSERT.
 
 ## Cleanup
@@ -273,5 +273,5 @@ A release goes ahead only on a table with no `FAIL`, or with every `FAIL` classi
 
 ## Changing the skill
 
-A selector, a flow or an expectation that changed in Studio changes `lane.mjs` or `providers.mjs` in the same PR that changed Studio, the same way a provider change keeps its doc and tests in lockstep.
-A new provider is a new entry in `providers.mjs`: its compose service, the agent principal recipe from its provider doc, its queries in the engine's own syntax, its tree path and its auto-execute row from `docs/AGENT.md`.
+A selector, a flow or an expectation that changed in Studio changes `lane.mjs` or `providers.mjs` in the same PR that changed Studio, the same way a provider change keeps its code and tests in lockstep.
+A new provider is a new entry in `providers.mjs`: its compose service, the agent principal recipe from its provider doc, its queries in the engine's own syntax, its tree path and its auto-execute row, measured against the conditions `docs/AGENT.md` states.

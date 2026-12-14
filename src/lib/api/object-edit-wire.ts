@@ -1,5 +1,5 @@
 import { EDIT_BODY_BYTE_LIMIT, planExecutableLength } from "@/lib/db/object-edit";
-import { SOURCE_CHARACTER_LIMIT } from "@/lib/db/object-kinds";
+import { SOURCE_CHARACTER_LIMIT } from "@libredb/provider-sdk/calls";
 import type {
   ObjectEditConsequenceClass,
   ObjectEditOutcome,
@@ -17,9 +17,9 @@ import type {
  * NO SERVER IMPORT IN THIS FILE. The browser narrows a HOST's answer with the same predicates the
  * route narrows a provider's answer with, and a predicate that lived beside the plan token would
  * drag `jose` and `node:crypto` into the client bundle. The two VALUE imports above are within
- * that rule and are checked rather than assumed: `object-edit.ts` and `object-kinds.ts` reach
- * `errors.ts` and `api/error-codes.ts` and nothing else, and both are already imported by the
- * client components in `src/components/object-source/`. The rule used to hold BY CONSTRUCTION,
+ * that rule and are checked rather than assumed: `object-edit.ts` and the provider SDK's calls
+ * entry reach the SDK's own source in packages/provider-sdk and nothing else, and both are already
+ * imported by the client components in `src/components/object-source/`. The rule used to hold BY CONSTRUCTION,
  * when every import here was type-only, and now holds by a property of files that grow, so
  * `tests/unit/lib/api/object-edit-wire.test.ts` walks the closure and fails on the first bare
  * value import anywhere in it.
@@ -96,8 +96,7 @@ function isFilledString(value: unknown): value is string {
  * EVERY STRING THIS MODULE ACCEPTS IS BOUNDED, and this pair of helpers is where (D80).
  *
  * The strings are not this application's prose. A refusal `sentence` is the ENGINE's own message,
- * `libraryFact` in `src/lib/db/providers/keyvalue/redis.ts` builds a consequence's `observed` from
- * `FUNCTION LIST`, and a `revision.basis` or a `truncated.reason` is whatever the provider wrote.
+ * a provider's catalog read builds a consequence's `observed`, and a `revision.basis` or a `truncated.reason` is whatever the provider wrote.
  * MEASURED 2026-09-14 and recorded in D80: every bound the two edit routes enforce is on what they
  * RECEIVE, so without these helpers a producer's answer reaches the dialog's DOM at whatever
  * length it was written at, on the standalone path as well as the embedded one.
@@ -357,7 +356,7 @@ export function isObjectEditUnitShape(value: unknown): boolean {
     if (!isBoundedString(value.name)) return false;
     if (!isStringArray(value.arguments)) return false;
     if (!isStep(value.payload)) return false;
-    // The two optional fields etcd's value edit sets (etcd spec 3.4, 4.5), each held to the rule of
+    // The two optional fields a key-value engine's value edit sets, each held to the rule of
     // the field it sits beside: the tokens after the payload to the tokens before it, and the label
     // that names the payload in the preview to the verb. A key present with no value is refused,
     // as every optional field in this module is, because the key is the claim.
@@ -502,7 +501,7 @@ const PLAN_KEYS: readonly string[] = [
  * forbids and is refused at this boundary, not tolerated one level in.
  *
  * WHAT THIS PREDICATE DOES NOT CHECK, stated so a consumer does not read the narrowing as more
- * than it is. `ObjectEditPlan.type` is `DatabaseType`, and the check here is the brief's, a filled
+ * than it is. `ObjectEditPlan.type` is an engine id as text, and the check here is the brief's, a filled
  * string: MEASURED, `isObjectEditPlanShape({ ...plan, type: "not-an-engine-at-all" })` returns
  * true. Same class and lower stakes: `path: ["", ""]` and `issuedAt: "yesterday"` both pass. So a
  * route or a dialog that takes `plan.type` to the provider factory or to a capability table is

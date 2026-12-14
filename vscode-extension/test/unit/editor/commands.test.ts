@@ -109,7 +109,7 @@ function setup() {
     selectStatement: (): Promise<SelectStatementResult> =>
       Promise.resolve({ statement: 'SELECT * FROM "public"."orders";' }),
     runTarget: (params: RunTargetParams): Promise<RunTargetResult> =>
-      Promise.resolve({ statement: params.text, dangerous: false }),
+      Promise.resolve({ statement: params.text, confirmation: null }),
     listContainers: (): Promise<Container[]> => Promise.resolve([SHOP]),
     cancel: (): Promise<CancelResult | undefined> => Promise.resolve(undefined),
   };
@@ -326,7 +326,6 @@ describe("selectRows", () => {
     assert.deepEqual(request, {
       documentLabel: "Untitled-1",
       connectionName: "shop",
-      connectionType: "postgres",
       description: ZERO_LEVELS,
       statement: 'SELECT * FROM "public"."orders";',
       limit: 2,

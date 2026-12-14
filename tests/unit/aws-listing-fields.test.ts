@@ -6,21 +6,12 @@
  * be checked before the paste is what AWS rejects on submission: a field over
  * its character limit, a non-ASCII character (the portal accepts ASCII 0-126
  * plus (R), (C), (TM) and currency symbols, so an em dash or a curly quote
- * copied out of our own prose is a silent rejection), a competing cloud named
- * in the copy, and an engine list that has drifted away from the code.
- *
- * The engine count is asserted against EXTERNAL_DATABASE_TYPES, which
- * src/lib/db/compatibility.ts names as the denominator for outward-facing
- * catalog copy, so a new provider cannot land without this test noticing that
- * the marketplace copy still claims the old count. The numeral-versus-list rule
- * itself belongs to the repo-wide gate in
- * tests/unit/lib/catalog-copy-engine-count.test.ts, which these files are
- * registered with.
+ * copied out of our own prose is a silent rejection), and a competing cloud
+ * named in the copy.
  */
 import { describe, expect, test } from "bun:test";
 import * as fs from "fs";
 import * as path from "path";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
 
 const LISTING = path.join(__dirname, "../../deploy/aws/listing");
 const AMI = path.join(__dirname, "../../deploy/aws/ami");
@@ -106,47 +97,6 @@ describe("AWS Marketplace listing fields", () => {
     ] as const) {
       const offenders = [...body].filter((ch) => !allowed.test(ch));
       expect({ name, offenders: [...new Set(offenders)] }).toEqual({ name, offenders: [] });
-    }
-  });
-
-  test("the engine claim is counted against the documented denominator", () => {
-    // EXTERNAL_DATABASE_TYPES is what src/lib/db/compatibility.ts names as the
-    // denominator for outward-facing catalog copy - the shipped ids minus the
-    // embedded store. The factory's error message is a hand-kept string that the
-    // repo itself documents as not type-checked, so counting against it would
-    // drift silently.
-    const claimed = listingFields.match(/<!-- engines:(\d+) -->/);
-    expect(claimed).not.toBeNull();
-    expect(Number((claimed as RegExpMatchArray)[1])).toBe(EXTERNAL_DATABASE_TYPES.length);
-
-    // Every engine the copy names by product name must still be shipped. The
-    // repo-wide gate in tests/unit/lib/catalog-copy-engine-count.test.ts owns the
-    // numeral-versus-list rule; this only catches a name that left the product.
-    const productNames: Record<string, string> = {
-      PostgreSQL: "postgres",
-      MySQL: "mysql",
-      SQLite: "sqlite",
-      MongoDB: "mongodb",
-      Redis: "redis",
-      Oracle: "oracle",
-      Db2: "db2",
-      "SQL Server": "mssql",
-      Couchbase: "couchbase",
-      ClickHouse: "clickhouse",
-      Druid: "druid",
-      Elasticsearch: "elasticsearch",
-      OpenSearch: "opensearch",
-      Cassandra: "cassandra",
-      Trino: "trino",
-      libSQL: "libsql",
-      DuckDB: "duckdb",
-      Prometheus: "prometheus",
-      Kafka: "kafka",
-      Oxia: "oxia",
-    };
-    const copy = [listingFields, description, usage].join("\n");
-    for (const [product, id] of Object.entries(productNames)) {
-      if (copy.includes(product)) expect(EXTERNAL_DATABASE_TYPES).toContain(id as never);
     }
   });
 

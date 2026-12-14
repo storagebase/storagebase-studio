@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Gate 5 for issue #424 Phase 1.
@@ -6,7 +7,7 @@ import { test, expect } from "@playwright/test";
  * The unit and integration tests drive the two providers through a fake transport, so
  * they prove the code is right and prove nothing about whether a user can reach it.
  * Everything a new type-id needs in order to be SELECTABLE lives outside the provider
- * - the `DatabaseType` union, `DB_UI_CONFIG`, `selectableTypes`, an icon export - and
+ * - `DB_UI_CONFIG`, `selectableTypes`, an icon export - and
  * a miss in any of them leaves a provider that works and cannot be picked. Two of
  * those surfaces are not type-enforced (measured during Phase 1 recon), which is
  * exactly why this runs in a browser.
@@ -20,8 +21,7 @@ test.describe("Search providers in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    const sidebarButtons = page.locator("text=LibreDB Studio").locator("..").locator("..").locator("button");
-    await sidebarButtons.last().click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 

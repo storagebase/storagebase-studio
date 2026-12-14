@@ -8,16 +8,11 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { storage } from "@/lib/storage";
 import { useAllConnections } from "@/hooks/use-all-connections";
-import { getDBIcon, getDBColor, getDBConfig } from "@/lib/db-ui-config";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
-import { formatBytes } from "@/lib/db/utils/pool-manager";
-import {
-  type DatabaseType,
-  type DatabaseConnection,
-  type QueryHistoryItem,
-  ENVIRONMENT_COLORS,
-  ENVIRONMENT_LABELS,
-} from "@/lib/types";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { engineOf } from "@/lib/catalog/client-catalog";
+import { enginePresentation, UNAVAILABLE_CONNECTION_ICON } from "@/lib/engine-presentation";
+import { formatBytes } from "@libredb/provider-sdk/values";
+import { type DatabaseConnection, type QueryHistoryItem, ENVIRONMENT_COLORS, ENVIRONMENT_LABELS } from "@/lib/types";
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, RadialBarChart, RadialBar } from "recharts";
 import { format, subDays, startOfDay } from "date-fns";
 import {
@@ -687,6 +682,7 @@ function FleetHealthSection({
   fleetLoading: boolean;
   connections: DatabaseConnection[];
 }) {
+  const engineCatalog = useEngineCatalog();
   if (connections.length === 0) return null;
 
   const getStatusColor = (status: string) => {
@@ -755,7 +751,15 @@ function FleetHealthSection({
         >
           {fleetHealth.map((item) => {
             const colors = getStatusColor(item.status);
-            const Icon = getDBIcon(item.type as DatabaseType);
+            // An item whose type no served engine has (FND-1, or an engine only refused packages name) draws the
+            // unavailable icon and the Unavailable marker in the latency slot, since nothing was dialled; its `error` is
+            // the server's refusal, which names the type and no package, and is the marker's tooltip. A served engine,
+            // a provider package's included, draws its presentation's icon and colour.
+            const engine = engineOf(engineCatalog, item.type);
+            const known = engine !== null;
+            const look = engine === null ? null : enginePresentation(engine);
+            const Icon = look === null ? UNAVAILABLE_CONNECTION_ICON : look.icon;
+            const iconClass = look === null ? "w-3.5 h-3.5 text-fg-muted" : `w-3.5 h-3.5 ${look.color}`;
             const maxLatency = 500;
             const latencyPct = Math.min((item.latencyMs / maxLatency) * 100, 100);
 
@@ -793,7 +797,7 @@ function FleetHealthSection({
                       </Badge>
                     )}
                     <div className="p-1 rounded bg-fill">
-                      <Icon className={`w-3.5 h-3.5 ${getDBColor(item.type as DatabaseType)}`} />
+                      <Icon className={iconClass} />
                     </div>
                   </div>
                 </div>
@@ -812,13 +816,19 @@ function FleetHealthSection({
                 </div>
 
                 <div className="flex items-center gap-3 text-xs text-fg-muted">
-                  <span className="font-mono text-fg-tertiary">
-                    {item.status === "error"
-                      ? "timeout"
-                      : item.status === "not-checked"
-                        ? "not checked"
-                        : `${item.latencyMs}ms`}
-                  </span>
+                  {known ? (
+                    <span className="font-mono text-fg-tertiary">
+                      {item.status === "error"
+                        ? "timeout"
+                        : item.status === "not-checked"
+                          ? "not checked"
+                          : `${item.latencyMs}ms`}
+                    </span>
+                  ) : (
+                    <span className="font-medium text-fg-muted" title={item.error}>
+                      Unavailable
+                    </span>
+                  )}
                   {item.databaseSize && (
                     <>
                       <span className="text-fg-faint">&middot;</span>
@@ -833,7 +843,11 @@ function FleetHealthSection({
                   )}
                 </div>
 
-                {item.error && <div className="text-danger text-xs truncate mt-1.5">{item.error}</div>}
+                {item.error && (
+                  <div className="text-danger text-xs truncate mt-1.5" title={item.error}>
+                    {item.error}
+                  </div>
+                )}
                 {item.status === "not-checked" && (
                   <div className="text-fg-muted text-xs mt-1.5">
                     Not checked: this connection resumes billed compute, so Studio does not poll it.
@@ -1197,8 +1211,10 @@ function QuickActionsSection() {
 // Keeps the card's second line short: name a handful of engines, not the whole catalog.
 // Picked by hand rather than sliced off registry order, so the seven shown span the product's
 // range (relational, document, key-value, wide-column, search, analytics) instead of reading
-// as "six flavours of SQL" — every id here must still be in EXTERNAL_DATABASE_TYPES.
-export const DB_TYPES_PREVIEW: readonly DatabaseType[] = [
+// as "six flavours of SQL". Every id here is an external engine of the bundled catalog
+// (tests/unit/components/overview-tab-db-types-preview.test.ts); the card names those the
+// served catalog serves, by their declared display names.
+export const DB_TYPES_PREVIEW: readonly string[] = [
   "postgres",
   "mysql",
   "mongodb",
@@ -1209,15 +1225,21 @@ export const DB_TYPES_PREVIEW: readonly DatabaseType[] = [
 ];
 
 function EmptyState() {
-  const previewEngineLabels = DB_TYPES_PREVIEW.map((type) => getDBConfig(type).label);
-  const hiddenEngineCount = EXTERNAL_DATABASE_TYPES.length - DB_TYPES_PREVIEW.length;
+  // The served catalog's external engines, a provider package's included, counted and previewed.
+  const engineCatalog = useEngineCatalog();
+  const externalEngines = engineCatalog.engines.filter((engine) => engine.client.location === "external");
+  const previewEngineLabels = DB_TYPES_PREVIEW.flatMap((id) => {
+    const engine = engineOf(engineCatalog, id);
+    return engine === null ? [] : [engine.client.displayName];
+  });
+  const hiddenEngineCount = externalEngines.length - previewEngineLabels.length;
   const dbTypesDescription =
     previewEngineLabels.join(", ") + (hiddenEngineCount > 0 ? `, +${hiddenEngineCount} more` : "");
 
   const features = [
     {
       icon: Database,
-      label: `${EXTERNAL_DATABASE_TYPES.length} DB Types`,
+      label: `${externalEngines.length} DB Types`,
       description: dbTypesDescription,
     },
     {

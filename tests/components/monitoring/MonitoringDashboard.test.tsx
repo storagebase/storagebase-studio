@@ -112,8 +112,10 @@ mock.module("@/components/ui/select", () => ({
 }));
 
 // Mock all 7 monitoring tab sub-components
+const overviewTabProps: Array<Record<string, unknown>> = [];
 mock.module("@/components/monitoring/tabs/OverviewTab", () => ({
-  OverviewTab: () => {
+  OverviewTab: (props: Record<string, unknown>) => {
+    overviewTabProps.push(props);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const React = require("react");
     return React.createElement("div", { "data-testid": "monitoring-overviewtab" }, "OverviewTab");
@@ -223,8 +225,10 @@ mock.module("@/hooks/use-provider-metadata", () => ({
   }),
 }));
 
+const storageTabProps: Array<Record<string, unknown>> = [];
 mock.module("@/components/monitoring/tabs/StorageTab", () => ({
-  StorageTab: () => {
+  StorageTab: (props: Record<string, unknown>) => {
+    storageTabProps.push(props);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const React = require("react");
     return React.createElement("div", { "data-testid": "monitoring-storagetab" }, "StorageTab");
@@ -240,17 +244,26 @@ mock.module("@/components/monitoring/tabs/PoolTab", () => ({
 }));
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { render, act, cleanup, waitFor, fireEvent } from "@testing-library/react";
+import { act, cleanup, waitFor, fireEvent } from "@testing-library/react";
+import { randomUUID } from "node:crypto";
+import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
 import userEvent from "@testing-library/user-event";
 import React from "react";
 
 import { mockRouterPush } from "../../helpers/mock-navigation";
 import { mockGlobalFetch, restoreGlobalFetch } from "../../helpers/mock-fetch";
+import type { MonitoringPanel, MonitoringPanelOffer } from "@/lib/db/engine-facets/types";
+import type { ClientCatalog } from "@/lib/catalog/client-catalog";
 
 // Dynamic import AFTER the mock.module() calls above: a static import would be
 // hoisted and evaluate the real tab modules, poisoning coverage with all-zero
 // records for files this test never exercises.
 const { MonitoringDashboard } = await import("@/components/monitoring/MonitoringDashboard");
+const { packageEngineCapabilities } = await import("../../helpers/package-engine-capabilities");
+const { plantedClientCatalog, publishedClientCatalog, publishedEngine, publishedPlantedClientCatalog } = await import(
+  "../../helpers/planted-client-catalog"
+);
+const { maintenanceControl, offersSessionTermination } = await import("@/lib/db/types");
 
 // =============================================================================
 // MonitoringDashboard Tests
@@ -488,6 +501,33 @@ describe("MonitoringDashboard", () => {
     expect(mockRefresh).toHaveBeenCalled();
   });
 
+  // A refresh that fails keeps the selection's earlier payload (useMonitoringData), so the failure must be drawn
+  // beside those panels: without it the dashboard shows a reading that is no longer current as if it were.
+  test("draws a failed read beside the panels the selection read before it", async () => {
+    mockUseMonitoringData.mockImplementation(() => ({ ...monitoringDataDefaults(), error: "refresh refused" }));
+
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<MonitoringDashboard />);
+    });
+    const { queryByTestId, queryByText } = renderResult!;
+
+    expect(queryByText("Connection Error")).toBeNull();
+    expect(queryByTestId("monitoring-overviewtab")).not.toBeNull();
+    expect(queryByTestId("monitoring-read-failed")?.textContent).toBe(
+      "The last read failed, so the panels show the one before it: refresh refused",
+    );
+  });
+
+  test("draws no failed-read line while the last read answered", async () => {
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<MonitoringDashboard />);
+    });
+
+    expect(renderResult!.queryByTestId("monitoring-read-failed")).toBeNull();
+  });
+
   test("tab switching works", async () => {
     const user = userEvent.setup();
     let renderResult: ReturnType<typeof render>;
@@ -705,6 +745,165 @@ describe("MonitoringDashboard", () => {
   });
 });
 
+describe("MonitoringDashboard on a provider package's engine", () => {
+  beforeEach(() => {
+    mockUseMonitoringData.mockImplementation(monitoringDataDefaults);
+    selectCallbacks.clear();
+    currentRole = "admin";
+  });
+
+  afterEach(() => {
+    cleanup();
+    currentCapabilities = mockCapabilities;
+  });
+
+  test("a provider package's engine's composed capabilities render the dashboard with no maintenance action", async () => {
+    const composed = packageEngineCapabilities();
+    currentCapabilities = composed as unknown as Record<string, unknown>;
+    const openTab = async (name: string) => {
+      const user = userEvent.setup();
+      let view: ReturnType<typeof render>;
+      await act(async () => {
+        view = render(<MonitoringDashboard />);
+      });
+      const trigger = Array.from(view!.container.querySelectorAll('[role="tab"]')).find((t) =>
+        t.textContent?.includes(name),
+      ) as HTMLElement;
+      await user.click(trigger);
+      cleanup();
+    };
+    sessionsTabProps.length = 0;
+    tablesTabProps.length = 0;
+    await openTab("Sessions");
+    await openTab("Tables");
+
+    for (const props of [sessionsTabProps.at(-1), tablesTabProps.at(-1)]) {
+      const handed = props?.capabilities as typeof composed;
+      expect(handed).toEqual(composed);
+      // No session is offered Terminate, and no maintenance control is offered anywhere.
+      expect(offersSessionTermination(handed)).toBe(false);
+      for (const placement of ["perEntity", "global"] as const) {
+        expect(maintenanceControl(handed, "analyze", placement).offered).toBe(false);
+      }
+    }
+  });
+});
+
+/** The dashboard draws a tab only for a panel the connection's engine offers (FND-4). */
+describe("MonitoringDashboard draws only the panels an engine offers", () => {
+  const ofType = (id: string, type: string) => ({
+    id,
+    name: `${type} conn`,
+    type,
+    host: "localhost",
+    port: 1,
+    database: "dev",
+    createdAt: new Date(),
+  });
+  let storageRecord: Record<string, unknown>;
+  let originals: Record<string, unknown>;
+
+  beforeEach(async () => {
+    mockUseMonitoringData.mockClear();
+    mockUseMonitoringData.mockImplementation(monitoringDataDefaults);
+    selectCallbacks.clear();
+    currentCapabilities = mockCapabilities;
+    storageRecord = (await import("@/lib/storage")).storage as unknown as Record<string, unknown>;
+    originals = {
+      getConnections: storageRecord.getConnections,
+      getActiveConnectionId: storageRecord.getActiveConnectionId,
+    };
+  });
+
+  afterEach(() => {
+    cleanup();
+    Object.assign(storageRecord, originals);
+  });
+
+  /** The dashboard opened on `connections`, inside `catalog` when one is named, else Studio's own. */
+  const openOn = async (connections: ReturnType<typeof ofType>[], activeId: string, catalog?: ClientCatalog) => {
+    storageRecord.getConnections = mock(() => connections);
+    storageRecord.getActiveConnectionId = mock(() => activeId);
+    let view: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<MonitoringDashboard />, { catalog });
+    });
+    return view!;
+  };
+
+  const tabTitles = (view: ReturnType<typeof render>): string[] =>
+    Array.from(view.container.querySelectorAll('[role="tab"]')).map((tab) => tab.getAttribute("title") ?? "");
+
+  /** The panel each tab draws, written out here so a tab wired to another panel fails on the engines that tell them apart. */
+  const PANEL_OF_TAB: readonly [string, MonitoringPanel][] = [
+    ["Overview", "overview"],
+    ["Performance", "performance"],
+    ["Queries", "slowQueries"],
+    ["Sessions", "activeSessions"],
+    ["Tables", "tables"],
+    ["Storage", "storage"],
+  ];
+
+  // Every engine the published catalog serves, each offer as its provider package declares it: the bundled engines'
+  // facets rows stood here before LibreDB, the last bundled engine, moved into its provider package (#3182).
+  test.each(publishedClientCatalog().engines.map((engine) => engine.id))(
+    "a %s connection draws a tab for exactly the panels its engine offers",
+    async (type) => {
+      const offer = publishedEngine(type).record.client.monitoring;
+      const offered = PANEL_OF_TAB.filter(([, panel]) => offer[panel] === "offered").map(([title]) => title);
+      const view = await openOn([ofType("e1", type)], "e1");
+
+      expect(tabTitles(view)).toEqual(Object.values(offer).includes("offered") ? [...offered, "Pool"] : []);
+    },
+  );
+
+  test("LibreDB's offer and PostgreSQL's tell the tabs apart", () => {
+    // LibreDB's offer and PostgreSQL's, each as its package declares it in the published catalog.
+    const titles = (offer: MonitoringPanelOffer) =>
+      PANEL_OF_TAB.filter(([, panel]) => offer[panel] === "offered").map(([title]) => title);
+    expect(titles(publishedEngine("libredb").record.client.monitoring)).toEqual(["Overview", "Tables", "Storage"]);
+    expect(titles(publishedEngine("postgres").record.client.monitoring)).toEqual([
+      "Overview",
+      "Performance",
+      "Queries",
+      "Sessions",
+      "Tables",
+      "Storage",
+    ]);
+  });
+
+  test("draws every tab and no not-offered line for an engine that offers every panel", async () => {
+    const view = await openOn([ofType("p1", "postgres")], "p1");
+
+    expect(tabTitles(view)).toEqual(["Overview", "Performance", "Queries", "Sessions", "Tables", "Storage", "Pool"]);
+    expect(view.queryByTestId("monitoring-not-offered")).toBeNull();
+  });
+
+  test("a connection whose engine does not offer the open tab opens on the first tab it offers", async () => {
+    const user = userEvent.setup();
+    // The planted engine is the SDK's minimal declaration: overview offered, every other panel, Sessions with them, not.
+    const planted = "acmemonfirsttab";
+    const catalog = publishedPlantedClientCatalog([planted]).client;
+    const view = await openOn([ofType("p1", "postgres"), ofType("k1", planted)], "p1", catalog);
+    const sessions = Array.from(view.container.querySelectorAll('[role="tab"]')).find(
+      (tab) => tab.getAttribute("title") === "Sessions",
+    ) as HTMLElement;
+    await user.click(sessions);
+    await waitFor(() => {
+      expect(view.queryByTestId("monitoring-sessionstab")).not.toBeNull();
+    });
+
+    await act(async () => {
+      selectCallbacks.get("p1")!("k1");
+    });
+
+    expect(view.queryByTestId("monitoring-sessionstab")).toBeNull();
+    expect(view.queryByTestId("monitoring-overviewtab")).not.toBeNull();
+    const selected = view.container.querySelector('[role="tab"][aria-selected="true"]');
+    expect(selected?.getAttribute("title")).toBe("Overview");
+  });
+});
+
 /** A server-level connection's panels are one database's, and nothing is read before that database is known (#1530). */
 describe("MonitoringDashboard on a server-level connection", () => {
   const SERVER_LEVEL = {
@@ -785,5 +984,119 @@ describe("MonitoringDashboard on a server-level connection", () => {
     });
     await waitFor(() => expect(reads().some((read) => read.connection !== null)).toBe(true));
     expect(reads().find((read) => read.connection !== null)?.catalog).toBe("analytics");
+  });
+});
+
+/**
+ * A served package engine's connection is drawn by its entry in the served catalog: the panels its declaration offers,
+ * never the closed union's refusal. The planted engines are the SDK's minimal declaration (overview offered, every
+ * other panel not), one edited to offer no panel, and one edited to offer storage beside the overview.
+ */
+describe("MonitoringDashboard on a served provider package's engine", () => {
+  const PANELS_ID = "acmemonpanels";
+  const NONE_ID = "acmemonnone";
+  const STORAGE_ID = "acmemonstorage";
+  const offersNone = (engine: Record<string, Record<string, unknown>>) => {
+    const monitoring = engine.facets.monitoring as Record<string, string>;
+    for (const panel of Object.keys(monitoring)) monitoring[panel] = "not-offered";
+  };
+  const offersStorage = (engine: Record<string, Record<string, unknown>>) => {
+    const monitoring = engine.facets.monitoring as Record<string, string>;
+    for (const panel of Object.keys(monitoring)) monitoring[panel] = "not-offered";
+    monitoring.overview = "offered";
+    monitoring.storage = "offered";
+  };
+  let storageRecord: Record<string, unknown>;
+  let originals: Record<string, unknown>;
+
+  beforeEach(async () => {
+    mockUseMonitoringData.mockClear();
+    mockUseMonitoringData.mockImplementation(monitoringDataDefaults);
+    selectCallbacks.clear();
+    currentCapabilities = packageEngineCapabilities() as unknown as Record<string, unknown>;
+    storageRecord = (await import("@/lib/storage")).storage as unknown as Record<string, unknown>;
+    originals = {
+      getConnections: storageRecord.getConnections,
+      getActiveConnectionId: storageRecord.getActiveConnectionId,
+    };
+  });
+
+  afterEach(() => {
+    cleanup();
+    Object.assign(storageRecord, originals);
+    currentCapabilities = mockCapabilities;
+  });
+
+  /** The dashboard opened on one saved connection of engine `type`, inside a catalog serving the planted engines. */
+  const openOn = async (type: string) => {
+    const connection = {
+      id: randomUUID(),
+      name: `acme ${randomUUID()}`,
+      type,
+      host: "localhost",
+      port: 1,
+      database: "dev",
+      createdAt: new Date(),
+    };
+    storageRecord.getConnections = mock(() => [connection]);
+    storageRecord.getActiveConnectionId = mock(() => connection.id);
+    const catalog = plantedClientCatalog([PANELS_ID, NONE_ID, STORAGE_ID], [], {
+      [NONE_ID]: offersNone,
+      [STORAGE_ID]: offersStorage,
+    }).client;
+    let view: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<MonitoringDashboard />, { catalog });
+    });
+    return { view: view!, connection, catalog };
+  };
+
+  const handedConnections = () => mockUseMonitoringData.mock.calls.map((call) => (call as unknown[])[0]);
+
+  test("a connection of a served package engine is drawn with the panels its catalog entry offers", async () => {
+    const { view, connection, catalog } = await openOn(PANELS_ID);
+
+    const titles = Array.from(view.container.querySelectorAll('[role="tab"]')).map((tab) => tab.getAttribute("title"));
+    expect(titles).toEqual(["Overview", "Pool"]);
+    // Vacuity: the tabs drawn are the ones the planted entry the browser holds offers.
+    const entry = catalog.engines.find(({ id }) => id === PANELS_ID);
+    const offered = Object.entries(entry?.client.monitoring ?? {}).filter(([, state]) => state === "offered");
+    expect(offered.map(([panel]) => panel)).toEqual(["overview"]);
+    expect(view.getByTestId("monitoring-not-offered").textContent).toBe(
+      "Not offered by this engine: Performance, Queries, Sessions, Tables, Storage.",
+    );
+    expect(view.queryByText("Connection Unavailable")).toBeNull();
+    expect(handedConnections().some((handed) => (handed as { id?: string } | null)?.id === connection.id)).toBe(true);
+  });
+
+  test("hands a served package engine's own offer to the Overview and Storage tabs", async () => {
+    const user = userEvent.setup();
+    overviewTabProps.length = 0;
+    storageTabProps.length = 0;
+    const { view, catalog } = await openOn(STORAGE_ID);
+    const offer = catalog.engines.find(({ id }) => id === STORAGE_ID)?.client.monitoring;
+    expect(offer?.storage).toBe("offered");
+    expect(overviewTabProps.at(-1)?.offer).toEqual(offer);
+
+    const storage = Array.from(view.container.querySelectorAll('[role="tab"]')).find(
+      (tab) => tab.getAttribute("title") === "Storage",
+    ) as HTMLElement;
+    await user.click(storage);
+    await waitFor(() => {
+      expect(view.queryByTestId("monitoring-storagetab")).not.toBeNull();
+    });
+    expect(storageTabProps.at(-1)?.offer).toEqual(offer);
+  });
+
+  test("a served package engine whose entry offers no panel says so and requests no monitoring data", async () => {
+    const { view } = await openOn(NONE_ID);
+
+    expect(view.queryByText("No Monitoring Panels")).not.toBeNull();
+    expect(view.queryByText("This engine offers no monitoring panel in LibreDB Studio.")).not.toBeNull();
+    expect(view.queryByText("Connection Unavailable")).toBeNull();
+    expect(view.container.querySelectorAll('[role="tab"]')).toHaveLength(0);
+    const handed = handedConnections();
+    expect(handed.length).toBeGreaterThan(0);
+    expect(handed.filter((connection) => connection !== null)).toEqual([]);
   });
 });

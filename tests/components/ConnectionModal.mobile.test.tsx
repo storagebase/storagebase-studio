@@ -109,6 +109,9 @@ let mockFormOverrides: Record<string, unknown> = {};
 
 function getDefaultForm() {
   return withFieldAccess({
+    // An edit target a provider can open, or none: the refusal is driven in ConnectionModal.unavailable.test.tsx,
+    // through the real hook.
+    editRefusal: null,
     type: "postgres" as const,
     setType: mock(() => {}),
     name: "",
@@ -126,8 +129,8 @@ function getDefaultForm() {
     setDatabase: mock(() => {}),
     connectionString: "",
     setConnectionString: mock(() => {}),
-    mongoConnectionMode: "host" as const,
-    setMongoConnectionMode: mock(() => {}),
+    connectionMode: "host" as const,
+    setConnectionMode: mock(() => {}),
     environment: "local" as const,
     setEnvironment: mock(() => {}),
     isTesting: false,
@@ -150,15 +153,12 @@ function getDefaultForm() {
     setClientKey: mock(() => {}),
     showAdvanced: false,
     setShowAdvanced: mock(() => {}),
-    serviceName: "",
-    setServiceName: mock(() => {}),
-    instanceName: "",
-    setInstanceName: mock(() => {}),
     apiKeyId: "",
     setApiKeyId: mock(() => {}),
     apiKeySecret: "",
     setApiKeySecret: mock(() => {}),
-    saslMechanism: "",
+    // The value of each field the engine declares for itself, Kafka's mechanism among them.
+    declaredValues: {},
     setSaslMechanism: mock(() => {}),
     showSSH: false,
     setShowSSH: mock(() => {}),
@@ -181,14 +181,22 @@ function getDefaultForm() {
     handleTestConnection: mock(async () => {}),
     handleConnect: mock(async () => {}),
     handlePasteConnectionString: mock(() => {}),
+    pasteFormats: "postgres://",
     dbTypes: [
       {
         value: "postgres",
         label: "PostgreSQL",
         icon: () => React.createElement("span", null, "PG"),
         color: "text-hue-blue",
+        location: "external",
       },
-      { value: "mysql", label: "MySQL", icon: () => React.createElement("span", null, "MY"), color: "text-hue-amber" },
+      {
+        value: "mysql",
+        label: "MySQL",
+        icon: () => React.createElement("span", null, "MY"),
+        color: "text-hue-amber",
+        location: "external",
+      },
     ],
     ...mockFormOverrides,
   });
@@ -216,8 +224,21 @@ const MOCK_CONNECTION_FIELDS: Record<string, string[]> = {
 const mockFields = (type: string): string[] =>
   MOCK_CONNECTION_FIELDS[type] ?? ["host", "port", "user", "password", "database"];
 
-/** The `kafka` entry's declarations, mirrored as ConnectionModal.test.tsx mirrors them (#1088). */
+/**
+ * The `kafka` entry's declarations, mirrored as ConnectionModal.test.tsx mirrors them (#1088): its mechanism a field it
+ * declares for itself, granted identity.
+ */
 const MOCK_KAFKA_DECLARATIONS = {
+  declaredFields: {
+    saslMechanism: {
+      slot: "body",
+      save: "nonEmpty",
+      label: "SASL mechanism",
+      icon: "key",
+      control: { kind: "select", offerNone: true },
+    },
+  },
+  fieldClasses: { saslMechanism: "identity" },
   fieldLabels: { saslMechanism: "SASL mechanism" },
   fieldHints: { saslMechanism: "PLAIN and SCRAM require TLS" },
   fieldOptions: {
@@ -227,23 +248,21 @@ const MOCK_KAFKA_DECLARATIONS = {
       { value: "SCRAM-SHA-512", label: "SCRAM-SHA-512" },
     ],
   },
-  showSshTunnel: false,
 } as const;
 
 mock.module("@/lib/db-ui-config", () => ({
-  getDBConfig: (type: string) => ({
-    icon: () => null,
-    color: "text-hue-blue",
+  // The form the modal reads for an engine, from the catalog it is rendered in; the mock answers by type alone.
+  engineConnectionForm: (_catalog: unknown, type: string) => ({
     label: type,
     defaultPort: type === "mysql" ? "3306" : type === "mongodb" ? "27017" : "5432",
     showConnectionStringToggle: type === "mongodb",
     connectionFields: mockFields(type),
+    tlsModes: ["disable", "require", "verify-system", "verify-ca", "verify-full"],
     ...(type === "kafka" ? MOCK_KAFKA_DECLARATIONS : {}),
   }),
   takesConnectionField: (type: string, field: string) => mockFields(type).includes(field),
-  // The real rule: false only where an entry declares `showSshTunnel: false`, which Kafka's does.
-  offersSshTunnel: (type: string) => type !== "kafka",
-  offersSslPanel: () => true,
+  // No engine of this mock offers a tunnel: the grant the real rule reads is its package record's, which no case plants.
+  offersSshTunnel: () => false,
   // The modal reads its field copy through these; this table declares copy for Kafka alone, so
   // every other engine reads the modal's own words. See the same pair in ConnectionModal.test.tsx.
   connectionFieldLabel: (config: { fieldLabels?: Record<string, string> }, field: string, fallback: string) =>
@@ -256,10 +275,10 @@ mock.module("@/lib/db-ui-config", () => ({
   ) => config.fieldPlaceholders?.[field] ?? fallback,
   getDBIcon: () => () => null,
   getDBColor: () => "text-hue-blue",
-  // See the same note in ConnectionModal.test.tsx: `DB_UI_CONFIG` became an exported
-  // binding in #425, so this mock's `{}` now reaches the real `isFileBased` unless the
-  // function is mocked here too.
-  isFileBased: (type: string) => mockFields(type).length === 1 && mockFields(type)[0] === "database",
+  // The real rules over the form the mock hands the modal, as in ConnectionModal.test.tsx.
+  isFileBased: (config: { readonly connectionFields: readonly string[] }) =>
+    config.connectionFields.length === 1 && config.connectionFields[0] === "database",
+  sslPanelOffered: (config: { readonly showSslPanel?: false }) => config.showSslPanel !== false,
   DB_UI_CONFIG: {},
 }));
 
@@ -279,7 +298,8 @@ mock.module("lucide-react", () => {
 
 // ── Imports AFTER mocks ─────────────────────────────────────────────────────
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { render, cleanup } from "@testing-library/react";
+import { cleanup } from "@testing-library/react";
+import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 import { ConnectionModal } from "@/components/ConnectionModal";
 
 // =============================================================================

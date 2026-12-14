@@ -248,7 +248,10 @@ export function fakeWire(state: FakeWireState): {
 /** A fake library whose constructors return the objects from `fakeWire`. */
 export function fakeLibrary(state: FakeWireState): ForkKafkaLibrary {
   const { admin, producer, consumer } = fakeWire(state);
-  return {
+  // The real library's `loggers` export is what loadForkKafka mutes, so the fake must carry one. It is not part of
+  // ForkKafkaLibrary, hence the intermediate const (no excess-property check on a non-literal assignment).
+  const library = {
+    loggers: { enabled: true },
     Admin: class {
       constructor(_options: object) {
         return admin;
@@ -265,4 +268,5 @@ export function fakeLibrary(state: FakeWireState): ForkKafkaLibrary {
       }
     } as unknown as ForkKafkaLibrary["Consumer"],
   };
+  return library;
 }

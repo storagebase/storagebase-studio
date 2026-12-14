@@ -1,8 +1,23 @@
 import { analyzeQuery } from "@/lib/db/utils/query-limiter";
-import { readsSqlText, resolveSqlGrammar, type SqlGrammar } from "@/lib/sql/grammar";
+import { resolveSqlGrammar, type SqlGrammar } from "@/lib/sql/grammar";
 import { IDENTIFIER_PART, readSqlSpan } from "@/lib/sql/spans";
-import type { DatabaseType } from "@/lib/types";
+import { serverEngine } from "@/lib/db/server-catalog";
 import type { StoragebaseStatementKind } from "./types";
+
+/** Whether the connection's statement text reads as SQL: undefined reads the compatibility default; a named engine reads what its catalog entry declares. */
+function statementReadsSql(type: string | undefined): boolean {
+  if (type === undefined) return true;
+  const engine = serverEngine(type);
+  return engine.kind === "served" && engine.engine.sqlText?.readsSqlText === true;
+}
+
+/** The grammar the connection's statement reads under: the engine's own when it declares one, else the default. */
+function grammarFor(type: string | undefined): SqlGrammar {
+  if (type === undefined) return resolveSqlGrammar();
+  const engine = serverEngine(type);
+  if (engine.kind === "served") return engine.engine.statementGrammar ?? resolveSqlGrammar();
+  return resolveSqlGrammar();
+}
 
 /**
  * The statement text a `query_execution` audit event may carry (StorageBase fork, ported from the
@@ -274,11 +289,11 @@ function bound(text: string, inputTruncated: boolean): MaskedStatement {
  * read by its shape - a JSON document (MongoDB, Redis's JSON form) or a Redis command line -
  * because `readsSqlText` is the one place that decides which dialects are not SQL.
  */
-export function maskAuditStatement(text: string, type?: DatabaseType): MaskedStatement {
+export function maskAuditStatement(text: string, type?: string): MaskedStatement {
   const inputTruncated = text.length > MAX_MASK_INPUT_LENGTH;
 
-  if (readsSqlText(type)) {
-    return bound(maskSql(text.slice(0, MAX_MASK_INPUT_LENGTH), resolveSqlGrammar(type)), inputTruncated);
+  if (statementReadsSql(type)) {
+    return bound(maskSql(text.slice(0, MAX_MASK_INPUT_LENGTH), grammarFor(type)), inputTruncated);
   }
 
   const trimmed = text.trim();
@@ -324,8 +339,8 @@ function classifyDocument(text: string): StoragebaseStatementKind {
  * (`analyzeQuery`), so the audit trail and the row bound can never disagree about whether a
  * statement is a SELECT; a MongoDB document reads by its `operation`; a Redis command is OTHER.
  */
-export function classifyAuditStatement(text: string, type?: DatabaseType): StoragebaseStatementKind {
-  if (readsSqlText(type)) return analyzeQuery(text, type).type;
+export function classifyAuditStatement(text: string, type?: string): StoragebaseStatementKind {
+  if (statementReadsSql(type)) return analyzeQuery(text).type;
   return text.trim().startsWith("{") ? classifyDocument(text) : "OTHER";
 }
 

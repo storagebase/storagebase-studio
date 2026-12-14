@@ -9,7 +9,7 @@ two upstream lines; the contract that keeps upstream behaviour bit-identical is 
 string.
 
 Behavioural spec: the old fork's Sentinel support (`legacy/0.16-main`, `keyvalue/redis.ts`, and
-its measured notes in `docs/providers/redis.md` §4.4 as it stood there), re-expressed through
+its measured notes as they stood there on `legacy/0.16-main`), re-expressed through
 the string instead of the connection fields the old fork had added.
 
 ## 1. The connection string
@@ -94,7 +94,7 @@ name one. Set `ALLOW_CUSTOM_CONNECTIONS` accordingly if that path is wanted.
 Real Sentinel support is generic upstream quality (P7), so the interim is a bridge, not the
 destination: the coordinator prepares an upstream PR that adds Sentinel to upstream's redis
 provider the way the old fork had it — `sentinels` / `sentinelMasterName` / `sentinelPassword`
-connection fields, the connection form, the seed schema, `docs/providers/redis.md` §4.4, and
+connection fields, the connection form, the seed schema, the redis provider's measured notes, and
 the provider-side pieces the interim cannot carry within two lines:
 
 - `parseSentinelNodes` validation in `validate()` (no master name / no node / SSH-tunnel

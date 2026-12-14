@@ -11,7 +11,6 @@ import { Plus, Trash2, Table as TableIcon, Type, Settings2 } from "lucide-react"
 import { toast } from "sonner";
 import type { CreateTableSpec, ProviderCapabilities } from "@/lib/db/types";
 import { objectPathLabel } from "@/lib/db/object-path";
-import { quoteObjectPath, quoteTypedName } from "@/lib/query-generators";
 
 interface ColumnDefinition {
   name: string;
@@ -29,17 +28,31 @@ interface CreateTableModalProps {
   /**
    * The container the table is created in: the path of the object-tree folder it was asked
    * for in. Without it the statement named the table alone and it landed in the session's
-   * default container, measured on MySQL 26.7.0 as `e2e.ct_other` for a Create Table asked
+   * default container, measured on one shipped engine as `e2e.ct_other` for a Create Table asked
    * for under `e2e_other` (#1391). Empty or absent keeps the bare name, which is what the
    * flat explorer's button and an engine with no container level ask for.
    */
   container?: readonly string[];
   /**
-   * The connection's capabilities: the create-table grammar the form writes (`createTable`), and
-   * the quoting every name is written in. Optional only because the modal stays mounted before
+   * The connection's capabilities: the create-table grammar the form writes (`createTable`) and
+   * the identifier length it checks. Optional only because the modal stays mounted before
    * they load; opening it without them, or for a connection that declares no `createTable`, throws.
    */
   capabilities?: ProviderCapabilities;
+  /**
+   * How the connection writes the names in the statement, bound by the shell to the connection's type and declaration,
+   * so the form holds no type and reads none (#1822).
+   * Optional for the reason `capabilities` is; opening the form without it throws.
+   */
+  names?: CreateTableNames;
+}
+
+/** The two spellings the form writes a name in, each bound by the shell to one connection. */
+export interface CreateTableNames {
+  /** A name the user typed, the table's or a column's: `quoteTypedName`. */
+  readonly typed: (name: string) => string;
+  /** The container the table is created in, a catalog address: `quoteObjectPath`. */
+  readonly container: (path: readonly string[]) => string;
 }
 
 /**
@@ -47,9 +60,9 @@ interface CreateTableModalProps {
  * type name in any dialect.
  *
  * What the engines disagree about is not only the spelling but the SHAPE of the clause. For
- * example MySQL's `AUTO_INCREMENT` is a column attribute that precedes `PRIMARY KEY`; SQLite's
+ * example one engine's `AUTO_INCREMENT` is a column attribute that precedes `PRIMARY KEY`; another's
  * `AUTOINCREMENT` is a suffix that has to FOLLOW it, and only on a column typed exactly
- * `INTEGER`; DuckDB has no keyword at all and reaches for a sequence, which is a second
+ * `INTEGER`; a third has no keyword at all and reaches for a sequence, which is a second
  * statement. None of them is a value the type dropdown could hold and hand to the shared
  * qualifier path below, which is why `CreateTableSpec.autoIncrement.clause` is stored whole.
  * So the column stores the user's INTENT and `generateSQL` resolves it against the
@@ -88,14 +101,19 @@ function lengthError(name: string, kind: "Table" | "Column", maxBytes: number | 
  * The modal is mounted for every connection (`StudioOverlays`), so a connection whose
  * capabilities have not loaded, or that declares no `createTable`, renders nothing while
  * closed. OPENING it before the capabilities have loaded throws: every name is written in the
- * connection's own quoting, and there is none to write in. Opening it for a connection that
- * declares no `createTable` is a caller that skipped that gate, and throws for the same
- * reason: the form has no grammar to write for it.
+ * connection's own quoting, and there is none to write in. Opening it without the shell's name
+ * quoting (`names`) throws for the same reason. Opening it for a connection that
+ * declares no `createTable` is a caller that skipped that gate, and throws because the form has
+ * no grammar to write for it.
  */
 export function CreateTableModal(props: CreateTableModalProps) {
-  const { capabilities } = props;
+  const { capabilities, names } = props;
   if (capabilities === undefined) {
     if (props.isOpen) throw new Error("CreateTableModal: opened without the connection's capabilities");
+    return null;
+  }
+  if (names === undefined) {
+    if (props.isOpen) throw new Error("CreateTableModal: opened without the connection's name quoting");
     return null;
   }
   const spec = capabilities.createTable;
@@ -103,7 +121,7 @@ export function CreateTableModal(props: CreateTableModalProps) {
     if (props.isOpen) throw new Error("CreateTableModal: this connection declares no createTable");
     return null;
   }
-  return <CreateTableForm {...props} capabilities={capabilities} spec={spec} />;
+  return <CreateTableForm {...props} capabilities={capabilities} names={names} spec={spec} />;
 }
 
 function CreateTableForm({
@@ -112,8 +130,9 @@ function CreateTableForm({
   onTableCreated,
   container = NO_CONTAINER,
   capabilities,
+  names,
   spec,
-}: CreateTableModalProps & { capabilities: ProviderCapabilities; spec: CreateTableSpec }) {
+}: CreateTableModalProps & { capabilities: ProviderCapabilities; names: CreateTableNames; spec: CreateTableSpec }) {
   const [tableName, setTableName] = useState("");
   const [columns, setColumns] = useState<ColumnDefinition[]>(() => defaultColumns(spec));
   const tableNameError = tableName.trim()
@@ -142,7 +161,7 @@ function CreateTableForm({
       {
         name: "",
         // The engine's own first type, so an added column starts on a name it has:
-        // "VARCHAR(255)" is not one on SQLite's list.
+        // "VARCHAR(255)" is not one on every engine's list.
         type: spec.types[0],
         isPrimary: false,
         isNullable: true,
@@ -163,24 +182,24 @@ function CreateTableForm({
 
   // Every typed name, the table's and each column's, is written the way the SQL editor reads
   // the same text: bare where it is a regular ASCII identifier, quoted exactly otherwise.
-  const typedName = (name: string) => quoteTypedName(name, capabilities);
+  const typedName = (name: string) => names.typed(name);
   // Qualified only when a folder click supplied a container; the flat button creates the table
   // in the session's default one.
   //
   // The container is a catalog name read back from the engine, so it is quoted to stay exact.
   // The table name is what the user typed, and it is NOT force-quoted: a regular name stays
   // bare, exactly as the flat button writes it. Quoting it would make the two buttons create
-  // different objects on an engine that folds case: on Oracle, `APP."orders"` is a lowercase
+  // different objects on an engine that folds case: where bare names fold to upper case, `APP."orders"` is a lowercase
   // table a later `SELECT * FROM orders` does not find.
   const qualified = container.length > 0;
   const nameInContainer = (name: string) =>
-    qualified ? `${quoteObjectPath(container, capabilities)}.${typedName(name)}` : typedName(name);
+    qualified ? `${names.container(container)}.${typedName(name)}` : typedName(name);
 
   const generateSQL = () => {
     if (tableNameError || columnNameErrors.some(Boolean)) return "";
 
     // Statements the CREATE TABLE depends on: a sequence, when the spec says the key defaults
-    // from one (DuckDB's, `docs/providers/duckdb.md`). `executeQuery` routes a
+    // from one. `executeQuery` routes a
     // multi-statement buffer to `/api/db/multi-query`, which splits on the dialect's own
     // grammar and runs the fragments in order.
     const prelude: string[] = [];
@@ -188,7 +207,7 @@ function CreateTableForm({
     const colDefs = columns.map((col) => {
       // An auto-increment key is a whole column clause rather than a type, because each
       // engine puts PRIMARY KEY in a different place inside it. It cannot go through the
-      // qualifier path below: appending " PRIMARY KEY" to SQLite's clause would give
+      // qualifier path below: appending " PRIMARY KEY" to a suffix clause would give
       // `INTEGER PRIMARY KEY AUTOINCREMENT PRIMARY KEY`.
       // `col.isPrimary` gates it because the clause SPELLS `PRIMARY KEY` itself: without
       // that read, unchecking PK on this column left the key in the SQL while the form
@@ -196,18 +215,17 @@ function CreateTableForm({
       if (col.type === AUTO_INCREMENT && col.isPrimary && spec.autoIncrement) {
         let clause = `${typedName(col.name)} ${spec.autoIncrement.clause}`;
         if (spec.autoIncrement.sequence) {
-          // For an engine whose spec sets `autoIncrement.sequence` (DuckDB, `docs/providers/duckdb.md`).
-          // `IF NOT EXISTS` because a DuckDB sequence OUTLIVES the table that defaults
-          // from it: measured on 1.5.5, `DROP TABLE widgets` leaves `widgets_id_seq`
-          // behind (`nextval` on it still answers), and a plain `CREATE SEQUENCE` then
-          // fails with `Sequence with name "widgets_id_seq" already exists!`. Without the
-          // guard, creating a table, dropping it and creating it again through this form
-          // fails the second time. The surviving sequence resumes its count, which costs
-          // a few ids and nothing else.
+          // For an engine whose spec sets `autoIncrement.sequence`.
+          // `IF NOT EXISTS` because a sequence can OUTLIVE the table that defaults from it:
+          // measured on one shipped engine, dropping the table leaves the sequence behind
+          // and a plain `CREATE SEQUENCE` of the same name then fails. Without the guard,
+          // creating a table, dropping it and creating it again through this form fails the
+          // second time. The surviving sequence resumes its count, which costs a few ids and
+          // nothing else.
           // In the table's own container, so the two land side by side. The name goes into
-          // a string literal below, so a quote in it is doubled there. Measured on DuckDB
-          // 1.5.5: a typed name holding a double quote makes `nextval` resolve a different
-          // sequence name, and the CREATE TABLE fails with DuckDB's own Catalog Error.
+          // a string literal below, so a quote in it is doubled there: measured on the same
+          // engine, a typed name holding a double quote made `nextval` resolve a different
+          // sequence name, and the CREATE TABLE failed.
           const sequenceName = nameInContainer(`${tableName}_${col.name}_seq`);
           prelude.push(`CREATE SEQUENCE IF NOT EXISTS ${sequenceName};`);
           clause += ` DEFAULT nextval('${sequenceName.replaceAll("'", "''")}')`;

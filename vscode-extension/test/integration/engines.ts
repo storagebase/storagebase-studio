@@ -5,7 +5,14 @@ import type { EngineService, RunningEngine } from "./containers";
 
 export interface EngineFixture {
   readonly service: EngineService;
-  connection(engine: RunningEngine, id: string, over?: Partial<WireConnection>): WireConnection;
+  /** The engine's display name, the label the connection picker lists it by. */
+  readonly label: string;
+  /** Its type is the fixture's service, an engine the extension ships, bundled or from a bundled provider package. */
+  connection(
+    engine: RunningEngine,
+    id: string,
+    over?: Partial<Omit<WireConnection, "type">>,
+  ): WireConnection & { readonly type: EngineService };
   /** Run one by one with query/run: a table it_four holding n = 1..4. */
   readonly setup: readonly string[];
   /** it_four's rows in order. */
@@ -31,6 +38,7 @@ const base = (engine: RunningEngine, id: string) => ({
 
 const postgres: EngineFixture = {
   service: "postgres",
+  label: "PostgreSQL",
   connection: (engine, id, over = {}) => ({
     ...base(engine, id),
     type: "postgres",
@@ -53,7 +61,8 @@ const postgres: EngineFixture = {
 
 const mssql: EngineFixture = {
   service: "mssql",
-  // docs/providers/mssql.md section 4.3: require encrypts and skips the validation a self-signed local server fails.
+  label: "SQL Server",
+  // The SQL Server TLS mode require encrypts and skips the validation a self-signed local server fails.
   connection: (engine, id, over = {}) => ({
     ...base(engine, id),
     type: "mssql",
@@ -73,6 +82,7 @@ const mssql: EngineFixture = {
 // The compose file's MYSQL_DATABASE is mysql, the system schema, so the table lives in a database of its own.
 const mysql: EngineFixture = {
   service: "mysql",
+  label: "MySQL",
   connection: (engine, id, over = {}) => ({
     ...base(engine, id),
     type: "mysql",
@@ -94,9 +104,10 @@ const mysql: EngineFixture = {
   slowStatement: "select n from libredb_it.it_four where sleep(10) = 0",
 };
 
-// The JSON command format of docs/providers/mongodb.md section 3.1.
+// The MongoDB provider's JSON command format.
 const mongodb: EngineFixture = {
   service: "mongodb",
+  label: "MongoDB",
   connection: (engine, id, over = {}) => ({
     ...base(engine, id),
     type: "mongodb",

@@ -4,7 +4,7 @@
 #
 # Every distribution channel boots the same standalone payload through a
 # different launcher, cwd and STORAGE_SQLITE_PATH — a packaging bug (payload
-# missing seed-assets/, wrong data dir, dropped fileset entry) surfaces only
+# missing providers/, wrong data dir, dropped fileset entry) surfaces only
 # in the affected channel. This script boots the packaged artifact for one
 # channel, waits for health, then runs the shared Playwright spec against it
 # via playwright.channel.config.ts (no webServer; CHANNEL_E2E_BASE_URL points
@@ -141,7 +141,7 @@ wait_seed_file() { # wait_seed_file <channel> <path> [sudo]
     sleep 1
   done
   if [ "$found" = "true" ]; then
-    log "$1" "SQLite sample seeded at $2"
+    log "$1" "embedded sample seeded at $2"
   else
     # Fail-open by design: the server stays up and Playwright decides —
     # the spec's 45s appear-timeout is the authoritative gate.
@@ -184,11 +184,16 @@ channel_tarball() {
   log tarball "extracting $(basename "$tarball")"
   mkdir -p "$WORK/app" "$WORK/data"
   tar -xzf "$tarball" -C "$WORK/app" --strip-components=1
+  # No launcher here: the script sets the bundled providers directory itself,
+  # as a user running server.js directly would
+  # (docs/DISTRIBUTION.md, "Bundled providers directory"). Without it, and
+  # with no operator providers directory, the server refuses to start.
   (
     cd "$WORK/app" && exec env "${AUTH_ENV[@]}" \
       NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 \
       HOSTNAME=127.0.0.1 PORT="$port" \
       STORAGE_PROVIDER=sqlite STORAGE_SQLITE_PATH="$WORK/data/storage.db" \
+      LIBREDB_BUNDLED_PROVIDERS_DIR="$WORK/app/providers" \
       node server.js
   ) >"$WORK/server.log" 2>&1 &
   SERVER_PID=$!

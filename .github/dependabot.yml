@@ -1,9 +1,9 @@
-# Dependabot version updates (docs/BACKLOG.md C5).
+# Dependabot version updates (backlog C5).
 #
 # Grouping is the whole point of this file. Ungrouped, a repository with ~1170
 # installed packages raises one pull request per package, every one of which has
-# to pass the same six gates as a human's - and the 100 percent line-coverage
-# gate means a bot pull request is never a rubber stamp. So updates are batched
+# to pass the same six gates as a human's - the line coverage gate among them,
+# so a bot pull request is never a rubber stamp. So updates are batched
 # into a handful of pull requests a week, split only where the split changes how
 # a reviewer reads them: what ships versus what does not.
 #
@@ -37,7 +37,7 @@ updates:
       day: "monday"
       time: "06:00"
       timezone: "Europe/Istanbul"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 10
     labels:
       - "dependencies"
     commit-message:
@@ -67,14 +67,14 @@ updates:
     # and the split collapses into one pull request; separate them with
     # `patterns` then.
     groups:
-      # The node-opcua trio, in one pull request of its own. node-opcua-client
-      # and node-opcua-certificate-manager ship and node-opcua-server is the
-      # devDependency the integration suite starts, so without this group they
+      # The node-opcua packages, in one pull request of their own. They are the
+      # OPC UA provider package's development dependencies, bundled into its
+      # driver chunk at the exact versions its build checks, and the bun
+      # ecosystem at "/" reads that workspace, so without this group they
       # split across the production and development pull requests whenever
       # both sides have an update. They move together and to one version
-      # (781e89b6c, docs/providers/opcua.md section 2.1): a client and server
-      # on different releases install a second node-opcua-types, whose classes
-      # then register twice.
+      # (781e89b6c): a client and server on different releases install a
+      # second node-opcua-types, whose classes then register twice.
       #
       # Group order does not decide this, whatever the options reference says
       # about "the first group that it matches". dependabot-core ranks every
@@ -85,24 +85,69 @@ updates:
       # node-opcua-client for group 'node-opcua' - belongs to more specific
       # group 'production'", the same for the other two, then "Skipping update
       # group for 'node-opcua' as it does not match any allowed dependencies".
-      # So the two groups below exclude the trio with `exclude-patterns`,
+      # So the two groups below exclude the node-opcua packages with `exclude-patterns`,
       # which makes them stop containing it at all.
       #
-      # It does not make the three share a version: Dependabot offers each
+      # It does not make them share a version: Dependabot offers each
       # package its own newest release, and the monorepo publishes a package
       # only when it changes (there is no node-opcua-certificate-manager
-      # 2.187.18), so check that all three land on one version before merging.
+      # 2.187.18), so check that they all land on one version before merging.
       node-opcua:
         applies-to: version-updates
         patterns: ["node-opcua-*"]
         update-types: ["minor", "patch"]
+
+      # Measured pins stay out of both groups below, so each arrives as a pull
+      # request of its own. These are the packages a provider package's
+      # build-steps.mjs checks at one exact version ("measured against X
+      # exactly"), the driver pins in packages/provider-*/package.json, the
+      # versions the root package.json //dependencies note says were measured
+      # (cytoscape and its fcose layout), and monaco-editor, whose version
+      # tests/isolated/monaco-language-ids.test.ts pins and whose language
+      # table is generated (bun run editor:languages). Inside a group, any one
+      # of them turns the whole batch red: #3305 bundled seven drivers,
+      # cytoscape and monaco with 37 safe updates, and the build refused all
+      # seven driver packs. On its own, each one is a measurement for its
+      # provider to make, while patch and minor updates of everything else
+      # still merge on green checks. node-opcua-* is listed first for the
+      # reason given above its own group. Both groups carry the same list, so
+      # change it in both. Each measured pin that waits for its measurement
+      # holds one open pull request, which is why the bun entry's
+      # open-pull-requests-limit is 10 rather than 5: the weekly groups still
+      # find a slot while a few driver bumps wait.
 
       # What ships. Kept separate from tooling because a reviewer weighs these
       # against "does the editor still work in a browser", not "does lint pass".
       production:
         applies-to: version-updates
         dependency-type: "production"
-        exclude-patterns: ["node-opcua-*"]
+        exclude-patterns:
+          - "node-opcua-*"
+          - "@platformatic/kafka"
+          - "mongodb"
+          - "mssql"
+          - "mysql2"
+          - "neo4j-driver-lite"
+          - "oracledb"
+          - "pg"
+          - "ioredis"
+          - "cassandra-driver"
+          - "node-firebird"
+          - "db2-node"
+          - "@duckdb/node-api"
+          - "hyparquet"
+          - "hyparquet-compressors"
+          - "apache-arrow"
+          - "mqtt-packet"
+          - "ssh2"
+          - "yaml"
+          - "@grpc/grpc-js"
+          - "@grpc/proto-loader"
+          - "protobufjs"
+          - "@libredb/libredb"
+          - "cytoscape"
+          - "cytoscape-fcose"
+          - "monaco-editor"
         update-types: ["minor", "patch"]
 
       # What never leaves CI or a developer's machine. Safe to batch wide: the
@@ -110,17 +155,44 @@ updates:
       development:
         applies-to: version-updates
         dependency-type: "development"
-        exclude-patterns: ["node-opcua-*"]
+        exclude-patterns:
+          - "node-opcua-*"
+          - "@platformatic/kafka"
+          - "mongodb"
+          - "mssql"
+          - "mysql2"
+          - "neo4j-driver-lite"
+          - "oracledb"
+          - "pg"
+          - "ioredis"
+          - "cassandra-driver"
+          - "node-firebird"
+          - "db2-node"
+          - "@duckdb/node-api"
+          - "hyparquet"
+          - "hyparquet-compressors"
+          - "apache-arrow"
+          - "mqtt-packet"
+          - "ssh2"
+          - "yaml"
+          - "@grpc/grpc-js"
+          - "@grpc/proto-loader"
+          - "protobufjs"
+          - "@libredb/libredb"
+          - "cytoscape"
+          - "cytoscape-fcose"
+          - "monaco-editor"
+        update-types: ["minor", "patch"]
         update-types: ["minor", "patch"]
 
     ignore:
       # Database driver majors are deliberate work, not a merge. Each one is
-      # bound by the provider tri-sync rule (code, docs and tests move in the
-      # same pull request) and, more importantly, our unit tests mock these
+      # bound by the provider triad (code and tests move in the same pull
+      # request) and, more importantly, our unit tests mock these
       # drivers - so a major that changes wire behaviour passes CI green and
       # breaks only against a real server. ioredis 6 is the live example: it
-      # defaults to RESP3, and src/lib/db/providers/keyvalue/redis.ts parses
-      # INFO, SLOWLOG GET and CLIENT LIST by hand. A bot pull request for that
+      # defaults to RESP3, and packages/provider-redis (src/replies.ts,
+      # src/monitoring.ts) parses INFO, SLOWLOG GET and CLIENT LIST by hand. A bot pull request for that
       # would look safe and would not be. Patch and minor updates still flow.
       - dependency-name: "pg"
         update-types: ["version-update:semver-major"]
@@ -156,7 +228,7 @@ updates:
 
       # db2-node 1.0.26 and 1.0.27 intermittently fail a statement with
       # QRYNOPRM on a live Db2, where 1.0.25 passes the live check 8 of 8
-      # (docs/BACKLOG.md P11). Our unit tests mock the driver, so the bump goes
+      # (backlog P11). Our unit tests mock the driver, so the bump goes
       # green in CI, and the weekly production group proposed it again in #1966
       # and #2167, to be held by hand. Only these two versions are ignored, so a
       # later release is still proposed, and it is measured live before it
@@ -165,8 +237,9 @@ updates:
         versions: ["1.0.26", "1.0.27"]
 
       # neo4j-driver-lite 6.3.0 waits for the agent-boundary captures of
-      # tests/live/neo4j-agent-captures.ts, which need Neo4j Enterprise, whose
-      # licence only the person running them can accept (docs/BACKLOG.md P13).
+      # packages/provider-neo4j/tests/live/neo4j-agent-captures.ts, which need
+      # Neo4j Enterprise, whose licence only the person running them can accept
+      # (backlog P13).
       # The weekly production group proposed it in #2167 and again in #2188, to
       # be held by hand each time. Only this version is ignored, so a later
       # release is still proposed, and it is measured before it merges. Remove

@@ -5,20 +5,30 @@
  * instructions, every listed tool's titles and descriptions, its input and output schema descriptions included, and
  * every string literal of MCP's own sources and statement facets, the refusals MCP writes among them, say what MCP
  * does in MCP's terms. A refusal MCP relays from a provider or a statement language is that code's own sentence and
- * waits for one change that rewords it for both features (`docs/BACKLOG.md` MCP20). Comments are not read: no client
+ * waits for one change that rewords it for both features (backlog MCP20). Comments are not read: no client
  * sees them.
  */
-import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { AGENT_LANGUAGE_MCP_FACETS } from "@/lib/agent/languages/mcp";
+import { agentLanguageMcpFacets } from "@/lib/agent/languages/mcp";
 import { MCP_INSTRUCTIONS } from "@/lib/mcp/server";
 import { codeText } from "../../helpers/comment-text";
 import { pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../../helpers/mcp-fixtures";
 import { handlerServe, legacyPost, readJsonRpc } from "../../helpers/mcp-harness";
 import { servedEngineSeeds } from "../../helpers/mcp-served-seeds";
 import { registeredMcpToolNames } from "../../helpers/mcp-tool-names";
+import { DECLARED_AGENT_LANGUAGES } from "../../helpers/bundled-agent-registry";
+import { shippedEngines } from "../../helpers/shipped-engines";
+import { nonEmptySubjects } from "../../helpers/served-subjects";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// LibreDB is served from its provider package (#3182), as boot admits it, so a token reaches an engine a statement tool
+// serves and lists every tool the catalog registers: with nothing installed no engine is served since its move.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-libredb")));
+afterAll(forgetServerCatalog);
 
 pinMcpTestEnvironment();
 
@@ -109,8 +119,19 @@ describe("the string literals of MCP's own sources and statement facets", () => 
 
   test("the scan reads the MCP context and every declared statement facet", () => {
     expect(sources).toContain("src/lib/mcp/context.ts");
-    const declared = Object.entries(AGENT_LANGUAGE_MCP_FACETS)
-      .filter(([, facet]) => facet !== null)
+    // The default registry states no language as data.
+    expect(DECLARED_AGENT_LANGUAGES).toEqual([]);
+    // A language a served package states as data has no facet module: its texts are data, which the served texts above
+    // read as MCP serves them; LibreDB's libredbkv among them since its move into its provider package (#3182).
+    const stated = nonEmptySubjects(
+      "the shipped packages' agent languages",
+      shippedEngines().flatMap(({ declaration }) =>
+        declaration.statementLanguageData?.agent ? [declaration.statementLanguageData.name] : [],
+      ),
+    );
+    const statedAsData = new Set<string>(stated);
+    const declared = Object.entries(agentLanguageMcpFacets())
+      .filter(([language, facet]) => facet !== null && !statedAsData.has(language))
       .map(([language]) => `src/lib/agent/languages/${language}/mcp.ts`);
     expect(declared.length).toBeGreaterThan(0);
     for (const file of declared) expect(sources).toContain(file);

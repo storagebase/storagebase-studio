@@ -9,14 +9,11 @@
 import { describe, expect, test } from "bun:test";
 import { asSchema } from "ai";
 import { z } from "zod";
-import {
-  AGENT_LANGUAGE_COPY,
-  AGENT_WORKFLOW_VARIANTS,
-  type AgentStatementLanguageId,
-} from "@/lib/agent/agent-manifest";
+import { type AgentStatementLanguageId } from "@/lib/agent/agent-manifest";
 import { closeObjects, modelToolJsonSchema, modelToolSchema } from "@/lib/agent/model-tool-schema";
 import { agentToolDefinition } from "@/lib/agent/tools";
 import type { AgentRunWorkflowType } from "@/lib/agent/types";
+import { AGENT_LANGUAGE_COPY, AGENT_WORKFLOW_VARIANTS } from "../../../helpers/bundled-agent-registry";
 
 const LANGUAGES = Object.keys(AGENT_LANGUAGE_COPY) as AgentStatementLanguageId[];
 
@@ -77,20 +74,8 @@ describe("the schema a model is shown for a tool", () => {
       expect({ key, schema: JSON.stringify(ours) }).toEqual({ key, schema: JSON.stringify(sdk) });
       compared += 1;
     }
-    expect(compared).toBeGreaterThan(10);
-  });
-
-  test("leaves the MongoDB command, index keys and index options open to any key", () => {
-    const open = (language: AgentStatementLanguageId, workflow: AgentRunWorkflowType, name: string, path: string[]) => {
-      const definition = agentToolDefinition(language, workflow, name as never);
-      let node: unknown = modelToolJsonSchema(definition.inputSchema);
-      for (const step of path) node = (node as Record<string, Record<string, unknown>>).properties[step];
-      return (node as Record<string, unknown>).additionalProperties;
-    };
-    expect(open("mongo", "investigation", "run_read_query", ["command"])).toEqual({});
-    expect(open("mongo", "query-optimization", "inspect_plan", ["command"])).toEqual({});
-    expect(open("mongo", "query-optimization", "recommend_change", ["keys"])).toEqual({ type: ["number", "string"] });
-    expect(open("mongo", "query-optimization", "recommend_change", ["options"])).toEqual({});
+    // SQL's tools alone since LibreDB's libredbkv tools left with its provider package (#3182): nine measured.
+    expect(compared).toBeGreaterThan(5);
   });
 
   test("closes the object a record holds, as the SDK closes every declared object", () => {

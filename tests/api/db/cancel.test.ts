@@ -1,23 +1,32 @@
-import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
+import { afterAll, beforeAll, describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
 import { createMockProvider } from "../../helpers/mock-provider";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
-import {
-  QueryError,
-  TimeoutError,
-  DatabaseError,
-  DatabaseConfigError,
-  ConnectionError,
-  AuthenticationError,
-  PoolExhaustedError,
-  isDatabaseError,
-  isConnectionError,
-  isQueryError,
-  isTimeoutError,
-  isAuthenticationError,
-  isRetryableError,
-} from "@/lib/db/errors";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
+import { QueryError } from "@/lib/db/errors";
+import { withheldErrorMessage } from "@/lib/db/operations/provider-text";
+import { createHostCore } from "@/lib/provider-host/core/host-core";
+import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
+import type { DatabaseProvider } from "@/lib/db/types";
+import { MockProviderSlot, packageEntryOf } from "../../helpers/mock-provider-session";
+import { servingCommittedPackageOver } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL, the connection type the cases here name, is served by its committed provider package (#3177), its
+// implementation the provider double's (`MockProviderSlot` in tests/helpers/mock-provider-session.ts): the record and
+// grants are the package's own, and each session the double the route's open is handed. The cases ran a legacy double
+// through the legacy bridge before LibreDB, the last legacy engine, moved into its provider package (#3182); the bridge
+// goes with the legacy machinery in M18a (backlog PP398).
+const slot = new MockProviderSlot(createMockProvider());
+const fileCatalogValue = await servingCommittedPackageOver("provider-postgres", slot.impl as never);
+/** The factory cache's entry of a session over `provider`, opened for `connection` as the record `engine`. */
+const sessionEntry = (connection: unknown, engine: unknown, provider: unknown) =>
+  packageEntryOf(slot, provider as DatabaseProvider, connection as never, engine as never);
+beforeAll(() => installServerCatalog(fileCatalogValue));
+afterAll(forgetServerCatalog);
+
+// The editor query reads the process's host core (src/lib/provider-host/instance.ts), so this file composes its own.
+beforeAll(() => installHostCore(createHostCore(), "test"));
+afterAll(forgetHostCore);
 
 // ─── Create mock objects ────────────────────────────────────────────────────
 const baseMockProvider = createMockProvider();
@@ -63,44 +72,36 @@ mock.module("@/lib/seed/resolve-connection", () => {
     }
   }
   return {
-    resolveConnection: mock(async (body: Record<string, unknown>) => {
+    resolveServedConnection: mock(async (body: Record<string, unknown>) => {
       if (!body.connection && !body.connectionId) {
         throw new SeedConnectionError("Either connection or connectionId is required", 400);
       }
-      return body.connection;
+      const connection = body.connection as { type: string };
+      return { connection, engine: servedEngineRecord(connection.type) };
     }),
     SeedConnectionError,
   };
 });
 
-// ─── Mock dependencies BEFORE importing route ───────────────────────────────
-mock.module("@/lib/db", () => ({
-  getOrCreateProvider: mockGetOrCreateProvider,
-  createDatabaseProvider: mock(async () => mockCancelProvider),
-  removeProvider: mock(async () => {}),
-  clearProviderCache: mock(async () => {}),
-  getProviderCacheStats: mock(() => ({ size: 0, connections: [] })),
-  QueryError,
-  TimeoutError,
-  DatabaseError,
-  DatabaseConfigError,
-  ConnectionError,
-  AuthenticationError,
-  PoolExhaustedError,
-  isDatabaseError,
-  isConnectionError,
-  isQueryError,
-  isTimeoutError,
-  isAuthenticationError,
-  isRetryableError,
-  mapDatabaseError,
-  BaseDatabaseProvider: class {},
+// The cancel opens the editor's session of any record (`getOrCreateEditorSession`); here it answers the package entry
+// over the provider double `mockGetOrCreateProvider` hands out, with the same arguments after the record, so each case
+// reads the open's execution context and wait where it always did.
+const realFactory = { ...(await import("@/lib/db/factory")) };
+mock.module("@/lib/db/factory", () => ({
+  ...realFactory,
+  getOrCreateEditorSession: async (connection: unknown, engine: unknown, execution: unknown, wait: unknown) =>
+    sessionEntry(
+      connection,
+      engine,
+      (await mockGetOrCreateProvider(connection, {}, execution, wait)) as DatabaseProvider,
+    ),
 }));
 
 // ─── Import route handler AFTER mocking ─────────────────────────────────────
 const { POST } = await import("@/app/api/db/cancel/route");
-// The provider an editor request runs on, as `POST /api/db/query` opens it: the governance test starts a statement there.
-const { editorProvider } = await import("@/lib/api/editor-provider");
+// The editor session an editor request runs on, as `POST /api/db/query` opens it: the governance test starts a
+// statement on the provider double under it.
+const { editorTarget } = await import("@/lib/api/editor-provider");
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const validConnection = {
@@ -126,6 +127,26 @@ describe("POST /api/db/cancel", () => {
     mockGetSession.mockImplementation(
       async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
     );
+  });
+
+  test("an error that holds the connection's credential keeps its status and code and holds none of it", async () => {
+    const password = crypto.randomUUID();
+    const connection = { ...validConnection, password };
+    const send = () =>
+      POST(
+        createMockRequest("/api/db/cancel", { method: "POST", body: { queryId: "query-123", connection } }) as never,
+      );
+    mockCancelProvider.cancelQuery.mockRejectedValueOnce(new QueryError(`cancel refused for ${password}`, "postgres"));
+    const withheld = await send();
+    const body = await parseResponseJSON<Record<string, unknown>>(withheld);
+    expect(withheld.status).toBe(400);
+    expect(body).toMatchObject({ code: "QUERY_ERROR", error: withheldErrorMessage("QueryError") });
+    expect(JSON.stringify(body)).not.toContain(password);
+
+    mockCancelProvider.cancelQuery.mockRejectedValueOnce(new QueryError("cancel refused", "postgres"));
+    const clean = await send();
+    expect(clean.status).toBe(400);
+    expect(await parseResponseJSON(clean)).toMatchObject({ code: "QUERY_ERROR", error: "cancel refused" });
   });
 
   test("returns 401 when no session exists", async () => {
@@ -213,6 +234,61 @@ describe("POST /api/db/cancel", () => {
     expect(res.status).toBe(400);
     expect(data.cancelled).toBe(false);
     expect(data.error).toContain("not supported");
+  });
+
+  test("a cancel whose caller already left calls nothing and answers 499", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const res = await POST(
+      new Request("http://localhost:3000/api/db/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ queryId: "query-123", connection: validConnection }),
+        signal: controller.signal,
+      }) as never,
+    );
+    const body = await parseResponseJSON<Record<string, unknown>>(res);
+
+    expect(res.status).toBe(499);
+    expect(body.code).toBe("QUERY_CANCELLED");
+    expect(body.outcome).toBe("not-sent");
+    expect(mockCancelProvider.cancelQuery).not.toHaveBeenCalled();
+  });
+
+  test("a cancel that leaves while its connection opens answers 499 not-sent and cancels nothing", async () => {
+    let reached: () => void = () => {};
+    const opening = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const waits: { signal: AbortSignal }[] = [];
+    mockGetOrCreateProvider.mockImplementation(async (...args: unknown[]) => {
+      const wait = args[3] as { signal: AbortSignal };
+      waits.push(wait);
+      reached();
+      // An open that never connects: only the request's own wait ends it, as `openOnce` ends a caller's wait.
+      return new Promise<never>((_resolve, reject) => {
+        wait.signal.addEventListener("abort", () => reject(wait.signal.reason), { once: true });
+      });
+    });
+    const controller = new AbortController();
+    const request = new Request("http://localhost:3000/api/db/cancel", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ queryId: "query-123", connection: validConnection }),
+      signal: controller.signal,
+    });
+    const answer = POST(request as never);
+    await opening;
+    const reason = new Error(`left ${crypto.randomUUID()}`);
+    controller.abort(reason);
+
+    const res = await answer;
+    const body = await parseResponseJSON<Record<string, unknown>>(res);
+
+    expect(waits[0]?.signal.reason).toBe(request.signal.reason);
+    expect(res.status).toBe(499);
+    expect(body).toMatchObject({ code: "QUERY_CANCELLED", kind: "cancelled", outcome: "not-sent" });
+    expect(mockCancelProvider.cancelQuery).not.toHaveBeenCalled();
   });
 
   test("cancelQuery returning false returns cancelled:false", async () => {
@@ -323,7 +399,9 @@ describe("POST /api/db/cancel under governance", () => {
   test("governance: user B cannot cancel user A's query id", async () => {
     const providers = providerPerOwner();
     // A's statement runs on the provider A's editor requests open, under the id A's editor minted for it.
-    const aliceProvider = await editorProvider(ALICE, ORDERS as never, undefined);
+    await editorTarget(ALICE, ORDERS as never, servedEngineRecord(ORDERS.type), undefined);
+    const aliceProvider = providers.of("alice-subject");
+    if (aliceProvider === undefined) throw new Error("A's editor request opened no session under A's owner.");
     const aliceRun = aliceProvider.query("SELECT pg_sleep(60)", undefined, "alice-query");
 
     const bob = await cancelAs(BOB, "alice-query");

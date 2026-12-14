@@ -19,15 +19,19 @@ import {
   type ManagedConnection,
   resetCache,
 } from "@/lib/seed";
+import { UnknownProviderError } from "@/lib/db/errors";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingBundledCommittedPackagesWithFunctions } from "../../helpers/committed-package-catalog";
+import { unknownTypeSentence } from "@/lib/db/type-id";
 import { resetDiscoveryCache } from "@/lib/seed/discovery-loader";
 import type { KubernetesDiscoveredDatabase } from "@/lib/seed/kubernetes-discovery-export";
 import {
   getKubernetesDiscoveredConnections,
   resetKubernetesDiscoveryCache,
 } from "@/lib/seed/kubernetes-discovery-loader";
-import { SAMPLE_SEED_ID } from "@/lib/seed/libredb-sample";
+import { resolveServedConnection } from "@/lib/seed/resolve-connection";
 import { KUBERNETES_REVIEWED_ROLE } from "@/lib/seed/roles";
-import { SQLITE_SAMPLE_SEED_ID } from "@/lib/seed/sqlite-sample";
+import { resetSampleSeedStates } from "@/lib/seed/samples";
 import { LITERAL_SEED_FILE } from "@/lib/types";
 import { postgresService, writeDiscoveryExport, type DiscoveryExportFixture } from "../../helpers/discovery-fixture";
 import {
@@ -37,6 +41,23 @@ import {
   writeKubernetesDiscoveryExport,
   type KubernetesDiscoveryExportFixture,
 } from "../../helpers/kubernetes-discovery-fixture";
+import {
+  PLANTED_FIRST_ORDER,
+  PLANTED_SAMPLE_FILE,
+  PLANTED_SAMPLE_PATH,
+  PLANTED_SAMPLE_SEED_ID,
+  plantDeclaredSample,
+  plantSecondDeclaredSample,
+  SECOND_SAMPLE_FILE,
+  SECOND_SAMPLE_PATH,
+  SECOND_SAMPLE_SEED_ID,
+  SECOND_SAMPLE_SWITCH,
+} from "../../helpers/planted-declared-sample";
+import { seedSamples } from "../../helpers/sample-seeding";
+
+// A discovered CapRover service is connected by its provider package's discovery function, so the packages serve
+// their functions.
+const SERVED = await servingBundledCommittedPackagesWithFunctions("provider-mongodb", "provider-postgres");
 
 // The ids come from the golden fixture, which the implementation generated: no id is typed by hand here.
 const [ORDERS, ANALYTICS, BILLING] = GOLDEN_CASES.filter((c) => goldenRow(c).slug === "cnpg").map(
@@ -84,6 +105,9 @@ function writeSeedFile(connections: Record<string, unknown>[]): void {
 
 describe("seed/index with the Kubernetes discovery source", () => {
   beforeEach(() => {
+    // The MongoDB Community and CloudNativePG rows' engines are served by their provider packages, as a deployment
+    // bundles them.
+    installServerCatalog(SERVED);
     scratch = mkdtempSync(path.join(tmpdir(), "seed-index-kubernetes-"));
     resetCache();
     resetDiscoveryCache();
@@ -96,6 +120,7 @@ describe("seed/index with the Kubernetes discovery source", () => {
   });
 
   afterEach(() => {
+    forgetServerCatalog();
     kubernetes.remove();
     caprover.remove();
     rmSync(scratch, { recursive: true, force: true });
@@ -104,14 +129,15 @@ describe("seed/index with the Kubernetes discovery source", () => {
     delete process.env.SEED_CONFIG_PATH;
     delete process.env.KUBERNETES_ACCESS_REVIEW;
     delete process.env.GOVERNANCE_SOURCE;
-    delete process.env.SQLITE_EMBEDDED_SAMPLE_PATH;
-    delete process.env.LIBREDB_EMBEDDED_SAMPLE_PATH;
-    delete process.env.LIBREDB_EMBEDDED_SAMPLE;
+    delete process.env[PLANTED_SAMPLE_PATH];
+    delete process.env[SECOND_SAMPLE_PATH];
+    delete process.env[SECOND_SAMPLE_SWITCH];
     if (SETUP_AUTH_PROVIDER === undefined) delete process.env.NEXT_PUBLIC_AUTH_PROVIDER;
     else process.env.NEXT_PUBLIC_AUTH_PROVIDER = SETUP_AUTH_PROVIDER;
     resetCache();
     resetDiscoveryCache();
     resetKubernetesDiscoveryCache();
+    resetSampleSeedStates();
   });
 
   it("lists the seed file, then CapRover, then Kubernetes", async () => {
@@ -200,35 +226,42 @@ describe("seed/index with the Kubernetes discovery source", () => {
   });
 
   it("keeps the list's order: before, then the rows set apart, then the samples", async () => {
-    const sqliteSample = path.join(scratch, "sample-employees.db");
-    const libredbSample = path.join(scratch, "sample.libredb");
-    writeFileSync(sqliteSample, "");
-    writeFileSync(libredbSample, "");
-    process.env.SQLITE_EMBEDDED_SAMPLE_PATH = sqliteSample;
-    process.env.LIBREDB_EMBEDDED_SAMPLE_PATH = libredbSample;
-    // The review holds the LibreDB sample unless it is asked for, so it is asked for, to fill every section.
-    process.env.LIBREDB_EMBEDDED_SAMPLE = "true";
+    // Two bundled packages' declared samples, the second offered to every role.
+    const planted = plantDeclaredSample(path.join(scratch, "artifact"));
+    const second = plantSecondDeclaredSample(path.join(scratch, "second-artifact"));
+    const both = { declared: [planted.declared, second.declared], refused: new Map() };
+    const plantedSample = path.join(scratch, PLANTED_SAMPLE_FILE);
+    const secondSample = path.join(scratch, SECOND_SAMPLE_FILE);
+    writeFileSync(plantedSample, "");
+    writeFileSync(secondSample, "");
+    process.env[PLANTED_SAMPLE_PATH] = plantedSample;
+    process.env[SECOND_SAMPLE_PATH] = secondSample;
+    // The review holds a sample offered to every role unless it is asked for, so it is asked for, to fill every section.
+    process.env[SECOND_SAMPLE_SWITCH] = "true";
+    await seedSamples(both, PLANTED_FIRST_ORDER);
     // Control: with the review off the admin role's list holds every section in this order.
     expect(seedIds(await getManagedConnections(["admin"]))).toEqual([
       "file-pg",
       "caprover-pg",
       ...KUBERNETES_IDS,
-      SQLITE_SAMPLE_SEED_ID,
-      SAMPLE_SEED_ID,
+      PLANTED_SAMPLE_SEED_ID,
+      SECOND_SAMPLE_SEED_ID,
     ]);
 
     process.env.KUBERNETES_ACCESS_REVIEW = "on";
+    // A server reads the review switch at boot, so it boots again with the review on.
+    await seedSamples(both, PLANTED_FIRST_ORDER);
     const { before, pendingReview, after } = await getSeedListing(["admin"]);
     expect([seedIds(before), seedIds(pendingReview), seedIds(after)]).toEqual([
       ["file-pg", "caprover-pg"],
       KUBERNETES_IDS,
-      [SQLITE_SAMPLE_SEED_ID, SAMPLE_SEED_ID],
+      [PLANTED_SAMPLE_SEED_ID, SECOND_SAMPLE_SEED_ID],
     ]);
     expect(seedIds(await getManagedConnections(["admin"]))).toEqual([
       "file-pg",
       "caprover-pg",
-      SQLITE_SAMPLE_SEED_ID,
-      SAMPLE_SEED_ID,
+      PLANTED_SAMPLE_SEED_ID,
+      SECOND_SAMPLE_SEED_ID,
     ]);
   });
 
@@ -241,6 +274,24 @@ describe("seed/index with the Kubernetes discovery source", () => {
       expect(before.filter((c) => c.kubernetesSecret !== undefined)).toEqual([]);
     }
     expect(admin.before.find((c) => c.seedId === ORDERS)?.host).toBe("db.internal");
+  });
+
+  // FND-1: an entry whose type names no provider is listed in before whichever section the review puts discovered rows
+  // in, so a route answers its seed: id with the refusal that names the type, not with the review's uniform 404.
+  it("with the review on, lists a seed entry whose type names no provider after the file's connections, and refuses it by name", async () => {
+    writeSeedFile([
+      { id: "pg", name: "PG", type: "postgres", host: "db.internal", roles: ["*"] },
+      { id: "acme", name: "Acme Store", type: "acmefoo", roles: ["*"] },
+    ]);
+    process.env.KUBERNETES_ACCESS_REVIEW = "on";
+    const { before } = await getSeedListing(["admin"]);
+    expect(seedIds(before).slice(0, 2)).toEqual(["pg", "acme"]);
+    const refused = await resolveServedConnection(
+      { connectionId: "seed:acme" },
+      { role: "admin", username: "admin" },
+    ).catch((thrown: unknown) => thrown);
+    expect(refused).toBeInstanceOf(UnknownProviderError);
+    expect((refused as UnknownProviderError).message).toBe(unknownTypeSentence("acmefoo"));
   });
 
   it("never lets a cached connection keep the section of a switch that changed", async () => {

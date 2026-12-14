@@ -1,34 +1,35 @@
-import * as fs from "fs";
 import { governanceEnabled } from "@/lib/governance/config";
 import { accessReviewEnabled } from "@/lib/kubernetes-access/config";
-import { filterByRoles, projectSeedConnection } from "./connection-filter";
+import { filterByRoles, filterUnavailableByRoles, projectSeedFileConnection, rolesMatch } from "./connection-filter";
 import { getDiscoveredConnections } from "./discovery-loader";
 import { getKubernetesDiscoveredConnections } from "./kubernetes-discovery-loader";
-import { isSampleEnabled, resolveSamplePath, buildSampleConnection } from "./libredb-sample";
 import { loadOperatorSources } from "./operator-loader";
 import { KUBERNETES_REVIEWED_ROLE } from "./roles";
-import type { OperatorEntry } from "./sources/types";
 import {
-  isSqliteSampleEnabled,
-  resolveSqliteSamplePath,
-  buildSqliteSampleConnection,
-  getSqliteSampleSeedState,
-  SQLITE_SAMPLE_SEED_ID,
-} from "./sqlite-sample";
+  getSampleSeedState,
+  type ListedSample,
+  sampleConnection,
+  sampleConsidered,
+  sampleFilePresent,
+  seededSampleAdmissions,
+  seededSamples,
+} from "./samples";
+import type { OperatorEntry, OperatorUnavailableEntry } from "./sources/types";
 import { LITERAL_SEED_FILE } from "@/lib/types";
-import type { ManagedConnection } from "./types";
+import type { ManagedConnection, UnavailableSample } from "./types";
 
-export type { ManagedConnection } from "./types";
+export type { ManagedConnection, UnavailableSample } from "./types";
 export { resetCache } from "./operator-loader";
 export { KUBERNETES_REVIEWED_ROLE, seedRolesOf } from "./roles";
+export { withoutListedSecrets } from "./connection-filter";
 
 /**
  * The operator entries these roles may see, in source order.
  *
  * The operator loader (operator-loader.ts) has resolved every `${NAME}` of a non-literal entry in its cache fill, and
- * a `${vault:...}` is left for `resolveConnection` to read when the connection is opened. An entry that fill read as
- * literal (every file-like entry while SEED_LITERAL_VALUES is on) carries the literal marker, which
- * `resolveConnection` honours by skipping Vault, so no value of it is resolved anywhere. The marker is set after
+ * a `${vault:...}` is left for `resolveServedConnection` to read when the connection is opened. An entry that fill read
+ * as literal (every file-like entry while SEED_LITERAL_VALUES is on) carries the literal marker, which
+ * `resolveServedConnection` honours by skipping Vault, so no value of it is resolved anywhere. The marker is set after
  * filterByRoles, because filterByRoles copies a fixed field list and SeedConnectionSchema strips an undeclared key,
  * so a marker set any earlier would not survive; filterByRoles builds a new object for every connection, so setting
  * it never reaches the loader's cache.
@@ -47,13 +48,25 @@ function projectOperatorEntries(entries: readonly OperatorEntry[], roles: string
 }
 
 /**
+ * The operator's entries whose type names no provider this Studio has (FND-1) that these roles may see, in source
+ * order, each as `projectUnavailableSeed` lists it: the fields Studio reads, managed, and no marker, since no route
+ * opens it.
+ */
+function projectUnavailableEntries(entries: readonly OperatorUnavailableEntry[], roles: string[]): ManagedConnection[] {
+  return filterUnavailableByRoles(
+    entries.map(({ entry }) => entry),
+    roles,
+  );
+}
+
+/**
  * What getManagedConnections lists, in its order, with the rows only the Kubernetes access review may list set apart in
  * their place.
  */
 export interface SeedListing {
   /**
-   * The operator entries, then the CapRover-discovered rows, then, with the review off, the Kubernetes-discovered rows
-   * the roles may see.
+   * The operator entries, then the operator entries whose type names no provider (FND-1), then the CapRover-discovered
+   * rows, then, with the review off, the Kubernetes-discovered rows the roles may see.
    */
   readonly before: ManagedConnection[];
   /**
@@ -61,14 +74,15 @@ export interface SeedListing {
    * gate lists one.
    */
   readonly pendingReview: ManagedConnection[];
-  /** The built-in samples, the SQLite one first. */
+  /** The built-in samples, in the sample order (`SAMPLE_ORDER` in src/lib/seed/samples.ts). */
   readonly after: ManagedConnection[];
 }
 
 /**
  * The seed connections these roles may see, in getManagedConnections' order, with the rows only the Kubernetes access
- * review may list set apart in `pendingReview`, their place in that order: the operator entries, then the discovered
- * connections of CapRover and of Kubernetes, then the samples. Outside this module only src/lib/governance/visible.ts
+ * review may list set apart in `pendingReview`, their place in that order: the operator entries, then the operator
+ * entries whose type names no provider this Studio has (FND-1), listed so they can be shown as unavailable and opened by
+ * no route, then the discovered connections of CapRover and of Kubernetes, then the samples. Outside this module only src/lib/governance/visible.ts
  * reads it, and it hands `pendingReview` to the review and nowhere else; getManagedConnections, below, reads only
  * `before` and `after`.
  *
@@ -81,6 +95,7 @@ export async function getSeedListing(roles: string[]): Promise<SeedListing> {
   if (governanceEnabled()) return { before: [], pendingReview: [], after: [] };
   const operator = await loadOperatorSources();
   const fromOperators = projectOperatorEntries(operator.entries, roles);
+  const unavailable = projectUnavailableEntries(operator.unavailable, roles);
 
   /*
     Discovered connections (CapRover auto-connect spec 9.5 and 9.7) come after the operator entries and before the
@@ -113,12 +128,12 @@ export async function getSeedListing(roles: string[]): Promise<SeedListing> {
     on every call, never cached with the export. An id an operator source declares is dropped, as above.
   */
   const reviewed = accessReviewEnabled();
-  const kubernetes = (await getKubernetesDiscoveredConnections())
+  const fromKubernetes = (await getKubernetesDiscoveredConnections())
     .flatMap(({ connection, secret }) =>
       reviewed
         ? [
             {
-              ...projectSeedConnection({ ...connection, roles: [KUBERNETES_REVIEWED_ROLE] }, []),
+              ...projectSeedFileConnection({ ...connection, roles: [KUBERNETES_REVIEWED_ROLE] }, []),
               roles: [KUBERNETES_REVIEWED_ROLE],
               literal: true as const,
               kubernetesSecret: secret,
@@ -130,35 +145,19 @@ export async function getSeedListing(roles: string[]): Promise<SeedListing> {
     )
     .filter((conn) => !operator.declaredIds.has(conn.seedId));
 
-  const before = reviewed ? [...fromOperators, ...discovered] : [...fromOperators, ...discovered, ...kubernetes];
-  const after: ManagedConnection[] = [];
+  const before = reviewed
+    ? [...fromOperators, ...unavailable, ...discovered]
+    : [...fromOperators, ...unavailable, ...discovered, ...fromKubernetes];
+  // The built-in samples, in the sample order (`SAMPLE_ORDER` in src/lib/seed/samples.ts, whose docblock says why
+  // its first sample leads).
+  // Each file is checked on this request: one lost after boot is listed unavailable instead (sampleFilePresent).
+  const after = offeredSamples(roles).flatMap((sample) =>
+    sample.refusal === null && sampleFilePresent(sample)
+      ? [sampleConnection(sample.type, sample.spec, sample.target)]
+      : [],
+  );
 
-  /*
-    The SQLite sample leads the built-ins, and the order is the point: a client with
-    no persisted active connection selects the first of this list, so whichever sample
-    comes first is what a brand-new administrator lands on. Agent mode executes statements on
-    PostgreSQL, SQLite, DuckDB, SQL Server, MySQL, Kubernetes, MongoDB, ClickHouse, libSQL, InfluxDB 3 (SQL), Elasticsearch, OpenSearch, Oracle, Db2 LUW, Apache Cassandra, Couchbase, Apache Druid, LibreDB, InfluxDB (InfluxQL), Weaviate, Qdrant, Neo4j, Milvus, Redis, etcd, Oxia, RabbitMQ, Apache Kafka, S3-compatible object storage, Firestore, SNMP, NETCONF, Modbus, Prometheus, OPC UA, MTConnect, MQTT, Sparkplug B and Trino; the order was set while the LibreDB engine's
-    provider had no read-only statement path, when leading with it put every
-    zero-config administrator on the one connection an agent run could not execute
-    against, and it is kept: the SQLite sample offers every agent workflow, where the
-    LibreDB one offers no plan or profile workflow. An operator's own seed config
-    still leads both: those are already in `before`.
-
-    In a test run, only consider a sample when its explicit path override is set, so
-    an uncontrolled real ./data/sample.* cannot perturb unrelated suites.
-    (NODE_ENV==='test' guard mirrors the existing pattern in src/lib/db/factory.ts.)
-  */
-  const sqliteSampleConsidered = process.env.NODE_ENV !== "test" || !!process.env.SQLITE_EMBEDDED_SAMPLE_PATH;
-  if (isSqliteSampleEnabled() && sqliteSampleConsidered && roles.includes("admin")) {
-    if (fs.existsSync(resolveSqliteSamplePath())) after.push(buildSqliteSampleConnection());
-  }
-
-  const libredbSampleConsidered = process.env.NODE_ENV !== "test" || !!process.env.LIBREDB_EMBEDDED_SAMPLE_PATH;
-  if (isSampleEnabled() && libredbSampleConsidered) {
-    if (fs.existsSync(resolveSamplePath())) after.push(buildSampleConnection());
-  }
-
-  return { before, pendingReview: reviewed ? kubernetes : [], after };
+  return { before, pendingReview: reviewed ? fromKubernetes : [], after };
 }
 
 /**
@@ -172,26 +171,54 @@ export async function getManagedConnections(roles: string[]): Promise<ManagedCon
 }
 
 /**
- * Seed ids whose async seeding is still in flight — advertised by the managed
- * connections API so clients poll until the sample appears (or seeding ends).
- * Empty when nothing is seeding: embedded in platform, instrumentation never
- * runs, the state stays "idle", and clients never poll. Empty under governance
- * too, where the SQLite sample is off.
+ * The enabled samples a listing for these roles considers, in the sample order, each with its target and admission or
+ * withheld for its refused provider package, as boot computed them (`seededSamples`, none in a process that never
+ * seeded): in a test run only a sample whose path override is set (`sampleConsidered`), and only one these roles are
+ * offered.
  */
-export function getPendingSeeds(): string[] {
-  if (isSqliteSampleEnabled() && getSqliteSampleSeedState() === "seeding") {
-    return [SQLITE_SAMPLE_SEED_ID];
-  }
-  return [];
+function offeredSamples(roles: string[]): ListedSample[] {
+  return seededSamples().filter(({ spec }) => sampleConsidered(spec) && rolesMatch([...spec.roles], roles));
 }
 
 /**
- * The operator entries only: no discovered connection and no sample, so a 403 never confirms a discovered id. Under
- * governance none at all, because no source is read (see getManagedConnections).
+ * Seed ids of the samples boot enabled whose copy is still in flight, in the sample order, so clients poll until each
+ * appears or its copy ends. Empty when nothing is seeding, and in a process that never seeded, where clients never
+ * poll. Empty under governance too, where boot enables no sample.
+ */
+export function getPendingSeeds(): string[] {
+  return seededSampleAdmissions()
+    .filter(({ spec }) => getSampleSeedState(spec.seedId)?.phase === "seeding")
+    .map(({ spec }) => spec.seedId);
+}
+
+/**
+ * The samples boot enabled, offered to these roles, that have no file and whose copy failed, whose target was refused,
+ * whose provider package was refused, or whose file was lost after boot, in the sample order, each with its reason and the sentence a client shows. The
+ * file is checked first (`sampleFilePresent`), so a loss this request finds is listed at once. Never a connection, so
+ * no picker, route or MCP tool can reach one. Empty under governance, where boot enables no sample.
+ */
+export function getUnavailableSamples(roles: string[]): UnavailableSample[] {
+  return offeredSamples(roles).flatMap((sample): UnavailableSample[] => {
+    const present = sample.refusal === null && sampleFilePresent(sample);
+    const { spec } = sample;
+    const state = getSampleSeedState(spec.seedId);
+    if (present || state?.phase !== "failed") return [];
+    return [{ seedId: spec.seedId, name: spec.name, reason: state.reason, sentence: state.sentence }];
+  });
+}
+
+/**
+ * The operator entries only, those whose type names no provider included, so a caller whose roles such an entry
+ * excludes gets the 403 any seed gets: no discovered connection and no sample, so a 403 never confirms a discovered id.
+ * Under governance none at all, because no source is read (see getManagedConnections).
  */
 export async function getSeedConnectionByIdUnfiltered(seedId: string): Promise<ManagedConnection | null> {
   if (governanceEnabled()) return null;
   const operator = await loadOperatorSources();
-  const all = projectOperatorEntries(operator.entries, ["*", "admin", "user"]);
+  const roles = ["*", "admin", "user"];
+  const all = [
+    ...projectOperatorEntries(operator.entries, roles),
+    ...projectUnavailableEntries(operator.unavailable, roles),
+  ];
   return all.find((c) => c.seedId === seedId) ?? null;
 }

@@ -1,121 +1,154 @@
-import { BIGQUERY_SQL_GRAMMAR } from "@/lib/db/providers/sql/bigquery/sql-grammar";
-import { CASSANDRA_SQL_GRAMMAR } from "@/lib/db/providers/sql/cassandra/sql-grammar";
-import { CLICKHOUSE_SQL_GRAMMAR } from "@/lib/db/providers/sql/clickhouse/sql-grammar";
-import { COUCHBASE_SQL_GRAMMAR } from "@/lib/db/providers/document/couchbase/sql-grammar";
-import { DATABEND_SQL_GRAMMAR } from "@/lib/db/providers/sql/databend/sql-grammar";
-import { DB2_SQL_GRAMMAR } from "@/lib/db/providers/sql/db2/sql-grammar";
-import { DRUID_SQL_GRAMMAR } from "@/lib/db/providers/sql/druid/sql-grammar";
-import { DUCKDB_SQL_GRAMMAR } from "@/lib/db/providers/sql/duckdb/sql-grammar";
-import { ELASTICSEARCH_SQL_GRAMMAR } from "@/lib/db/providers/sql/search/elasticsearch-sql-grammar";
-import { ETCD_SQL_GRAMMAR } from "@/lib/db/providers/keyvalue/etcd/sql-grammar";
-import { FIRESTORE_SQL_GRAMMAR } from "@/lib/db/providers/document/firestore/sql-grammar";
-import { INFLUXDB3_SQL_GRAMMAR } from "@/lib/db/providers/timeseries/influxdb/influxdb3-sql-grammar";
-import { INFLUXDB_SQL_GRAMMAR } from "@/lib/db/providers/timeseries/influxdb/influxdb-sql-grammar";
-import { KAFKA_SQL_GRAMMAR } from "@/lib/db/providers/stream/kafka/sql-grammar";
-import { KUBERNETES_SQL_GRAMMAR } from "@/lib/db/providers/platform/kubernetes/sql-grammar";
-import { LIBREDB_SQL_GRAMMAR } from "@/lib/db/providers/embedded/libredb-sql-grammar";
-import { LIBSQL_SQL_GRAMMAR } from "@/lib/db/providers/sql/libsql/sql-grammar";
-import { MILVUS_SQL_GRAMMAR } from "@/lib/db/providers/vector/milvus/sql-grammar";
-import { MODBUS_SQL_GRAMMAR } from "@/lib/db/providers/industrial/modbus/sql-grammar";
-import { MONGODB_SQL_GRAMMAR } from "@/lib/db/providers/document/mongodb/sql-grammar";
-import { MQTT_SQL_GRAMMAR } from "@/lib/db/providers/keyvalue/mqtt/sql-grammar";
-import { MSSQL_SQL_GRAMMAR } from "@/lib/db/providers/sql/mssql-sql-grammar";
-import { MTCONNECT_SQL_GRAMMAR } from "@/lib/db/providers/industrial/mtconnect/sql-grammar";
-import { MYSQL_SQL_GRAMMAR } from "@/lib/db/providers/sql/mysql-sql-grammar";
-import { NEO4J_SQL_GRAMMAR } from "@/lib/db/providers/graph/neo4j/sql-grammar";
-import { NETCONF_SQL_GRAMMAR } from "@/lib/db/providers/network/netconf/sql-grammar";
-import { OPCUA_SQL_GRAMMAR } from "@/lib/db/providers/industrial/opcua/sql-grammar";
-import { OPENSEARCH_SQL_GRAMMAR } from "@/lib/db/providers/sql/search/opensearch-sql-grammar";
-import { ORACLE_SQL_GRAMMAR } from "@/lib/db/providers/sql/oracle-sql-grammar";
-import { OXIA_SQL_GRAMMAR } from "@/lib/db/providers/keyvalue/oxia/sql-grammar";
-import { POSTGRES_SQL_GRAMMAR } from "@/lib/db/providers/sql/postgres-sql-grammar";
-import { PROMETHEUS_SQL_GRAMMAR } from "@/lib/db/providers/timeseries/prometheus/sql-grammar";
-import { QDRANT_SQL_GRAMMAR } from "@/lib/db/providers/vector/qdrant/sql-grammar";
-import { WEAVIATE_SQL_GRAMMAR } from "@/lib/db/providers/vector/weaviate/sql-grammar";
-import { RABBITMQ_SQL_GRAMMAR } from "@/lib/db/providers/stream/rabbitmq/sql-grammar";
-import { REDIS_SQL_GRAMMAR } from "@/lib/db/providers/keyvalue/redis-sql-grammar";
-import { S3_SQL_GRAMMAR } from "@/lib/db/providers/objectstore/s3/sql-grammar";
-import { SNMP_SQL_GRAMMAR } from "@/lib/db/providers/network/snmp/sql-grammar";
-import { SNOWFLAKE_SQL_GRAMMAR } from "@/lib/db/providers/sql/snowflake/sql-grammar";
-import { SPARKPLUG_SQL_GRAMMAR } from "@/lib/db/providers/industrial/sparkplug/sql-grammar";
-import { SPARK_SQL_GRAMMAR } from "@/lib/db/providers/sql/spark/sql-grammar";
-import { SQLITE_SQL_GRAMMAR } from "@/lib/db/providers/sql/sqlite-sql-grammar";
-import { TRINO_SQL_GRAMMAR } from "@/lib/db/providers/sql/trino/sql-grammar";
-import type { DatabaseType } from "@/lib/types";
-import { NO_CONNECTION_SQL_GRAMMAR } from "./no-connection";
-import type { SqlGrammarSpec } from "./types";
-import { UNKNOWN_TYPE_SQL_GRAMMAR } from "./unknown-type";
-
 /**
- * Every engine's SQL grammar facts, one row per type id, each declared in a module beside its provider (spec 5.3).
- * Being total over `DatabaseType` is what makes a new type id without a module a compile error here.
- */
-export const SQL_GRAMMAR: Readonly<Record<DatabaseType, SqlGrammarSpec>> = Object.freeze({
-  bigquery: BIGQUERY_SQL_GRAMMAR,
-  cassandra: CASSANDRA_SQL_GRAMMAR,
-  clickhouse: CLICKHOUSE_SQL_GRAMMAR,
-  couchbase: COUCHBASE_SQL_GRAMMAR,
-  databend: DATABEND_SQL_GRAMMAR,
-  db2: DB2_SQL_GRAMMAR,
-  druid: DRUID_SQL_GRAMMAR,
-  duckdb: DUCKDB_SQL_GRAMMAR,
-  elasticsearch: ELASTICSEARCH_SQL_GRAMMAR,
-  etcd: ETCD_SQL_GRAMMAR,
-  firestore: FIRESTORE_SQL_GRAMMAR,
-  influxdb: INFLUXDB_SQL_GRAMMAR,
-  influxdb3: INFLUXDB3_SQL_GRAMMAR,
-  kafka: KAFKA_SQL_GRAMMAR,
-  kubernetes: KUBERNETES_SQL_GRAMMAR,
-  libredb: LIBREDB_SQL_GRAMMAR,
-  libsql: LIBSQL_SQL_GRAMMAR,
-  milvus: MILVUS_SQL_GRAMMAR,
-  modbus: MODBUS_SQL_GRAMMAR,
-  mongodb: MONGODB_SQL_GRAMMAR,
-  mqtt: MQTT_SQL_GRAMMAR,
-  mssql: MSSQL_SQL_GRAMMAR,
-  mtconnect: MTCONNECT_SQL_GRAMMAR,
-  mysql: MYSQL_SQL_GRAMMAR,
-  neo4j: NEO4J_SQL_GRAMMAR,
-  netconf: NETCONF_SQL_GRAMMAR,
-  opcua: OPCUA_SQL_GRAMMAR,
-  opensearch: OPENSEARCH_SQL_GRAMMAR,
-  oracle: ORACLE_SQL_GRAMMAR,
-  oxia: OXIA_SQL_GRAMMAR,
-  postgres: POSTGRES_SQL_GRAMMAR,
-  prometheus: PROMETHEUS_SQL_GRAMMAR,
-  qdrant: QDRANT_SQL_GRAMMAR,
-  rabbitmq: RABBITMQ_SQL_GRAMMAR,
-  redis: REDIS_SQL_GRAMMAR,
-  s3: S3_SQL_GRAMMAR,
-  snmp: SNMP_SQL_GRAMMAR,
-  snowflake: SNOWFLAKE_SQL_GRAMMAR,
-  spark: SPARK_SQL_GRAMMAR,
-  sparkplug: SPARKPLUG_SQL_GRAMMAR,
-  sqlite: SQLITE_SQL_GRAMMAR,
-  trino: TRINO_SQL_GRAMMAR,
-  weaviate: WEAVIATE_SQL_GRAMMAR,
-});
-
-/**
- * The grammar facts of a type: its row for a member of `DatabaseType`, `NO_CONNECTION_SQL_GRAMMAR` for `undefined`,
- * and `UNKNOWN_TYPE_SQL_GRAMMAR` for any other string.
+ * The SQL grammar row of an engine a catalog entry serves, composed from the
+ * SQL text the engine's catalog entry serves, `sqlText.readsSqlText`, `grammar`, `updateTarget` and `completion`, from
+ * its package's manifest. Studio binds no function to a grammar slot: an engine's completion quoting and its quoted
+ * qualifier reading are stated as data, which is the only form the schema admits there.
  *
- * `Object.hasOwn` rather than a bare lookup: the packaged confirmation dialog resolves its own grammar from an
- * optional prop a HOST application supplies as a plain string, and a prototype key (`"constructor"`, `"toString"`)
- * would otherwise return something that is not a spec at all.
+ * A row holds no redaction: the redaction reaches the query event log only as the engine record's grant of it, from the
+ * engine's register row, composed per event by ./statement-redaction.ts. That module stays out of this one because the
+ * browser bundles this module, and the grant reader's closure stays on the server.
+ *
+ * The grammar is the entry's facts in its member order, each fact an entry states at the reading its absence has left
+ * out, so a reader that reads an absent fact through `=== undefined` reads it as it always has, and each
+ * trailing limit clause is compiled once, by the SDK's grammar compiler, `grammarFromFacts`, when this module composes
+ * the row. Studio holds no row by type id: the browser reads an engine's row from its catalog entry with `sqlTextOf`,
+ * and `sqlGrammarFor` answers only the no-connection row.
  */
-export function sqlGrammarFor(type: string | undefined): SqlGrammarSpec {
-  if (type === undefined) return NO_CONNECTION_SQL_GRAMMAR;
-  return Object.hasOwn(SQL_GRAMMAR, type) ? SQL_GRAMMAR[type as DatabaseType] : UNKNOWN_TYPE_SQL_GRAMMAR;
+import { absentReading } from "@libredb/provider-sdk/absent-readings";
+import { grammarFromFacts } from "@libredb/provider-sdk/sql";
+import type { SqlTextEntry } from "@/lib/db/engine-catalog/projection";
+import { NO_CONNECTION_SQL_GRAMMAR } from "./no-connection";
+import type { QuotedQualifierReader, SegmentFormatter, SqlGrammarSpec } from "./types";
+
+/**
+ * The grammar `facts` declare, compiled by the SDK's grammar compiler (packages/provider-sdk/src/sql/grammar-facts.ts):
+ * each fact at the reading its absence has left out, the script's empty terminated statements left out, and each
+ * trailing limit clause compiled once. It reads no row keyed by an engine, so the server catalog composes an admitted
+ * package's engine's grammar with it too (src/lib/db/server-catalog-compose.ts), and a provider package compiles its
+ * own manifest's facts with the same function.
+ */
+export { grammarFromFacts };
+
+type CompletionEntry = SqlTextEntry["completion"];
+
+/** `name` wrapped in `quote`, each `quote` in it doubled: the delimited name a completion quoting stated as data writes. */
+function delimited(name: string, quote: string): string {
+  return `${quote}${name.replaceAll(quote, quote + quote)}${quote}`;
 }
 
 /**
- * `sqlGrammarFor` for the facts that were identity comparisons against a type id before they moved here
- * (`readsSqlText`, the update-target rules and completion quoting): a type that is not a primitive string, such as
- * `new String("mysql")` from a host calling in plain JavaScript, is the unknown-type spec rather than the row its
- * string conversion names. The span grammar and redaction were property-key lookups, which convert, and keep
- * `sqlGrammarFor`.
+ * The segment formatter `declared` states: for an engine's completion quoting stated as data (`completionQuoting`), a
+ * formatter that writes a segment bare exactly where the bare name pattern, compiled once here with no flag, matches it
+ * whole and the quoted words do not list it, and otherwise delimited in the quote; null where it states none.
  */
-export function sqlGrammarForExactType(type: string | undefined): SqlGrammarSpec {
-  return type === undefined || typeof type === "string" ? sqlGrammarFor(type) : UNKNOWN_TYPE_SQL_GRAMMAR;
+function segmentFormatterOf(declared: CompletionEntry["formatSegment"]): SegmentFormatter | null {
+  if (declared === null) return null;
+  const bare = new RegExp(declared.bareName);
+  const quoted: ReadonlySet<string> = new Set(declared.quotedWords);
+  const { quote } = declared;
+  return (segment) => (bare.test(segment) && !quoted.has(segment) ? segment : delimited(segment, quote));
+}
+
+/** `text` as a RegExp source that matches it literally. */
+function literalSource(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The quoted qualifier reader `declared` states: for a reading stated as data (`quotedQualifierReading`), a reader of
+ * the qualifier the text up to a dot ends in when it is written inside the quote, a doubled quote in it read as one,
+ * and none otherwise; null where it states none, the reading left out (`absentReading`).
+ */
+function quotedQualifierReaderOf(declared: CompletionEntry["readQuotedQualifier"]): QuotedQualifierReader | null {
+  const reading = declared ?? absentReading("engines[].sqlText.completion.readQuotedQualifier");
+  if (reading === null) return null;
+  const quote = literalSource(reading.quote);
+  const qualifier = new RegExp(`${quote}((?:[^${quote}]|${quote}${quote})+)${quote}\\.$`);
+  const doubled = reading.quote + reading.quote;
+  return (textToDot) => textToDot.match(qualifier)?.[1]?.replaceAll(doubled, reading.quote);
+}
+
+/**
+ * The grammar row composed from `entry`, an engine's projected SQL text: the grammar by `grammarFromFacts`;
+ * `readsSqlText` as declared; the update target's flag, its two word lists and its select list heads as sets in the
+ * declared order, the heads a declaration leaves out composed as an empty set (`absentReading`); and each completion reader written from
+ * its data, or null, the quoted qualifier reading a declaration leaves out composed as none. The row holds no
+ * redaction. The row and every record in it are frozen, a trailing limit clause apart, whose `lastIndex` is the
+ * engine's to write.
+ */
+export function composeSqlGrammar(entry: SqlTextEntry): SqlGrammarSpec {
+  const { updateTarget, completion } = entry;
+  return Object.freeze({
+    grammar: grammarFromFacts(entry.grammar),
+    readsSqlText: entry.readsSqlText,
+    updateTarget: Object.freeze({
+      dashCommentNeedsSeparator: updateTarget.dashCommentNeedsSeparator,
+      extraQueryOpeners: Object.freeze(
+        new Set(updateTarget.extraQueryOpeners ?? absentReading("engines[].sqlText.updateTarget.extraQueryOpeners")),
+      ),
+      extraSetOperators: Object.freeze(
+        new Set(updateTarget.extraSetOperators ?? absentReading("engines[].sqlText.updateTarget.extraSetOperators")),
+      ),
+      selectListHeads: Object.freeze(
+        new Set(updateTarget.selectListHeads ?? absentReading("engines[].sqlText.updateTarget.selectListHeads")),
+      ),
+    }),
+    completion: Object.freeze({
+      formatSegment: segmentFormatterOf(completion.formatSegment),
+      readQuotedQualifier: quotedQualifierReaderOf(completion.readQuotedQualifier),
+    }),
+  });
+}
+
+/** Ascending UTF-16 code-unit order, stated rather than left to the default sort. */
+export function byCodeUnit(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+/**
+ * The grammar facts of a call that names no engine, `NO_CONNECTION_SQL_GRAMMAR`. Studio holds no grammar row by type
+ * id: a reader holding an engine reads its row from the engine's catalog entry with `sqlTextOf`.
+ */
+export function sqlGrammarFor(): SqlGrammarSpec {
+  return NO_CONNECTION_SQL_GRAMMAR;
+}
+
+/**
+ * What `sqlTextOf` reads of an engine: its id and the declared SQL text its catalog entry serves, null where it serves
+ * none. A served engine of the browser's catalog (`ClientEngine`, src/lib/catalog/client-catalog.ts) is one. Declared
+ * here rather than read from that module, so this module loads no catalog store.
+ */
+export interface SqlTextEngine {
+  readonly id: string;
+  readonly sqlText: { readonly declared: SqlTextEntry } | null;
+}
+
+/**
+ * Each entry's composed grammar row, keyed by the frozen declared SQL text object its catalog entry serves and then by
+ * the engine's id, so an engine's row is composed once per entry, and a later catalog serving other facts for the same
+ * id never reads a row composed from earlier facts.
+ */
+const COMPOSED_SQL_TEXT = new WeakMap<object, Map<string, SqlGrammarSpec>>();
+
+/**
+ * `engine`'s grammar row, the one every browser reader of its statement text reads: Studio's no-connection row for
+ * undefined; null where its catalog entry serves no SQL text, which is every engine whose register row reviewed no
+ * grammar and every engine that states none; and otherwise the row
+ * `composeSqlGrammar` composes from the entry's declared SQL text, once per entry and id. A browser reader handed null
+ * reads the text with no grammar: it declines what it would read the text for, by name where the reader has a surface
+ * to say so on, and never reads the text under another grammar.
+ */
+export function sqlTextOf(engine: SqlTextEngine | undefined): SqlGrammarSpec | null {
+  if (engine === undefined) return NO_CONNECTION_SQL_GRAMMAR;
+  if (engine.sqlText === null) return null;
+  const entry = engine.sqlText.declared;
+  const composed = COMPOSED_SQL_TEXT.get(entry) ?? new Map<string, SqlGrammarSpec>();
+  const known = composed.get(engine.id);
+  if (known !== undefined) return known;
+  const row = composeSqlGrammar(entry);
+  composed.set(engine.id, row);
+  COMPOSED_SQL_TEXT.set(entry, composed);
+  return row;
 }

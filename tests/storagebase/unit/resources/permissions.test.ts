@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   RESOURCE_ROUTE_PERMISSIONS,
@@ -63,10 +63,11 @@ describe("the table and the fork route tree name exactly the same routes", () =>
   const routeNamePattern = /handleResourceRequest\([\s\S]{0,160}?,\s*"(api\/sb\/[^"]+)"/;
   const declared: string[] = [];
   const walk = (dir: string) => {
-    for (const entry of readdirSync(dir)) {
-      const full = join(dir, entry);
-      if (statSync(full).isDirectory()) walk(full);
-      else if (entry === "route.ts" && existsSync(full)) {
+    // readdirSync's dirents say which entries are directories, so no stat precedes the read (no check-then-use).
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name === "route.ts") {
         const match = readFileSync(full, "utf8").match(routeNamePattern);
         if (match) declared.push(match[1]);
       }

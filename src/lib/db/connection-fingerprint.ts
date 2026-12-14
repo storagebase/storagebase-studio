@@ -1,5 +1,6 @@
 import { TUNNEL_FAR_END } from "@/lib/types";
-import type { DatabaseConnection, SSHTunnelConfig, WithTunnelFarEnd } from "@/lib/types";
+import type { EngineConnection } from "@/lib/db/server-catalog";
+import type { SSHTunnelConfig, WithTunnelFarEnd } from "@/lib/types";
 
 /**
  * The bastion's ROUTE, length-framed inside its own field so a tunnel's four values cannot slide
@@ -14,9 +15,10 @@ import type { DatabaseConnection, SSHTunnelConfig, WithTunnelFarEnd } from "@/li
  * credential changes who may reach the machine and never which machine it is, and so is
  * `hostKeyFingerprint`, which records what this connection TRUSTS rather than where it goes.
  *
- * `enabled` is in because the tunnel branch in `getOrCreateProvider`
- * (`src/lib/db/factory.ts`) tests exactly that flag: a switched-off tunnel is not a route at
- * all, and an absent `sshTunnel` frames to the empty string, which no present tunnel can produce.
+ * `enabled` is in because the tunnel branch in `openPackageEntry`
+ * (`src/lib/db/factory.ts`) opens a tunnel only when core's `decideTunnel` reads that flag as true: a switched-off
+ * tunnel is not a route at all, and an absent `sshTunnel` frames to the empty string, which no present tunnel can
+ * produce.
  *
  * EXPORTED FOR THE TUNNEL POOL, which keys a forward on this exact string (`poolKey` in
  * `src/lib/ssh/tunnel.ts`). Taken rather than re-derived, and for the reason this function already
@@ -34,7 +36,7 @@ export function tunnelRoute(tunnel: SSHTunnelConfig | undefined): string {
 /**
  * A digest of the SERVER a plan was built against, and NEVER of the connection's id (#789 Phase 3).
  *
- * MEASURED, `resolveConnection()` in `src/lib/seed/resolve-connection.ts` returns a non-seed inline
+ * MEASURED, `resolveServedConnection()` in `src/lib/seed/resolve-connection.ts` returns a non-seed inline
  * connection object verbatim, `id` included, and the browser drove it: a made-up id with different
  * credentials connected as them. So `connection.id` is a string the caller typed on the majority
  * path, and binding a plan to it would be vacuous for exactly the case the binding exists for.
@@ -42,8 +44,9 @@ export function tunnelRoute(tunnel: SSHTunnelConfig | undefined): string {
  * IT LIVES IN CORE rather than beside the plan token, because both sides need it: the PROVIDER
  * writes it onto the plan it issues, from the connection it was built with, and the ROUTE
  * recomputes it from the connection THIS request resolved and refuses a mismatch. That is the
- * enforce-rather-than-trust precedent `boundSourceDocument` already sets, and a fingerprint only
- * the provider could compute would be a field nobody checked.
+ * enforce-rather-than-trust precedent the host core's source call already sets
+ * (`checkSourceAnswer` and `boundSourceAnswer` on every source answer), and a fingerprint only the
+ * provider could compute would be a field nobody checked.
  *
  * Length-framed, so two fields cannot slide across their boundary and answer the same digest for
  * two different servers. Stated as a limit rather than left to be discovered: it does not catch a
@@ -64,37 +67,27 @@ export function tunnelRoute(tunnel: SSHTunnelConfig | undefined): string {
  * `2dedca1a0ad45abdfb01427f0e1df3130e59617c5658058cbcf4852297f888c7` on both sides.
  *
  * - `connectionString` OVERRIDES the field-by-field form outright and is not merged with it.
- *   `PostgresProvider.buildPoolConfig()` in `src/lib/db/providers/sql/postgres.ts` returns
- *   `{ ...baseConfig, connectionString }` and never reaches the `host`/`port`/`user`/`database`
- *   branch below it. URI handling is also in
- *   `MySQLProvider.buildPoolConfig()` in `src/lib/db/providers/sql/mysql.ts` (`uri`),
- *   `OracleProvider.getConnectString()` in `src/lib/db/providers/sql/oracle/index.ts`,
- *   `SQLiteProvider.getDatabasePath()` in `src/lib/db/providers/sql/sqlite.ts`,
- *   `MongoDBProvider.buildConnectionString()` in `src/lib/db/providers/document/mongodb/index.ts`,
- *   `resolveConnection()` in `src/lib/db/providers/sql/libsql/index.ts` and
- *   `src/lib/db/providers/sql/clickhouse/index.ts`, and
- *   `CouchbaseProvider.hostFromConnectionString()` in
- *   `src/lib/db/providers/document/couchbase/index.ts`. PostgreSQL is the LIVE population: it
- *   declares two editable kinds.
- * - `schema` is Trino's session schema and is sent as the `X-Trino-Schema` submission header
- *   (`TrinoHttpTransport` constructor and `submitHeaders()` in
- *   `src/lib/db/providers/sql/trino/http-transport.ts`), which is what an UNQUALIFIED name in the
- *   applied statement resolves against. Trino declares an editable kind, so this population is live
- *   too. The normal path is qualified: measured on Trino 476, `SHOW CREATE FUNCTION` answers
- *   `memory.app.plus_one`, so the case needs a user edit that drops the qualification, which the
- *   pane cannot stop and the seal is not entitled to assume away.
- * - `serviceName` is Oracle's connect-string tail, `OracleProvider.getConnectString()` in
- *   `src/lib/db/providers/sql/oracle/index.ts` building `host:port/serviceName`, so it selects WHICH
- *   DATABASE on that listener.
- * - `sshTunnel` is the ROUTE and not a credential. `getOrCreateProvider`
+ *   A package's pool configuration returns the base configuration with `connectionString` and
+ *   never reaches its `host`/`port`/`user`/`database` branch. URI handling is also in other
+ *   packages' pool configurations, connect strings and connection resolutions, and in
+ *   `admittedFile()` in `src/lib/db/provider-files.ts` (an embedded engine's file). The engine
+ *   that declares two editable kinds reads it, so this is the LIVE population.
+ * - `schema` is a three-level engine's session schema and is sent as a submission header of its
+ *   package's transport, which is what an UNQUALIFIED name in the applied statement resolves
+ *   against. That engine declares an editable kind, so this population is live too. The normal
+ *   path is qualified: measured on that engine, its source read answers the fully qualified name,
+ *   so the case needs a user edit that drops the qualification, which the pane cannot stop and the
+ *   seal is not entitled to assume away.
+ * - A service name, one engine's connect-string tail that selects WHICH DATABASE on its listener, and a
+ *   named instance, which another engine's server resolves to a different server process, were framed here at
+ *   two places of their own until their packages declared them (#3309); both places stay as the empty text, and
+ *   each package frames its field at the declared place below.
+ * - `sshTunnel` is the ROUTE and not a credential. `openPackageEntry`
  *   (`src/lib/db/factory.ts`) REWRITES `host` and `port` to the tunnel's local endpoint
- *   before the provider is constructed, so with a tunnel enabled the bastion, and not the record's
+ *   before the session is opened, so with a tunnel enabled the bastion, and not the record's
  *   own `host`, decides which machine the sealed statement reaches. Only the four route values are
  *   framed, by `tunnelRoute` above. Live under the day-one editable set: any of the three engines
  *   can carry one.
- * - `instanceName` is a MSSQL NAMED INSTANCE, set by `MSSQLProvider.buildConfig()` in
- *   `src/lib/db/providers/sql/mssql.ts` and resolved by the SQL Server Browser to a different
- *   server process, typically on a port that is not the one in the record.
  *
  * WHICH `host` AND `port`, AND WHY IT IS THE FAR END (X23). That same rewrite made the tunnelled
  * population unable to edit anything at all: the provider framed `127.0.0.1:<ephemeral>` and the
@@ -125,28 +118,32 @@ export function tunnelRoute(tunnel: SSHTunnelConfig | undefined): string {
  * route with the function above for that reason: a forward can only be reused by a record this
  * seal calls the SAME server, which is what makes the marker's address the whole difference.
  *
- * Every provider path in the five bullets above is relative to `src/lib/db/providers/`, and the
- * line numbers are a reading taken on 2026-09-14: they are a pointer to the branch, not a contract,
- * and the symbol named beside each is what a later reader should grep for when they drift.
- *
  * INFERENCE, NOT MEASUREMENT, and said in that voice: the five bullets rest on reading the connect
- * paths named above, not on driving two Oracle services or two named MSSQL instances. What WAS run
+ * paths named above, not on driving two services of one listener or two named instances. What WAS run
  * is the digest arithmetic, in `tests/unit/lib/db/connection-fingerprint.test.ts`.
  *
- * `oracle` and `mssql` declare NO editable kind today, so their two fields guard a population this
+ * The two engines that state these fields declare NO editable kind today, so their two fields guard a population this
  * phase does not yet build. They are in the frame anyway because the frame answers "which server
  * is this", a question that has nothing to do with which kinds an engine will take an edit for,
  * and a field added on the day an engine becomes editable is a field nobody remembers to add.
  *
- * `dataServers` (Oxia) is NOT in the frame, by the same criterion: it admits or refuses the leaders
- * the cluster at `host` and `port` advertises, so changing it alone can refuse a plan's server but
- * never send the plan to another one. `src/lib/db/provider-cache-key.ts` frames it instead, because a
- * cached provider holds the dial policy the list built.
+ * WHICH SIDE FRAMES WHICH CONNECTION. The edit-plan and edit-apply routes frame the connection their request resolved,
+ * so both sides digest the same fields. The provider cache key and the run-confirmation token frame the record itself, on one side only.
  *
- * `region` (S3) is NOT in the frame either: it changes how a request is signed, never which server receives it;
- * `src/lib/db/provider-cache-key.ts` frames it.
+ * A FIELD THE ENGINE DECLARES FOR ITSELF is framed where its declaration says another value of it reaches another
+ * server: `declaredFields` is the engine record's `connection.fingerprintFields` (./server-catalog), which holds no
+ * field Studio stores as secret. Each that holds a truthy value is appended after core's tagged parts, in declaration
+ * order, as the tagged part `<name>=<value>`: the form and the place core framed a message broker's port in, so a
+ * connection framed through its engine's declaration keeps the digest it had. The provider cache key frames a declared
+ * field as `<name>=<JSON value>` instead (`declaredKeyPart` in ./provider-cache-key), a frame with no earlier bytes to
+ * keep. The last provider that sealed its own edit plan with an empty field list moved into its provider package,
+ * whose plans the edit routes seal with the engine record's fields.
  */
-export async function connectionFingerprint(connection: DatabaseConnection & WithTunnelFarEnd): Promise<string> {
+export async function connectionFingerprint(
+  connection: EngineConnection & WithTunnelFarEnd,
+  declaredFields: readonly string[],
+): Promise<string> {
+  const record = connection as unknown as Readonly<Record<string, unknown>>;
   // The address this connection actually reaches: the tunnel's far end when the factory
   // rewrote the record, and the record's own otherwise. See the X23 paragraph above.
   const farEnd = connection[TUNNEL_FAR_END];
@@ -158,16 +155,19 @@ export async function connectionFingerprint(connection: DatabaseConnection & Wit
     connection.user ?? "",
     connection.connectionString ?? "",
     connection.schema ?? "",
-    connection.serviceName ?? "",
-    connection.instanceName ?? "",
+    // Two places core fields once held, kept as the empty text so the digest of every connection without them keeps
+    // its bytes; an engine that frames a field of its own does so at the declared place below.
+    "",
+    "",
+    // The record's own tunnel route. See the `sshTunnel` bullet above.
     tunnelRoute(connection.sshTunnel),
-    // Kubernetes: one host and port can serve many clusters (a Rancher proxy by path, an ingress by TLS name), so
-    // both pick the server. Framed only when set and tagged, so every other connection's digest is unchanged.
+    // A cluster API: one host and port can serve many clusters (a management proxy by path), so the path picks the
+    // server. Framed only when set and tagged, so every other connection's digest is unchanged.
     ...(connection.apiPath ? [`apiPath=${connection.apiPath}`] : []),
-    ...(connection.tlsServerName ? [`tlsServerName=${connection.tlsServerName}`] : []),
-    // An AMQP port: a read goes to that listener, which can belong to another server than the one at host and port.
-    // Framed only when set and tagged, as the two above, so every other connection's digest is unchanged.
-    ...(connection.amqpPort ? [`amqpPort=${connection.amqpPort}`] : []),
+    // Each field the engine declares for the fingerprint, only when set and tagged, after core's parts, where core
+    // framed a message broker's port and a cluster API's TLS server name before their packages declared them, so their
+    // digests are unchanged.
+    ...declaredFields.flatMap((field) => (record[field] ? [`${field}=${record[field]}`] : [])),
   ]
     .map((value) => `${value.length}:${value}`)
     .join("");

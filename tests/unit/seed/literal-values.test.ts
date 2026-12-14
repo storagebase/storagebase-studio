@@ -6,14 +6,14 @@
  * that user name, to a server the platform user runs. With the mode on, the operator loader resolves
  * no file seed, and each carries the literal marker from the role filter on, so nothing is
  * resolved when connections are listed (getManagedConnections), when a refused id is checked
- * (getSeedConnectionByIdUnfiltered, behind the 403) or when one is opened (resolveConnection, which
+ * (getSeedConnectionByIdUnfiltered, behind the 403) or when one is opened (resolveServedConnection, which
  * honours the marker and never calls resolveVaultCredentials). No plaintext-password warning is
  * logged, and one info line says so once per process. `true`, `1`, `on` and `yes`, trimmed and in
  * any case, turn it on; `false`, `0`, `off`, `no` and the empty string keep today's resolution
  * silently; any other value keeps it too and warns once per process, which the last two blocks pin
  * against the same file.
  */
-import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import type { Mock } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,12 +21,31 @@ import path from "node:path";
 import { logger } from "@/lib/logger";
 import { getManagedConnections, resetCache } from "@/lib/seed";
 import { resetLiteralModeNotices, resetPlaintextWarnings } from "@/lib/seed/credential-resolver";
-import { resolveConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
-import { SAMPLE_SEED_ID } from "@/lib/seed/libredb-sample";
-import { SQLITE_SAMPLE_SEED_ID } from "@/lib/seed/sqlite-sample";
+import { resolveServedConnection, SeedConnectionError } from "@/lib/seed/resolve-connection";
+import { resetSampleSeedStates } from "@/lib/seed/samples";
 import type { ManagedConnection } from "@/lib/seed/types";
 import { LITERAL_SEED_FILE } from "@/lib/types";
 import { resetVaultCache } from "@/lib/seed/vault-client";
+import {
+  PLANTED_FIRST_ORDER,
+  PLANTED_SAMPLE_FILE,
+  PLANTED_SAMPLE_PATH,
+  PLANTED_SAMPLE_SEED_ID,
+  plantDeclaredSample,
+  plantSecondDeclaredSample,
+  SECOND_SAMPLE_FILE,
+  SECOND_SAMPLE_PATH,
+  SECOND_SAMPLE_SEED_ID,
+  SECOND_SAMPLE_SWITCH,
+} from "../../helpers/planted-declared-sample";
+import { seedSamples } from "../../helpers/sample-seeding";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
 
 /** A seed file as a platform writes it: JSON, managed, a `${NAME}` user, a `${vault:...}` password and an admin-only `${JWT_SECRET}` user. */
 const FIXTURE = path.resolve(import.meta.dir, "../../fixtures/seed-connections/literal-values-config.json");
@@ -90,8 +109,7 @@ describe("SEED_LITERAL_VALUES", () => {
     process.env.SEED_CONFIG_PATH = FIXTURE;
     process.env.LITERAL_MODE_PROBE = "user-from-the-environment";
     // A sample path in a developer's `.env` would add a built-in sample to every list here.
-    delete process.env.SQLITE_EMBEDDED_SAMPLE_PATH;
-    delete process.env.LIBREDB_EMBEDDED_SAMPLE_PATH;
+    delete process.env[SECOND_SAMPLE_PATH];
     // A discovery export path there would add a discovered connection, marked literal, to every admin list
     // here, and log a warning whenever the export cannot be read.
     delete process.env.SEED_DISCOVERY_PATH;
@@ -149,30 +167,34 @@ describe("SEED_LITERAL_VALUES", () => {
     it("leaves the built-in samples unmarked", async () => {
       process.env.SEED_LITERAL_VALUES = "true";
       // On unless set to "false"; deleted so a developer's `.env` cannot hide the samples this test needs.
-      delete process.env.SQLITE_EMBEDDED_SAMPLE;
-      delete process.env.LIBREDB_EMBEDDED_SAMPLE;
+      delete process.env[SECOND_SAMPLE_SWITCH];
       const scratch = mkdtempSync(path.join(tmpdir(), "libredb-literal-sample-"));
-      // getManagedConnections lists each sample when its file exists; their content is never read here.
-      const sqliteSample = path.join(scratch, "sample-employees.db");
-      const libredbSample = path.join(scratch, "sample.libredb");
-      writeFileSync(sqliteSample, "");
-      writeFileSync(libredbSample, "");
-      process.env.SQLITE_EMBEDDED_SAMPLE_PATH = sqliteSample;
-      process.env.LIBREDB_EMBEDDED_SAMPLE_PATH = libredbSample;
+      // Two bundled packages' declared samples: getManagedConnections lists each sample boot admitted when its file
+      // exists; their content is never read here.
+      const planted = plantDeclaredSample(path.join(scratch, "artifact"));
+      const second = plantSecondDeclaredSample(path.join(scratch, "second-artifact"));
+      const plantedSample = path.join(scratch, PLANTED_SAMPLE_FILE);
+      const secondSample = path.join(scratch, SECOND_SAMPLE_FILE);
+      writeFileSync(plantedSample, "");
+      writeFileSync(secondSample, "");
+      process.env[PLANTED_SAMPLE_PATH] = plantedSample;
+      process.env[SECOND_SAMPLE_PATH] = secondSample;
 
       try {
+        await seedSamples({ declared: [planted.declared, second.declared], refused: new Map() }, PLANTED_FIRST_ORDER);
         const bySeedId = await listed();
 
         expect(bySeedId.get("orders")?.literal).toBe(true);
-        expect(bySeedId.has(SQLITE_SAMPLE_SEED_ID)).toBe(true);
-        expect(bySeedId.get(SQLITE_SAMPLE_SEED_ID)?.literal).toBeUndefined();
-        expect(bySeedId.get(SQLITE_SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
-        expect(bySeedId.has(SAMPLE_SEED_ID)).toBe(true);
-        expect(bySeedId.get(SAMPLE_SEED_ID)?.literal).toBeUndefined();
-        expect(bySeedId.get(SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
+        expect(bySeedId.has(PLANTED_SAMPLE_SEED_ID)).toBe(true);
+        expect(bySeedId.get(PLANTED_SAMPLE_SEED_ID)?.literal).toBeUndefined();
+        expect(bySeedId.get(PLANTED_SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
+        expect(bySeedId.has(SECOND_SAMPLE_SEED_ID)).toBe(true);
+        expect(bySeedId.get(SECOND_SAMPLE_SEED_ID)?.literal).toBeUndefined();
+        expect(bySeedId.get(SECOND_SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
       } finally {
-        delete process.env.SQLITE_EMBEDDED_SAMPLE_PATH;
-        delete process.env.LIBREDB_EMBEDDED_SAMPLE_PATH;
+        delete process.env[PLANTED_SAMPLE_PATH];
+        delete process.env[SECOND_SAMPLE_PATH];
+        resetSampleSeedStates();
         rmSync(scratch, { recursive: true, force: true });
       }
     });
@@ -180,10 +202,10 @@ describe("SEED_LITERAL_VALUES", () => {
     it("opens the ${vault:...} value as written, and Vault is never asked", async () => {
       process.env.SEED_LITERAL_VALUES = "true";
 
-      const opened = await resolveConnection({ connectionId: "seed:cache" }, USER);
+      const { connection: opened } = await resolveServedConnection({ connectionId: "seed:cache" }, USER);
 
       expect(opened.password).toBe(VAULT_REFERENCE);
-      // The marker is on what resolveConnection received from the list, after the role filter.
+      // The marker is on what resolveServedConnection received from the list, after the role filter.
       expect((opened as ManagedConnection).literal).toBe(true);
       // So is the literal-mode marker, which keeps the server's own identity off the row.
       expect((opened as ManagedConnection)[LITERAL_SEED_FILE]).toBe(true);
@@ -194,10 +216,10 @@ describe("SEED_LITERAL_VALUES", () => {
       process.env.SEED_LITERAL_VALUES = "true";
 
       const { result: opened, reads } = await envReadsDuring(["LITERAL_MODE_PROBE"], () =>
-        resolveConnection({ connectionId: "seed:orders" }, USER),
+        resolveServedConnection({ connectionId: "seed:orders" }, USER),
       );
 
-      expect(opened.user).toBe(ENV_REFERENCE);
+      expect(opened.connection.user).toBe(ENV_REFERENCE);
       expect(reads).toEqual([]);
     });
 
@@ -209,7 +231,9 @@ describe("SEED_LITERAL_VALUES", () => {
       const { result, reads } = await envReadsDuring(["JWT_SECRET"], async () => ({
         bySeedId: await listed(),
         // A user may not open it, and the 403 is decided by looking the id up without the role filter.
-        refusal: await resolveConnection({ connectionId: "seed:admin-only" }, USER).catch((thrown: unknown) => thrown),
+        refusal: await resolveServedConnection({ connectionId: "seed:admin-only" }, USER).catch(
+          (thrown: unknown) => thrown,
+        ),
       }));
 
       expect(result.bySeedId.get("admin-only")?.user).toBe(SECRET_REFERENCE);
@@ -244,7 +268,7 @@ describe("SEED_LITERAL_VALUES", () => {
       expect(notices()).toEqual([[NOTICE, { route: "seed/credential-resolver" }]]);
 
       await getManagedConnections(["user"]);
-      await resolveConnection({ connectionId: "seed:cache" }, USER);
+      await resolveServedConnection({ connectionId: "seed:cache" }, USER);
       resetCache();
       await listed();
 
@@ -266,7 +290,7 @@ describe("SEED_LITERAL_VALUES", () => {
     expect([...bySeedId.values()].map((conn) => conn[LITERAL_SEED_FILE])).toEqual([undefined, undefined, undefined]);
     expect(vaultCalls).toEqual([]);
 
-    const opened = await resolveConnection({ connectionId: "seed:cache" }, USER);
+    const { connection: opened } = await resolveServedConnection({ connectionId: "seed:cache" }, USER);
 
     expect(opened.password).toBe("vault-secret");
     expect(vaultCalls).toEqual([VAULT_URL]);

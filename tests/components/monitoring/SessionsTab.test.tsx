@@ -7,11 +7,8 @@ import React from "react";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { SessionsTab } from "@/components/monitoring/tabs/SessionsTab";
 import type { MonitoringData, ProviderCapabilities, ProviderLabels } from "@/lib/db/types";
-import { PostgresProvider } from "@/lib/db/providers/sql/postgres";
-import { SQLiteProvider } from "@/lib/db/providers/sql/sqlite";
-import { RedisProvider } from "@/lib/db/providers/keyvalue/redis";
-import { CassandraProvider } from "@/lib/db/providers/sql/cassandra/index";
-import { DruidProvider } from "@/lib/db/providers/sql/druid/index";
+import { publishedEngine } from "../../helpers/planted-client-catalog";
+import { PLANTED_CAPABILITY_ENGINES, packageEngineCapabilities } from "../../helpers/package-engine-capabilities";
 
 mock.module("@/components/ui/tooltip", () => ({
   TooltipProvider: ({ children }: { children: React.ReactNode }) => React.createElement("div", {}, children),
@@ -20,23 +17,11 @@ mock.module("@/components/ui/tooltip", () => ({
   TooltipContent: ({ children }: { children: React.ReactNode }) => React.createElement("div", {}, children),
 }));
 
-// Each engine's own declaration, read from the provider rather than written here (#1424).
-const config = { name: "t", host: "localhost", port: 1, database: "app", createdAt: new Date(0) };
-const postgresCaps = new PostgresProvider({ ...config, id: "pg", type: "postgres" }).getCapabilities();
-const sqliteCaps = new SQLiteProvider({
-  ...config,
-  id: "sqlite",
-  type: "sqlite",
-  database: ":memory:",
-}).getCapabilities();
+// Each engine's own declaration, composed from its package's record as provider-meta answers it, rather than written
+// here (#1424): PostgreSQL's served record and a planted package engine's.
+const postgresCaps = publishedEngine("postgres").capabilities;
 const enginesWithoutKill: [string, ProviderCapabilities][] = [
-  ["SQLite", sqliteCaps],
-  ["Redis", new RedisProvider({ ...config, id: "redis", type: "redis" }).getCapabilities()],
-  [
-    "Cassandra",
-    new CassandraProvider({ ...config, id: "cassandra", type: "cassandra", localDataCenter: "dc1" }).getCapabilities(),
-  ],
-  ["Druid", new DruidProvider({ ...config, id: "druid", type: "druid" }).getCapabilities()],
+  ["A planted package engine", packageEngineCapabilities(PLANTED_CAPABILITY_ENGINES.plain)],
 ];
 
 function makeData(): MonitoringData {
@@ -277,16 +262,6 @@ describe("Terminate is offered only where the server accepts it", () => {
     });
   }
 
-  test("the Studio process SQLite lists as its one session gets none", () => {
-    const data = {
-      ...makeData(),
-      activeSessions: [
-        { pid: 4242, user: "sqlite", database: "app.db", state: "active", query: "", duration: "N/A", durationMs: 0 },
-      ],
-    } as MonitoringData;
-    expect(terminateLabels(sqliteCaps, data)).toEqual([]);
-  });
-
   test("capabilities that have not arrived offer none", () => {
     expect(terminateLabels(undefined)).toEqual([]);
   });
@@ -341,11 +316,11 @@ describe("a refused activeSessions read", () => {
   });
 });
 
-// #D48. "No active sessions found." reads as "nothing is running right now", which is
-// false on an engine that publishes no session list and can never show a row. Both
-// branches are pinned so the fallback cannot quietly become the only path again.
-describe("an engine that publishes no session list says so in its own words", () => {
-  const DUCKDB = "DuckDB publishes no session list - there is no duckdb_connections() table function.";
+// #D48. "No active sessions found." reads as "no session is open right now", which
+// misleads on an engine whose offered list is something else, such as one that lists running
+// statements. Both branches are pinned so the fallback cannot quietly become the only path again.
+describe("an engine whose session list is something else says so in its own words", () => {
+  const DECLARED = `No statement is running (${crypto.randomUUID()}).`;
 
   afterEach(() => {
     cleanup();
@@ -358,11 +333,11 @@ describe("an engine that publishes no session list says so in its own words", ()
         data={data}
         loading={false}
         onKillSession={mock(async () => true)}
-        labels={{ sessionsEmptyState: DUCKDB } as ProviderLabels}
+        labels={{ sessionsEmptyState: DECLARED } as ProviderLabels}
       />,
     );
 
-    expect(queryByText(DUCKDB)).not.toBeNull();
+    expect(queryByText(DECLARED)).not.toBeNull();
     expect(queryByText("No active sessions found.")).toBeNull();
   });
 
@@ -389,12 +364,12 @@ describe("an engine that publishes no session list says so in its own words", ()
         }
         loading={false}
         onKillSession={mock(async () => true)}
-        labels={{ sessionsEmptyState: DUCKDB } as ProviderLabels}
+        labels={{ sessionsEmptyState: DECLARED } as ProviderLabels}
       />,
     );
 
     expect(getByTestId("panel-unavailable-message").textContent).toBe("permission denied");
-    expect(queryByText(DUCKDB)).toBeNull();
+    expect(queryByText(DECLARED)).toBeNull();
   });
 });
 
@@ -505,11 +480,6 @@ describe("session cards count the classified activity, not the engine's own word
       ...listedSession("running", "waiting")!,
     ]);
     expect(result).toMatchObject({ active: "1", idle: "1", inTx: "0", wait: "1" });
-  });
-
-  test("Redis flag N counts as idle and a blocked client as waiting", () => {
-    const result = cards([...listedSession("N", "idle")!, ...listedSession("b", "waiting")!]);
-    expect(result).toMatchObject({ active: "0", idle: "1", inTx: "0", wait: "1" });
   });
 
   test("a list the engine did not classify reads N/A on every card, above the rows it did return", () => {

@@ -10,9 +10,11 @@ import {
 } from "@/lib/agent/execution-policy";
 import { decodeHistoryCursor, type AgentHistoryCursor } from "@/lib/agent/history";
 import { threadContextMaxCharsFor } from "@/lib/agent/models";
-import { agentPosture } from "@/lib/agent/posture";
+import { servedAvailabilityTables } from "@/lib/agent/languages/server";
+import { startRefusalSentence } from "@/lib/agent/posture";
+import { servedClientCatalog } from "@/lib/catalog/served-client-catalog";
 import type { AgentRunStatusReport } from "@/lib/agent/run-service";
-import { AgentRunStoreError } from "@/lib/agent/run-store";
+import { AgentRunStoreError, AgentRunUnavailableError } from "@/lib/agent/run-store";
 import { driveAgentRun, getAgentRunService } from "@/lib/agent/runtime";
 import { threadContextFor } from "@/lib/agent/thread-context";
 import {
@@ -28,16 +30,17 @@ import {
   type AgentThreadHeader,
 } from "@/lib/agent/types";
 import { createErrorResponse } from "@/lib/api/errors";
-import { createDatabaseProvider, getOrCreateProvider } from "@/lib/db";
-import { catalogSessionConnection } from "@/lib/db/catalog-scope";
-import { READ_ROOTS_REQUIRED, READ_ROOTS_REQUIRED_SENTENCE } from "@/lib/db/compatibility";
-import { editorProvider } from "@/lib/api/editor-provider";
+import { openWithinBudget } from "@/lib/api/editor-query";
+import { editorExecutionContext } from "@/lib/api/execution-context";
+import { catalogSessionConnection, servesCatalogSessions } from "@/lib/db/catalog-scope";
+import { READ_ROOTS_REQUIRED_SENTENCE } from "@/lib/db/compatibility";
+import { admitCatalog } from "@/lib/db/factory";
+import { packageConnectBudget } from "@/lib/provider-host/open-context";
 import { resolveConfig } from "@/lib/llm/utils/config";
 import { guardRoute } from "@/lib/api/require-session";
-import { getDBConfig } from "@/lib/db-ui-config";
 import { logger } from "@/lib/logger";
-import { resolveConnection } from "@/lib/seed/resolve-connection";
-import type { DatabaseConnection } from "@/lib/types";
+import { resolveServedConnection } from "@/lib/seed/resolve-connection";
+import { connectionTextScrub, type ProviderTextScrub } from "@/lib/db/operations/provider-text";
 
 /**
  * Opens an agent run (#329 T9).
@@ -79,7 +82,8 @@ import type { DatabaseConnection } from "@/lib/types";
  *    has no read-only statement path**, from the connection's own type and before a run
  *    id exists (#512). It is the one refusal here that is about the
  *    DATABASE rather than the request's own consistency, and it is narrowed by the
- *    workflow: `operations` sends no statement, so it opens on every engine.
+ *    workflow: `operations` sends no statement, so it opens on every engine that offers
+ *    agent mode a curated reading.
  *  - **Auto-execute is fixed at start, and that is the reason it is a run field at
  *    all.** It is what the run may hand to the editor to RUN, on a path with none of
  *    the agent's own bounds, so it is decided once by the request that opens the run
@@ -197,15 +201,6 @@ export async function GET(req: Request) {
   }
 }
 
-/** Whether the connection reaches a whole server (#1530); a record that cannot be built declares nothing. */
-async function reachesWholeServer(connection: DatabaseConnection): Promise<boolean> {
-  try {
-    return (await createDatabaseProvider(connection)).getCapabilities().catalogSessions === true;
-  } catch {
-    return false;
-  }
-}
-
 export async function POST(req: Request) {
   const guard = await guardRoute({ route: ROUTE, bucket: "ai", request: req });
   if ("response" in guard) return guard.response;
@@ -217,6 +212,11 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "The agent runtime is not enabled on this server" }, { status: 404 });
   }
 
+  // Set once the connection resolves: from then on a session may open (the database the run reads, on the
+  // connection's own credential), so a failure answered below passes core's scrub of every provider of that
+  // connection ("any") to `createErrorResponse`, which keeps the failure's own status, code, kind and outcome when its
+  // text is withheld.
+  let scrub: ProviderTextScrub | undefined;
   try {
     let body: Record<string, unknown>;
     try {
@@ -311,14 +311,15 @@ export async function POST(req: Request) {
       return badRequest("catalog must be a non-empty string when provided");
     }
 
-    const connection = await resolveConnection({ connectionId }, guard.session);
+    const { connection, engine } = await resolveServedConnection({ connectionId }, guard.session);
+    scrub = connectionTextScrub(connection, undefined, "any");
 
     /*
       An engine whose provider implements no read-only statement path,
       refused at the point the run is OPENED (#512).
 
-      Driven live on 2026-08-15 before this existed: a run on the bundled `libredb`
-      sample opened, captured a schema, drafted a statement, called `run_read_query` and
+      Driven live on 2026-08-15 before this existed: a run on a bundled sample whose
+      engine has no read-only statement path opened, captured a schema, drafted a statement, called `run_read_query` and
       ended `failed` with `engine-unsupported`. Every word of that failure was true and
       none of it needed the model — `queryReadOnly` is a property of the provider, known
       from the connection this route has just resolved, and nothing about the objective
@@ -330,29 +331,41 @@ export async function POST(req: Request) {
 
        - **The MODE.** Plan mode drafts on every engine and executes nothing it drafts,
          so an unsupported engine is no reason to refuse one.
-       - **The WORKFLOW.** `operations` sends no statement at all, and refusing it would
-         withhold a workflow that runs on every engine over a claim that is not true of
-         it (#411) — which is the same reason the rail's amber pre-start card does not
-         gate Start. The workflow has to be known first, and under Automatic it is: the
-         rail classifies at `POST /api/agent/classify` and names the workflow in this
-         request, so the refusal lands after the classify call and before the open.
-       - **The ENGINE'S LANGUAGE**, from `AGENT_STATEMENT_LANGUAGE`, keyed by type-id
-         and held by `tests/unit/lib/agent/agent-manifest.test.ts` to every provider
-         that has `queryReadOnly`, the factory's own gate. Read here rather than probed
+       - **The WORKFLOW.** `operations` sends no statement at all, and refusing it for
+         want of a statement path would withhold a workflow over a claim that is not true
+         of it (#411), which is the same reason the rail's amber pre-start card does not
+         gate Start. It is refused only on an engine that offers agent mode no curated
+         reading, with the `agent-readings` requirement's sentence. The workflow has to be
+         known first, and under Automatic it is: the rail classifies at
+         `POST /api/agent/classify` and names the workflow in this request, so the
+         refusal lands after the classify call and before the open.
+       - **The ENGINE'S LANGUAGE**, from Studio's grant in the connection's engine record
+         (`grants.statementLanguage`). Read here rather than probed
          off a constructed provider, because a construction is not free on the engines
          this refusal is about: on a single-writer file the second handle throws rather
-         than opening (B49), and it is the same record the rail and the safety strip
+         than opening (B49), and it is the same grant the rail and the safety strip
          read, so the notice and the refusal cannot disagree about which engines they
          are talking about.
+       - **The REVIEW**, the engine record's `grants.agentExecution`, the grant the
+         provider factory's statement profiles and the core read path read again at run time. An
+         engine whose language would open the run but whose record grants no agent execution, or
+         that requests a language its record does not grant, is answered with `notReviewedSentence`,
+         naming it, and naming the operations workflow only where it opens. Read after the language,
+         so an engine with neither keeps the no-adapter sentence below.
+       - **The READ-ONLY STATEMENT SESSION**, the engine record's `offers.readOnlyStatements`. An
+         engine whose record grants agent execution and whose provider package takes no read-only
+         execute is answered with `noStatementSessionSentence`, naming it.
        - **The VARIANT and what it requires.** A language may have no variant of the
          workflow, or a variant whose tools need a reading this engine does not serve;
          either is refused with the manifest's own sentence.
 
-      An engine with no language is answered with the posture's sentence, which is the one
-      the rail's own amber card shows as its reason: it names the engines that DO have
-      such a path, that `operations` runs here, and that plan mode drafts here, so a
-      refused user is told both ways forward rather than a third phrasing of the same
-      fact. The other two refusals carry the same marker, because they are the same kind
+      An engine with no language is answered with `noAdapterSentence`, the body of the
+      posture the rail's own amber card shows as its reason: it names the
+      engines of the served catalog that DO have such a path, that `operations` runs here
+      where it opens, and that plan mode
+      drafts here, so a refused user is told both ways forward rather than a third phrasing
+      of the same fact. Every refusal names the engine by its record's display name
+      (`startRefusalSentence`). The other three refusals carry the same marker, because they are the same kind
       of fact: the request has to change its workflow, its mode or its connection.
 
       Ahead of `admitAgentModel` on purpose: that gate probes the configured model,
@@ -366,39 +379,39 @@ export async function POST(req: Request) {
       is the same status the route's other cross-field refusal (`autoExecute` on a
       workflow that presents no answer) answers with.
     */
-    const availability = workflowAvailability(mode as AgentRunMode, requestedWorkflow, connection.type);
+    const availability = workflowAvailability(
+      mode as AgentRunMode,
+      requestedWorkflow,
+      engine,
+      servedAvailabilityTables(),
+    );
     if (!availability.open) {
       return badRequest(
-        availability.cause === "no-adapter"
-          ? agentPosture({
-              mode: "agent",
-              engine: connection.type,
-              engineLabel: getDBConfig(connection.type).label,
-              handover: false,
-            }).body
-          : availability.sentence,
+        startRefusalSentence(availability, engine, servedClientCatalog().catalog),
         // The only refusal here that a client can already be explaining for itself, so
         // the only one that carries a code (#513).
         "engine-unsupported",
       );
     }
     /*
-      An engine agent mode reads only beneath read roots its seed declares (READ_ROOTS_REQUIRED), on a connection that
-      declares none: refused here, before a run exists, for the reason the engine refusal above is. The provider would
-      refuse the profile at its first acquisition, but an engine that declares no object kinds is grounded without one,
-      so without this the run would open, take its first model turn and fail at its first read. Only a workflow that
-      sends statements in agent mode: plan mode and the operations workflow read nothing beneath roots, and open.
+      An engine agent mode reads only beneath read roots its seed declares (its engine record's `readRootsRequired`
+      grant, read from the record the served resolve answered), on a connection that declares none: refused here, before a run exists,
+      for the reason the engine refusal above is. The provider would refuse the profile at its first acquisition, but
+      an engine that declares no object kinds is grounded without one, so without this the run would open, take its
+      first model turn and fail at its first read. Only a workflow that sends statements in agent mode: plan mode and
+      the operations workflow read nothing beneath roots, and the roots decide neither (the operations workflow opens
+      where the engine offers agent mode a curated reading).
     */
     if (
       mode === "agent" &&
       AGENT_WORKFLOW_SENDS_STATEMENTS[requestedWorkflow] &&
-      READ_ROOTS_REQUIRED[connection.type] &&
+      engine.grants.readRootsRequired &&
       connection.agentReadRoots === undefined
     ) {
       return badRequest(READ_ROOTS_REQUIRED_SENTENCE, "read-roots-required");
     }
-    // The hand-over replays the answer's statement in the user's editor; a variant that cannot auto-execute (every
-    // kubectl variant: a kubectl answer is never run on the editor's terms) refuses the setting rather than persisting
+    // The hand-over replays the answer's statement in the user's editor; a variant that cannot auto-execute (a
+    // command-line variant whose answer is never run on the editor's terms) refuses the setting rather than persisting
     // a run that would promise it. The workflow check above answers before the connection is resolved; this one is
     // the engine's, read from the same variant the rail and the system prompt read.
     if (autoExecute === true && availability.variant?.canAutoExecute !== true) {
@@ -411,20 +424,31 @@ export async function POST(req: Request) {
       ON A SERVER-LEVEL CONNECTION A RUN READS ONE DATABASE (#1530), named in `catalog` and
       decided here, once: the connection itself names none, and a run that walked every
       database on the server to ground itself would open a session in each. Required exactly
-      when the declaration says so, read without connecting the way provider-meta reads it,
-      and a database the role cannot open is refused before the run exists rather than after
-      its first drive fails to connect.
+      where the connection serves catalog sessions (`servesCatalogSessions`: its record grants
+      the server level, and it leaves the level's field empty and names no connection string), and refused on
+      every other connection. The catalog is admitted on the server session's listing
+      (`admitCatalog`) before the run exists, so a database the connection cannot open (one
+      the package's listing leaves out, a template among them) is refused here rather than
+      after the run's first drive. The admission waits within the engine's connect budget and
+      the request's own signal: a client that leaves is answered 499 at once and an open past
+      the budget 504, both not-sent, and no run is opened.
     */
-    const serverLevel = await reachesWholeServer(connection);
-    if (serverLevel !== (catalog !== undefined)) {
+    const serverLevel = servesCatalogSessions(engine, connection);
+    if (serverLevel && catalog === undefined) {
       return badRequest(
-        serverLevel
-          ? "This connection reaches every database on its server: name the database the run reads in catalog"
-          : "catalog names a database only on a connection that reaches a whole server, and this one names its own",
+        "This connection reaches every database on its server: name the database the run reads in catalog",
+      );
+    }
+    if (!serverLevel && catalog !== undefined) {
+      return badRequest(
+        "catalog names a database only on a connection that reaches a whole server, and this one names its own",
       );
     }
     if (catalog !== undefined) {
-      await editorProvider(guard.session, connection, catalog);
+      const execution = editorExecutionContext(guard.session, connection);
+      await openWithinBudget(req.signal, packageConnectBudget(engine), (wait) =>
+        admitCatalog(connection, engine, execution, catalog, wait),
+      );
     }
 
     /*
@@ -436,7 +460,8 @@ export async function POST(req: Request) {
       itself, which is why this is that function and not a hash of the record.
     */
     const connectionIdentityOfRun = connectionIdentity(
-      catalog === undefined ? connection : catalogSessionConnection(connection, catalog),
+      catalog === undefined ? connection : catalogSessionConnection(engine, connection, catalog),
+      engine.connection.agentIdentityFields,
     );
 
     /*
@@ -505,8 +530,16 @@ export async function POST(req: Request) {
           // this server and says nothing about the id at all. Neither reaches the caller
           // as a distinction, and neither stops the run. Recorded rather than logged
           // because a fail-open decision has to carry its reason as data.
-          failed =
-            error instanceof AgentRunStoreError && error.reasonCode === "INVALID_RUN_ID" ? "unavailable" : "error";
+          // A ledger naming an id this Studio does not have is the owner's unreadable
+          // run, and anyone else's run that is not theirs: its persisted actor decides,
+          // so the 202 body tells no one else that such a run exists.
+          if (error instanceof AgentRunUnavailableError) {
+            failed = error.actor.sessionId === guard.session.username ? "error" : "unavailable";
+          } else if (error instanceof AgentRunStoreError && error.reasonCode === "INVALID_RUN_ID") {
+            failed = "unavailable";
+          } else {
+            failed = "error";
+          }
         }
         if (
           failed === null &&
@@ -559,9 +592,9 @@ export async function POST(req: Request) {
       // the request that predates the field, so a run that starts its own conversation
       // writes the same bytes a run opened before conversations existed did.
       ...(thread === undefined ? {} : { thread }),
-      // The language and the verifier the run was opened under, each written only where it
-      // differs from what its absence reads as, so an SQL run's header keeps its bytes.
-      ...persistedRunFacts(mode as AgentRunMode, requestedWorkflow, availability),
+      // The connection's engine, and the language and the verifier the run was opened under,
+      // the last two written only where they differ from what their absence reads as.
+      ...persistedRunFacts(mode as AgentRunMode, requestedWorkflow, connection.type, availability),
       actor: { sessionId: guard.session.username, role: guard.session.role },
       connectionId: connection.id,
       // The database this run is ACTUALLY reading, written unconditionally - including
@@ -581,7 +614,7 @@ export async function POST(req: Request) {
     // that dies leaves a run that CAN be resumed — POST /api/agent/drive does
     // exactly that, and the local resume sweep (#1000) now asks for one on its
     // own, so a process that dies mid-run leaves it running only until the
-    // sweep's next pass finds it stale (`docs/BACKLOG.md` B9 for what that
+    // sweep's next pass finds it stale (backlog B9 for what that
     // still does not cover).
     void driveAgentRun(record.runId).catch((error: unknown) => {
       logger.error("Agent run drive ended in failure", error, { route: "api/agent/runs", runId: record.runId });
@@ -608,6 +641,6 @@ export async function POST(req: Request) {
       { status: 202 },
     );
   } catch (error) {
-    return createErrorResponse(error, { route: "api/agent/runs" });
+    return createErrorResponse(error, { route: "api/agent/runs", scrub });
   }
 }

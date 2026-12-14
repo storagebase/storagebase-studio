@@ -1,17 +1,24 @@
+import { storedFieldClasses } from "@/lib/db/stored-field-classes";
 import { logger } from "@/lib/logger";
-import { decryptConnections, encryptConnections } from "./connection-secrets";
-import { encryptSecret, readSecret } from "./encryption";
+import { decryptConnections, encryptConnections, type OmittedSecret } from "./connection-secrets";
+import { readStoredSecret, sealSecret } from "./encryption";
+import { type AccountFactorField, accountBinding } from "./envelope-binding";
+import { requiresVersionTwo, VERSION_TWO_NOT_RECORDED } from "./envelope-settings";
 import type {
   AccountUpdateOptions,
   AccountWriteOptions,
+  CredentialEnvelopeState,
   PasskeyMatch,
   PasskeyRegistrationWrite,
   PasskeyRemovalWrite,
   PasskeySignInWrite,
+  SealableStorageProvider,
   ServerStorageProvider,
   StorageCollection,
   StorageData,
   StoredAccount,
+  StoredCredentialRewrite,
+  StoredCredentialRewriteResult,
   StoredPasskey,
 } from "./types";
 import type { DatabaseConnection } from "@/lib/types";
@@ -23,13 +30,26 @@ import type { DatabaseConnection } from "@/lib/types";
  * drift, a third provider inherits the control instead of having to remember it, and the
  * ciphertext stays portable so copying rows from a SQLite store into PostgreSQL still opens.
  * Neither shipped provider knows this exists; both simply receive a connection list whose secret
- * fields are already sealed and JSON.stringify it into their `data` column.
+ * fields are already sealed and JSON.stringify it into their `data` column. The list comes from the callback each
+ * calls with the list as stored, inside the transaction that writes it (`SealableStorageProvider`), since a record
+ * whose engine is unserved is checked against the values the store already holds.
  *
  * Of the collections, only `connections` is touched. No other collection carries a credential
  * field: history and saved_queries hold SQL text (the product's data, not its secrets), audit_log
  * is already sanitized by src/lib/audit.ts, and the remaining eight hold metadata. Of the account
  * registry, only the TOTP secrets are sealed (see openFactor below). Nothing passkey-related is
  * sealed: a public key, a user handle and a name are not secrets.
+ *
+ * Every value is sealed for its place (./envelope-binding.ts): a connection's for the row's owner
+ * (the `userId` each method receives, which the route derived from the session), the connection's
+ * id, the field and its identity fields; a factor for the account's email and the field. A connection's fields are
+ * classified under the classes the server catalog grants its engine, read at every read and write
+ * (`storedFieldClasses` in src/lib/db/stored-field-classes.ts). Whether a
+ * version 1 envelope or an unsealed value still opens is the store's envelope state, decided ONCE, in
+ * initialize: the factory memoizes one provider per process, so a read never queries it, and a
+ * process observes another replica's re-seal at its next restart, which the re-seal procedure
+ * performs (docs/STORAGE.md, "Re-sealing the store"). With STORAGE_ENCRYPTION_REQUIRE_V2 set, the
+ * state is `v1-retired` whatever the store records.
  */
 
 const CONNECTIONS: StorageCollection = "connections";
@@ -40,17 +60,80 @@ const CONNECTIONS: StorageCollection = "connections";
  */
 export const UNDECRYPTABLE_WARNING_PREFIX = "Stored connection secrets could not be decrypted";
 
+/** Logged once per process, at initialize, while the store still opens version 1 envelopes and unsealed values. */
+export const V1_ACCEPTED_WARNING =
+  "Stored credentials still accept the version 1 envelope and unsealed values. Once every server runs this version, back up the store, start once with STORAGE_ENCRYPTION_RESEAL=true and without STORAGE_ENCRYPTION_REQUIRE_V2 to re-seal and retire version 1, then remove STORAGE_ENCRYPTION_RESEAL, set STORAGE_ENCRYPTION_REQUIRE_V2=true and start again (docs/STORAGE.md, Re-sealing the store).";
+
 /**
- * One line per read, carrying a count - not one line per field. A read happens on every page load
- * through the sync hook, and a per-field line would turn a single misconfiguration into a log
- * flood that buries the one thing the operator needs to see.
+ * Logged once per process, at initialize, when the store records version 1 as retired and STORAGE_ENCRYPTION_REQUIRE_V2
+ * is not set. A store created from nothing records the same row a re-seal writes, and nothing tells the two apart, so
+ * the line names no re-seal step: with STORAGE_ENCRYPTION_RESEAL set, the boot step logs its own removal line
+ * (./reseal-at-boot.ts).
  */
-function reportUndecryptable(count: number): void {
-  if (count === 0) return;
+export const RETIRED_IN_STORE_WARNING =
+  "This store refuses version 1 envelopes and unsealed values because its storage_meta row credential_envelope records version 1 as retired, and nothing but that row holds it: set STORAGE_ENCRYPTION_REQUIRE_V2=true and start again, to have the server refuse them whatever the store holds (docs/STORAGE.md, Requiring version 2).";
+
+const UNOPENABLE_ADVICE =
+  "A value marked unopenable does not open for the place it is stored in with the current key: restore the previous JWT_SECRET (or STORAGE_ENCRYPTION_KEY) BEFORE the app writes again, or re-enter the affected credentials.";
+const RETIRED_ADVICE =
+  "A value marked retired is a version 1 or unsealed value, which this store refuses since STORAGE_ENCRYPTION_RESEAL retired version 1, or because STORAGE_ENCRYPTION_REQUIRE_V2 is set. One a re-seal run with leave-unopened left because the key then in use did not open it, or one an older server wrote after a downgrade, comes back by deleting the store's storage_meta row credential_envelope with every server stopped and re-sealing under the key that sealed it in one start with STORAGE_ENCRYPTION_RESEAL set and STORAGE_ENCRYPTION_REQUIRE_V2 not set, then setting STORAGE_ENCRYPTION_REQUIRE_V2 again; any other one is re-entered (docs/STORAGE.md, Values refused as retired after the re-seal).";
+const MIXED_ADVICE =
+  "A value marked mixed is a version 1 or unsealed value in a connection whose other values are sealed as v2, which this version never writes: it was put there outside Studio, so re-enter the affected credentials.";
+const NOT_TEXT_ADVICE =
+  "A value marked not-text is a number, a boolean, a list or an object where a credential is stored as text: it was put there outside Studio, so re-enter the affected credentials.";
+const ENGINE_UNSERVED_ADVICE =
+  "A value marked engine-unserved is a field of a connection whose engine this server does not serve (its provider package is missing or refused), which only that engine classifies: the connection is kept exactly as stored, and opens once its engine is served again.";
+const UNBINDABLE_ADVICE =
+  "A value marked unbindable belongs to a connection whose id or identity fields nest deeper than any connection does, so no sealed value can be bound to it: delete that connection and create it again.";
+
+const USED_BEFORE_INITIALIZE =
+  "Stored credentials were read or written before initialize: the store's envelope state is read there, so call initialize() first.";
+
+/** An id as a report line names it: a string as it is, any other JSON value as its JSON text. */
+function idText(id: unknown): string {
+  return typeof id === "string" ? id : JSON.stringify(id);
+}
+
+/**
+ * One line per read, naming every omitted value as `<connection id> <field path> (<reason>)`, not
+ * one line per field. A read happens on every page load through the sync hook, and a per-field line
+ * would turn a single misconfiguration into a log flood that buries the one thing the operator
+ * needs to see. The advice follows the reasons present.
+ */
+function reportOmitted(omitted: OmittedSecret[]): void {
+  if (omitted.length === 0) return;
+  const names = omitted.map(({ id, path, reason }) => `${idText(id)} ${path} (${reason})`).join(", ");
+  const advice = (
+    [
+      ["unopenable", UNOPENABLE_ADVICE],
+      ["retired", RETIRED_ADVICE],
+      ["mixed", MIXED_ADVICE],
+      ["not-text", NOT_TEXT_ADVICE],
+      ["unbindable", UNBINDABLE_ADVICE],
+      ["engine-unserved", ENGINE_UNSERVED_ADVICE],
+    ] as const
+  )
+    .filter(([reason]) => omitted.some((entry) => entry.reason === reason))
+    .map(([, line]) => line);
   logger.warn(
-    `${UNDECRYPTABLE_WARNING_PREFIX}: ${count} field(s) were omitted. Restore the previous JWT_SECRET (or STORAGE_ENCRYPTION_KEY) BEFORE the app writes again, or re-enter the affected credentials.`,
+    `${UNDECRYPTABLE_WARNING_PREFIX}: ${omitted.length} field(s) were omitted: ${names}. ${advice.join(" ")}`,
     { provider: "storage-encryption" },
   );
+}
+
+/**
+ * The connection list a write is checked against, from the `data` text of the user's stored `connections` row: null
+ * when there is none, or when the text does not parse, which a read takes for no list either (`getCollection` of each
+ * shipped provider), so such a row is replaced by the write as before. Checked against no list, a record whose engine
+ * is unserved has no stored value to equal, so this reading lets through no value a parsed list would refuse.
+ */
+function storedConnectionList(stored: string | null): unknown {
+  if (stored === null) return null;
+  try {
+    return JSON.parse(stored) as unknown;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -62,39 +145,89 @@ function reportUndecryptable(count: number): void {
  */
 const UNOPENABLE_FACTOR = "!unopenable";
 
-function sealFactor(value: string | null): string | null {
-  return value === null ? null : encryptSecret(value);
+function sealFactor(value: string | null, email: string, field: AccountFactorField): string | null {
+  return value === null ? null : sealSecret(value, accountBinding(email).field(field));
 }
 
-function openFactor(value: string | null, email: string): string | null {
+function openFactor(
+  value: string | null,
+  email: string,
+  field: AccountFactorField,
+  state: CredentialEnvelopeState,
+): string | null {
   if (value === null) return null;
-  const result = readSecret(value);
-  if (result.kind !== "undecryptable") return result.value;
+  const read = readStoredSecret(value, accountBinding(email).field(field), state);
+  if (read.kind === "opened") return read.value;
   logger.error(
-    `The stored second factor of ${email} does not open with the current storage key, so the account cannot sign in until an admin clears it. Restore the previous JWT_SECRET (or STORAGE_ENCRYPTION_KEY) to recover it.`,
+    `The stored second factor of ${email} (${field}) does not open for this account (${read.reason}), so the account cannot sign in until an admin clears it. For unopenable, restore the previous JWT_SECRET (or STORAGE_ENCRYPTION_KEY) to recover it.`,
     undefined,
     { provider: "storage-encryption" },
   );
   return UNOPENABLE_FACTOR;
 }
 
+/** Seals both factors for the account's email on every insert and update. The email never changes (updateAccount does not rename). */
 function sealAccount(account: StoredAccount): StoredAccount {
-  return { ...account, totpSecret: sealFactor(account.totpSecret), totpPending: sealFactor(account.totpPending) };
-}
-
-function openAccount(account: StoredAccount): StoredAccount {
   return {
     ...account,
-    totpSecret: openFactor(account.totpSecret, account.email),
-    totpPending: openFactor(account.totpPending, account.email),
+    totpSecret: sealFactor(account.totpSecret, account.email, "totpSecret"),
+    totpPending: sealFactor(account.totpPending, account.email, "totpPending"),
+  };
+}
+
+function openAccount(account: StoredAccount, state: CredentialEnvelopeState): StoredAccount {
+  return {
+    ...account,
+    totpSecret: openFactor(account.totpSecret, account.email, "totpSecret", state),
+    totpPending: openFactor(account.totpPending, account.email, "totpPending", state),
   };
 }
 
 class CredentialEncryptingProvider implements ServerStorageProvider {
-  constructor(private readonly inner: ServerStorageProvider) {}
+  /** The store's envelope state, read once by initialize; null before it. */
+  private state: CredentialEnvelopeState | null = null;
 
-  initialize(): Promise<void> {
-    return this.inner.initialize();
+  constructor(private readonly inner: SealableStorageProvider) {}
+
+  /**
+   * Opens the inner store and decides the envelope state for the life of this provider. With
+   * STORAGE_ENCRYPTION_REQUIRE_V2 set, the state is `v1-retired` whatever the store's marker says, and a store with no
+   * marker is refused by name whatever STORAGE_ENCRYPTION_RESEAL says, so no re-seal runs on it (./reseal-at-boot.ts).
+   * Without the setting, the marker decides.
+   */
+  async initialize(): Promise<void> {
+    const required = requiresVersionTwo();
+    await this.inner.initialize();
+    const recorded = await this.inner.readEnvelopeState();
+    if (required) {
+      if (recorded === "v1-accepted") throw new Error(VERSION_TWO_NOT_RECORDED);
+      this.state = "v1-retired";
+      return;
+    }
+    this.state = recorded;
+    logger.warn(recorded === "v1-accepted" ? V1_ACCEPTED_WARNING : RETIRED_IN_STORE_WARNING, {
+      provider: "storage-encryption",
+    });
+  }
+
+  /** The state initialize read; a read or a connection write before it is refused rather than guessed. */
+  private envelopeState(): CredentialEnvelopeState {
+    if (this.state === null) throw new Error(USED_BEFORE_INITIALIZE);
+    return this.state;
+  }
+
+  readEnvelopeState(): Promise<CredentialEnvelopeState> {
+    return this.inner.readEnvelopeState();
+  }
+
+  /** The re-seal, in the inner store; once it succeeds, this process reads version 1 as retired at once. */
+  async rewriteStoredCredentials(
+    rewrite: StoredCredentialRewrite,
+    backupLabel: string,
+  ): Promise<StoredCredentialRewriteResult> {
+    const result = await this.inner.rewriteStoredCredentials(rewrite, backupLabel);
+    this.state = "v1-retired";
+    return result;
   }
 
   isHealthy(): Promise<boolean> {
@@ -106,43 +239,70 @@ class CredentialEncryptingProvider implements ServerStorageProvider {
   }
 
   async getAllData(userId: string): Promise<Partial<StorageData>> {
+    const state = this.envelopeState();
     const data = await this.inner.getAllData(userId);
     if (!data.connections) return data;
-    const { connections, undecryptable } = decryptConnections(data.connections);
-    reportUndecryptable(undecryptable);
+    const { connections, omitted } = decryptConnections(userId, data.connections, state, storedFieldClasses);
+    reportOmitted(omitted);
     return { ...data, connections };
   }
 
   async getCollection<K extends StorageCollection>(userId: string, collection: K): Promise<StorageData[K] | null> {
+    const state = this.envelopeState();
     const value = await this.inner.getCollection(userId, collection);
     if (collection !== CONNECTIONS || value === null) return value;
     // TypeScript cannot narrow StorageData[K] from a runtime comparison on K, so the two casts are
     // unavoidable; the runtime guard above is what makes them sound.
-    const { connections, undecryptable } = decryptConnections(value as DatabaseConnection[]);
-    reportUndecryptable(undecryptable);
+    const { connections, omitted } = decryptConnections(
+      userId,
+      value as DatabaseConnection[],
+      state,
+      storedFieldClasses,
+    );
+    reportOmitted(omitted);
     return connections as StorageData[K];
   }
 
   setCollection<K extends StorageCollection>(userId: string, collection: K, data: StorageData[K]): Promise<void> {
     if (collection !== CONNECTIONS) return this.inner.setCollection(userId, collection, data);
-    const sealed = encryptConnections(data as DatabaseConnection[]) as StorageData[K];
-    return this.inner.setCollection(userId, collection, sealed);
+    return this.writeConnections(userId, {}, data as DatabaseConnection[]);
   }
 
   mergeData(userId: string, data: Partial<StorageData>): Promise<void> {
     if (!data.connections) return this.inner.mergeData(userId, data);
-    return this.inner.mergeData(userId, { ...data, connections: encryptConnections(data.connections) });
+    const { connections, ...others } = data;
+    return this.writeConnections(userId, others, connections);
+  }
+
+  /**
+   * Every connection list is written here: sealed by `encryptConnections` against the list as stored, which the inner
+   * store reads in the same transaction it writes in (`SealableStorageProvider.mergeOverStoredConnections`), so no
+   * write lands between that read and this one. The write opens a sealed value a client hands back as a read would,
+   * so it takes the envelope state initialize read, before the store operation starts: a write before initialize is
+   * refused as a read is.
+   */
+  private async writeConnections(
+    userId: string,
+    others: Omit<Partial<StorageData>, "connections">,
+    connections: DatabaseConnection[],
+  ): Promise<void> {
+    const state = this.envelopeState();
+    return this.inner.mergeOverStoredConnections(userId, others, (stored) =>
+      encryptConnections(userId, connections, state, storedFieldClasses, storedConnectionList(stored)),
+    );
   }
 
   // Account rows: the password hash is already a KDF output and passes through. The TOTP secret
   // is not: it is the shared key that mints codes, so it is sealed like a connection password.
   async listAccounts(): Promise<StoredAccount[]> {
-    return (await this.inner.listAccounts()).map(openAccount);
+    const state = this.envelopeState();
+    return (await this.inner.listAccounts()).map((account) => openAccount(account, state));
   }
 
   async getAccount(email: string): Promise<StoredAccount | null> {
+    const state = this.envelopeState();
     const account = await this.inner.getAccount(email);
-    return account ? openAccount(account) : null;
+    return account ? openAccount(account, state) : null;
   }
 
   insertAccount(account: StoredAccount): Promise<void> {
@@ -190,6 +350,6 @@ class CredentialEncryptingProvider implements ServerStorageProvider {
   }
 }
 
-export function withCredentialEncryption(provider: ServerStorageProvider): ServerStorageProvider {
+export function withCredentialEncryption(provider: SealableStorageProvider): ServerStorageProvider {
   return new CredentialEncryptingProvider(provider);
 }

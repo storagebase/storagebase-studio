@@ -12,7 +12,9 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { applicableKinds, declaredLevels, enumerableKinds } from "@/lib/db/object-kinds";
 import type { KindCount } from "@/lib/db/types";
+import { servedEngineRecord } from "@/lib/db/server-catalog";
 import { quoteObjectPath } from "@/lib/query-generators";
+import { BackendCatalog } from "../../src/host/backend-catalog";
 import { BackendClient, BackendError } from "../../src/host/backend-client";
 import type { BackendCrash, BackendLink } from "../../src/host/backend-supervisor";
 import { ENTER_CREDENTIALS, ProfileConnectionSource } from "../../src/host/connections/connection-source";
@@ -20,7 +22,8 @@ import { ConnectionStore } from "../../src/host/connections/connection-store";
 import type { ProfileEntry } from "../../src/host/connections/profile";
 import { BindingStore } from "../../src/host/editor/bindings";
 import { cancelQuery, type EditorCommandDeps, newQuery, selectRows } from "../../src/host/editor/commands";
-import { NOTHING_TO_RUN, RUN_ANYWAY, runQuery } from "../../src/host/editor/run-query";
+import { askToRun, RUN_ANYWAY } from "../../src/host/editor/run-confirmation";
+import { NOTHING_TO_RUN, runQuery } from "../../src/host/editor/run-query";
 import { RunRegistry } from "../../src/host/editor/run-registry";
 import { RunService } from "../../src/host/editor/run-service";
 import { OpenConnections } from "../../src/host/open-connections";
@@ -61,6 +64,7 @@ import {
 import { type EngineService, psql, type RunningEngine, START_DEADLINE_MS, startEngine, stopEngine } from "./containers";
 import { ENGINES, type EngineFixture, engineFixture } from "./engines";
 import { backendRuntime, forkBackend } from "./runtime";
+import { admitShippedPackages } from "./served-catalog";
 
 const EXTENSION_ROOT = join(__dirname, "..", "..");
 const POSTURE = { allowExternalFileAccess: false };
@@ -110,6 +114,7 @@ const profileId = (service: EngineService) => `it-tree-${service}`;
 const PG_SERVER = "it-tree-pg-server";
 const PG_LATER = "it-tree-pg-later";
 const HANGING = "it-tree-hanging";
+const UNSERVED = "it-tree-unserved";
 
 /** A wire connection as the setting keeps it: its password moved to secretFields and returned as its one secret. */
 function profileOf(wire: WireConnection): { entry: ProfileEntry; secrets: Record<string, string> } {
@@ -140,6 +145,8 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
   let opened: OpenConnections;
   let store: ConnectionStore;
   let icons: EngineIcons;
+  let catalog: BackendCatalog;
+  let link: BackendLink & { onDidCrash: (listener: (crash: BackendCrash) => unknown) => { dispose(): void } };
 
   const engineOf = (service: EngineService): RunningEngine => {
     const engine = engines.get(service);
@@ -264,6 +271,7 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
 
   before(async function () {
     this.timeout(900_000);
+    await admitShippedPackages();
     const runtime = await backendRuntime();
     console.log(`runtime ${runtime.name}: ${runtime.execPath}`);
     const runId = `${process.pid}-${Date.now()}`;
@@ -281,7 +289,7 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
     for (const fixture of ENGINES) await setUp(fixture);
 
     const connection = session.connection;
-    const link: BackendLink & { onDidCrash: (listener: (crash: BackendCrash) => unknown) => { dispose(): void } } = {
+    link = {
       connection: async () => ({ connection, generation: 1, initialized }),
       generation: 1,
       state: "ready",
@@ -296,10 +304,16 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
       log: window.createOutputChannel("LibreDB tree test", { log: true }),
     });
     opened = new OpenConnections();
-    client = new BackendClient(link, new ProfileConnectionSource({ store, window, workspace }), opened);
+    // Read only at an open, once the catalog below is set.
+    client = new BackendClient(
+      link,
+      new ProfileConnectionSource({ store, catalog: () => catalog.read(), window, workspace }),
+      opened,
+    );
     const index = readEngineIndex(readFileSync(join(EXTENSION_ROOT, "media", "engines", "index.json"), "utf8"));
-    icons = new EngineIcons(Uri.file(EXTENSION_ROOT), index);
-    tree = new ConnectionsTree({ store, client, opened, link, icons, window });
+    catalog = new BackendCatalog(link, () => client.servedCatalog());
+    icons = new EngineIcons(Uri.file(EXTENSION_ROOT), index, catalog);
+    tree = new ConnectionsTree({ store, client, opened, link, catalog, icons, window });
     for (const fixture of ENGINES) {
       await add(fixture.connection(engineOf(fixture.service), profileId(fixture.service)));
     }
@@ -310,6 +324,7 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
     this.timeout(120_000);
     try {
       tree?.dispose();
+      catalog?.dispose();
       store?.dispose();
       opened?.dispose();
       if (session !== undefined && running(session)) {
@@ -570,6 +585,49 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
     }
   });
 
+  it("an expand of a type the child does not serve sends no open, and the root then shows it unavailable", async () => {
+    let opens = 0;
+    // A catalogue of its own, so no earlier case's read has kept the list: the root draws the profile as a connection
+    // until the expand reads the list from the child.
+    const fresh = new BackendCatalog(link, () => client.servedCatalog());
+    const counting = new ConnectionsTree({
+      store,
+      client: {
+        ensureOpen: (id) => {
+          opens += 1;
+          return client.ensureOpen(id);
+        },
+        listContainers: (params) => client.listContainers(params),
+        countObjects: (params) => client.countObjects(params),
+        listObjects: (params) => client.listObjects(params),
+        describeObject: (params) => client.describeObject(params),
+      },
+      opened,
+      link,
+      catalog: fresh,
+      icons,
+      window,
+    });
+    await add({ id: UNSERVED, name: "it unserved", type: "nosuchdb", createdAt: new Date(0).toISOString() });
+    try {
+      const unserved = (await counting.getChildren()).find((node) => node.id === nodeId("c", [UNSERVED]));
+      assert.ok(unserved?.node === "connection", "the unserved profile is not a connection before the list is read");
+      assert.deepEqual(await counting.getChildren(unserved), []);
+      const after = (await counting.getChildren()).find(
+        (node) => node.node === "invalid" && node.connectionId === UNSERVED,
+      );
+      assert.ok(after?.node === "invalid", "the root does not show the unserved profile unavailable");
+      assert.equal(after.unavailable, true);
+      assert.equal(after.reason, 'No provider for the connection type "nosuchdb" is installed in this LibreDB Studio.');
+      assert.equal(counting.getTreeItem(after).description, "unavailable");
+      assert.equal(opens, 0);
+    } finally {
+      counting.dispose();
+      fresh.dispose();
+      await store.remove(UNSERVED);
+    }
+  });
+
   describe("editors", () => {
     type Presented =
       | { readonly event: "started"; readonly run: RunStart }
@@ -600,6 +658,7 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
         presenter,
         opened,
         window,
+        confirm: (ask, token) => askToRun(window, ask, token),
         newQueryId: () => {
           minted += 1;
           return randomUUID();
@@ -694,52 +753,57 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
     }
 
     /** What quoteObjectPath writes for the object on its connection, and the terminator part 3's rule appends. */
-    const predicted = (connectionId: string, path: readonly string[]): string => {
+    const predicted = (connectionId: string, type: string, path: readonly string[]): string => {
       const capabilities = capabilitiesOf(connectionId);
-      return `SELECT * FROM ${quoteObjectPath(path, capabilities)}${capabilities.statementTerminator ?? ";"}`;
+      return `SELECT * FROM ${quoteObjectPath(path, servedEngineRecord(type), capabilities)}${capabilities.statementTerminator ?? ";"}`;
     };
 
     // Part 3 predicted every segment quoted; quoteObjectPath quotes a segment only where it does not read bare, as
     // the measured texts show on all three engines.
     const SELECT_ROWS_CASES: readonly {
       title: string;
+      type: string;
       id: string;
       path: () => readonly string[];
       text: () => string;
     }[] = [
       {
         title: "postgres",
+        type: "postgres",
         id: profileId("postgres"),
         path: () => ["public"],
         text: () => "SELECT * FROM public.it_tree_pk;",
       },
       {
         title: "postgres at server level",
+        type: "postgres",
         id: PG_SERVER,
         path: () => [engineOf("postgres").environment.POSTGRES_DB, "public"],
         text: () => `SELECT * FROM ${engineOf("postgres").environment.POSTGRES_DB}.public.it_tree_pk;`,
       },
       {
         title: "mysql",
+        type: "mysql",
         id: profileId("mysql"),
         path: () => engineFixture("mysql").tableContainer,
         text: () => "SELECT * FROM libredb_it.it_tree_pk;",
       },
       {
         title: "mssql",
+        type: "mssql",
         id: profileId("mssql"),
         path: () => engineFixture("mssql").tableContainer,
         text: () => "SELECT * FROM master.dbo.it_tree_pk;",
       },
     ];
 
-    for (const { title, id, path, text } of SELECT_ROWS_CASES) {
+    for (const { title, type, id, path, text } of SELECT_ROWS_CASES) {
       it(`Select Rows on ${title}'s it_tree_pk opens its SELECT and pages it by libredb.query.rowLimit (criterion 11)`, async () => {
         settings.set("libredb.query.rowLimit", 2);
         const { object } = await objectIn(await containerAt(await connectionNode(id), path()), "it_tree_pk");
         const { document, from } = await selectRowsOn(object);
         console.log(`${title}: Select Rows wrote ${JSON.stringify(document.getText())}`);
-        assert.equal(document.getText(), predicted(id, object.object.path), "part 3's rule");
+        assert.equal(document.getText(), predicted(id, type, object.object.path), "part 3's rule");
         assert.equal(document.getText(), text());
         assert.equal(document.languageId, "sql");
         const { run: started, page } = succeeded(from);
@@ -819,7 +883,7 @@ describe("the Connections tree against PostgreSQL, SQL Server, MySQL and MongoDB
     }
 
     // SQL Server refuses `SELECT * FROM master.dbo.order;` with "Incorrect syntax near the keyword 'order'.":
-    // quoteObjectPath writes a reserved word bare on SQL Server, on the web too (D388 in docs/BACKLOG.md).
+    // quoteObjectPath writes a reserved word bare on SQL Server, on the web too (D388 in the backlog).
     // This case runs again once D388 brackets a reserved word.
     it.skip("Select Rows runs on mssql's table named order (Review Focus 3, the quoting defect)", async () => {
       const container = await containerAt(

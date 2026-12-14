@@ -1,22 +1,19 @@
 /**
  * Credentials a connection type warns about, declared as data, and the readers of that data.
  *
- * One record, three readers: the connection dialog draws `credentialWarningFor`'s sentence beside the password
- * before Test Connection, through `useConnectionForm`; the seed schema refuses a `readOnly: true` seed at load
- * with `readOnlySeedRefusal` over the literal credential the file shows; and a provider whose type declares an
- * entry runs `readOnlySeedRefusal` again on a seed connection once its `${ENV}` and `${vault:...}` references
- * have resolved, before it dials. The seed schema also refuses a seed's agent credential that is a declared pair, with
- * `publishedDefaultPairWarning`. `CONNECTION_FORM` (src/lib/db/connection-form.ts) takes each type's array from here
- * by reference, so the data exists once.
+ * Each engine declares its warnings in its manifest's `connection.credentialWarnings`, which its record and its entry in
+ * the page's engine catalog hold. The connection dialog draws `credentialWarningFor`'s sentence beside the password
+ * before Test Connection, through `useConnectionForm`, over the warnings of the chosen engine's entry; the seed schema
+ * refuses a `readOnly: true` seed at load with `readOnlySeedRefusalIn` over the literal credential the file shows and
+ * the warnings of the engine record its type names; and it refuses a seed's agent credential that is a declared pair
+ * with `publishedDefaultPairWarningIn` over the same warnings.
  *
- * Pure, browser-safe and UI-free: it imports types only. It is not in src/lib/db-ui-config.ts because that
- * module imports React icon components, which the seed loader must not load, the reason the seed schema reads
- * `WRITE_REACH` from src/lib/db/compatibility.ts.
+ * Pure, browser-safe and UI-free: it imports nothing. It is not in
+ * src/lib/db-ui-config.ts because that module imports React icon components, which the seed loader must not load.
  *
  * A JWT is decoded here, locally, with `atob`: its signature is never checked and nothing is sent anywhere. The
  * sentence says what the token declares, never what a server granted, and names no claim value.
  */
-import type { DatabaseType } from "@/lib/types";
 
 export type CredentialWarning =
   | { readonly kind: "pair"; readonly user: string; readonly password: string; readonly message: string }
@@ -27,145 +24,6 @@ export type CredentialWarning =
       readonly message: string;
     }
   | { readonly kind: "no-secret"; readonly message: string };
-
-/**
- * Each connection type's declared warnings. A provider adds its own row; Milvus, Qdrant, the two InfluxDB types, Oxia,
- * Databend and S3 declare one each.
- *
- * Milvus (vector-family spec 3.12, E22): every server starts with the documented `root` pair, the default
- * survives a restart with a new configured default, and a server with authorization off, its default, accepts any
- * credential or none, so only the dialog's sentence can tell an operator, and a read-only seed with either
- * promises a boundary the server does not keep. Studio never probes or changes the credential.
- *
- * Qdrant (vector-family spec 3.12 and 4.4): a JWT is a credential the dialog can read without asking the
- * server, so a token that declares no expiry, manage access, or no access claim at all warns before Test
- * Connection; an opaque key is never probed. A server without `service.api_key`, its default, accepts any key or
- * none, so a read-only seed without a key promises a boundary the server does not keep and is refused.
- *
- * Weaviate (#1566 spec 3.6, W2): a server with `AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED`, its default, answers a
- * request with no key, so a read-only seed without a key is refused, as Qdrant's is. An API key is opaque, and an
- * OIDC access token is short-lived by design, so the dialog warns about neither.
- *
- * InfluxDB (InfluxQL) (InfluxDB spec E12, I7): a 1.x server ships with authentication off and then accepts any
- * credential or none, and an `influxdb` connection can also reach an InfluxDB 3 server started with
- * `--without-auth`, so a read-only seed without a password or token promises a boundary the server does not keep
- * and is refused. A password or token is opaque, so the dialog warns about nothing and no credential is probed.
- *
- * InfluxDB 3 (SQL) (InfluxDB spec E12, I7): a server started with `--without-auth` accepts any token or none, so
- * a read-only seed without a token is refused for the same reason. The token is opaque too: nothing warns in the
- * dialog.
- *
- * Oxia (DECISIONS O7): a JWT is a credential the dialog can read without asking the server; Oxia has no
- * authorization, so a token's claims never narrow what it reaches, and only a token without `exp` warns. No
- * `no-secret` row: a standalone server has no authentication, so a read-only seed with no token protects nothing
- * more than one with a token, and refusing it would refuse every seed of a standalone server.
- *
- * Databend (design 6.4 and 7.2, probe UC1): a `root` user whose `auth_type` is `no_password` is answered 200
- * whatever password arrives, so `root` with an empty password box signs in only as that user, and the dialog says
- * the server accepts any password for it. The `pair` kind with an empty password
- * is the row: it warns for `root` and no password, and for nothing else. A read-only seed is refused for Databend
- * already, since its `WRITE_REACH` is `open`, so the shared refusal adds no new refusal there.
- *
- * S3: MinIO and RustFS start with a documented default credential when none is configured, so the pair warns in
- * the dialog. A read-only seed with it is refused, as Milvus's is: the seed promises a boundary that rests only on
- * Studio's own refusal while the server would grant the key every write. No no-secret row: an unsigned connection is
- * anonymous to the server, which grants it only what the bucket policy grants anyone, so it promises no boundary the
- * server does not keep.
- */
-export const CREDENTIAL_WARNINGS: Readonly<Partial<Record<DatabaseType, readonly CredentialWarning[]>>> = {
-  milvus: [
-    {
-      kind: "pair",
-      user: "root",
-      password: "Milvus",
-      message:
-        "This is the documented default root credential every Milvus server starts with, and it stays valid until an administrator changes it, so anyone who knows Milvus can sign in with it. Change the root password on the server, or connect as a user of your own.",
-    },
-    {
-      kind: "no-secret",
-      message:
-        "A Milvus server with authorization off, its default, accepts any credential or none, so a read-only seed without a password promises a boundary the server does not keep.",
-    },
-  ],
-  qdrant: [
-    {
-      kind: "jwt",
-      noExp: true,
-      access: ["m", "absent"],
-      message:
-        "This token declares no expiry, or manage access to the whole server, so it stays valid, and as powerful, until the server's key changes. Prefer a read-only or collection-scoped key with an expiry.",
-    },
-    {
-      kind: "no-secret",
-      message:
-        "A Qdrant server without an API key, its default, accepts any key or none, so a read-only seed without a key promises a boundary the server does not keep.",
-    },
-  ],
-  weaviate: [
-    {
-      kind: "no-secret",
-      message:
-        "A Weaviate server with anonymous access on, its default, answers a request that carries no key and grants it every write, so a read-only seed without a key promises a boundary the server does not keep.",
-    },
-  ],
-  influxdb: [
-    {
-      kind: "no-secret",
-      message:
-        "An InfluxDB 1.x server with authentication off, its default, and an InfluxDB 3 server started with --without-auth accept any credential or none, so a read-only seed without a password or token promises a boundary the server does not keep.",
-    },
-  ],
-  influxdb3: [
-    {
-      kind: "no-secret",
-      message:
-        "An InfluxDB 3 server started with --without-auth accepts any token or none, so a read-only seed without a token promises a boundary the server does not keep.",
-    },
-  ],
-  oxia: [
-    {
-      kind: "jwt",
-      noExp: true,
-      access: [],
-      message:
-        "This token declares no expiry, so it stays valid until the identity provider's signing key changes, and Oxia has no authorization, so it reads and writes every namespace. Prefer a token with an expiry.",
-    },
-  ],
-  databend: [
-    {
-      kind: "pair",
-      user: "root",
-      password: "",
-      message:
-        "Signing in as root with no password works only when the server's root user has no password, and such a user accepts any password or none, so anyone who can reach the server signs in as its administrator. Set a password for root on the server, or connect as a user of your own.",
-    },
-  ],
-  s3: [
-    {
-      kind: "pair",
-      user: "minioadmin",
-      password: "minioadmin",
-      message:
-        "This is the documented default root credential a MinIO server starts with when MINIO_ROOT_USER and MINIO_ROOT_PASSWORD are not set, so anyone who knows MinIO can sign in with it as the administrator. Set both on the server, or connect with an access key of your own.",
-    },
-    {
-      kind: "pair",
-      user: "rustfsadmin",
-      password: "rustfsadmin",
-      message:
-        "This is the documented default credential a RustFS server starts with when RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY are not set, so anyone who knows RustFS can sign in with it. Set both on the server, or connect with an access key of your own.",
-    },
-  ],
-  rabbitmq: [
-    {
-      kind: "pair",
-      user: "guest",
-      password: "guest",
-      message:
-        "guest/guest is RabbitMQ's default administrator, which the official Docker image accepts from any host; create a user for Studio (studio-reader) instead.",
-    },
-  ],
-};
 
 interface Credential {
   readonly user?: string;
@@ -181,10 +39,6 @@ const SENTENCE_FRAME = "Credential warning: ";
 
 function framed(message: string): string {
   return `${SENTENCE_FRAME}${message}`;
-}
-
-function entriesOf(type: DatabaseType): readonly CredentialWarning[] {
-  return CREDENTIAL_WARNINGS[type] ?? [];
 }
 
 function isPair(entry: CredentialWarning): entry is PairWarning {
@@ -248,12 +102,15 @@ function jwtWarns(entry: JwtWarning, claims: Readonly<Record<string, unknown>>):
 }
 
 /**
- * The dialog's warning for a credential, or undefined. A `pair` entry warns when the credential is that pair; a
- * `jwt` entry when the password is a token that declares no expiry, manage access, or no access claim; a
- * `no-secret` entry never warns here, because an empty password box is not a credential to warn about.
+ * The dialog's warning for a credential, or undefined, over an engine's declared `entries`. A `pair` entry warns when
+ * the credential is that pair; a `jwt` entry when the password is a token that declares no expiry, manage access, or
+ * no access claim; a `no-secret` entry never warns here, because an empty password box is not a credential to warn
+ * about.
  */
-export function credentialWarningFor(type: DatabaseType, credential: Credential): string | undefined {
-  const entries = entriesOf(type);
+export function credentialWarningFor(
+  entries: readonly CredentialWarning[],
+  credential: Credential,
+): string | undefined {
   const pair = matchingPair(entries, credential);
   if (pair !== undefined) return framed(pair.message);
   const jwts = entries.filter(isJwt);
@@ -264,23 +121,30 @@ export function credentialWarningFor(type: DatabaseType, credential: Credential)
 }
 
 /**
- * The dialog's sentence for this credential when it is a declared `pair`, a published default, or undefined. Pairs
- * only: a `jwt` entry is a caution about a token and a `no-secret` entry a caution about none, and neither is a
- * credential anyone could know. The seed schema reads it over a seed's agent credential, which exists to narrow the
+ * The sentence for a credential that is a declared `pair` of an engine's declared `entries`, a published default, or
+ * undefined. Pairs only: a `jwt` entry is a caution about a token and a `no-secret` entry a caution about none, and
+ * neither is a credential anyone could know. The seed schema reads it over a seed's agent credential and the warnings
+ * its engine's record holds (`connection.credentialWarnings`), since an agent credential exists to narrow the
  * principal, so a published default is refused there.
  */
-export function publishedDefaultPairWarning(type: DatabaseType, credential: Credential): string | undefined {
-  const pair = matchingPair(entriesOf(type), credential);
+export function publishedDefaultPairWarningIn(
+  entries: readonly CredentialWarning[],
+  credential: Credential,
+): string | undefined {
+  const pair = matchingPair(entries, credential);
   return pair === undefined ? undefined : framed(pair.message);
 }
 
 /**
- * Why a `readOnly: true` seed may not use this credential, or undefined: it is a declared `pair`, or it has no
- * password where the type declares `no-secret`. The sentence is the dialog's for the same pair, so the two
- * readers cannot disagree. A `jwt` entry refuses nothing.
+ * Why a `readOnly: true` seed may not use this credential under an engine's declared `entries`, or undefined: it is a
+ * declared `pair`, or it has no password where the engine declares `no-secret`. The sentence is the dialog's for the
+ * same pair, so the two readers cannot disagree. A `jwt` entry refuses nothing. The seed schema reads it over the
+ * warnings the engine's record holds (`connection.credentialWarnings`).
  */
-export function readOnlySeedRefusal(type: DatabaseType, credential: Credential): string | undefined {
-  const entries = entriesOf(type);
+export function readOnlySeedRefusalIn(
+  entries: readonly CredentialWarning[],
+  credential: Credential,
+): string | undefined {
   const pair = matchingPair(entries, credential);
   if (pair !== undefined) return framed(pair.message);
   if ((credential.password ?? "") !== "") return undefined;

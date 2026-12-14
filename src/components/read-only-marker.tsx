@@ -1,14 +1,25 @@
 import { LockKeyhole } from "lucide-react";
-import { WRITE_REACH } from "@/lib/db/compatibility";
+import { type ClientCatalog, servedEngine } from "@/lib/catalog/client-catalog";
 import type { DatabaseConnection } from "@/lib/types";
 
 /**
- * Whether a connection carries the marker: its `readOnly` is true, or its engine's `WRITE_REACH` is
- * `none`, where Studio has no write path at all. The connection form does not write `readOnly` on such
- * an engine, so the record answers for it, and no engine is named here.
+ * Whether a connection carries the marker: its `readOnly` is true, or the write reach Studio grants its engine, read
+ * from the engine's entry in the page's engine catalog (`grants.writeReach`), is `none`, where Studio has no write path
+ * at all. The connection form does not write `readOnly` on such an engine, so the record answers for it, and no engine
+ * is named here.
+ *
+ * The engine's entry is read first, through `servedEngine`, so a type the catalog does not serve is refused by name
+ * whatever the record's `readOnly` says, never read as an engine with a write path.
+ *
+ * @throws {UnknownProviderError} When the type is absent, not text, or names no engine the catalog serves.
+ * @throws {ProviderUnavailableError} When the type names an engine only refused packages name.
  */
-export function showsReadOnlyMarker(connection: Pick<DatabaseConnection, "type" | "readOnly">): boolean {
-  return connection.readOnly === true || WRITE_REACH[connection.type] === "none";
+export function showsReadOnlyMarker(
+  catalog: ClientCatalog,
+  connection: Pick<DatabaseConnection, "type" | "readOnly">,
+): boolean {
+  const reach = servedEngine(catalog, connection.type).grants.writeReach;
+  return connection.readOnly === true || reach === "none";
 }
 
 /**

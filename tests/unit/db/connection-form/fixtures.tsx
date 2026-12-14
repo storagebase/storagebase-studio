@@ -1,24 +1,18 @@
 import "../../../setup-dom";
 
-import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import {
+  bundledClientCatalog,
+  renderWithEngineCatalog as render,
+  renderHookWithEngineCatalog as renderHook,
+} from "../../../helpers/engine-catalog";
 
 import { ConnectionModal } from "@/components/ConnectionModal";
 import { useConnectionForm } from "@/hooks/use-connection-form";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
-import { DB_UI_CONFIG } from "@/lib/db-ui-config";
-import { filterByRoles } from "@/lib/seed/connection-filter";
-import type { SeedConnection } from "@/lib/seed/types";
-import type { DatabaseConnection, DatabaseType } from "@/lib/types";
-
-import { seedBase, seedIssues } from "../connection-string/fixtures";
-
-/**
- * Today's connection form per engine, with the real dialog, the real form hook and the real field declarations, as
- * `tests/components/ConnectionModal-snowflake.test.tsx` renders it: every label, box, button and hint line in document
- * order, the Advanced accordion open and the connection-string mode where the engine draws them, the connection a
- * Test Connection sends, and the seed refusals of the fields another engine owns.
- */
-export const FORM_KEYS: readonly DatabaseType[] = Object.freeze([...EXTERNAL_DATABASE_TYPES, "libredb"]);
+import type { ClientCatalog } from "@/lib/catalog/client-catalog";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { engineConnectionForm } from "@/lib/db-ui-config";
+import type { DatabaseConnection } from "@/lib/types";
 
 const text = (element: Element): string => (element.textContent ?? "").replace(/\s+/g, " ").trim();
 const attr = (element: Element, name: string): string => {
@@ -47,10 +41,14 @@ function buttonsNamed(name: string): HTMLButtonElement[] {
   );
 }
 
+/** The engine picker's region, which golden/picker.txt holds once; each engine's golden leaves it out. */
+const PICKER_REGION = '[data-testid="connection-engine-picker"]';
+
+/** Every label, box, button and hint line of the dialog in document order, those of the engine picker's region left out. */
 function dialogLines(): string[] {
-  return Array.from(
-    screen.getByRole("dialog").querySelectorAll("label, input, textarea, select, button, p.text-xs"),
-  ).map(describeElement);
+  return Array.from(screen.getByRole("dialog").querySelectorAll("label, input, textarea, select, button, p.text-xs"))
+    .filter((element) => element.closest(PICKER_REGION) === null)
+    .map(describeElement);
 }
 
 function sortedKeys(value: Record<string, unknown>): Record<string, unknown> {
@@ -61,23 +59,28 @@ function sortedKeys(value: Record<string, unknown>): Record<string, unknown> {
   );
 }
 
-async function buildLines(type: DatabaseType): Promise<string[]> {
+async function buildLines(type: string, catalog: ClientCatalog): Promise<string[]> {
   const sent: DatabaseConnection[] = [];
   const onTestConnection = async (connection: DatabaseConnection) => {
     sent.push(connection);
     return { success: true };
   };
-  const { result, unmount } = renderHook(() =>
-    useConnectionForm({ isOpen: true, onClose: () => {}, onConnect: () => {}, editConnection: null, onTestConnection }),
+  const { result, unmount } = renderHook(
+    () =>
+      useConnectionForm({
+        isOpen: true,
+        onClose: () => {},
+        onConnect: () => {},
+        editConnection: null,
+        onTestConnection,
+      }),
+    { catalog },
   );
   act(() => result.current.setType(type));
+  // The field the planted engine declares for itself behind Advanced (`withDialogFacts`), typed where its form declares it.
+  const declaresRealm = engineConnectionForm(catalog, type).declaredFields?.serviceName !== undefined;
   act(() => {
-    result.current.setServiceName("svc");
-    result.current.setInstanceName("inst");
-    result.current.setLocalDataCenter("dc1");
-    result.current.setAuthSource("admin");
-    result.current.setApiKeyId("kid");
-    result.current.setApiKeySecret("ksec");
+    if (declaresRealm) result.current.setFieldValue("serviceName", "svc");
   });
   await act(async () => {
     await result.current.handleTestConnection();
@@ -95,38 +98,35 @@ async function buildLines(type: DatabaseType): Promise<string[]> {
   return lines;
 }
 
-function filterLine(conn: Record<string, unknown>): string {
+/**
+ * The engine picker of a new connection over the bundled catalog, no engine chosen: every dialog line, the picker's
+ * prompt, group headings and buttons among them, which each engine's golden leaves out.
+ */
+export function renderPickerGolden(): string {
   try {
-    filterByRoles([conn as SeedConnection], ["user"]);
-    return "ok";
-  } catch (error) {
-    return `throws ${JSON.stringify((error as Error).message)}`;
+    render(<ConnectionModal isOpen onClose={() => {}} onConnect={() => {}} />, { catalog: bundledClientCatalog() });
+    const lines = Array.from(
+      screen.getByRole("dialog").querySelectorAll("label, input, textarea, select, button, p.text-xs"),
+    ).map(describeElement);
+    return `${["== picker", ...lines].join("\n")}\n`;
+  } finally {
+    cleanup();
   }
 }
 
-function seedForeignLines(type: DatabaseType): string[] {
-  const base = seedBase(type);
-  return [
-    JSON.stringify(
-      seedIssues({
-        ...base,
-        securityMode: "Sign",
-        serverCertificateThumbprint: "aa",
-        securityPolicyUri: "u",
-        clientCertificatePath: "/c",
-        clientPrivateKeyPath: "/k",
-        apiKeyId: "kid",
-        apiKeySecret: "ksec",
-      }),
-    ),
-    JSON.stringify(seedIssues({ ...base, apiKeySecret: "ksec" })),
-    filterLine({ ...base, roles: ["*"], apiKeyId: "kid" }),
-    filterLine({ ...base, roles: ["*"], apiKeyId: "" }),
-  ];
-}
-
-export async function renderFormGolden(type: DatabaseType): Promise<string> {
-  // As in ConnectionModal-snowflake.test.tsx: without Element.animate motion drives its animations from its own frame
+/**
+ * Engine `type`'s golden text, its form drawn from its entry in `options.catalog` (the bundled catalog by default): the
+ * dialog's lines once its picker button is pressed, with Advanced open and in the connection-string mode where the
+ * entry draws them, the connection Test Connection sends, and the seed lines for one of Studio's own engines only, since
+ * the seed schema reads Studio's own engines.
+ */
+export async function renderFormGolden(
+  type: string,
+  options: { readonly catalog?: ClientCatalog } = {},
+): Promise<string> {
+  const { catalog = bundledClientCatalog() } = options;
+  const engine = servedEngine(catalog, type);
+  // As in ConnectionModal-test-answer.test.tsx: without Element.animate motion drives its animations from its own frame
   // loop rather than through happy-dom's Web Animations, so the Advanced accordion opens within the act below.
   const nativeAnimate = Element.prototype.animate;
   Reflect.deleteProperty(Element.prototype, "animate");
@@ -139,8 +139,9 @@ export async function renderFormGolden(type: DatabaseType): Promise<string> {
         onConnect={() => {}}
         onTestConnection={async () => ({ success: true })}
       />,
+      { catalog },
     );
-    const [picker, ...others] = buttonsNamed(DB_UI_CONFIG[type].label);
+    const [picker, ...others] = buttonsNamed(engine.client.displayName);
     if (picker === undefined || others.length > 0) throw new Error(`not exactly one ${type} picker button drawn`);
     fireEvent.click(picker);
     lines.push("== discrete", ...dialogLines());
@@ -154,7 +155,7 @@ export async function renderFormGolden(type: DatabaseType): Promise<string> {
       lines.push("== advanced open", ...dialogLines());
     }
 
-    if (DB_UI_CONFIG[type].showConnectionStringToggle) {
+    if (engine.client.connection.dialogOffersUri) {
       // The mode toggle's own button, the one beside "Host / Port", not any other button of the same name.
       const toggle = buttonsNamed("Connection String").find(
         (button) => button.previousElementSibling?.textContent?.trim() === "Host / Port",
@@ -170,7 +171,6 @@ export async function renderFormGolden(type: DatabaseType): Promise<string> {
     Element.prototype.animate = nativeAnimate;
   }
 
-  lines.push("== build", ...(await buildLines(type)));
-  lines.push("== seed foreign fields", ...seedForeignLines(type));
+  lines.push("== build", ...(await buildLines(type, catalog)));
   return `${lines.join("\n")}\n`;
 }

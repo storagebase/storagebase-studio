@@ -145,12 +145,12 @@ function carrierFor(entryId: string, value: string): SeedConnection {
 
 /** One fork field value through upstream's env resolver, under the carrier. */
 function resolveSeedEnvValue(entryId: string, value: string): string {
-  return resolveConnectionCredentials(carrierFor(entryId, value)).host ?? value;
+  return resolveConnectionCredentials(carrierFor(entryId, value), []).host ?? value;
 }
 
 /** One fork field value through upstream's vault resolver, under the carrier. */
 async function resolveSeedVaultValue(entryId: string, value: string): Promise<string> {
-  return (await resolveVaultCredentials(carrierFor(entryId, value))).host ?? value;
+  return (await resolveVaultCredentials(carrierFor(entryId, value), [])).host ?? value;
 }
 
 /** One entry's fields, every `${ENV}` reference resolved at load time. */
@@ -200,7 +200,8 @@ export async function loadResourceSeedEntries(): Promise<ResourceSeedEntry[]> {
   const path = resourceSeedPath();
   let raw: string;
   try {
-    raw = await readFile(path, "utf-8");
+    // turbopackIgnore: an operator's path, not a project file; storageLocation (src/lib/data-dir.ts) says why.
+    raw = await readFile(/* turbopackIgnore: true */ path, "utf-8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") {

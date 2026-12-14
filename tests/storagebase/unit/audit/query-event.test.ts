@@ -1,6 +1,13 @@
-import { describe, test, expect } from "bun:test";
+import { afterAll, beforeAll, describe, test, expect } from "bun:test";
 import type { QueryEventInput } from "@/lib/query-events/types";
 import { storagebaseQueryEvent } from "@/storagebase/audit/query-event";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
+
+// The 2.0.0 catalog model: an engine id resolves only through the installed server catalog.
+const SERVED = servingCommittedPackages("provider-postgres", "provider-mongodb", "provider-redis");
+beforeAll(() => installServerCatalog(SERVED));
+afterAll(forgetServerCatalog);
 
 /**
  * The `query_execution` fork event the S2 tap builds from one `QueryEventInput`, against the exact

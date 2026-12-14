@@ -1,27 +1,91 @@
 import { declaredLevels } from "@/lib/db/object-kinds";
-import { registeredDialect } from "@/lib/db/query-dialects";
-import { DIALECT_GENERATORS, languageGenerators, sqlPortGenerators } from "@/lib/db/query-generators";
+import {
+  dialectGeneratorRefusal,
+  dialectGeneratorsOf,
+  GeneratorRefusedError,
+  languageGeneratorRefusal,
+  languageGenerators,
+  languageWriters,
+} from "@/lib/db/query-generators";
 import { commentName, objectSegment } from "@/lib/db/query-generators/shared";
-import type { DialectGenerators, GeneratorScope, SqlFormContext } from "@/lib/db/query-generators/types";
-import type { QueryDialect } from "@/lib/db/query-dialects";
+import type { GeneratorEngine, GeneratorScope } from "@/lib/db/query-generators/types";
 import { offersCountQuery, type PreviewTimeWindow, type ProviderCapabilities } from "@/lib/db/types";
 import type { ColumnSchema } from "@/lib/types";
+import { sqlTextOf } from "@/lib/db/sql-grammar";
+import { readSqlSpan, type SqlGrammar } from "@libredb/provider-sdk/sql";
 
 export { escapeGlob, objectSegment } from "@/lib/db/query-generators/shared";
-export type { DialectGenerators, GeneratorScope } from "@/lib/db/query-generators/types";
+export type { DialectGenerators, GeneratorEngine, GeneratorScope } from "@/lib/db/query-generators/types";
 
 /**
  * The query generators, the engine-agnostic dispatcher: what a tree click runs, what Generate Query and Generate Count
- * Query write, what a declared row action runs, and how a name or an address is quoted. Every text one engine writes is
- * a row declared beside its provider and collected by the registry in `src/lib/db/query-generators/index.ts`, read
- * here by what the declaration says: its query dialect, its query language, or the default port an SQL engine's forms
- * have always been keyed by. Nothing here names an engine; `tests/unit/lib/query-generators-isolation.test.ts` holds
- * that.
+ * Query write, and how a name or an address is quoted. Every text one engine writes in the browser is its dialect row's
+ * request templates, a language row of the registry in `src/lib/db/query-generators/index.ts`, or Studio's shared SQL
+ * forms, read here from the engine's catalog entry for its query dialect (`dialectGeneratorsOf`), and by the
+ * declaration's query language otherwise, never by a type and never by a dialect the capabilities name.
+ * The seven that can write an SQL form (`quoteIdentifier`, `quoteTypedName`, `quoteObjectPath`,
+ * `containerSpellingOf`, `generateTableQuery`, `generateSelectQuery`, `generateCountQuery`) take the engine
+ * (`GeneratorEngine`: the browser's served engine, or the server's engine record); `undefined` is no connection.
+ * A declaration that states a query language other than SQL, read where no dialect and no language row answers, is
+ * refused by `languageGeneratorRefusal`'s sentence before the SQL arm, raised as `GeneratorRefusedError`, so no SQL is
+ * written for a language that is not SQL, and `generatorRefusalFor` answers that sentence beforehand for a surface that
+ * offers the statements; a capability set that states no query language is written as SQL.
+ * The three that write a dialect's text (`generateTableQuery`, `generateSelectQuery`, `generateCountQuery`) take the
+ * dialect from the engine's entry too, and with `undefined` no dialect row is read.
+ * An engine whose dialect row names request functions is written by its provider package on Studio's server
+ * (src/lib/provider-host/dialect-requests.ts), its row actions and, where its row offers one, its count among them,
+ * never here, and so are the tree click and Generate Query of an engine whose SQL statement facts name request
+ * functions: a caller asks `requestWrittenOnServer` or `requestFunctionNamed` first, and these
+ * raise a plain `Error` for such an engine, a caller's defect, from `dialectGeneratorsOf` or `refuseServerWrittenSql`.
+ * `requestAddress` reads only a language row, so it takes no engine.
+ * The declared `defaultPort` is never read. Nothing here names an engine;
+ * `tests/unit/lib/query-generators-isolation.test.ts` holds that.
  */
 
-/** Backtick-quote an identifier, doubling any backtick it contains. */
-function backtickQuote(name: string): string {
-  return `\`${name.replaceAll("`", "``")}\``;
+/**
+ * The grammar a quoted name is spelled for: the one `engine`'s statement text is read with, the row its declared SQL
+ * text composes (`sqlTextOf`), and Studio's no-connection row with no engine. A browser engine holds its declared SQL
+ * text under `declared`, a server record holds it as is; both are the same declaration.
+ *
+ * Null where the engine in hand carries no SQL text. That is not "nothing reads the text back": the browser is served an
+ * engine's SQL text only where a register row reviewed its grammar, while the server still splits a statement with the
+ * engine's declared grammar. So a null grammar means no reading of a quoted name is known here, and a name quoted
+ * without one is only doubled (`quoteWith`); `readsQuotedNames` lets a caller that writes names from supplied text
+ * refuse every name outside the plain bare shape instead.
+ */
+function nameGrammar(engine: GeneratorEngine | undefined): SqlGrammar | null {
+  if (engine === undefined) return sqlTextOf(undefined)?.grammar ?? null;
+  const { sqlText } = engine;
+  if (sqlText === null) return null;
+  return (
+    sqlTextOf({ id: engine.id, sqlText: "declared" in sqlText ? sqlText : { declared: sqlText } })?.grammar ?? null
+  );
+}
+
+/**
+ * Whether `grammar` reads a backslash inside a name quoted with `quote` as an escape of the next character, the reading
+ * the span reader (`readSqlSpan`) gives that quote: `backtickBackslashEscapes` for the backtick, and for the double
+ * quote `doubleQuoteBackslashEscapes` where the grammar states it, else `backslashAlwaysEscapes`. No grammar reads none.
+ */
+function backslashEscapesIn(quote: '"' | "`", grammar: SqlGrammar | null): boolean {
+  if (grammar === null) return false;
+  if (quote === "`") return grammar.backtickBackslashEscapes === true;
+  return grammar.doubleQuoteBackslashEscapes ?? grammar.backslashAlwaysEscapes;
+}
+
+/**
+ * `name` quoted with `quote`, spelled as the exact inverse of how `grammar` reads a quoted name back: the quote doubled,
+ * and, where the grammar reads a backslash inside this quote as an escape, every backslash written as an escaped one,
+ * so a backslash at the end of a name never escapes the closing quote.
+ *
+ * The quote itself is always doubled, which is how a catalog name holding it is spelled for every caller. Where the
+ * grammar reads a backslash inside the quote as an escape, the servers sharing that grammar do not agree on whether a
+ * doubled quote or a backslash-escaped one escapes the quote, so `nameReadsBack` answers false for such a name and a
+ * caller writing names from supplied text refuses it; the doubling here is left as it is for catalog names.
+ */
+function quoteWith(quote: '"' | "`", name: string, grammar: SqlGrammar | null): string {
+  const escaped = backslashEscapesIn(quote, grammar) ? name.replaceAll("\\", "\\\\") : name;
+  return `${quote}${escaped.replaceAll(quote, quote + quote)}${quote}`;
 }
 
 /**
@@ -36,13 +100,56 @@ function backtickQuote(name: string): string {
  */
 const DECLARED_QUOTING: Record<
   NonNullable<ProviderCapabilities["identifierQuoting"]>,
-  (name: string, always: boolean) => string
+  (name: string, always: boolean, grammar: SqlGrammar | null) => string
 > = {
-  backtick: (name, always) => (!always && /^[A-Za-z_][\w$]*$/.test(name) ? name : backtickQuote(name)),
-  double: (name, always) => (!always && /^[a-z_][a-z0-9_$]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`),
-  "double-always": (name) => `"${name.replaceAll('"', '""')}"`,
-  "backtick-always": (name) => backtickQuote(name),
+  backtick: (name, always, grammar) =>
+    !always && /^[A-Za-z_][\w$]*$/.test(name) ? name : quoteWith("`", name, grammar),
+  double: (name, always, grammar) =>
+    !always && /^[a-z_][a-z0-9_$]*$/.test(name) ? name : quoteWith('"', name, grammar),
+  "double-always": (name, _always, grammar) => quoteWith('"', name, grammar),
+  "backtick-always": (name, _always, grammar) => quoteWith("`", name, grammar),
 };
+
+/**
+ * Why Studio offers no generated statement for `engine`'s objects, or null where it writes them: null with no engine or
+ * no capabilities (no connection, or a declaration not yet answered, where no generator reads a row); where the engine's
+ * entry states a dialect, `dialectGeneratorRefusal`'s answer for it; null for a language whose row of Studio's writes
+ * text (`languageWriters`), whose generators never read an SQL form; otherwise `languageGeneratorRefusal`'s sentence for
+ * a stated language other than SQL whose text no row of Studio's writes, and null for SQL, whose shared forms Studio
+ * writes. Pure:
+ * the row menus draw Generate Query and Generate Count Query disabled with the sentence, and a generator call it
+ * answers a sentence for raises `GeneratorRefusedError`.
+ */
+export function generatorRefusalFor(
+  engine: GeneratorEngine | null,
+  capabilities: ProviderCapabilities | undefined,
+): string | null {
+  if (engine === null || capabilities === undefined) return null;
+  if (engine.client.editor.dialect !== null) return dialectGeneratorRefusal(engine);
+  if (languageWriters(capabilities) !== undefined) return null;
+  return languageGeneratorRefusal(capabilities);
+}
+
+/**
+ * Raises a plain `Error`, a caller's defect, where `engine`'s SQL statement facts name its package's request functions:
+ * its tree click and Generate Query are written on Studio's server (src/lib/provider-host/dialect-requests.ts), so a
+ * caller asks `requestWrittenOnServer` first and never reaches an SQL form for them. Called before any form is written.
+ */
+function refuseServerWrittenSql(engine: GeneratorEngine | undefined): void {
+  if (engine === undefined || engine.client.sqlRequestFunctions === null) return;
+  throw new Error(
+    `The SQL engine ${engine.id} has this request written by its provider package on Studio's server: ask requestWrittenOnServer first.`,
+  );
+}
+
+/**
+ * Raises `GeneratorRefusedError` with `languageGeneratorRefusal`'s sentence where it answers one, so a language other
+ * than SQL that no dialect or row of Studio's writes never reaches the SQL arm: called after both, before any SQL form.
+ */
+function refuseUnwrittenLanguage(capabilities: ProviderCapabilities): void {
+  const refusal = languageGeneratorRefusal(capabilities);
+  if (refusal !== null) throw new GeneratorRefusedError(refusal);
+}
 
 /**
  * Quote a SQL identifier (table/column) for the target dialect, but ONLY when
@@ -50,9 +157,8 @@ const DECLARED_QUOTING: Record<
  * SQL stays readable and existing behavior is preserved; mixed-case / special /
  * fold-sensitive names get the dialect's quoting.
  *
- * The rule is read from the provider capabilities, in order: a language that spells names its own way quotes with
- * its row in `LANGUAGE_GENERATORS`; a declared `identifierQuoting` comes next; then the SQL engine whose default port
- * the declaration names, with its row in `SQL_PORT_GENERATORS`; and every other engine gets the default below, where
+ * The rule is read in order: a language that spells names its own way quotes with its row in `LANGUAGE_GENERATORS`;
+ * a declared `identifierQuoting` comes next; and every other engine, or no engine at all, gets the default below, where
  * an unquoted name folds to lowercase, so a name is quoted unless it is plain lower case.
  *
  * An engine that never folds case and quotes with the double quote needs no row of its own: the default is already
@@ -68,36 +174,45 @@ const DECLARED_QUOTING: Record<
 
 export function quoteIdentifier(
   name: string,
+  engine: GeneratorEngine | undefined,
   capabilities: ProviderCapabilities,
   { always = false }: { always?: boolean } = {},
+): string {
+  return quoteName(name, capabilities, always, nameGrammar(engine));
+}
+
+/** `quoteIdentifier`'s rule, spelled for `grammar` (`nameGrammar`). */
+function quoteName(
+  name: string,
+  capabilities: ProviderCapabilities,
+  always: boolean,
+  grammar: SqlGrammar | null,
 ): string {
   // A language that spells names its own way quotes them with its own rule, the JSON language's engines included:
   // they don't use SQL identifier quoting (#1088, #1089).
   const language = languageGenerators(capabilities);
   if (language?.quote !== undefined) return language.quote(name);
 
-  // An explicit declaration wins over the port, because the port stopped being a faithful proxy for the dialect:
-  // two search engines ship on one port and disagree about the quote character, and where a double-quoted
-  // identifier is a STRING LITERAL the generated query answers 200 with zero rows instead of failing, so the
-  // default would produce silently wrong results there, not an error. See `ProviderCapabilities.identifierQuoting`.
+  // An explicit declaration wins over the engine's row: two search engines share one provider and disagree about the
+  // quote character, and where a double-quoted identifier is a STRING LITERAL the generated query answers 200 with
+  // zero rows instead of failing, so the default would produce silently wrong results there, not an error.
+  // See `ProviderCapabilities.identifierQuoting`.
   const declared = capabilities.identifierQuoting;
-  if (declared !== undefined) return DECLARED_QUOTING[declared](name, always);
+  if (declared !== undefined) return DECLARED_QUOTING[declared](name, always, grammar);
 
-  const engine = sqlPortGenerators(capabilities);
-  if (engine !== undefined) return engine.quote(name, always);
   // The default: an unquoted name folds to lowercase.
-  return !always && /^[a-z_][a-z0-9_$]*$/.test(name) ? name : `"${name.replaceAll('"', '""')}"`;
+  return !always && /^[a-z_][a-z0-9_$]*$/.test(name) ? name : quoteWith('"', name, grammar);
 }
 
 /** A regular identifier in the subset every SQL dialect reads bare: ASCII letters, digits and `_`, no leading digit. */
-const PORTABLE_BARE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const PORTABLE_BARE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**
  * Write a name the USER TYPED, as opposed to a catalog name read back from the engine, the way
  * the SQL editor would read the same text (#1435).
  *
  * A name in the portable bare subset is written bare, so the engine folds it exactly as it
- * folds that text typed in the editor: on Oracle `orders` becomes `ORDERS`, and a later
+ * folds that text typed in the editor: on an upper-folding engine `orders` becomes `ORDERS`, and a later
  * `SELECT * FROM orders` finds it. `quoteIdentifier` would quote it there, because it keeps a
  * catalog name exact, and the result would be a lowercase table that query cannot see. Any
  * other name, `Ürün Tablo` or `a-b`, has no bare spelling at all, so it is quoted in the
@@ -105,11 +220,16 @@ const PORTABLE_BARE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
  *
  * A reserved word passes the bare test and reaches the engine bare, where it is refused with
  * the engine's own error, as it would be from the editor. There is no per-engine reserved-word
- * list to consult: the one reserved-word list in the repo is PostgreSQL's alone
- * (`src/lib/db/providers/sql/postgres-sql-grammar.ts`).
+ * list to consult: the one reserved-word list Studio held was one engine's completion quoting, which left core with
+ * that engine's move into its provider package; the completion quoting a package states as data
+ * (`sqlText.completion`) is read by the editor's completions alone.
  */
-export function quoteTypedName(name: string, capabilities: ProviderCapabilities): string {
-  return PORTABLE_BARE_NAME.test(name) ? name : quoteIdentifier(name, capabilities, { always: true });
+export function quoteTypedName(
+  name: string,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities,
+): string {
+  return PORTABLE_BARE_NAME.test(name) ? name : quoteName(name, capabilities, true, nameGrammar(engine));
 }
 
 /** The quote character of each declared quoting, which an engine-spelled segment is read with. */
@@ -121,6 +241,87 @@ const DECLARED_QUOTE_CHARACTER: Record<NonNullable<ProviderCapabilities["identif
 };
 
 const BARE_SPELLED_PART = /^[A-Za-z_][A-Za-z0-9_]*/;
+
+/**
+ * Write a column name an import maps onto a table that ALREADY EXISTS: the text the file's header row or the user put in
+ * the mapping, which names a column the engine already has.
+ *
+ * A name in the portable bare subset is written bare, as `quoteTypedName` writes it, so the engine folds it exactly as it
+ * folds that text typed in the editor (`Name` reaches `name` on an engine that folds to lower case, `name` reaches `NAME`
+ * on one that folds to upper case). A text that reads completely as one name in the connection's own quote character,
+ * as `quoteWith` writes it for the engine's grammar (`"Name"`, or `` `Order Date` `` where the declared quoting is the
+ * backtick), is that name: the spelling a user types to reach a column the bare form folds away from. Any other text is
+ * quoted always, exactly as written. That includes `#`, which starts a comment on some dialects, and `$`, which is not
+ * read the same way on every engine: a name holding either reaches the column spelled exactly so, never one its bare
+ * form would fold to.
+ *
+ * On an SQL engine the quoted spelling is one identifier, spelled as the exact inverse of how the engine's own grammar
+ * reads a quoted name (`quoteWith`), so it can never end the column list; `nameReadsBack` says where a grammar reads no
+ * spelling of a name back. A language that spells names its own way quotes with its own rule instead (`quoteName`), and
+ * one whose naming quote returns the text unchanged writes the text as it is: there the result is not one identifier.
+ */
+export function quoteMappedName(
+  name: string,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities,
+): string {
+  if (PORTABLE_BARE_NAME.test(name)) return name;
+  const grammar = nameGrammar(engine);
+  const quote = DECLARED_QUOTE_CHARACTER[capabilities.identifierQuoting ?? "double"];
+  return quoteName(readQuotedName(name, quote, grammar) ?? name, capabilities, true, grammar);
+}
+
+/**
+ * The one name `text` spells in `quote`, read as `quoteWith` writes it for `grammar` (a doubled quote is the quote, and
+ * where the grammar escapes with a backslash inside this quote a backslash takes the next character), or `undefined`
+ * where `text` is not exactly one such quoted name.
+ */
+function readQuotedName(text: string, quote: '"' | "`", grammar: SqlGrammar | null): string | undefined {
+  if (text[0] !== quote) return undefined;
+  const escapes = backslashEscapesIn(quote, grammar);
+  let name = "";
+  for (let i = 1; i < text.length; i++) {
+    if (escapes && text[i] === "\\" && i + 1 < text.length) {
+      i++;
+    } else if (text[i] === quote) {
+      if (text[i + 1] !== quote) return i === text.length - 1 ? name : undefined;
+      i++;
+    }
+    name += text[i];
+  }
+  return undefined;
+}
+
+/**
+ * Whether a grammar is known for `engine`'s quoted names (`nameGrammar`): false where the engine in hand carries no SQL
+ * text, where no quoted spelling is known to read back as the server reads it.
+ */
+export function readsQuotedNames(engine: GeneratorEngine | undefined): boolean {
+  return nameGrammar(engine) !== null;
+}
+
+/**
+ * Whether `engine`'s grammar reads the spelled name `spelled` back as one name: true for a bare spelling, which opens no
+ * quoted span, and for a quoted spelling the grammar reads as one terminated quoted name to its last character that
+ * holds no quote character where the grammar escapes with a backslash inside that quote (see `quoteWith`). False
+ * where the grammar's reading of a quote cannot be settled for it: a grammar that leaves the double quote's backslash
+ * reading unstated reads a quote behind an odd backslash run as undeterminable, so no spelling of a name with such a
+ * run before a quote or at its end reads back there. With no grammar known (`readsQuotedNames`) only a plain bare
+ * spelling is known to read back.
+ */
+export function nameReadsBack(spelled: string, engine: GeneratorEngine | undefined): boolean {
+  const grammar = nameGrammar(engine);
+  if (grammar === null) return PORTABLE_BARE_NAME.test(spelled);
+  const span = readSqlSpan(spelled, 0, grammar);
+  if (span === null) return true;
+  if (span.kind !== "quoted-identifier" || !span.terminated || span.end !== spelled.length) return false;
+  const quote = spelled[0];
+  return !(
+    (quote === "`" || quote === '"') &&
+    backslashEscapesIn(quote, grammar) &&
+    spelled.slice(1, -1).includes(quote)
+  );
+}
 
 /**
  * The parts of an engine-spelled name: bare parts and parts quoted with `quote` (that character doubled inside), joined
@@ -172,11 +373,12 @@ function spelledQuote(capabilities: ProviderCapabilities): '"' | "`" {
 function quoteSpelledSegment(
   segment: string,
   capabilities: ProviderCapabilities,
-  options: { always?: boolean },
+  always: boolean,
+  grammar: SqlGrammar | null,
 ): string {
   const parts = readSpelledParts(segment, spelledQuote(capabilities));
-  if (parts === undefined) return quoteIdentifier(segment, capabilities, options);
-  return parts.map((part) => quoteIdentifier(part, capabilities, options)).join(".");
+  if (parts === undefined) return quoteName(segment, capabilities, always, grammar);
+  return parts.map((part) => quoteName(part, capabilities, always, grammar)).join(".");
 }
 
 /**
@@ -185,10 +387,10 @@ function quoteSpelledSegment(
  *
  * Segments in and never a string to split, which is the whole of the rule. A name is
  * what LABELS an object and a path is what ADDRESSES it (#789), and the string form
- * below could only guess where one segment ends: a ClickHouse table really named
+ * below could only guess where one segment ends: a table really named
  * `.inner_id.fake` in `demo` generated `SELECT * FROM "".inner_id.fake`, which the
  * server answers with a syntax error at position 15, because the dots in its NAME were
- * read as qualifiers. Reproduced in the browser on ClickHouse 25.8 before this changed.
+ * read as qualifiers. Reproduced in the browser on one shipped engine before this changed.
  *
  * Quoting stays per segment and stays conditional, so `["employees", "department"]` is
  * still `employees.department` and `["public", "Order"]` is still `public."Order"`.
@@ -197,7 +399,7 @@ function quoteSpelledSegment(
  * its own spelling of a multi-part name and is quoted part by part; a segment that does not
  * read as such a spelling is quoted as one name. That reading applies only when a segment
  * follows the schema level, so the last segment is always the object's own name, and a
- * container path passed here alone keeps its schema segment as one name: Spark's
+ * container path passed here alone keeps its schema segment as one name: such an engine's
  * `["lake", "a.b"]` is `` `lake`.`a.b` ``, and a name appended to that text does not address
  * the namespace `a`.`b`.
  *
@@ -212,8 +414,19 @@ function quoteSpelledSegment(
 
 export function quoteObjectPath(
   path: readonly string[],
+  engine: GeneratorEngine | undefined,
   capabilities: ProviderCapabilities,
-  options: { always?: boolean } = {},
+  { always = false }: { always?: boolean } = {},
+): string {
+  return quotePath(path, capabilities, always, nameGrammar(engine));
+}
+
+/** `quoteObjectPath`'s rule, spelled for `grammar` (`nameGrammar`). */
+function quotePath(
+  path: readonly string[],
+  capabilities: ProviderCapabilities,
+  always: boolean,
+  grammar: SqlGrammar | null,
 ): string {
   // A language that addresses an object its own way writes the address with its own rule.
   const language = languageGenerators(capabilities);
@@ -222,8 +435,8 @@ export function quoteObjectPath(
   return path
     .map((segment, index) =>
       index === spelled
-        ? quoteSpelledSegment(segment, capabilities, options)
-        : quoteIdentifier(segment, capabilities, options),
+        ? quoteSpelledSegment(segment, capabilities, always, grammar)
+        : quoteName(segment, capabilities, always, grammar),
     )
     .join(".");
 }
@@ -231,7 +444,7 @@ export function quoteObjectPath(
 /**
  * How editor completion writes and reads a qualified name on an engine that declares
  * `containerNameSpelling: "engine"`: there not every dot separates two segments, because the
- * spelled segment holds one name or several. Spark's namespace `a.b` is the names `a` and `b`,
+ * spelled segment holds one name or several. A namespace `a.b` is the names `a` and `b`,
  * and its namespace `` `x.y` `` the one name `x.y`.
  */
 export interface ContainerSpelling {
@@ -244,12 +457,15 @@ export interface ContainerSpelling {
 }
 
 /** The engine's `ContainerSpelling`, or `undefined` where it does not declare `containerNameSpelling`. */
-export function containerSpellingOf(capabilities: ProviderCapabilities): ContainerSpelling | undefined {
+export function containerSpellingOf(
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities,
+): ContainerSpelling | undefined {
   if (capabilities.containerNameSpelling !== "engine") return undefined;
   const quote = spelledQuote(capabilities);
   return {
     quote,
-    quotePath: (path) => quoteObjectPath(path, capabilities),
+    quotePath: (path) => quotePath(path, capabilities, false, nameGrammar(engine)),
     pathNames: (path) => {
       const spelled = spelledSegmentIndex(path, capabilities);
       return path.map((segment, index) =>
@@ -267,21 +483,14 @@ export function containerSpellingOf(capabilities: ProviderCapabilities): Contain
  * "Select Top N" and "Generate Query" - because those are the statements this file
  * writes on the user's behalf.
  *
- * The shared SQL forms below ask this, and an SQL row receives it as `SqlFormContext.terminator`.
- * A row may still write a literal `;` of its own where its engine accepts one; that choice is the
- * row's, and its docblock says why.
+ * The shared SQL forms below ask this.
  *
- * Oracle is the measurement that moved: `SELECT * FROM app_customers FETCH FIRST 50
- * ROWS ONLY;` answers ORA-00933, so clicking a table on Oracle had never once worked.
+ * One shipped engine is the measurement that moved: `SELECT * FROM app_customers FETCH FIRST 50
+ * ROWS ONLY;` answered a syntax error there, so clicking a table on that engine had never once worked.
  * See `ProviderCapabilities.statementTerminator` for both measurements.
  */
 function terminator(capabilities: ProviderCapabilities): string {
   return capabilities.statementTerminator === "none" ? "" : ";";
-}
-
-/** What an SQL row reads of the declaration it writes for: its quoting and its terminator. */
-function sqlFormContext(capabilities: ProviderCapabilities): SqlFormContext {
-  return { quote: (name) => quoteIdentifier(name, capabilities), terminator: terminator(capabilities) };
 }
 
 /**
@@ -310,31 +519,32 @@ function sqlFormContext(capabilities: ProviderCapabilities): SqlFormContext {
 
 export function generateTableQuery(
   path: readonly string[],
+  engine: GeneratorEngine | undefined,
   capabilities: ProviderCapabilities,
   columns?: readonly ColumnSchema[],
   scope?: GeneratorScope,
 ): string {
   // Refuses an empty address before any row spells it.
   objectSegment(path);
-  // A query dialect's own command, from its `DIALECT_GENERATORS` record, BEFORE its language's row below.
-  const dialect = registeredDialect(capabilities);
-  if (dialect !== undefined) return DIALECT_GENERATORS[dialect].table(path, columns, scope);
+  refuseServerWrittenSql(engine);
+  // The engine's query dialect, from its catalog entry, BEFORE its language's row below.
+  const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
+  if (dialect !== undefined) return dialect.table(path, columns, scope);
   // A language an engine writes its own text in, from its `LANGUAGE_GENERATORS` record.
-  const language = languageGenerators(capabilities);
+  const language = languageWriters(capabilities);
   if (language !== undefined) return language.table(path, columns, capabilities);
-  const table = quoteObjectPath(path, capabilities);
-  // An SQL engine whose click reads a projection of its own, from its `SQL_PORT_GENERATORS` record.
-  const engineTable = sqlPortGenerators(capabilities)?.table;
-  if (engineTable !== undefined) return engineTable(table, sqlFormContext(capabilities));
+  refuseUnwrittenLanguage(capabilities);
+  const grammar = nameGrammar(engine);
+  const table = quotePath(path, capabilities, false, grammar);
   // An engine whose driver misreads some column types declares how its preview reads each one
   // (#786), so the preview names its columns rather than asking for `*`.
   const projection = capabilities.previewProjection;
   if (projection !== undefined) {
-    return projectedPreview(table, projection, columns ?? [], capabilities);
+    return projectedPreview(table, projection, columns ?? [], capabilities, grammar);
   }
-  // An engine whose preview reads a recent window, newest first (InfluxDB spec 6.6, I20).
+  // An engine whose preview reads a recent window, newest first (spec 6.6, I20).
   const window = capabilities.previewTimeWindow;
-  if (window !== undefined) return windowedPreview(table, window, capabilities);
+  if (window !== undefined) return windowedPreview(table, window, capabilities, grammar);
   // Every other SQL dialect. Some once had branches of their own only to spell their row bound, and with no bound to
   // spell, one statement serves all of them. Issue #264's rule, that a bound must sit after any `FORMAT` or
   // `SETTINGS` clause, is moot for the same reason: there is no generated bound to misplace.
@@ -342,12 +552,17 @@ export function generateTableQuery(
 }
 
 /**
- * The preview of an engine that declares `previewTimeWindow` (InfluxDB spec 6.6, I20): the newest rows of the
+ * The preview of an engine that declares `previewTimeWindow` (spec 6.6, I20): the newest rows of the
  * window under the declaration's note, with no `LIMIT` in the text, so the limiter appends the preview cap after
  * `ORDER BY ... DESC` and Load More pages (finding F5).
  */
-function windowedPreview(table: string, window: PreviewTimeWindow, capabilities: ProviderCapabilities): string {
-  const column = quoteIdentifier(window.column, capabilities);
+function windowedPreview(
+  table: string,
+  window: PreviewTimeWindow,
+  capabilities: ProviderCapabilities,
+  grammar: SqlGrammar | null,
+): string {
+  const column = quoteName(window.column, capabilities, false, grammar);
   return `-- ${window.note}\nSELECT * FROM ${table} WHERE ${column} >= ${window.since} ORDER BY ${column} DESC${terminator(capabilities)}`;
 }
 
@@ -361,9 +576,10 @@ function windowExamples(
   window: PreviewTimeWindow,
   columns: readonly ColumnSchema[],
   capabilities: ProviderCapabilities,
+  grammar: SqlGrammar | null,
 ): string[] {
   const numeric = columns.find((c) => c.type === "float" || c.type === "integer");
-  const column = quoteIdentifier(numeric?.name ?? "value", capabilities);
+  const column = quoteName(numeric?.name ?? "value", capabilities, false, grammar);
   return window.examples.map(
     (example) =>
       `-- ${example
@@ -391,13 +607,14 @@ function projectedPreview(
   projection: NonNullable<ProviderCapabilities["previewProjection"]>,
   columns: readonly ColumnSchema[],
   capabilities: ProviderCapabilities,
+  grammar: SqlGrammar | null,
 ): string {
   const rules = projection.rules.map((rule) => ({ pattern: new RegExp(rule.type), expression: rule.expression }));
   const read: string[] = [];
   const omitted: string[] = [];
   for (const column of columns) {
     const rule = rules.find((candidate) => candidate.pattern.test(column.type));
-    const quoted = quoteIdentifier(column.name, capabilities);
+    const quoted = quoteName(column.name, capabilities, false, grammar);
     if (rule === undefined) {
       read.push(quoted);
     } else if (rule.expression === null) {
@@ -429,6 +646,9 @@ function projectedPreview(
  * written into the editor and run only if the user presses Run, at which point it is a
  * statement they chose to execute and its bound is theirs: a hard bound, honoured, and not
  * paged past. Removing it would instead hand them an unbounded scan they never asked for.
+ * An engine whose SQL statement facts state a row bound of `top` (`ProviderCapabilities.selectRowBound`) is bounded
+ * at the head instead, as `SELECT TOP 100`, with no `LIMIT`; one whose facts state `fetch-first` is bounded after the
+ * WHERE in the standard's words, as `FETCH FIRST 100 ROWS ONLY`, with no `LIMIT`.
  *
  * A dialect's or a language's row writes its own text and decides its own bound, for the same
  * reasons and in the same row as its tree click; `scope` is handed to the dialect rows only.
@@ -437,96 +657,84 @@ function projectedPreview(
 export function generateSelectQuery(
   path: readonly string[],
   columns: readonly ColumnSchema[],
+  engine: GeneratorEngine | undefined,
   capabilities: ProviderCapabilities,
   scope?: GeneratorScope,
 ): string {
   // Refuses an empty address before any row spells it.
   objectSegment(path);
-  // A query dialect's own text, from its `DIALECT_GENERATORS` record, BEFORE its language's row below.
-  const dialect = registeredDialect(capabilities);
-  if (dialect !== undefined) return DIALECT_GENERATORS[dialect].select(path, columns, scope);
+  refuseServerWrittenSql(engine);
+  // The engine's query dialect, from its catalog entry, BEFORE its language's row below.
+  const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
+  if (dialect !== undefined) return dialect.select(path, columns, scope);
   // A language an engine writes its own text in, from its `LANGUAGE_GENERATORS` record.
-  const language = languageGenerators(capabilities);
+  const language = languageWriters(capabilities);
   if (language !== undefined) return language.select(path, columns, capabilities);
-  const table = quoteObjectPath(path, capabilities);
-  const engine = sqlPortGenerators(capabilities);
-  // An SQL engine whose starter statement is its own, from its `SQL_PORT_GENERATORS` record.
-  if (engine?.select !== undefined) return engine.select(table, columns, sqlFormContext(capabilities));
-  // The windowed preview with its example lines below it (InfluxDB spec 6.6, I20).
+  refuseUnwrittenLanguage(capabilities);
+  const grammar = nameGrammar(engine);
+  const table = quotePath(path, capabilities, false, grammar);
+  // The windowed preview with its example lines below it (spec 6.6, I20).
   const window = capabilities.previewTimeWindow;
   if (window !== undefined) {
-    return [windowedPreview(table, window, capabilities), ...windowExamples(table, window, columns, capabilities)].join(
-      "\n",
-    );
+    return [
+      windowedPreview(table, window, capabilities, grammar),
+      ...windowExamples(table, window, columns, capabilities, grammar),
+    ].join("\n");
   }
   // Columns the engine refuses to project in a SELECT list (e.g. search mapped types like `flattened`, #1459)
   // are omitted so the starter query runs; an index holding only unprojectable columns falls back to `*`.
   const projectable = columns.filter((c) => c.projectable !== false);
-  const cols = projectable.map((c) => `  ${quoteIdentifier(c.name, capabilities)}`).join(",\n") || "  *";
-  // An SQL engine that spells its row bound its own way, from its `SQL_PORT_GENERATORS` record.
-  if (engine?.selectList !== undefined) return engine.selectList(table, cols, sqlFormContext(capabilities));
-  // A grammar with no constant predicate (CQL, #1410) gets no WHERE clause rather than one it refuses.
+  const cols = projectable.map((c) => `  ${quoteName(c.name, capabilities, false, grammar)}`).join(",\n") || "  *";
+  // A grammar with no constant predicate (#1410) gets no WHERE clause rather than one it refuses.
   const where = capabilities.supportsConstantPredicate === false ? "" : "\nWHERE 1=1";
+  // A grammar with no LIMIT clause bounds the rows at the head, as its SQL statement facts state.
+  if (capabilities.selectRowBound === "top") {
+    return `SELECT TOP 100\n${cols}\nFROM ${table}${where}${terminator(capabilities)}`;
+  }
+  // A grammar with neither LIMIT nor TOP bounds the rows after the WHERE in the standard's words.
+  if (capabilities.selectRowBound === "fetch-first") {
+    return `SELECT\n${cols}\nFROM ${table}${where}\nFETCH FIRST 100 ROWS ONLY${terminator(capabilities)}`;
+  }
   return `SELECT\n${cols}\nFROM ${table}${where}\nLIMIT 100${terminator(capabilities)}`;
 }
 
 /**
- * The statement a declared row action runs on one object, from the dialect's `rowAction` generator.
- *
- * Raises when the declaration names no dialect or the dialect writes no row action: a provider that
- * declares `rowActions` without a generator behind them has a broken declaration, and a menu item that
- * opened an empty tab would hide it. `registry` is the dialect record this module holds; a test passes
- * its own, because no dialect shipped beside this function writes a row action yet.
- */
-export function generateRowActionQuery(
-  path: readonly string[],
-  actionId: string,
-  capabilities: ProviderCapabilities,
-  scope: GeneratorScope,
-  registry: Readonly<Partial<Record<QueryDialect, DialectGenerators>>> = DIALECT_GENERATORS,
-): string {
-  const dialect = registeredDialect(capabilities);
-  const rowAction = dialect === undefined ? undefined : registry[dialect]?.rowAction;
-  if (rowAction === undefined) {
-    throw new Error(
-      `the ${dialect ?? capabilities.queryLanguage} dialect writes no statement for the row action "${actionId}"`,
-    );
-  }
-  return rowAction(path, actionId, scope);
-}
-
-/**
- * Prepare an editable count statement, without a row limit or any execution (#702). A dialect's own count statement,
- * from its `DIALECT_GENERATORS` record, comes before its language's, as the other two generators' do. `registry` is
- * the record this module holds; a test passes its own to reach the refusal no shipped record triggers.
+ * Prepare an editable count statement, without a row limit or any execution (#702). Whether a count is offered is the
+ * engine's dialect row as its catalog entry states it (`offersCountQuery`); with no engine (no connection) the
+ * language alone decides. The count of the dialect the engine's entry states (`dialectGeneratorsOf`) comes before its
+ * language's, as the other two generators' do, and a language other than SQL that writes no count is refused with
+ * `languageGeneratorRefusal`'s sentence where it answers one, never written as SQL.
  */
 export function generateCountQuery(
   path: readonly string[],
+  engine: GeneratorEngine | undefined,
   capabilities: ProviderCapabilities,
-  registry: Readonly<Partial<Record<QueryDialect, DialectGenerators>>> = DIALECT_GENERATORS,
 ): string | null {
-  if (!offersCountQuery(capabilities)) return null;
+  if (!offersCountQuery(capabilities, engine === undefined ? null : engine.client.editor.dialect)) return null;
   // Refuses an empty address before any dialect or language spells it.
   objectSegment(path);
-  const dialect = registeredDialect(capabilities);
+  const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
   if (dialect !== undefined) {
-    const count = registry[dialect]?.count;
+    const count = dialect.count;
     if (count === undefined) {
-      throw new Error(`the ${dialect} dialect offers Generate Count Query and writes no count statement`);
+      throw new Error(
+        `the ${engine?.client.editor.queryDialect} dialect offers Generate Count Query and writes no count statement`,
+      );
     }
     return count(path);
   }
   // A language that writes its own count, from its `LANGUAGE_GENERATORS` record.
-  const languageCount = languageGenerators(capabilities)?.count;
+  const languageCount = languageWriters(capabilities)?.count;
   if (languageCount !== undefined) return languageCount(path, capabilities);
-  // An SQL engine whose count is not `COUNT(*)`, from its `SQL_PORT_GENERATORS` record.
-  const countExpression = sqlPortGenerators(capabilities)?.countExpression ?? "COUNT(*)";
-  return `SELECT ${countExpression} AS row_count\nFROM ${quoteObjectPath(path, capabilities)}${terminator(capabilities)}`;
+  refuseUnwrittenLanguage(capabilities);
+  // An SQL engine whose count is not `COUNT(*)` states it in its statement facts.
+  const countExpression = capabilities.countExpression ?? "COUNT(*)";
+  return `SELECT ${countExpression} AS row_count\nFROM ${quotePath(path, capabilities, false, nameGrammar(engine))}${terminator(capabilities)}`;
 }
 
 /**
  * The address a request carries for the object at `path`, from the row of the language the declaration names: what a
- * request written outside the generators, such as Generate Test Data's document insert, puts beside its operation.
+ * request written outside the generators puts beside its operation.
  * Raises for a language whose requests carry no address of their own, rather than writing a request to nowhere.
  */
 export function requestAddress(

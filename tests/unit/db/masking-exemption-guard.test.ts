@@ -1,9 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { SHIPPED_DATABASE_TYPES } from "@/lib/db/compatibility";
-import type { DatabaseType } from "@/lib/types";
-import { createDatabaseProvider } from "@/lib/db/factory";
 import { DEFAULT_MASKING_CONFIG } from "@/lib/data-masking";
-import { CENSUS_CONNECTION } from "../../helpers/census-connection";
+import { publishedPackagesAdmitted } from "../../helpers/planted-client-catalog";
+import { nonEmptySubjects } from "../../helpers/served-subjects";
 
 /**
  * `maskingExemptColumns` CANNOT BE A HOLE THE SIZE OF THE RULES IT EXEMPTS FROM.
@@ -54,7 +52,7 @@ describe("the exemption guard measures reach rather than spelling", () => {
     expect(protectedNamesReachedBy(wide).length).toBe(PROTECTED_NAMES.length);
   });
 
-  test("the pattern Modbus needs reaches exactly one protected name", () => {
+  test("an anchored pattern naming one protected column reaches exactly that name", () => {
     expect(protectedNamesReachedBy("^address$")).toEqual(["address"]);
   });
 
@@ -78,55 +76,61 @@ describe("the exemption guard measures reach rather than spelling", () => {
 });
 
 /**
- * THE FLEET, AND WHAT EACH DECLARER IS ALLOWED TO REACH.
+ * THE REVIEW ROWS, AND WHAT EACH OF THE EXEMPTING ONES IS ALLOWED TO REACH.
  *
- * Both halves are named sets. `DECLARERS` fails when an engine starts declaring the field without
- * anyone writing down what it touches; `REACH` fails when a declared pattern starts touching a
- * different protected name than the one it was accepted for.
+ * The masking exemption Studio serves is each engine's grant: Studio's review of each engine's exemption, which its
+ * producers of client capabilities answer. Every engine is served by a provider package, so the exemptions are the
+ * bundled packages' grant rows. `PACKAGE_REACH` is the reviewed reach: the protected names each exempting grant was
+ * accepted for, by name. It fails when a grant starts exempting without being written down, and when a grant starts
+ * touching a different protected name than the one it was accepted for.
  */
-const DECLARERS: readonly DatabaseType[] = ["modbus"];
-const REACH: Readonly<Record<string, readonly string[]>> = { modbus: ["address"] };
+/**
+ * The reviewed reach of each bundled provider package's exemption, by engine id: the protected names its grant was
+ * accepted for, written here because a package has no census module. A package that states an exemption, or widens
+ * the one it states, fails below until its reach is reviewed and written down here.
+ */
+const PACKAGE_REACH: Readonly<Record<string, readonly string[]>> = {
+  // Modbus answers a column called `address` that is a zero-based PDU register, accepted for that one name.
+  modbus: ["address"],
+};
 
-describe("maskingExemptColumns across the shipped providers", () => {
-  test("the two named sets cannot drift apart", () => {
-    // Written down separately, so this is the only thing keeping them one fact. While
-    // `DECLARERS` is empty the two tests below iterate nothing and measure nothing; the sweep
-    // immediately after is what makes them live, by failing the moment an engine declares the
-    // field without being written down here.
-    expect(Object.keys(REACH).sort()).toEqual([...DECLARERS].sort());
+/** An exemption a grant states: the column pattern and the reason a reader is shown. */
+type Exemption = { readonly column: string; readonly reason: string };
+
+/**
+ * Every exemption Studio serves that exempts something, by engine id: each bundled provider package's grant row, read
+ * from its committed manifest as boot admits it.
+ */
+const exemptingGrants = (): readonly [string, Exemption][] =>
+  nonEmptySubjects(
+    "the served masking exemptions",
+    publishedPackagesAdmitted().rows.flatMap(({ engine, grants }): [string, Exemption][] =>
+      grants.maskingExemptColumns === null ? [] : [[engine, grants.maskingExemptColumns]],
+    ),
+  );
+
+/** The reviewed reach of every exemption Studio serves: the bundled packages'. */
+const SERVED_REACH: Readonly<Record<string, readonly string[]>> = PACKAGE_REACH;
+
+describe("the legacy rows' masking exemption against each provider's own declaration, and what each row may reach", () => {
+  test("the served exemptions and their reviewed reach cannot drift apart", () => {
+    // Written down separately, so this is the only thing keeping them one fact: a grant that starts exempting without
+    // naming what it reaches fails here, and so does a reach entry left behind by a grant set back to null.
+    const exempting: string[] = exemptingGrants().map(([engine]) => engine);
+    expect(exempting.sort()).toEqual(Object.keys(SERVED_REACH).sort());
   });
 
-  test("the declaring set is the one written down here", async () => {
-    const declarers: string[] = [];
-    for (const type of SHIPPED_DATABASE_TYPES) {
-      const capabilities = (await createDatabaseProvider(CENSUS_CONNECTION[type])).getCapabilities();
-      if (capabilities.maskingExemptColumns !== undefined) declarers.push(type);
-    }
-    expect(declarers.sort()).toEqual([...DECLARERS].sort());
-    // Measured: building every shipped provider takes about 2.1 s on an idle machine and over
-    // 5 s under load, so the default 5 s timeout fails this test for the machine's reasons
-    // rather than the fleet's. The sibling census (`column-profiling-capability.test.ts`) runs
-    // the same sweep inside that default and is the test that will flake first.
-  }, 30_000);
-
-  test("each declarer reaches exactly the protected names it was accepted for", async () => {
+  test("each exempting grant Studio serves reaches exactly the protected names it was accepted for", () => {
     const reach: Record<string, string[]> = {};
-    for (const type of DECLARERS) {
-      const capabilities = (await createDatabaseProvider(CENSUS_CONNECTION[type])).getCapabilities();
-      const declared = capabilities.maskingExemptColumns;
-      expect({ type, declared: declared !== undefined }).toEqual({ type, declared: true });
-      reach[type] = protectedNamesReachedBy(declared!.column);
-    }
-    expect(reach).toEqual(REACH as Record<string, string[]>);
-  }, 30_000);
+    for (const [engine, row] of exemptingGrants()) reach[engine] = protectedNamesReachedBy(row.column);
+    expect(reach).toEqual(SERVED_REACH as Record<string, string[]>);
+  });
 
-  test("every declarer gives a reason a reader can act on", async () => {
-    for (const type of DECLARERS) {
-      const capabilities = (await createDatabaseProvider(CENSUS_CONNECTION[type])).getCapabilities();
-      const reason = capabilities.maskingExemptColumns?.reason ?? "";
+  test("every exempting grant gives a reason a reader can act on", () => {
+    for (const [type, row] of exemptingGrants()) {
       // An exemption with no reason is a hole dug in two steps: the column stops being masked and
       // the screen has nothing to answer "why is this one not masked" with.
-      expect({ type, long: reason.trim().length > 20 }).toEqual({ type, long: true });
+      expect({ type, long: row.reason.trim().length > 20 }).toEqual({ type, long: true });
     }
-  }, 30_000);
+  });
 });

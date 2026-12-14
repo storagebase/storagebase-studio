@@ -33,6 +33,7 @@ export const RESOURCE_SDK_PACKAGES = [
   "@azure/keyvault-keys",
   "@azure/keyvault-secrets",
   "@azure/storage-blob",
+  "@platformatic/kafka",
 ];
 
 /**

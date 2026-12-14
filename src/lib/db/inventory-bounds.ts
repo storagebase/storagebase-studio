@@ -13,7 +13,7 @@
  * shared home that removes the reason - it imports nothing - so neither reader owns the numbers
  * and they cannot drift apart.
  *
- * `docs/AGENT.md` and `docs/API_DOCS.md` both state them, and the values are theirs to follow.
+ * `docs/AGENT.md` states them, and the values are its to follow.
  */
 
 /** The hard ceiling on the objects one inventory read returns. Never a caller parameter. */
@@ -31,7 +31,7 @@ export const INVENTORY_TRUNCATION_REASON = "inventory limit reached";
  * objects so the object budget never advances. Nothing else in this app limits a request body, so
  * this is the only bound in that path.
  *
- * 1000, which is 142 containers at the seven kinds PostgreSQL declares. It only ever bites on a
+ * 1000, which is 142 containers at the seven kinds the richest shipped engine declares. It only ever bites on a
  * fan-out of near-empty containers: at any real object density `INVENTORY_LIMIT` is reached first,
  * because 142 containers holding an average of 36 objects already saturates it. That is the
  * amplification this bounds, rather than a claim about how many schemas a database may have.

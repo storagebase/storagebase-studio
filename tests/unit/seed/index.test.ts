@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, setSystemTime, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "fs";
 import * as fsPromises from "fs/promises";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -13,14 +13,40 @@ import {
 } from "@/lib/seed";
 import { resetLiteralModeNotices, resetPlaintextWarnings } from "@/lib/seed/credential-resolver";
 import { getDiscoveredConnections, resetDiscoveryCache } from "@/lib/seed/discovery-loader";
-import { SAMPLE_SEED_ID } from "@/lib/seed/libredb-sample";
 import { DEFAULT_SEED_CONFIG_PATH } from "@/lib/seed/sources/file";
-import { SQLITE_SAMPLE_SEED_ID, setSqliteSampleSeedState } from "@/lib/seed/sqlite-sample";
+import { resetSampleSeedStates, setSampleSeedState } from "@/lib/seed/samples";
 import { logger } from "@/lib/logger";
 import { LITERAL_SEED_FILE } from "@/lib/types";
 import { postgresService, writeDiscoveryExport, type DiscoveryExportFixture } from "../../helpers/discovery-fixture";
+import {
+  PLANTED_FIRST_ORDER,
+  PLANTED_SAMPLE_FILE,
+  PLANTED_SAMPLE_PATH,
+  PLANTED_SAMPLE_SEED_ID,
+  plantDeclaredSample,
+  plantSecondDeclaredSample,
+  type PlantedDeclaredSample,
+  SECOND_SAMPLE_FILE,
+  SECOND_SAMPLE_PATH,
+  SECOND_SAMPLE_SEED_ID,
+} from "../../helpers/planted-declared-sample";
+import { seedSamples } from "../../helpers/sample-seeding";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackagesWithFunctions } from "../../helpers/committed-package-catalog";
+
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+// A discovered service is connected by its provider package's discovery function, so the package serves its functions.
+const SERVED = await servingCommittedPackagesWithFunctions("provider-postgres");
+beforeAll(() => installServerCatalog(SERVED));
+afterAll(forgetServerCatalog);
 
 const FIXTURES = path.resolve(__dirname, "../../fixtures/seed-connections");
+/**
+ * A bundled package's declared sample (tests/helpers/planted-declared-sample.ts), written into the case's scratch
+ * directory; the governance cases plant the second beside it, as a default deployment ships two.
+ */
+let planted: PlantedDeclaredSample;
 
 describe("seed/index orchestrator", () => {
   beforeEach(() => {
@@ -28,7 +54,7 @@ describe("seed/index orchestrator", () => {
     resetPlaintextWarnings();
     process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "multi-role-config.yaml");
     process.env.ADMIN_PG_PASS = "admin-secret";
-    process.env.USER_MYSQL_PASS = "user-secret";
+    process.env.USER_ANALYTICS_PASS = "user-secret";
     process.env.SHARED_PG_PASS = "shared-secret";
     process.env.BOTH_PG_PASS = "both-secret";
   });
@@ -36,7 +62,7 @@ describe("seed/index orchestrator", () => {
   afterEach(() => {
     delete process.env.SEED_CONFIG_PATH;
     delete process.env.ADMIN_PG_PASS;
-    delete process.env.USER_MYSQL_PASS;
+    delete process.env.USER_ANALYTICS_PASS;
     delete process.env.SHARED_PG_PASS;
     delete process.env.BOTH_PG_PASS;
   });
@@ -78,6 +104,27 @@ describe("seed/index orchestrator", () => {
     expect(conn!.seedId).toBe("admin-only");
   });
 
+  it("the unfiltered lookup finds an unavailable entry, so a role it excludes gets 403", async () => {
+    const scratch = mkdtempSync(path.join(tmpdir(), "libredb-seed-index-unavailable-"));
+    try {
+      const file = path.join(scratch, "seed-connections.json");
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          connections: [{ id: "acme", name: "Acme", type: "acmefoo", roles: ["admin"] }],
+        }),
+      );
+      process.env.SEED_CONFIG_PATH = file;
+      resetCache();
+
+      expect((await getSeedConnectionByIdUnfiltered("acme"))?.type).toBe("acmefoo" as never);
+      expect(await getManagedConnections(["user"])).toEqual([]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   it("getSeedConnectionByIdUnfiltered returns null for nonexistent ID", async () => {
     const conn = await getSeedConnectionByIdUnfiltered("nonexistent");
     expect(conn).toBeNull();
@@ -109,7 +156,7 @@ describe("seed/index orchestrator", () => {
       ]);
 
       const unfiltered = await getSeedConnectionByIdUnfiltered("user-only");
-      expect(unfiltered?.password).toBe("${USER_MYSQL_PASS}");
+      expect(unfiltered?.password).toBe("${USER_ANALYTICS_PASS}");
       expect(unfiltered?.literal).toBe(true);
       expect(unfiltered?.[LITERAL_SEED_FILE]).toBe(true);
     } finally {
@@ -120,7 +167,7 @@ describe("seed/index orchestrator", () => {
 
 /*
   Discovered connections (CapRover auto-connect spec 9.5 and 9.7) read through the real loader from an export file,
-  next to the multi-role seed file and the SQLite sample, so the order, the clash rule and the role filter are
+  next to the multi-role seed file and a bundled package's declared sample, so the order, the clash rule and the role filter are
   measured on the list getManagedConnections really builds.
 */
 describe("seed/index with discovered connections", () => {
@@ -128,20 +175,22 @@ describe("seed/index with discovered connections", () => {
   let discovery: DiscoveryExportFixture;
   let scratch: string;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     resetCache();
     resetDiscoveryCache();
     resetPlaintextWarnings();
     process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "multi-role-config.yaml");
     process.env.ADMIN_PG_PASS = "admin-secret";
-    process.env.USER_MYSQL_PASS = "user-secret";
+    process.env.USER_ANALYTICS_PASS = "user-secret";
     process.env.SHARED_PG_PASS = "shared-secret";
     process.env.BOTH_PG_PASS = "both-secret";
     scratch = mkdtempSync(path.join(tmpdir(), "libredb-seed-index-"));
-    // getManagedConnections lists the SQLite sample when its file exists; its content is never read here.
-    const sample = path.join(scratch, "sample-employees.db");
+    // getManagedConnections lists the declared sample boot admitted when its file exists; its content is never read here.
+    planted = plantDeclaredSample(path.join(scratch, "artifact"));
+    const sample = path.join(scratch, PLANTED_SAMPLE_FILE);
     writeFileSync(sample, "");
-    process.env.SQLITE_EMBEDDED_SAMPLE_PATH = sample;
+    process.env[PLANTED_SAMPLE_PATH] = sample;
+    await seedSamples(planted.packages, PLANTED_FIRST_ORDER);
     discovery = writeDiscoveryExport([postgresService("pg", "discovered-secret")]);
     process.env.SEED_DISCOVERY_PATH = discovery.path;
   });
@@ -149,20 +198,21 @@ describe("seed/index with discovered connections", () => {
   afterEach(() => {
     delete process.env.SEED_CONFIG_PATH;
     delete process.env.ADMIN_PG_PASS;
-    delete process.env.USER_MYSQL_PASS;
+    delete process.env.USER_ANALYTICS_PASS;
     delete process.env.SHARED_PG_PASS;
     delete process.env.BOTH_PG_PASS;
-    delete process.env.SQLITE_EMBEDDED_SAMPLE_PATH;
+    delete process.env[PLANTED_SAMPLE_PATH];
     delete process.env.SEED_DISCOVERY_PATH;
     resetCache();
     resetDiscoveryCache();
+    resetSampleSeedStates();
     discovery.remove();
     rmSync(scratch, { recursive: true, force: true });
   });
 
   it("lists the file seeds, then the discovered connections, then the samples", async () => {
     const seedIds = (await getManagedConnections(["admin"])).map((c) => c.seedId);
-    expect(seedIds).toEqual(["admin-only", "everyone", "admin-and-user", "caprover-pg", SQLITE_SAMPLE_SEED_ID]);
+    expect(seedIds).toEqual(["admin-only", "everyone", "admin-and-user", "caprover-pg", PLANTED_SAMPLE_SEED_ID]);
   });
 
   it("lists the discovered connections when there is no seed file at all, as the auto-connect template ships", async () => {
@@ -170,7 +220,7 @@ describe("seed/index with discovered connections", () => {
     resetCache();
 
     const admin = await getManagedConnections(["admin"]);
-    expect(admin.map((c) => c.seedId)).toEqual(["caprover-pg", SQLITE_SAMPLE_SEED_ID]);
+    expect(admin.map((c) => c.seedId)).toEqual(["caprover-pg", PLANTED_SAMPLE_SEED_ID]);
     expect(admin.find((c) => c.seedId === "caprover-pg")?.literal).toBe(true);
     expect((await getManagedConnections(["user"])).map((c) => c.seedId)).toEqual([]);
   });
@@ -183,7 +233,7 @@ describe("seed/index with discovered connections", () => {
       const discovered = conns.find((c) => c.seedId === "caprover-pg");
       expect(discovered?.literal).toBe(true);
       expect(discovered?.[LITERAL_SEED_FILE]).toBeUndefined();
-      expect(conns.find((c) => c.seedId === SQLITE_SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
+      expect(conns.find((c) => c.seedId === PLANTED_SAMPLE_SEED_ID)?.[LITERAL_SEED_FILE]).toBeUndefined();
     } finally {
       delete process.env.SEED_LITERAL_VALUES;
     }
@@ -193,7 +243,53 @@ describe("seed/index with discovered connections", () => {
     const conns = await getManagedConnections(["admin"]);
     expect(conns.find((c) => c.seedId === "caprover-pg")?.literal).toBe(true);
     expect(conns.find((c) => c.seedId === "everyone")?.literal).toBeUndefined();
-    expect(conns.find((c) => c.seedId === SQLITE_SAMPLE_SEED_ID)?.literal).toBeUndefined();
+    expect(conns.find((c) => c.seedId === PLANTED_SAMPLE_SEED_ID)?.literal).toBeUndefined();
+  });
+
+  it("lists unavailable entries after the operator's other entries, for the roles they name", async () => {
+    const seedFile = path.join(scratch, "seed-connections.json");
+    writeFileSync(
+      seedFile,
+      JSON.stringify({
+        version: "1",
+        connections: [
+          { id: "acme", name: "Acme", type: "acmefoo", host: "acme.example", password: "CANARY", roles: ["*"] },
+          { id: "ops", name: "Ops", type: "zetadb", roles: ["admin"] },
+          { id: "file-pg", name: "File PG", type: "postgres", host: "file-pg.internal", roles: ["*"] },
+        ],
+      }),
+    );
+    process.env.SEED_CONFIG_PATH = seedFile;
+    resetCache();
+
+    expect((await getManagedConnections(["admin"])).map((c) => c.seedId)).toEqual([
+      "file-pg",
+      "acme",
+      "ops",
+      "caprover-pg",
+      PLANTED_SAMPLE_SEED_ID,
+    ]);
+    expect((await getManagedConnections(["user"])).map((c) => c.seedId)).toEqual(["file-pg", "acme"]);
+    const acme = (await getManagedConnections(["user"])).find((c) => c.seedId === "acme");
+    expect(acme).not.toHaveProperty("host");
+    expect(JSON.stringify(acme)).not.toContain("CANARY");
+  });
+
+  it("drops a discovered connection whose id an unavailable entry declares", async () => {
+    const seedFile = path.join(scratch, "seed-connections.json");
+    writeFileSync(
+      seedFile,
+      JSON.stringify({
+        version: "1",
+        connections: [{ id: "caprover-pg", name: "Newer engine", type: "acmefoo", roles: ["admin"] }],
+      }),
+    );
+    process.env.SEED_CONFIG_PATH = seedFile;
+    resetCache();
+    resetDiscoveryCache();
+
+    const clashing = (await getManagedConnections(["admin"])).filter((c) => c.seedId === "caprover-pg");
+    expect(clashing.map((c) => [c.name, c.type])).toEqual([["Newer engine", "acmefoo"]]);
   });
 
   it("keeps the seed file's connection when a discovered one takes its id", async () => {
@@ -277,7 +373,7 @@ describe("seed/index with discovered connections", () => {
     gainSeedConnectionWithDiscoveredId(["user"]);
 
     const seedIds = (await getManagedConnections(["admin"])).map((c) => c.seedId);
-    expect(seedIds).toEqual([SQLITE_SAMPLE_SEED_ID]);
+    expect(seedIds).toEqual([PLANTED_SAMPLE_SEED_ID]);
   });
 
   it("drops a discovered id that only an operator entry dropped for an undefined variable declares", async () => {
@@ -307,7 +403,7 @@ describe("seed/index with discovered connections", () => {
     expect((await getDiscoveredConnections()).map((c) => c.id)).toEqual(["caprover-pg"]);
 
     const seedIds = (await getManagedConnections(["admin"])).map((c) => c.seedId);
-    expect(seedIds).toEqual([SQLITE_SAMPLE_SEED_ID]);
+    expect(seedIds).toEqual([PLANTED_SAMPLE_SEED_ID]);
     expect(await getSeedConnectionByIdUnfiltered("caprover-pg")).toBeNull();
   });
 
@@ -349,7 +445,7 @@ describe("seed/index with discovered connections", () => {
     resetDiscoveryCache();
 
     const seedIds = (await getManagedConnections(["admin"])).map((c) => c.seedId);
-    expect(seedIds).toEqual(["admin-only", "everyone", "admin-and-user", SQLITE_SAMPLE_SEED_ID]);
+    expect(seedIds).toEqual(["admin-only", "everyone", "admin-and-user", PLANTED_SAMPLE_SEED_ID]);
   });
 });
 
@@ -375,12 +471,15 @@ describe("seed/index under governance", () => {
     "GOVERNANCE_SOURCE",
     "SEED_CONFIG_PATH",
     "SEED_DISCOVERY_PATH",
-    "SQLITE_EMBEDDED_SAMPLE_PATH",
-    "LIBREDB_EMBEDDED_SAMPLE_PATH",
-  ] as const;
+    PLANTED_SAMPLE_PATH,
+    SECOND_SAMPLE_PATH,
+  ];
   const savedEnv: Record<string, string | undefined> = {};
   const realReadFile = fsPromises.readFile;
   let scratch: string;
+  let second: PlantedDeclaredSample;
+  /** Both planted samples, as a default deployment's bundled packages declare two. */
+  const both = () => ({ declared: [planted.declared, second.declared], refused: new Map() });
 
   beforeEach(() => {
     for (const key of ENV_KEYS) {
@@ -389,8 +488,10 @@ describe("seed/index under governance", () => {
     }
     resetCache();
     resetDiscoveryCache();
-    setSqliteSampleSeedState("idle");
+    resetSampleSeedStates();
     scratch = mkdtempSync(path.join(tmpdir(), "libredb-seed-index-governance-"));
+    planted = plantDeclaredSample(path.join(scratch, "artifact"));
+    second = plantSecondDeclaredSample(path.join(scratch, "second-artifact"));
   });
 
   afterEach(() => {
@@ -401,7 +502,7 @@ describe("seed/index under governance", () => {
     }
     resetCache();
     resetDiscoveryCache();
-    setSqliteSampleSeedState("idle");
+    resetSampleSeedStates();
     rmSync(scratch, { recursive: true, force: true });
   });
 
@@ -433,44 +534,48 @@ describe("seed/index under governance", () => {
   it("under governance neither the discovery export nor a sample is consulted, and no seed is pending", async () => {
     process.env.SEED_CONFIG_PATH = path.join(scratch, "no-seed-file.yaml");
     // Both samples are listed once their file exists; their content is never read here.
-    const sqliteSample = path.join(scratch, "sample-employees.db");
-    const libredbSample = path.join(scratch, "sample.libredb");
-    writeFileSync(sqliteSample, "");
-    writeFileSync(libredbSample, "");
-    process.env.SQLITE_EMBEDDED_SAMPLE_PATH = sqliteSample;
-    process.env.LIBREDB_EMBEDDED_SAMPLE_PATH = libredbSample;
+    const plantedSample = path.join(scratch, PLANTED_SAMPLE_FILE);
+    const secondSample = path.join(scratch, SECOND_SAMPLE_FILE);
+    writeFileSync(plantedSample, "");
+    writeFileSync(secondSample, "");
+    process.env[PLANTED_SAMPLE_PATH] = plantedSample;
+    process.env[SECOND_SAMPLE_PATH] = secondSample;
     const discovery = writeDiscoveryExport([postgresService("pg", "discovered-secret")]);
     process.env.SEED_DISCOVERY_PATH = discovery.path;
-    setSqliteSampleSeedState("seeding");
+    await seedSamples(both(), PLANTED_FIRST_ORDER);
+    setSampleSeedState(PLANTED_SAMPLE_SEED_ID, { phase: "seeding" });
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
     const open = spyOn(fsPromises, "open");
-    const existsSync = spyOn(fs, "existsSync");
+    const statSync = spyOn(fs, "statSync");
 
     try {
-      // Control: without governance the export and both samples are read and listed, and the SQLite sample pends.
+      // Control: without governance the export and both samples are read and listed, and the declared sample pends.
       expect((await getManagedConnections(["admin"])).map((c) => c.seedId)).toEqual([
         "caprover-pg",
-        SQLITE_SAMPLE_SEED_ID,
-        SAMPLE_SEED_ID,
+        PLANTED_SAMPLE_SEED_ID,
+        SECOND_SAMPLE_SEED_ID,
       ]);
       expect(open.mock.calls.map((call) => call[0])).toEqual([discovery.path]);
-      expect(existsSync.mock.calls.map((call) => call[0])).toEqual([sqliteSample, libredbSample]);
-      expect(getPendingSeeds()).toEqual([SQLITE_SAMPLE_SEED_ID]);
+      expect(statSync.mock.calls.map((call) => call[0])).toEqual([plantedSample, secondSample]);
+      expect(getPendingSeeds()).toEqual([PLANTED_SAMPLE_SEED_ID]);
       resetCache();
       resetDiscoveryCache();
       open.mockClear();
-      existsSync.mockClear();
+      statSync.mockClear();
 
       process.env.GOVERNANCE_SOURCE = "postgres";
+      // A governance boot enables no sample, so even a sample set seeding is not pending.
+      await seedSamples(both(), PLANTED_FIRST_ORDER);
+      setSampleSeedState(PLANTED_SAMPLE_SEED_ID, { phase: "seeding" });
 
       expect(await getManagedConnections(["admin"])).toEqual([]);
       expect(await getSeedListing(["admin"])).toEqual({ before: [], pendingReview: [], after: [] });
       expect(await getSeedListing(["user"])).toEqual({ before: [], pendingReview: [], after: [] });
       expect(getPendingSeeds()).toEqual([]);
       expect(open).not.toHaveBeenCalled();
-      expect(existsSync).not.toHaveBeenCalled();
+      expect(statSync).not.toHaveBeenCalled();
     } finally {
-      existsSync.mockRestore();
+      statSync.mockRestore();
       open.mockRestore();
       warn.mockRestore();
       discovery.remove();

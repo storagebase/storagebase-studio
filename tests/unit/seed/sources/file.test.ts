@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { copyFileSync, mkdtempSync, rmSync, unlinkSync } from "fs";
+import { copyFileSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import * as fsPromises from "fs/promises";
 import { tmpdir } from "os";
 import path from "path";
@@ -12,6 +12,7 @@ mock.module("@/lib/logger", () => ({
   logger: { debug, info, warn, error },
 }));
 
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import {
   createFileSource,
   DEFAULT_SEED_CONFIG_PATH,
@@ -19,6 +20,8 @@ import {
   seedConfigPath,
 } from "@/lib/seed/sources/file";
 import { OperatorSourceError } from "@/lib/seed/sources/types";
+import { servingCommittedPackages, servingCommittedPackagesBeside } from "../../../helpers/committed-package-catalog";
+import { admittedFor, admittedManifest, withFieldRules } from "../../../helpers/package-catalog";
 
 const FIXTURES = path.resolve(__dirname, "../../../fixtures/seed-connections");
 const NOT_FOUND = "Seed config file not found, seed connections disabled";
@@ -39,13 +42,16 @@ async function sourceErrorOf(run: () => Promise<unknown>): Promise<OperatorSourc
 }
 
 describe("the SEED_CONFIG_PATH source", () => {
+  // The fixtures' PostgreSQL connections are served from its provider package (#3177), as boot admits it.
   beforeEach(() => {
+    installServerCatalog(servingCommittedPackages("provider-postgres"));
     delete process.env.SEED_CONFIG_PATH;
     resetFileSourceState();
     for (const logger of [debug, info, warn, error]) logger.mockClear();
   });
 
   afterEach(() => {
+    forgetServerCatalog();
     delete process.env.SEED_CONFIG_PATH;
   });
 
@@ -81,16 +87,54 @@ describe("the SEED_CONFIG_PATH source", () => {
     expect(result.notes).toEqual([]);
     expect(result.entries.map((entry) => entry.connection.id)).toEqual([
       "test-postgres",
-      "test-mysql",
-      "test-mongo",
-      "test-redis",
+      "test-analytics",
+      "test-uri",
+      "test-replica",
     ]);
     expect(result.entries.every((entry) => entry.origin === file && entry.literal === false)).toBe(true);
-    // test-redis sets no environment of its own: it comes from defaults.environment.
+    // test-replica sets no environment of its own: it comes from defaults.environment.
     expect(result.entries[3]?.connection.environment).toBe("production");
     // Unresolved: the loader resolves, not the source.
     expect(result.entries[0]?.connection.password).toBe("${TEST_PG_PASSWORD}");
-    expect(callsOf(info, LOADED)).toEqual([[LOADED, { route: "seed/sources/file", connectionCount: 4 }]]);
+    expect(callsOf(info, LOADED)).toEqual([
+      [LOADED, { route: "seed/sources/file", connectionCount: 4, unavailableCount: 0 }],
+    ]);
+    expect(result.unavailable).toEqual([]);
+  });
+
+  it("hands such an entry back apart from the connections", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "libredb-file-source-"));
+    try {
+      const file = path.join(dir, "seed-connections.json");
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          defaults: { environment: "staging" },
+          connections: [
+            { id: "acme", name: "Acme Store", type: "acmefoo", host: "acme.example", password: "CANARY", roles: ["*"] },
+            { id: "pg", name: "PG", type: "postgres", host: "db", roles: ["admin"] },
+          ],
+        }),
+      );
+      process.env.SEED_CONFIG_PATH = file;
+
+      const result = await load();
+
+      expect(result.status).toEqual({ state: "ok" });
+      expect(result.entries.map((entry) => entry.connection.id)).toEqual(["pg"]);
+      expect(result.unavailable).toEqual([
+        {
+          entry: { id: "acme", name: "Acme Store", type: "acmefoo", roles: ["*"], environment: "staging" },
+          origin: file,
+        },
+      ]);
+      expect(callsOf(info, LOADED)).toEqual([
+        [LOADED, { route: "seed/sources/file", connectionCount: 1, unavailableCount: 1 }],
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("reads a .json path as JSON", async () => {
@@ -114,20 +158,56 @@ describe("the SEED_CONFIG_PATH source", () => {
     expect(result.entries[0]?.connection.password).toBe("${TEST_PG_PASSWORD}");
   });
 
+  it("reads a provider package engine's entry in the fill's mode: in literal mode a reference text is judged as written", async () => {
+    const engine = "acmefileliteral";
+    forgetServerCatalog();
+    installServerCatalog(
+      servingCommittedPackagesBeside([admittedFor(`acme-${engine}`, admittedManifest(engine, withFieldRules))], []),
+    );
+    const dir = mkdtempSync(path.join(tmpdir(), "libredb-file-source-literal-"));
+    const file = path.join(dir, "seed.json");
+    try {
+      const entry = {
+        id: "acme",
+        name: "Acme",
+        type: engine,
+        host: "${ACME_HOST}",
+        user: "acmeuser",
+        roles: ["admin"],
+      };
+      writeFileSync(file, JSON.stringify({ version: "1", connections: [entry] }));
+      process.env.SEED_CONFIG_PATH = file;
+
+      expect((await load(false)).entries.map((loaded) => loaded.connection)).toEqual([entry]);
+      const error = await sourceErrorOf(() => load(true));
+      expect(error.code).toBe("invalid");
+      expect(error.message).toBe(
+        `Invalid seed config at ${file}: connections.0.host: Seed connection "acme": host is refused: Host is letters, digits, dots and hyphens.`,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps no cache of its own: every load reads the file again", async () => {
     process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "valid-config.yaml");
 
-    const first = await load();
-    const second = await load();
+    const readFile = spyOn(fsPromises, "readFile");
+    try {
+      const first = await load();
+      const second = await load();
 
-    expect(second.entries).not.toBe(first.entries);
-    expect(callsOf(info, LOADED)).toHaveLength(2);
+      expect(second.entries).not.toBe(first.entries);
+      expect(readFile).toHaveBeenCalledTimes(2);
+    } finally {
+      readFile.mockRestore();
+    }
   });
 
   it("reports an explicit path that does not exist as missing", async () => {
     process.env.SEED_CONFIG_PATH = "/nonexistent/path/config.yaml";
 
-    expect(await load()).toEqual({ entries: [], skips: [], notes: [], status: { state: "missing" } });
+    expect(await load()).toEqual({ entries: [], unavailable: [], skips: [], notes: [], status: { state: "missing" } });
   });
 
   it("reports the absent default file as empty, unset or empty alike", async () => {
@@ -275,6 +355,152 @@ describe("the SEED_CONFIG_PATH source", () => {
       await load();
 
       expect(callsOf(warn, NOT_FOUND)).toHaveLength(2);
+    });
+  });
+
+  describe("loaded config log deduplication", () => {
+    let dir: string;
+
+    beforeEach(() => {
+      dir = mkdtempSync(path.join(tmpdir(), "seed-file-source-loaded-"));
+    });
+
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it("logs an unchanged file once across repeated loads", async () => {
+      const file = path.join(dir, "seed-connections.yaml");
+      copyFileSync(path.join(FIXTURES, "valid-config.yaml"), file);
+      process.env.SEED_CONFIG_PATH = file;
+
+      await load();
+      await load();
+      await load();
+
+      expect(callsOf(info, LOADED)).toEqual([
+        [LOADED, { route: "seed/sources/file", connectionCount: 4, unavailableCount: 0 }],
+      ]);
+    });
+
+    it("logs an unchanged reload at DEBUG, with the same fields", async () => {
+      process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "valid-config.yaml");
+
+      await load();
+      await load();
+      await load();
+
+      expect(callsOf(debug, LOADED)).toEqual([
+        [LOADED, { route: "seed/sources/file", connectionCount: 4, unavailableCount: 0 }],
+        [LOADED, { route: "seed/sources/file", connectionCount: 4, unavailableCount: 0 }],
+      ]);
+    });
+
+    it("logs again when the same file is read in the other mode", async () => {
+      process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "valid-config.yaml");
+
+      await load(false);
+      await load(true);
+
+      expect(callsOf(info, LOADED)).toHaveLength(2);
+    });
+
+    it("logs again when the same content comes back after a file that does not parse", async () => {
+      const file = path.join(dir, "seed-connections.yaml");
+      copyFileSync(path.join(FIXTURES, "valid-config.yaml"), file);
+      process.env.SEED_CONFIG_PATH = file;
+
+      await load();
+      writeFileSync(file, "connections: [unclosed");
+      expect((await sourceErrorOf(() => load())).code).toBe("unparseable");
+      copyFileSync(path.join(FIXTURES, "valid-config.yaml"), file);
+      await load();
+
+      expect(callsOf(info, LOADED)).toHaveLength(2);
+    });
+
+    it("logs again when the file content changes even if counts stay equal", async () => {
+      const file = path.join(dir, "seed-connections.json");
+      process.env.SEED_CONFIG_PATH = file;
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          connections: [{ id: "pg-one", name: "PG One", type: "postgres", host: "db1", roles: ["admin"] }],
+        }),
+      );
+
+      await load();
+      await load();
+      expect(callsOf(info, LOADED)).toHaveLength(1);
+
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          connections: [{ id: "pg-two", name: "PG Two", type: "postgres", host: "db2", roles: ["admin"] }],
+        }),
+      );
+
+      await load();
+      expect(callsOf(info, LOADED)).toHaveLength(2);
+    });
+
+    it("logs the new counts when a change adds a connection", async () => {
+      const file = path.join(dir, "seed-connections.json");
+      process.env.SEED_CONFIG_PATH = file;
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          connections: [{ id: "pg-one", name: "PG One", type: "postgres", host: "db1", roles: ["admin"] }],
+        }),
+      );
+
+      await load();
+
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: "1",
+          connections: [
+            { id: "pg-one", name: "PG One", type: "postgres", host: "db1", roles: ["admin"] },
+            { id: "pg-two", name: "PG Two", type: "postgres", host: "db2", roles: ["admin"] },
+          ],
+        }),
+      );
+
+      await load();
+      expect(callsOf(info, LOADED)).toEqual([
+        [LOADED, { route: "seed/sources/file", connectionCount: 1, unavailableCount: 0 }],
+        [LOADED, { route: "seed/sources/file", connectionCount: 2, unavailableCount: 0 }],
+      ]);
+    });
+
+    it("logs again after resetFileSourceState", async () => {
+      process.env.SEED_CONFIG_PATH = path.join(FIXTURES, "valid-config.yaml");
+
+      await load();
+      resetFileSourceState();
+      await load();
+
+      expect(callsOf(info, LOADED)).toHaveLength(2);
+    });
+
+    it("logs again after the file disappears and reappears unchanged", async () => {
+      const file = path.join(dir, "seed-connections.yaml");
+      copyFileSync(path.join(FIXTURES, "valid-config.yaml"), file);
+      process.env.SEED_CONFIG_PATH = file;
+
+      await load();
+      expect(callsOf(info, LOADED)).toHaveLength(1);
+
+      unlinkSync(file);
+      await load();
+
+      copyFileSync(path.join(FIXTURES, "valid-config.yaml"), file);
+      await load();
+      expect(callsOf(info, LOADED)).toHaveLength(2);
     });
   });
 });

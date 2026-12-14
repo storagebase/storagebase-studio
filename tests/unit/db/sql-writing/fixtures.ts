@@ -8,29 +8,17 @@
  * cannot move another engine's output. The inline edit lines come next, from
  * `renderInlineEditGolden`, and the SQL export lines last, from `renderExportGolden`.
  *
- * Four keys are not engines. `no-connection` is the generator that has no connection
- * to name a dialect, so it renders `undefined`. `empty-string` renders `""`, which a
- * published component's `databaseType?: string` can carry and which every writer read as
- * no connection before the contract. `constructor` and `not-an-engine` reach
- * the functions as raw strings, the way `QuerySafetyDialog` can hand one over through
- * its `databaseType?: string`: today `constructor` resolves to an `Object.prototype`
- * member in a plain lookup table, and the golden pins whatever that answers.
+ * One key is not an engine. `no-connection` is the generator that has no connection
+ * to name a dialect, so it renders `undefined`. Every other value outside the type-id
+ * union, the empty string included, is refused by name (FND-1), which the registry
+ * census pins.
  */
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
 import { quoteIdentifier } from "@/lib/sql/identifier";
 import { positionalPlaceholder, quoteLiteral, temporalLiteral, unquoteLiteral } from "@/lib/sql/values";
-import type { DatabaseType } from "@/lib/types";
 import { renderExportGolden } from "./export-fixtures";
 import { renderInlineEditGolden } from "./inline-edit-fixtures";
 
-export const GOLDEN_KEYS: readonly string[] = Object.freeze([
-  ...EXTERNAL_DATABASE_TYPES,
-  "libredb",
-  "no-connection",
-  "empty-string",
-  "constructor",
-  "not-an-engine",
-]);
+export const GOLDEN_KEYS: readonly string[] = Object.freeze(["no-connection"]);
 
 /** The trailing backslash, the lone quote, NUL, newline and a non-Latin-1 name are the escape edges. */
 export const LITERAL_VALUES = ["", "it's", "a\\b", "a\\", "'", "a\\'b", "Müşteri", "x\u0000y", "line\nbreak"];
@@ -53,7 +41,7 @@ const TEMPORAL_VALUES: ReadonlyArray<readonly [string, "date" | "timestamp"]> = 
 const show = (value: unknown): string => (value === undefined ? "undefined" : JSON.stringify(value));
 
 export async function renderGolden(type: string | undefined): Promise<string> {
-  const dialect = type as DatabaseType | undefined;
+  const dialect = type as string | undefined;
   const lines: string[] = [];
   const line = (call: string, result: unknown) => lines.push(`${call} => ${show(result)}`);
   const t = show(type);
@@ -69,7 +57,7 @@ export async function renderGolden(type: string | undefined): Promise<string> {
   for (const name of IDENTIFIER_NAMES) {
     line(`quoteIdentifier(${show(name)}, ${t})`, quoteIdentifier(name, dialect));
   }
-  // `positionalPlaceholder` takes a `DatabaseType`, so the no-connection key has no call to make.
+  // `positionalPlaceholder` takes an engine id, so the no-connection key has no call to make.
   if (dialect !== undefined) {
     for (const position of PLACEHOLDER_POSITIONS) {
       line(`positionalPlaceholder(${t}, ${position})`, positionalPlaceholder(dialect, position));

@@ -3,7 +3,8 @@ import "../helpers/mock-sonner";
 import "../helpers/mock-navigation";
 
 import { describe, test, expect, afterEach, beforeEach, mock } from "bun:test";
-import { render, cleanup, act, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, act, fireEvent, waitFor } from "@testing-library/react";
+import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 import React from "react";
 
 /**
@@ -158,6 +159,7 @@ mock.module("@/hooks/use-query-execution", () => ({
     executeQuery: mock(() => {}),
     cancelQuery: mock(() => {}),
     forceExecuteQuery: mock(() => {}),
+    proceedSafetyCheck: mock(() => {}),
     safetyCheckQuery: null,
     setSafetyCheckQuery: mock(() => {}),
     unlimitedWarningOpen: false,

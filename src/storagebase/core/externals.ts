@@ -19,4 +19,8 @@ export const STORAGEBASE_SERVER_EXTERNALS = [
   "@azure/keyvault-keys",
   "@azure/keyvault-secrets",
   "@azure/storage-blob",
+  // 2.0.0 moved this out of upstream's serverExternalPackages into its provider package. Bundled, Turbopack fails on
+  // the optional native addon @node-rs/crc32 ("non-ecmascript placeable asset"); external, the library resolves it
+  // (or its WebAssembly fallback) at runtime. The fork's write-capable kafka client imports it directly.
+  "@platformatic/kafka",
 ];

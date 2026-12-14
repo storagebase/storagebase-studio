@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { MonitoringPanelOffer } from "@/lib/db/engine-facets/types";
 import type { MonitoringData } from "@/lib/db/types";
 import type { TimeSeriesPoint } from "@/lib/time-series-buffer";
 import { evaluateThreshold, getThresholdColor, thresholdFor } from "@/lib/monitoring-thresholds";
@@ -16,12 +17,17 @@ import { MetricChart } from "./MetricChart";
 import { PanelUnavailable } from "../PanelUnavailable";
 
 interface OverviewTabProps {
+  /**
+   * The panels the connection's engine offers, its served catalog entry's `client.monitoring`: no figure is drawn from
+   * a panel the engine does not offer. Required, so no caller can draw every panel by leaving it out.
+   */
+  offer: MonitoringPanelOffer;
   data: MonitoringData | null;
   loading: boolean;
   history?: TimeSeriesPoint<MonitoringData>[];
 }
 
-export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
+export function OverviewTab({ offer, data, loading, history = [] }: OverviewTabProps) {
   if (loading && !data) {
     return <OverviewSkeleton />;
   }
@@ -42,13 +48,13 @@ export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
     );
   }
 
-  // Optional on purpose: an engine that cannot measure its cache (Druid) reports
+  // Optional on purpose: an engine that cannot measure its cache reports
   // nothing, and that must not be displayed as a measured 0%.
   const cacheHitRatio = performance?.cacheHitRatio;
 
   // The same distinction, on the two rows of the Performance card. An engine that
-  // holds no buffer pool publishes no usage - Trino omits it because "it holds no
-  // pages", Cassandra and SQLite omit it too - and an engine that takes no locks
+  // holds no buffer pool publishes no usage - several shipped engines omit it,
+  // one because "it holds no pages" - and an engine that takes no locks
   // keeps no deadlock counter. Rendering those absences as "0%" with an empty bar
   // and as the badge 0 in the healthy `secondary` variant claimed measurements
   // nobody made, and the deadlock one read as a clean bill of health. A real 0 from
@@ -56,14 +62,14 @@ export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
   const bufferPoolUsage = performance?.bufferPoolUsage;
   const deadlocks = performance?.deadlocks;
 
-  // A limit of 0 means "no limit published", not "no capacity": mssql.ts says so in
-  // as many words, and Druid genuinely has no connection pool and no SQL-readable
+  // A limit of 0 means "no limit published", not "no capacity": one engine's session
+  // module says so in as many words, and another genuinely has no connection pool and no SQL-readable
   // limit. Dividing by it produced NaN, which rendered as the literal "NaN% used"
   // and an NaN-width progress bar, so a usage share only exists when a limit does.
   const connectionLimit = overview?.maxConnections ?? 0;
   // `overview.activeConnections` is optional: a provider that cannot measure
-  // it (ScyllaDB has no `system_views` keyspace; a Cassandra role can be denied the
-  // grant) omits the key rather than send a fabricated 0, so a share of the limit
+  // it (a compatible server may lack the system view it reads; a role can be denied
+  // the grant) omits the key rather than send a fabricated 0, so a share of the limit
   // only exists when there is a count to divide.
   const activeConnections = overview?.activeConnections;
   const connectionPercent =
@@ -93,15 +99,20 @@ export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
     return value === undefined ? [] : [{ timestamp: h.timestamp, value }];
   });
 
-  // A floor, and not the whole count, when the provider names what it counted from: etcd counts
+  // A floor, and not the whole count, when the provider names what it counted from: an engine may count
   // only the ranges a user who is not root may read. The mark is `+` in the number's own text and
   // the sentence is the tree's floor-badge wording (`formatCount` in object-tree/flatten.ts), its
-  // `en-US` digit grouping included, so one floor reads one way on both surfaces. PRESENCE decides,
-  // as `isCountSampled` does: a provider that set the field has said the number is not the whole
-  // count. Without it the card renders exactly as it always has.
+  // `en-US` digit grouping included, so one floor reads one way on both surfaces. The field's value
+  // decides, as it does in `isCountSampled`: a provider that set it has said the number is not the
+  // whole count. Without it the card renders exactly as it always has.
   const tableCount = overview?.tableCount ?? 0;
   const tableCountSampledFrom = overview?.tableCountSampledFrom;
   const tableFloor = tableCount.toLocaleString("en-US");
+
+  // A panel the engine does not offer was never read, so no card or row drawn from it is shown.
+  const offersPerformance = offer.performance === "offered";
+  const offersSlowQueries = offer.slowQueries === "offered";
+  const offersSessions = offer.activeSessions === "offered";
 
   return (
     <div className="p-3 sm:p-6 space-y-4 sm:space-y-6">
@@ -165,30 +176,32 @@ export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
         </Card>
 
         {/* Cache Hit Ratio */}
-        <Card className={`p-0 border-2 transition-colors ${getThresholdColor(cacheThreshold)}`}>
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 p-3 sm:p-4 pb-1 sm:pb-2">
-            <CardTitle className="text-xs sm:text-xs font-medium text-muted-foreground">Cache Hit</CardTitle>
-            <Activity strokeWidth={1.5} className="h-3 w-3 sm:h-4 sm:w-4 text-hue-green" />
-          </CardHeader>
-          <CardContent className="p-3 sm:p-4 pt-0">
-            {cacheHitRatio === undefined ? (
-              <>
-                <div className="text-lg sm:text-2xl font-medium text-muted-foreground">
-                  {CACHE_HIT_RATIO_UNAVAILABLE}
-                </div>
-                <p className="text-xs sm:text-xs text-muted-foreground mt-1 truncate">Not measured</p>
-              </>
-            ) : (
-              <>
-                <div className="text-lg sm:text-2xl font-medium">{cacheHitRatio.toFixed(1)}%</div>
-                <Progress value={cacheHitRatio} className="h-1 mt-1 sm:mt-2" />
-                <p className="text-xs sm:text-xs text-muted-foreground mt-1 truncate">
-                  {cacheHitRatio >= 90 ? "Excellent" : cacheHitRatio >= 80 ? "Good" : "Needs tuning"}
-                </p>
-              </>
-            )}
-          </CardContent>
-        </Card>
+        {offersPerformance && (
+          <Card className={`p-0 border-2 transition-colors ${getThresholdColor(cacheThreshold)}`}>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 p-3 sm:p-4 pb-1 sm:pb-2">
+              <CardTitle className="text-xs sm:text-xs font-medium text-muted-foreground">Cache Hit</CardTitle>
+              <Activity strokeWidth={1.5} className="h-3 w-3 sm:h-4 sm:w-4 text-hue-green" />
+            </CardHeader>
+            <CardContent className="p-3 sm:p-4 pt-0">
+              {cacheHitRatio === undefined ? (
+                <>
+                  <div className="text-lg sm:text-2xl font-medium text-muted-foreground">
+                    {CACHE_HIT_RATIO_UNAVAILABLE}
+                  </div>
+                  <p className="text-xs sm:text-xs text-muted-foreground mt-1 truncate">Not measured</p>
+                </>
+              ) : (
+                <>
+                  <div className="text-lg sm:text-2xl font-medium">{cacheHitRatio.toFixed(1)}%</div>
+                  <Progress value={cacheHitRatio} className="h-1 mt-1 sm:mt-2" />
+                  <p className="text-xs sm:text-xs text-muted-foreground mt-1 truncate">
+                    {cacheHitRatio >= 90 ? "Excellent" : cacheHitRatio >= 80 ? "Good" : "Needs tuning"}
+                  </p>
+                </>
+              )}
+            </CardContent>
+          </Card>
+        )}
 
         {/* Tables & Indexes */}
         <Card className="p-0">
@@ -229,14 +242,20 @@ export function OverviewTab({ data, loading, history = [] }: OverviewTabProps) {
       )}
 
       {/* Secondary Stats */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-4">
-        <PerformanceSummaryCard
-          bufferPoolUsage={bufferPoolUsage}
-          deadlocks={deadlocks}
-          checkpointWriteTime={performance?.checkpointWriteTime}
-        />
-        <QuickStatsCard data={data} />
-      </div>
+      {(offersPerformance || offersSlowQueries || offersSessions) && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-4">
+          {offersPerformance && (
+            <PerformanceSummaryCard
+              bufferPoolUsage={bufferPoolUsage}
+              deadlocks={deadlocks}
+              checkpointWriteTime={performance?.checkpointWriteTime}
+            />
+          )}
+          {(offersSlowQueries || offersSessions) && (
+            <QuickStatsCard data={data} slowQueries={offersSlowQueries} sessions={offersSessions} />
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -337,20 +356,18 @@ function PerformanceSummaryCard({
  *
  * A figure is rendered only when the panel it comes from actually answered. `?? 0` used to
  * stand in for both an empty list and a REFUSED read, which are opposite facts: measured
- * in the browser on 2026-08-24 against StarRocks 3.3, whose `getActiveSessions` is
- * "Unknown table 'information_schema.PROCESSLIST'", this card claimed "Active 0 / Idle 0"
+ * in the browser on 2026-08-24 against a wire-compatible server whose `getActiveSessions`
+ * answered that its process list table is unknown, this card claimed "Active 0 / Idle 0"
  * for a question the engine had declined to answer. Same fabricated zero the connection
  * count lost, in a second place.
  *
  * The ceiling on a list that DID answer is the other half of the same rule, and the
  * paragraph above never covered it - the shape #515 removed from QueriesTab.tsx survived here
  * three more times. Both lists this card reads are capped in
- * src/lib/db/base-provider.ts: `slowQueryLimit = 10` and `sessionLimit = 50`, passed into
+ * src/lib/db/engine-facets/monitoring.ts: `slowQueryLimit = 10` and `sessionLimit = 50`, passed into
  * `getSlowQueries` and `getActiveSessions`, and MonitoringDashboard overrides neither (it
  * sets only the three `include*` flags). The providers that fill the session list apply the
- * ceiling in SQL or in memory - `$2` in postgres.ts, `LIMIT` in mysql.ts, `SELECT TOP` in
- * mssql.ts, `ROWNUM <=` in oracle/index.ts, `.slice(0, limit)` over `currentOp` in mongodb/index.ts -
- * so a server past either ceiling hands this card a truncated list and nothing in the
+ * ceiling in SQL or in memory, each in its provider package's session module, so a server past either ceiling hands this card a truncated list and nothing in the
  * payload says how much was cut.
  *
  * This helper cannot fix that: it is handed rows and a counting function, and the length of
@@ -369,7 +386,12 @@ function quickStat(rows: readonly unknown[] | undefined, count: () => number): s
   return rows === undefined ? "N/A" : String(count());
 }
 
-function QuickStatsCard({ data }: Readonly<{ data: MonitoringData | null }>) {
+/** `slowQueries` and `sessions` say whether the engine offers each panel; a row of a panel it does not offer is not drawn. */
+function QuickStatsCard({
+  data,
+  slowQueries: offersSlowQueries,
+  sessions: offersSessions,
+}: Readonly<{ data: MonitoringData | null; slowQueries: boolean; sessions: boolean }>) {
   const sessions = data?.activeSessions;
 
   return (
@@ -381,28 +403,34 @@ function QuickStatsCard({ data }: Readonly<{ data: MonitoringData | null }>) {
         </CardTitle>
       </CardHeader>
       <CardContent className="p-3 sm:p-4 pt-0 space-y-2 sm:space-y-3">
-        <div className="flex justify-between items-center">
-          <span className="text-xs sm:text-xs text-muted-foreground">Listed slow queries</span>
-          <Badge
-            variant={data?.slowQueries?.length ? "outline" : "secondary"}
-            className="text-xs"
-            data-testid="quick-stat-slow-queries"
-          >
-            {quickStat(data?.slowQueries, () => (data?.slowQueries ?? []).length)}
-          </Badge>
-        </div>
-        <div className="flex justify-between items-center">
-          <span className="text-xs sm:text-xs text-muted-foreground">Active of listed sessions</span>
-          <Badge variant="secondary" className="text-xs" data-testid="quick-stat-active">
-            {sessionActivityFigure(sessions ?? [], "active", sessions === undefined)}
-          </Badge>
-        </div>
-        <div className="flex justify-between items-center">
-          <span className="text-xs sm:text-xs text-muted-foreground">Idle of listed sessions</span>
-          <Badge variant="secondary" className="text-xs" data-testid="quick-stat-idle">
-            {sessionActivityFigure(sessions ?? [], "idle", sessions === undefined)}
-          </Badge>
-        </div>
+        {offersSlowQueries && (
+          <div className="flex justify-between items-center">
+            <span className="text-xs sm:text-xs text-muted-foreground">Listed slow queries</span>
+            <Badge
+              variant={data?.slowQueries?.length ? "outline" : "secondary"}
+              className="text-xs"
+              data-testid="quick-stat-slow-queries"
+            >
+              {quickStat(data?.slowQueries, () => (data?.slowQueries ?? []).length)}
+            </Badge>
+          </div>
+        )}
+        {offersSessions && (
+          <>
+            <div className="flex justify-between items-center">
+              <span className="text-xs sm:text-xs text-muted-foreground">Active of listed sessions</span>
+              <Badge variant="secondary" className="text-xs" data-testid="quick-stat-active">
+                {sessionActivityFigure(sessions ?? [], "active", sessions === undefined)}
+              </Badge>
+            </div>
+            <div className="flex justify-between items-center">
+              <span className="text-xs sm:text-xs text-muted-foreground">Idle of listed sessions</span>
+              <Badge variant="secondary" className="text-xs" data-testid="quick-stat-idle">
+                {sessionActivityFigure(sessions ?? [], "idle", sessions === undefined)}
+              </Badge>
+            </div>
+          </>
+        )}
       </CardContent>
     </Card>
   );
