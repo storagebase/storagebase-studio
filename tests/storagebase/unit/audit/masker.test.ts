@@ -1,6 +1,23 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { MAX_AUDIT_STATEMENT_LENGTH } from "@/storagebase/audit/masker";
 import { classifyAuditStatement, maskAuditErrorText, maskAuditStatement } from "@/storagebase/audit/masker";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
+
+// The 2.0.0 catalog model: an engine id resolves only through the installed server catalog, so the
+// tests install the committed packages of the engines they name.
+const SERVED = servingCommittedPackages(
+  "provider-postgres",
+  "provider-mysql",
+  "provider-mssql",
+  "provider-oracle",
+  "provider-redis",
+  "provider-mongodb",
+  "provider-clickhouse",
+  "provider-sqlite",
+);
+beforeAll(() => installServerCatalog(SERVED));
+afterAll(forgetServerCatalog);
 
 /** The masked text alone, for the cases that only care about the rewrite. */
 function mask(text: string, type?: Parameters<typeof maskAuditStatement>[1]): string {

@@ -63,6 +63,22 @@ class LibredbStudio < Formula
     # secrets and prints the admin password once.
     (bin/"libredb-studio").write <<~SCRIPT
       #!/bin/bash
+      # The server below ignores its arguments, so `libredb-studio providers
+      # lock` here would start a second server: refuse `providers` by one
+      # sentence naming where the lock command runs, until this channel gets a
+      # providers directory of its own. No backslash in this heredoc: Ruby
+      # would rewrite it, and the repository's test runs the raw text.
+      if [ "${1:-}" = "providers" ]; then
+        echo 'libredb-studio: this install does not run providers lock; run npx @libredb/studio providers lock --dir <absolute directory>, or libredb-studio providers lock --dir <absolute directory> in a LibreDB Studio container image.' >&2
+        exit 2
+      fi
+      # Only Studio sets the bundled providers directory: refuse a value the
+      # environment already holds, the empty one included, before a server
+      # starts (docs/DISTRIBUTION.md, "Bundled providers directory").
+      if [ -n "${LIBREDB_BUNDLED_PROVIDERS_DIR+set}" ]; then
+        echo 'libredb-studio: LIBREDB_BUNDLED_PROVIDERS_DIR is set in the environment this launcher runs in, and only Studio sets it: this launcher sets it to the providers directory of its payload, so unset it (docs/DISTRIBUTION.md#bundled-providers-directory).' >&2
+        exit 1
+      fi
       # Local-first bind (issue #134): default to loopback on a direct run,
       # regardless of any inherited HOSTNAME (empty, or - e.g. under Docker -
       # a container ID that Next.js would otherwise bind to); LIBREDB_BIND
@@ -79,6 +95,25 @@ class LibredbStudio < Formula
       # upgrades and both run modes share one install.
       if [ -z "${STORAGE_SQLITE_PATH:-}" ]; then
         export STORAGE_SQLITE_PATH="#{var}/libredb-studio/libredb-storage.db"
+      fi
+      # Studio's bundled providers directory ships in the payload
+      # (libexec/providers); a value from the environment was refused above.
+      export LIBREDB_BUNDLED_PROVIDERS_DIR="#{libexec}/providers"
+      # Studio's shutdown handler ends the server on SIGTERM and SIGINT
+      # (docs/DISTRIBUTION.md, "Stopping the server"), since the runtime
+      # below is Node.js. Presence, not emptiness: an operator's empty value
+      # leaves the exit to Next.js's handler.
+      if [ -z "${NEXT_MANUAL_SIG_HANDLE+set}" ]; then
+        export NEXT_MANUAL_SIG_HANDLE=true
+      fi
+      # On Linux, where Homebrew runs on glibc, fix glibc's mmap threshold at
+      # its own initial 128 KiB (mallopt(3), M_MMAP_THRESHOLD): it switches
+      # off the dynamic raise under which large blocks freed during start-up
+      # stay resident, so the server's idle memory is lower and steadier.
+      # macOS has no glibc, so nothing is set there. Presence, not emptiness:
+      # an operator's value, the empty one included, is kept as given.
+      if [ "$(uname -s)" = "Linux" ] && [ -z "${GLIBC_TUNABLES+set}" ]; then
+        export GLIBC_TUNABLES=glibc.malloc.mmap_threshold=131072
       fi
       exec "#{Formula["node@24"].opt_bin}/node" "#{libexec}/server.js" "$@"
     SCRIPT
@@ -98,6 +133,9 @@ class LibredbStudio < Formula
     run [opt_bin/"libredb-studio"]
     keep_alive false
     working_dir var
+    # Studio's shutdown takes up to 25 s (docs/DISTRIBUTION.md, "Stopping the
+    # server"); launchd's own ExitTimeOut is 20 s. Needs Homebrew 6.0.13 or later.
+    stop_timeout 30
     # HOSTNAME keeps the service loopback-only (local-first); run the binary
     # manually with LIBREDB_BIND=0.0.0.0 or use a reverse proxy to expose it.
     environment_variables STORAGE_PROVIDER: "sqlite",

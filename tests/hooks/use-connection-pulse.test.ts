@@ -1,8 +1,10 @@
 import "../setup-dom";
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { renderHook, waitFor } from "@testing-library/react";
+import { waitFor } from "@testing-library/react";
+import { renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
 import { mockGlobalFetch, restoreGlobalFetch } from "../helpers/mock-fetch";
+import { PLANTED_CAPABILITY_ENGINES, packageEngineCapabilities } from "../helpers/package-engine-capabilities";
 
 import { CONNECTION_PULSE_INTERVAL_MS, useConnectionPulse } from "@/hooks/use-connection-pulse";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
@@ -36,7 +38,7 @@ const healthPosts = (fetchMock: ReturnType<typeof mockGlobalFetch>) =>
   fetchMock.mock.calls.filter((call) => String(call[0]).includes("/api/db/health"));
 
 /**
- * The repository's `setInterval` swap (tests/isolated/factory.test.ts): every pulse timer is
+ * The repository's `setInterval` swap (as in tests/components/ConnectionSignature.test.tsx): every pulse timer is
  * captured with its handler, and handed a real far-future timer so `clearInterval` behaves as it
  * would. Only timers at the pulse interval are the pulse's, and any other one runs for real:
  * Testing Library's `waitFor` polls with an interval of its own.
@@ -113,6 +115,24 @@ describe("useConnectionPulse", () => {
     await waitFor(() => {
       expect(healthPosts(fetchMock)).toHaveLength(2);
     });
+  });
+
+  test("a provider package's engine's composed capabilities keep the pulse checking its health", async () => {
+    const fetchMock = mockGlobalFetch({ "/api/db/health": { json: { status: "healthy" } } });
+    const type = PLANTED_CAPABILITY_ENGINES.tree;
+    const connection = makeConnection({ id: `conn-${type}`, type: type as DatabaseConnection["type"] });
+    const capabilities = packageEngineCapabilities(type);
+    // A package record states no billed compute, so nothing holds the pulse back.
+    expect(Object.hasOwn(capabilities, "resumesBilledCompute")).toBe(false);
+
+    const { result } = renderPulse({ connection, metadata: { capabilities } });
+
+    await waitFor(() => {
+      expect(result.current).toBe("healthy");
+    });
+    expect(healthPosts(fetchMock)).toHaveLength(1);
+    expect(String((healthPosts(fetchMock)[0] as [string, RequestInit])[1].body)).toContain(`"id":"conn-${type}"`);
+    expect(pulseTimers).toHaveLength(1);
   });
 
   test("a refused answer reads degraded", async () => {

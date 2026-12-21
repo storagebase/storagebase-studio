@@ -1,9 +1,10 @@
 /**
- * The migration DDL seam (spec 5.3): an engine module imports only the contract's `types` and `shared`, and the
- * type-only `@/lib/types`, so it can reach no other engine's text, no registry and none of the quoting or export
- * helpers. The no-connection and unknown-type specs are built the same way and no engine module imports them; the
- * registry imports each engine module once; the generator names no type id (held here because the engine-branch guard
- * is not on this branch); and every engine module loads first in a fresh process.
+ * The migration DDL seam (spec 5.3): an engine's migration DDL function module imports only the contract's `types` and
+ * `shared`, and the type-only `@/lib/types`, so it can reach no other engine's text, no registry and none of the
+ * quoting or export helpers. The registry imports a function module for exactly the engines whose declarations name a
+ * migration DDL function of their own, each once. The no-connection spec is built the same way and no engine module
+ * imports it; the generator names no type id (held here because the engine-branch guard is not on this branch); and
+ * every engine module loads first in a fresh process.
  *
  * The guard is syntactic: a module name built at run time is reported, not chased. Each rule is proven both ways
  * where a planted text can show it: the real sources pass and a planted file fails by name.
@@ -12,16 +13,17 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import ts from "typescript";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
+import { shippedEngineIds } from "../../../helpers/shipped-engines";
 import { engineModules, REGISTRY, ROOT } from "./modules";
 
 const CONTRACT = "src/lib/db/migration-ddl";
 const TYPES = `${CONTRACT}/types`;
 const SHARED = `${CONTRACT}/shared`;
 const NO_CONNECTION = `${CONTRACT}/no-connection.ts`;
-const UNKNOWN_TYPE = `${CONTRACT}/unknown-type.ts`;
 const GENERATOR = "src/lib/schema-diff/migration-generator.ts";
-const TYPE_IDS: ReadonlySet<string> = new Set([...EXTERNAL_DATABASE_TYPES, "libredb"]);
+// Every shipped engine's id, a provider package's included: the bundled external engines and LibreDB stood here until
+// LibreDB, the last bundled engine, moved into its provider package (#3182).
+const TYPE_IDS: ReadonlySet<string> = new Set(shippedEngineIds());
 const MODULES = engineModules();
 
 interface Reference {
@@ -118,8 +120,10 @@ function generatorFindings(file: string, text: string): string[] {
 }
 
 describe("migration DDL seam", () => {
-  test("the registry imports 42 engine modules, one per type id", () => {
-    expect(MODULES.map((engine) => engine.id).sort()).toEqual([...TYPE_IDS].sort());
+  test("the registry imports no engine's function module", () => {
+    // DuckDB's, the last migration DDL function of an engine's own, left with its move into its provider package
+    // (backlog PP398): an engine's migration DDL functions are its package's.
+    expect(MODULES.map((engine) => engine.path)).toEqual([]);
   });
 
   test("the registry imports each engine module exactly once", () => {
@@ -136,15 +140,12 @@ describe("migration DDL seam", () => {
     });
   }
 
-  test("the no-connection and unknown-type specs import only the contract's types and shared", () => {
-    expect([
-      ...seamFindings(NO_CONNECTION, read(NO_CONNECTION)),
-      ...seamFindings(UNKNOWN_TYPE, read(UNKNOWN_TYPE)),
-    ]).toEqual([]);
+  test("the no-connection spec imports only the contract's types and shared", () => {
+    expect(seamFindings(NO_CONNECTION, read(NO_CONNECTION))).toEqual([]);
   });
 
-  test("no engine module imports the no-connection or the unknown-type spec", () => {
-    const fallbacks = new Set([NO_CONNECTION, UNKNOWN_TYPE].map((path) => path.replace(/\.ts$/, "")));
+  test("no engine module imports the no-connection spec", () => {
+    const fallbacks = new Set([NO_CONNECTION.replace(/\.ts$/, "")]);
     const importers = MODULES.filter((engine) =>
       references(engine.path, read(engine.path)).some(({ target }) => target !== undefined && fallbacks.has(target)),
     );
@@ -158,17 +159,17 @@ describe("migration DDL seam", () => {
   test("a planted engine module that reaches another engine fails by name", () => {
     const file = "src/lib/db/providers/sql/mysql-migration-ddl.ts";
     const planted = [
-      'import { POSTGRES_MIGRATION_DDL } from "./postgres-migration-ddl";',
+      'import { MSSQL_DROP_INDEX } from "./mssql-migration-ddl";',
       'import { quoteIdentifier } from "@/lib/sql/identifier";',
       'import { MIGRATION_DDL } from "@/lib/db/migration-ddl";',
       'import { DatabaseType } from "@/lib/types";',
       'import { standardDropTable } from "../../migration-ddl/shared";',
-      'import type { MigrationDdlSpec } from "@/lib/db/migration-ddl/types";',
+      'import type { TableDdlWritten } from "@/lib/db/migration-ddl/types";',
       'import type { SchemaDiff } from "@/lib/types";',
       "const lazy = await import(name);",
     ].join("\n");
     expect(seamFindings(file, planted)).toEqual([
-      `${file} imports ./postgres-migration-ddl, which the migration DDL seam does not allow`,
+      `${file} imports ./mssql-migration-ddl, which the migration DDL seam does not allow`,
       `${file} imports @/lib/sql/identifier, which the migration DDL seam does not allow`,
       `${file} imports @/lib/db/migration-ddl, which the migration DDL seam does not allow`,
       `${file} imports a value from @/lib/types; it takes types only`,
@@ -178,14 +179,14 @@ describe("migration DDL seam", () => {
 
   test("a planted generator that names a type id or keys a table by DatabaseType fails by name", () => {
     const planted = [
-      'const fallback = "postgres";',
+      'const fallback = "libredb";',
       "const table: Record<DatabaseType, string> = {} as never;",
       "const ids = new Set<DatabaseType>();",
       "let seen: Set<DatabaseType>;",
-      'const unrelated = "postgresql";',
+      'const unrelated = "libredbkv";',
     ].join("\n");
     expect(generatorFindings(GENERATOR, planted)).toEqual([
-      `${GENERATOR} names the type id "postgres"`,
+      `${GENERATOR} names the type id "libredb"`,
       `${GENERATOR} declares a Record<DatabaseType ...>`,
       `${GENERATOR} declares a Set<DatabaseType ...>`,
       `${GENERATOR} declares a Set<DatabaseType ...>`,

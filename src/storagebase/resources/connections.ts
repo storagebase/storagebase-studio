@@ -274,7 +274,7 @@ export async function updateStoredResourceConnection(
   const now = new Date().toISOString();
 
   // The kept envelopes are NOT re-sealed; only the freshly typed values are.
-  const secrets = { ...sealedSecretsOf(existing), ...sealResourceSecretFields(input) };
+  const secrets = { ...sealedSecretsOf(existing), ...sealResourceSecretFields(id, input) };
   const record: StoredResourceConnection = {
     id,
     name: input.name,

@@ -222,95 +222,16 @@ const declared = walkFrom("values-and-types");
  * `AgentRail.tsx` filed outside an `agent/` directory both match. Deliberately
  * over-broad — a false positive here is a conversation, a false negative is the
  * hole this file exists to close — and it costs nothing today: no module under
- * `src/` matches it except the agent modules themselves and the ones
- * `NOT_AGENT_CODE` names.
+ * `src/` matches it except the agent modules themselves.
  */
 function isAgentModule(file: string): boolean {
   const name = relative(file);
-  return !NOT_AGENT_CODE.has(name) && /(^|\/)(agent|use-agent)/i.test(name);
+  return /(^|\/)(agent|use-agent)/i.test(name);
 }
 
-/**
- * The false positives that conversation settled, by exact path rather than by
- * category, so a second one is looked at rather than waved through. Each is
- * provider code under `src/lib/db`, which imports nothing from `src/lib/agent`:
- * only its own name is excused, and every module it reaches is still walked and
- * still checked. The Kubernetes provider's curated readings answer the agent's
- * `cluster.usage.read` and ship in the package with the provider. The MongoDB
- * provider's read-only profile (its bounded read and the boundary it proves at
- * open) is `queryReadOnly`'s own code, split out of `mongodb/index.ts`, and
- * ships with the provider the same way, as do the ClickHouse, libSQL, Oracle, Db2, Cassandra, Couchbase, Druid, Neo4j,
- * etcd, Oxia, RabbitMQ, Kafka, S3, Firestore, SNMP, NETCONF, Modbus, Prometheus, OPC UA, MTConnect, MQTT, Sparkplug and
- * Trino providers'.
- */
-const NOT_AGENT_CODE: ReadonlySet<string> = new Set([
-  "src/lib/db/providers/platform/kubernetes/agent-readings.ts",
-  "src/lib/db/providers/document/mongodb/agent-read.ts",
-  "src/lib/db/providers/document/mongodb/agent-boundary.ts",
-  "src/lib/db/providers/sql/clickhouse/agent-read.ts",
-  "src/lib/db/providers/sql/clickhouse/agent-boundary.ts",
-  "src/lib/db/providers/sql/libsql/agent-read.ts",
-  "src/lib/db/providers/sql/libsql/agent-boundary.ts",
-  "src/lib/db/providers/sql/oracle/agent-read.ts",
-  "src/lib/db/providers/sql/db2/agent-read.ts",
-  "src/lib/db/providers/sql/cassandra/agent-boundary.ts",
-  "src/lib/db/providers/document/couchbase/agent-boundary.ts",
-  "src/lib/db/providers/sql/druid/agent-boundary.ts",
-  "src/lib/db/providers/sql/trino/agent-boundary.ts",
-  "src/lib/db/providers/graph/neo4j/agent-boundary.ts",
-  "src/lib/db/providers/graph/neo4j/agent-builtins.ts",
-  "src/lib/db/providers/graph/neo4j/agent-statement.ts",
-  "src/lib/db/providers/keyvalue/etcd/agent-statement.ts",
-  "src/lib/db/providers/keyvalue/etcd/agent-read-only-proof.ts",
-  "src/lib/db/providers/keyvalue/etcd/agent-metadata-read.ts",
-  "src/lib/db/providers/keyvalue/oxia/agent-statement.ts",
-  "src/lib/db/providers/keyvalue/oxia/agent-metadata-read.ts",
-  "src/lib/db/providers/stream/rabbitmq/agent-statement.ts",
-  "src/lib/db/providers/stream/rabbitmq/agent-metadata-read.ts",
-  "src/lib/db/providers/stream/kafka/agent-statement.ts",
-  "src/lib/db/providers/stream/kafka/agent-metadata-read.ts",
-  "src/lib/db/providers/stream/kafka/agent-surface.ts",
-  "src/lib/db/providers/objectstore/s3/agent-statement.ts",
-  "src/lib/db/providers/objectstore/s3/agent-metadata-read.ts",
-  "src/lib/db/providers/objectstore/s3/agent-surface.ts",
-  "src/lib/db/providers/document/firestore/agent-statement.ts",
-  "src/lib/db/providers/document/firestore/agent-client.ts",
-  "src/lib/db/providers/document/firestore/agent-metadata-read.ts",
-  "src/lib/db/providers/document/firestore/agent-surface.ts",
-  "src/lib/db/providers/network/snmp/agent-statement.ts",
-  "src/lib/db/providers/network/snmp/agent-client.ts",
-  "src/lib/db/providers/network/snmp/agent-read.ts",
-  "src/lib/db/providers/network/snmp/agent-surface.ts",
-  "src/lib/db/providers/network/netconf/agent-statement.ts",
-  "src/lib/db/providers/network/netconf/agent-client.ts",
-  "src/lib/db/providers/network/netconf/agent-read.ts",
-  "src/lib/db/providers/network/netconf/agent-surface.ts",
-  "src/lib/db/providers/network/netconf/agent-withheld.ts",
-  "src/lib/db/providers/industrial/modbus/agent-statement.ts",
-  "src/lib/db/providers/industrial/modbus/agent-pacing.ts",
-  "src/lib/db/providers/industrial/modbus/agent-read.ts",
-  "src/lib/db/providers/industrial/modbus/agent-surface.ts",
-  "src/lib/db/providers/timeseries/prometheus/agent-statement.ts",
-  "src/lib/db/providers/timeseries/prometheus/agent-projection.ts",
-  "src/lib/db/providers/timeseries/prometheus/agent-read.ts",
-  "src/lib/db/providers/timeseries/prometheus/agent-surface.ts",
-  "src/lib/db/providers/industrial/opcua/agent-statement.ts",
-  "src/lib/db/providers/industrial/opcua/agent-withheld.ts",
-  "src/lib/db/providers/industrial/opcua/agent-units.ts",
-  "src/lib/db/providers/industrial/opcua/agent-read.ts",
-  "src/lib/db/providers/industrial/opcua/agent-surface.ts",
-  "src/lib/db/providers/industrial/opcua/agent-roots.ts",
-  "src/lib/db/providers/industrial/mtconnect/agent-statement.ts",
-  "src/lib/db/providers/industrial/mtconnect/agent-withheld.ts",
-  "src/lib/db/providers/industrial/mtconnect/agent-read.ts",
-  "src/lib/db/providers/industrial/mtconnect/agent-surface.ts",
-  "src/lib/db/providers/keyvalue/mqtt/agent-statement.ts",
-  "src/lib/db/providers/keyvalue/mqtt/agent-read.ts",
-  "src/lib/db/providers/keyvalue/mqtt/agent-surface.ts",
-  "src/lib/db/providers/industrial/sparkplug/agent-statement.ts",
-  "src/lib/db/providers/industrial/sparkplug/agent-read.ts",
-  "src/lib/db/providers/industrial/sparkplug/agent-surface.ts",
-]);
+// The false positives that conversation settled, provider code under src/lib/db/providers/ whose file name starts with
+// `agent` and which imports nothing from src/lib/agent, left with that directory's last files in M18a (#3204): every
+// provider's read-only profile ships in its provider package, outside src/.
 
 // ---------------------------------------------------------------------------
 // The scanner itself, before anything is concluded from it
@@ -402,19 +323,6 @@ describe("the scanner reads what it claims to read", () => {
     for (const ordinaryFile of [
       "src/components/studio/BottomPanel.tsx",
       "src/lib/db/operations/execution.ts",
-      "src/lib/db/providers/platform/kubernetes/agent-readings.ts",
-      "src/lib/db/providers/document/mongodb/agent-read.ts",
-      "src/lib/db/providers/document/mongodb/agent-boundary.ts",
-      "src/lib/db/providers/sql/clickhouse/agent-read.ts",
-      "src/lib/db/providers/sql/clickhouse/agent-boundary.ts",
-      "src/lib/db/providers/sql/libsql/agent-read.ts",
-      "src/lib/db/providers/sql/libsql/agent-boundary.ts",
-      "src/lib/db/providers/sql/oracle/agent-read.ts",
-      "src/lib/db/providers/sql/db2/agent-read.ts",
-      "src/lib/db/providers/sql/cassandra/agent-boundary.ts",
-      "src/lib/db/providers/document/couchbase/agent-boundary.ts",
-      "src/lib/db/providers/sql/druid/agent-boundary.ts",
-      "src/lib/db/providers/sql/trino/agent-boundary.ts",
       "src/workspace/StudioWorkspace.tsx",
     ]) {
       expect(isAgentModule(path.join(ROOT, ordinaryFile))).toBe(false);
@@ -469,9 +377,10 @@ describe("no agent module is reachable from the published package", () => {
 
     expect(exported).not.toContain("src/components/studio/BottomPanel.tsx");
     expect(exported).not.toContain("src/components/studio/index.ts");
-    // The closure is proved to walk barrels at all: `SchemaExplorer` is exported
-    // through one, so its module being here means an unnamed re-export would be.
-    expect(exported).toContain("src/components/schema-explorer/index.ts");
+    // The closure is proved to walk re-exports past the entry files: `ResultsGrid`
+    // re-exports `CellChange` from the grid's view module, so that module being here
+    // means a re-export one module deeper, a barrel's included, would be.
+    expect(exported).toContain("src/components/results-grid/ResultsGridView.tsx");
   });
 
   test("no reachable module imports the agent runtime's packages, as code or as types", () => {

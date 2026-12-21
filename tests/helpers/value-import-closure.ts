@@ -18,11 +18,64 @@ function repoRelative(file: string): string {
   return relative(REPO_ROOT, file).split(sep).join("/");
 }
 
+/**
+ * The declaration TypeScript reads for a JavaScript specifier whose file the source tree does not hold: `x.cjs` is
+ * answered by `x.d.cts`, as TypeScript's own resolution answers it. A package whose build places a file beside its
+ * bundle declares it so (packages/provider-db2/src/db2-node/index.d.cts and packages/provider-duckdb/src/duckdb/api.d.cts,
+ * for the drivers their builds copy); the walk enters the declaration and reads no import from it, since it holds none.
+ */
+const DECLARATION_OF: readonly (readonly [string, string])[] = [
+  [".cjs", ".d.cts"],
+  [".mjs", ".d.mts"],
+];
+
 function moduleFileOf(specifier: string, from: string): string | undefined {
   const base = specifier.startsWith("@/") ? join(SRC_DIR, specifier.slice(2)) : join(dirname(from), specifier);
-  return [base, `${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx")].find(
+  const declared = DECLARATION_OF.filter(([extension]) => base.endsWith(extension)).map(
+    ([extension, declaration]) => `${base.slice(0, -extension.length)}${declaration}`,
+  );
+  return [base, `${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx"), ...declared].find(
     (candidate) => existsSync(candidate) && statSync(candidate).isFile(),
   );
+}
+
+const transpilers = { ts: new Bun.Transpiler({ loader: "ts" }), tsx: new Bun.Transpiler({ loader: "tsx" }) };
+
+/**
+ * The value import specifiers of one `.ts` or `.tsx` file (an absolute path), by the rules `valueImportClosure` states.
+ * A leading `#!` line is removed first: Bun runs a script's `#!` line, and its TypeScript loader refuses one.
+ */
+function valueSpecifiersOf(file: string): string[] {
+  const transpiler = file.endsWith(".tsx") ? transpilers.tsx : transpilers.ts;
+  return transpiler.scanImports(readFileSync(file, "utf8").replace(/^#![^\n]*/, "")).map(({ path }) => path);
+}
+
+/**
+ * The modules of this repository that `module` (a repository-relative `.ts` or `.tsx` path) imports by value directly,
+ * resolved by the rules `valueImportClosure` states, repository-relative and sorted. A bare specifier is not a module
+ * of this repository and is left out; an `@/` or relative specifier no file answers throws, naming it.
+ */
+export function valueImportsOf(module: string): string[] {
+  const file = join(REPO_ROOT, module);
+  const imported = new Set<string>();
+  for (const specifier of valueSpecifiersOf(file)) {
+    if (!specifier.startsWith("@/") && !specifier.startsWith(".")) continue;
+    const resolved = moduleFileOf(specifier, file);
+    if (resolved === undefined) throw new Error(`${module} imports ${specifier}, which no file answers`);
+    imported.add(repoRelative(resolved));
+  }
+  return [...imported].sort();
+}
+
+/**
+ * The bare specifiers (a package or a `node:` builtin) that `module` (a repository-relative `.ts` or `.tsx` path)
+ * imports by value directly, by the rules `valueImportClosure` states, sorted and each once.
+ */
+export function bareValueImportsOf(module: string): string[] {
+  const specifiers = valueSpecifiersOf(join(REPO_ROOT, module));
+  return [
+    ...new Set(specifiers.filter((specifier) => !specifier.startsWith("@/") && !specifier.startsWith("."))),
+  ].sort();
 }
 
 /**
@@ -34,7 +87,6 @@ function moduleFileOf(specifier: string, from: string): string | undefined {
  * followed, since what a package imports is the package's affair.
  */
 export function valueImportClosure(entry: string): ValueImportClosure {
-  const transpilers = { ts: new Bun.Transpiler({ loader: "ts" }), tsx: new Bun.Transpiler({ loader: "tsx" }) };
   const walked = new Set<string>();
   const pending = [join(REPO_ROOT, entry)];
   const packages = new Set<string>();
@@ -44,8 +96,7 @@ export function valueImportClosure(entry: string): ValueImportClosure {
     if (walked.has(file)) continue;
     walked.add(file);
     if (!/\.tsx?$/.test(file)) continue;
-    const transpiler = file.endsWith(".tsx") ? transpilers.tsx : transpilers.ts;
-    for (const { path: specifier } of transpiler.scanImports(readFileSync(file, "utf8"))) {
+    for (const specifier of valueSpecifiersOf(file)) {
       if (!specifier.startsWith("@/") && !specifier.startsWith(".")) {
         packages.add(specifier);
         continue;

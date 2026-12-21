@@ -1,7 +1,9 @@
 import "../setup-dom";
 
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
-import { renderHook, waitFor, act } from "@testing-library/react";
+import { waitFor, act } from "@testing-library/react";
+import { renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
+import { plantedClientCatalog } from "../helpers/planted-client-catalog";
 import { mockGlobalFetch, restoreGlobalFetch } from "../helpers/mock-fetch";
 
 import { useAllConnections } from "@/hooks/use-all-connections";
@@ -240,6 +242,67 @@ describe("useAllConnections", () => {
 
     expect(result.current.connections.length).toBe(1);
     expect(result.current.connections[0].id).toBe("managed-seed");
+  });
+
+  // An entry whose type names no provider is listed managed whatever the file says (FND-1), so the dismissal a user
+  // recorded by deleting their copy of it is kept while it is listed so: it would otherwise come back as an
+  // Unavailable row the user cannot delete.
+  test("skips a dismissed seed listed managed because its type names no provider", async () => {
+    storage.saveConnection(makeConnection({ id: "seeded-conn", seedId: "seed-1" }));
+    storage.deleteConnection("seeded-conn");
+
+    mockGlobalFetch({
+      "/api/connections/managed": {
+        json: {
+          connections: [
+            makeManagedConnection({ id: "seed:seed-1", managed: true, seedId: "seed-1", type: "acmefoo" as never }),
+            makeManagedConnection({ id: "seed:seed-2", managed: true, seedId: "seed-2", type: "acmefoo" as never }),
+          ],
+        },
+      },
+    });
+
+    const { result } = renderHook(() => useAllConnections());
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.connections.map((c) => c.id)).toEqual(["seed:seed-2"]);
+  });
+
+  // The catalog decides which seeds are of a served engine: a served package engine's dismissed managed seed stays
+  // listed as a bundled engine's does, and one of an engine only refused packages name is skipped as an unknown one is.
+  test("a dismissed managed seed of a served package engine stays listed, and one of an engine only refused packages name stays dismissed", async () => {
+    for (const [id, seedId] of [
+      ["browse-copy", "seed-1"],
+      ["gone-copy", "seed-2"],
+    ]) {
+      storage.saveConnection(makeConnection({ id, seedId }));
+      storage.deleteConnection(id);
+    }
+
+    mockGlobalFetch({
+      "/api/connections/managed": {
+        json: {
+          connections: [
+            makeManagedConnection({ id: "seed:seed-1", managed: true, seedId: "seed-1", type: "acmebrowse" as never }),
+            makeManagedConnection({ id: "seed:seed-2", managed: true, seedId: "seed-2", type: "acmegone" as never }),
+            makeManagedConnection({ id: "seed:seed-3", managed: true, seedId: "seed-3", type: "acmegone" as never }),
+          ],
+        },
+      },
+    });
+
+    const { result } = renderHook(() => useAllConnections(), {
+      catalog: plantedClientCatalog(["acmebrowse"], ["acmegone"]).client,
+    });
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+    });
+
+    expect(result.current.connections.map((c) => c.id)).toEqual(["seed:seed-1", "seed:seed-3"]);
   });
 
   // ── Cancellation on unmount ─────────────────────────────────────────────

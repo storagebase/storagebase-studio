@@ -1,39 +1,25 @@
-import { scopeToCatalog } from "@/lib/db/catalog-scope";
-import { DatabaseConfigError } from "@/lib/db/errors";
-import type { DatabaseProvider } from "@/lib/db/types";
-
-const LISTED_DATABASES = 50;
-
-/** The `database` argument of both tools that take it (#1530). */
+/**
+ * The `database` argument of both tools that take it (#1530). MCP routes no call to a server-level connection's catalog
+ * session (src/lib/db/catalog-scope.ts): every call reads the database its connection's session opens, so the argument
+ * is refused wherever it is named.
+ */
 export const DATABASE_ARGUMENT_DESCRIPTION =
-  "The database to read, required on a connection that reaches every database on its server and refused on one that names its own.";
+  "Not taken: MCP reads a connection only in the database it opens, the one it names or, where it names none, the one its engine opens without a name, so a call that names a database is refused.";
 
 /** A database-choice refusal, in Studio's words rather than the engine's (#1530). */
 export class McpDatabaseChoiceError extends Error {}
 
-/** The provider one tool call reads: a server-level connection needs `database`, any other refuses it. */
-export async function providerInDatabase(
-  provider: DatabaseProvider,
-  database: string | undefined,
-): Promise<DatabaseProvider> {
-  if (provider.getCapabilities().catalogSessions !== true) {
-    if (database === undefined) return provider;
-    throw new McpDatabaseChoiceError("This connection reads only the database it names; call again without database.");
-  }
-  if (database === undefined) {
-    const names = (await provider.listContainers()).map((container) => container.name);
-    const listed = names.slice(0, LISTED_DATABASES).join(", ");
-    const more = names.length > LISTED_DATABASES ? ` and ${names.length - LISTED_DATABASES} more` : "";
-    throw new McpDatabaseChoiceError(
-      names.length === 0
-        ? "This connection reaches every database on its server, and its role can open none of them."
-        : `This connection reaches every database on its server; call again with database set to one of: ${listed}${more}.`,
-    );
-  }
-  try {
-    return await scopeToCatalog(provider, database);
-  } catch (error) {
-    if (error instanceof DatabaseConfigError) throw new McpDatabaseChoiceError(error.message);
-    throw error;
-  }
+/** The refusal of a database named on a call. */
+const READS_ITS_OWN_DATABASE_TEXT =
+  "MCP reads this connection only in the database it opens; call again without database.";
+
+/**
+ * The database choice of a provider package's connection, made before its session opens: MCP opens no catalog session
+ * (`DATABASE_ARGUMENT_DESCRIPTION`), so its call reads only the database its connection opens, and a call that names
+ * one is refused in Studio's words.
+ *
+ * @throws {McpDatabaseChoiceError} When the call names a database.
+ */
+export function packageDatabaseChoice(database: string | undefined): void {
+  if (database !== undefined) throw new McpDatabaseChoiceError(READS_ITS_OWN_DATABASE_TEXT);
 }

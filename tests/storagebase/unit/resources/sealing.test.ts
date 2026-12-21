@@ -45,8 +45,8 @@ beforeEach(() => {
 describe("sealResourceConnection", () => {
   test("seals every secret field and leaves addressing facts as they are", () => {
     const sealed = sealResourceConnection(connection());
-    expect(sealed.token).toMatch(/^v1:/);
-    expect(sealed.clientSecret).toMatch(/^v1:/);
+    expect(sealed.token).toMatch(/^v2:/);
+    expect(sealed.clientSecret).toMatch(/^v2:/);
     expect(sealed.endpoint).toBe("https://vault:8200");
     expect(sealed.namespace).toBe("ops");
     expect(sealed.id).toBe("res_1");
@@ -93,9 +93,9 @@ describe("sealResourceConnection", () => {
 
 describe("sealResourceSecretFields", () => {
   test("seals only the values it is given — the update path's untouched envelopes pass as they are", () => {
-    const sealed = sealResourceSecretFields({ token: "fresh-token", clientSecret: "" });
+    const sealed = sealResourceSecretFields("res_1", { token: "fresh-token", clientSecret: "" });
     expect(Object.keys(sealed)).toEqual(["token"]);
-    expect(sealed.token).toMatch(/^v1:/);
+    expect(sealed.token).toMatch(/^v2:/);
   });
 });
 

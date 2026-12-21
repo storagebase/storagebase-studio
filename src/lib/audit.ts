@@ -40,13 +40,13 @@ export type AuditEventType =
    * ADDRESS, with this strategy, and with this outcome. What it does NOT claim is WHICH statements
    * the round trip carried, and the reason is measured rather than argued (D76).
    *
-   * The day-one PostgreSQL unit is a multi-statement simple query with the reader's text
+   * The day-one SQL unit is a multi-statement simple query with the reader's text
    * concatenated into it, and no reader in `src/lib/sql/` can count the statements in a routine
    * body: a dollar-quoted body may carry any number of semicolons and a `BEGIN ATOMIC` body
    * carries them by construction. So the count is not taken here, it is ASKED OF THE ENGINE, on
    * both sides of the plan. `buildObjectEdit` parses the reader's submitted text alone as a named
    * prepared statement inside a transaction block it has already poisoned, and refuses a text
-   * PostgreSQL answers `42601 cannot insert multiple commands` for; `applyObjectEdit` counts the
+   * the engine refuses as multiple commands; `applyObjectEdit` counts the
    * results the round trip answered, one per statement, and reports `interrupted` with
    * `committed: "unknown"` rather than a plain `applied` when that count is not the number of
    * statements the plan is made of.
@@ -312,7 +312,7 @@ export type AuditReason =
   // The call's deadline passed, including a provider's time-budget refusal and any failure that
   // settled after the deadline.
   | "mcp_timeout"
-  // A provider budget refusal (rows, bytes, a value SQL Server cut, a serialised result), or one
+  // A provider budget refusal (rows, bytes, a value the server cut, a serialised result), or one
   // row larger than the result cap.
   | "mcp_result_too_large"
   // Any other provider or acquisition failure.
@@ -336,7 +336,11 @@ export type AuditReason =
   // Kept apart from the reasonless failure row an engine's own `success: false` writes: a thrown
   // run may have reached the engine before it failed, so its disposition is not the engine's
   // answer, and an operator reading the log needs to tell the two apart.
-  | "maintenance_execution_failed";
+  | "maintenance_execution_failed"
+  // `POST /api/db/maintenance` when Studio stopped waiting for the run, at its deadline or when its caller left, so
+  // whether the engine completed it is not known: the engine's own record holds the answer. Kept apart from a thrown
+  // run, which the engine or its driver answered, and from the reasonless row of an engine's own `success: false`.
+  | "maintenance_outcome_unknown";
 
 export interface AuditEvent {
   id: string;
@@ -346,7 +350,7 @@ export interface AuditEvent {
   target: string;
   /**
    * The CONTAINER the target was addressed in, when the request named one: the schema of a
-   * PostgreSQL table, the database on ClickHouse, the bucket on a document store. It is what
+   * table, the database on an engine with no schemas, the bucket on a document store. It is what
    * tells `app.orders` apart from `public.orders` in this log (#1091 review), so a maintenance
    * row is two facts rather than one.
    *
@@ -357,9 +361,10 @@ export interface AuditEvent {
    */
   container?: string;
   /**
-   * The engine principal a maintenance run acted as, when its provider names one through the optional
-   * `DatabaseProvider.engineUser()` (spec 3.11): a user name, never any part of a secret. Set by the maintenance route
-   * only, and omitted by `toAuditLine` when unset, as `container` is.
+   * The engine principal a maintenance run acted as, when its session names one: a provider package through its open's
+   * answer;
+   * a user name, never any part of a secret. Set by the maintenance route only, and omitted by
+   * `toAuditLine` when unset, as `container` is.
    */
   engineUser?: string;
   connectionName?: string;
@@ -514,7 +519,7 @@ export const CREDENTIAL_REDACTION = "[REDACTED]";
  * Where a connection string's userinfo can be collapsed before the value reaches either
  * destination. Once the `scheme://` boundary is found, everything to the end of the string is in
  * play (not bounded to "before the next `/`"): a password containing `/`, `?` or `#` is an
- * ordinary shape, and a boundary based on those characters cannot tell `postgres://user:pa/ss@host
+ * ordinary shape, and a boundary based on those characters cannot tell `db://user:pa/ss@host
  * /db` (a slash INSIDE the password) apart from `https://example.com/user@example/profile` (an
  * `@` INSIDE the path) — they are structurally identical. There is no syntax-only fix for that.
  *
@@ -573,7 +578,7 @@ export function redactUriCredentials(value: string): string {
     // Walk backward over the maximal run of scheme characters immediately before the delimiter,
     // then forward to the first letter within that run: RFC 3986 requires a scheme to START with
     // a letter, but the greedy backward walk may have overrun into a non-letter prefix (e.g. the
-    // "1" in "1://postgres://user:pass@host/db" - see the two tests pinning this loop).
+    // "1" in "1://db://user:pass@host/db" - see the two tests pinning this loop).
     let runStart = delimiter;
     while (runStart > 0 && isSchemeChar(value[runStart - 1])) runStart--;
     let schemeStart = runStart;

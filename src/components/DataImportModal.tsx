@@ -18,13 +18,23 @@ import {
   LoaderCircle,
   X,
 } from "lucide-react";
-import type { DatabaseType } from "@/lib/types";
 import { rowWritableObjects, type DetailedObject } from "@/lib/db/detailed-object";
 import { objectPathLabel, pathKey } from "@/lib/db/object-path";
 import type { ProviderCapabilities } from "@/lib/db/types";
 import { declaredKinds } from "@/lib/db/object-kinds";
-import { quoteIdentifier, quoteObjectPath } from "@/lib/query-generators";
-import { quoteLiteral } from "@/lib/sql/values";
+import {
+  type GeneratorEngine,
+  nameReadsBack,
+  PORTABLE_BARE_NAME,
+  quoteIdentifier,
+  quoteMappedName,
+  readsQuotedNames,
+  quoteObjectPath,
+} from "@/lib/query-generators";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { type SqlWritingEngine, sqlWritingOf } from "@/lib/db/sql-writing";
+import type { SqlWritingSpec } from "@/lib/db/sql-writing/types";
 import type { CsvDelimiter } from "@/lib/export/csv";
 
 interface DataImportModalProps {
@@ -44,7 +54,7 @@ interface DataImportModalProps {
    * The provider's own declaration, used for one question: which of `tables` an import may
    * be pointed at. The gate is `acceptsRowWrites` on the entry's KIND and nothing else,
    * because the engine-wide `supportsInlineRowEdit` is a different fact about the results
-   * grid, and MongoDB, Couchbase and Cassandra declare it false while declaring a kind that
+   * grid, and three shipped engines declare it false while declaring a kind that
    * genuinely takes row writes (standing ruling 4 against #789). Optional, because the
    * metadata read is asynchronous and until it answers nothing has said a target is not
    * writable.
@@ -143,26 +153,34 @@ export function inferSqlType(values: string[]): string {
 }
 
 /**
- * Quote an imported cell as a SQL literal for the dialect the import will run on.
+ * Quote an imported cell as a SQL literal under the SQL writing of the engine the import will run on, the row its
+ * catalog entry composes (`sqlWritingOf`). The writing has no default: a caller names the one it means.
  *
  * These statements are handed to `onImport`, which executes them, so a cell of the
  * uploaded file becomes SQL. Doubling the quote is enough only where a backslash
  * is data: on a backslash-escaping dialect a cell ending in one would escape the
  * closing quote and have the rest of the row read as statement text (#290).
  */
-export function escapeSQL(value: string, dialect?: DatabaseType): string {
+export function escapeSQL(value: string, writing: SqlWritingSpec): string {
   if (value === "" || value === "null" || value === "NULL") return "NULL";
-  return quoteLiteral(value, dialect);
+  return writing.escapeLiteral(value);
 }
+
+/**
+ * Why an import is refused on an engine whose catalog entry states no SQL writing: Studio cannot spell a literal for
+ * it, so it writes no statement.
+ */
+export const IMPORT_NO_SQL_WRITING =
+  "Studio writes no import statement for this engine: its provider states no SQL writing.";
 
 /**
  * What an import is pointed at, and the two are different KINDS of thing (#789, Task 36).
  *
  * An existing object is addressed by its `path`: the label the select used to carry is shared
- * by two objects in two containers, measured on the live SQL Server, so a bare
+ * by two objects in two containers, measured on a live engine, so a bare
  * `INSERT INTO customers` wrote into whichever one the connection's session default answers
  * rather than the one the operator picked. A new table is a NAME the operator typed, which
- * addresses nothing yet and is emitted as they wrote it.
+ * addresses nothing yet and is quoted as `targetIdentifier` says.
  *
  * One discriminated value rather than the three fields this used to take (a flag, a typed
  * name and a selected label): only one of the three was ever read, and which one was decided
@@ -182,12 +200,16 @@ export type ImportTarget =
  * A new table is the name the operator typed, read as a dotted address (`sales.imported` is a
  * table in `sales`) and quoted always, as its columns are (see `newColumnIdentifier`).
  */
-function targetIdentifier(target: ImportTarget, capabilities: ProviderCapabilities | undefined): string {
+function targetIdentifier(
+  target: ImportTarget,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities | undefined,
+): string {
   if (target.kind === "new") {
-    const name = target.name || "imported_data";
-    return capabilities === undefined ? name : quoteObjectPath(name.split("."), capabilities, { always: true });
+    const name = newTableName(target);
+    return capabilities === undefined ? name : quoteObjectPath(name.split("."), engine, capabilities, { always: true });
   }
-  return capabilities === undefined ? objectPathLabel(target.path) : quoteObjectPath(target.path, capabilities);
+  return capabilities === undefined ? objectPathLabel(target.path) : quoteObjectPath(target.path, engine, capabilities);
 }
 
 /**
@@ -198,12 +220,83 @@ function targetIdentifier(target: ImportTarget, capabilities: ProviderCapabiliti
  * `CREATE TABLE imp_csv (..., when TEXT)` was refused with a syntax error. The CREATE and the INSERT
  * spell the name the same way, so the quoting cannot make one miss the other on any engine.
  *
- * An existing table's columns stay as the mapping spells them: they name columns the engine
- * already has, and quoting a name a bare spelling folds (`Name` for PostgreSQL's `name`) would
- * address a different column.
+ * An existing table's columns are not quoted always: they name columns the engine already has, and quoting a name a
+ * bare spelling folds (`Name` where the engine folds it to `name`) would address a different column. They are spelled
+ * by `mappedColumnIdentifier` instead.
+ *
+ * With no declaration yet a name is written as it is, which `importNameRefusal` allows only for the portable bare shape.
  */
-function newColumnIdentifier(name: string, capabilities: ProviderCapabilities | undefined): string {
-  return capabilities === undefined ? name : quoteIdentifier(name, capabilities, { always: true });
+function newColumnIdentifier(
+  name: string,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities | undefined,
+): string {
+  return capabilities === undefined ? name : quoteIdentifier(name, engine, capabilities, { always: true });
+}
+
+/**
+ * A column of a table that already exists, as the INSERT spells it: one identifier, by `quoteMappedName`, whatever text
+ * the file's header row or the user's mapping holds. With no declaration yet it is written as it is, which
+ * `importNameRefusal` allows only for the portable bare shape.
+ */
+function mappedColumnIdentifier(
+  name: string,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities | undefined,
+): string {
+  return capabilities === undefined ? name : quoteMappedName(name, engine, capabilities);
+}
+
+/** The new table's name: the one the operator typed, or `imported_data` where they typed none. */
+function newTableName(target: { readonly name: string }): string {
+  return target.name || "imported_data";
+}
+
+/**
+ * Why the import's statement cannot be written, or null.
+ *
+ * Before the connection's declaration has loaded there is no quote character to spell a name with, and where the
+ * browser holds no grammar for the engine (`readsQuotedNames`: served only where a register row reviewed it, while the
+ * server still splits with the declared grammar) no quoted spelling is known to read back. In both, a name outside the
+ * portable bare shape (a mapped column, or the new table's name or any of its dotted segments) is refused, naming the
+ * source column it came from.
+ *
+ * Otherwise every name is spelled, and a spelling the engine's own grammar does not read back as one name
+ * (`nameReadsBack`) is refused the same way: where a grammar leaves the double quote's backslash reading unstated, a
+ * name with an odd backslash run before a quote or at its end has no spelling it reads back, and where it escapes with a
+ * backslash inside the quote, a name holding the quote character has no spelling every server sharing it reads alike.
+ *
+ * The dialog shows the sentence, and `generateImportSQL` raises it.
+ */
+export function importNameRefusal(
+  parsedData: ParsedData | null,
+  target: ImportTarget | null,
+  columnMapping: Record<string, string>,
+  engine: GeneratorEngine | undefined,
+  capabilities: ProviderCapabilities | undefined,
+): string | null {
+  if (parsedData === null || target === null) return null;
+  const newName = target.kind === "new" ? target.name : null;
+  const tableSegments = newName === null ? [] : newTableName({ name: newName }).split(".");
+  if (capabilities === undefined || !readsQuotedNames(engine)) {
+    const noGrammar = "needs quoting, and Studio holds no grammar for this connection to quote it with.";
+    if (!tableSegments.every((segment) => PORTABLE_BARE_NAME.test(segment))) {
+      return `Studio cannot write the new table name "${newName}": it ${noGrammar}`;
+    }
+    const header = parsedData.headers.find((h) => !PORTABLE_BARE_NAME.test(columnMapping[h] || h));
+    if (header === undefined) return null;
+    return `Studio cannot write the column mapped from "${header}": "${columnMapping[header] || header}" ${noGrammar}`;
+  }
+  const unread = "has no spelling this connection's grammar reads back as one name.";
+  if (!tableSegments.every((segment) => nameReadsBack(newColumnIdentifier(segment, engine, capabilities), engine))) {
+    return `Studio cannot write the new table name "${newName}": it ${unread}`;
+  }
+  const spell = target.kind === "new" ? newColumnIdentifier : mappedColumnIdentifier;
+  const header = parsedData.headers.find(
+    (h) => !nameReadsBack(spell(columnMapping[h] || h, engine, capabilities), engine),
+  );
+  if (header === undefined) return null;
+  return `Studio cannot write the column mapped from "${header}": "${columnMapping[header] || header}" ${unread}`;
 }
 
 /**
@@ -220,8 +313,7 @@ export function offersNewTableImport(capabilities: ProviderCapabilities | undefi
  * What the dialog says on an engine that offers an import nothing to write into (#786).
  *
  * It names Studio's import as what has no target, not the engine as taking no data: it used to read "This connection
- * takes no imported data", which on Databend contradicted an INSERT the same person had just run in the editor (D4).
- * `docs/providers/databend.md` section 9 quotes it.
+ * takes no imported data", which on one shipped engine contradicted an INSERT the same person had just run in the editor (D4).
  */
 export const IMPORT_NO_TARGET =
   "Studio's import has no target on this connection: it offers no existing table here to write into and cannot create one.";
@@ -232,8 +324,8 @@ export const IMPORT_NO_TARGET =
  * An import writes rows into an existing object of a kind that accepts row writes, or into a table
  * it creates. An engine that declares neither has nothing an import could write into, so the dialog
  * refuses up front rather than walking a reader through three steps to a statement it must not run.
- * Db2 is the engine this was written for: on db2-node 1.0.22, which misread non-ASCII text, no Db2
- * kind accepted row writes and Db2 declared no create-table.
+ * One shipped engine is what this was written for: while its driver misread non-ASCII text, none of
+ * its kinds accepted row writes and it declared no create-table.
  */
 export function importRefusal(capabilities: ProviderCapabilities | undefined): string | null {
   if (capabilities === undefined || offersNewTableImport(capabilities)) return null;
@@ -241,11 +333,22 @@ export function importRefusal(capabilities: ProviderCapabilities | undefined): s
   return IMPORT_NO_TARGET;
 }
 
+/**
+ * Why the dialog refuses the import up front, or null: no target (`importRefusal`), or no SQL writing to spell a cell
+ * with (`IMPORT_NO_SQL_WRITING`), the two refusals `generateImportSQL` raises before any statement is written.
+ */
+function dialogRefusal(
+  engine: SqlWritingEngine | undefined,
+  capabilities: ProviderCapabilities | undefined,
+): string | null {
+  return importRefusal(capabilities) ?? (sqlWritingOf(engine) === null ? IMPORT_NO_SQL_WRITING : null);
+}
+
 export function generateImportSQL(
   parsedData: ParsedData | null,
   target: ImportTarget | null,
   columnMapping: Record<string, string>,
-  dialect?: DatabaseType,
+  engine?: GeneratorEngine & SqlWritingEngine,
   capabilities?: ProviderCapabilities,
 ): string {
   if (!parsedData) return "";
@@ -254,11 +357,17 @@ export function generateImportSQL(
   // an engine declared it does not take.
   const refusal = importRefusal(capabilities);
   if (refusal !== null) throw new Error(refusal);
+  // The cells' literals are written under the engine's SQL writing from its catalog entry; an entry that states none
+  // gets no statement at all.
+  const writing = sqlWritingOf(engine);
+  if (writing === null) throw new Error(IMPORT_NO_SQL_WRITING);
   if (target.kind === "new" && !offersNewTableImport(capabilities)) {
     throw new Error("This connection's engine declares no create-table, so an import cannot create its target table.");
   }
+  const nameRefusal = importNameRefusal(parsedData, target, columnMapping, engine, capabilities);
+  if (nameRefusal !== null) throw new Error(nameRefusal);
 
-  const tableName = targetIdentifier(target, capabilities);
+  const tableName = targetIdentifier(target, engine, capabilities);
   const createNewTable = target.kind === "new";
 
   const statements: string[] = [];
@@ -273,16 +382,18 @@ export function generateImportSQL(
   // CREATE TABLE if new
   if (createNewTable) {
     const colDefs = parsedData.headers.map((h, idx) => {
-      const colName = newColumnIdentifier(columnMapping[h] || h, capabilities);
+      const colName = newColumnIdentifier(columnMapping[h] || h, engine, capabilities);
       return `  ${colName} ${columnTypes[idx]}`;
     });
     statements.push(`CREATE TABLE ${tableName} (\n${colDefs.join(",\n")}\n);`);
   }
 
   // INSERT statements, in groups of 100 rows, or one row each where the engine's INSERT takes
-  // a single row (CQL, #1410).
+  // a single row (#1410).
   const mappedHeaders = parsedData.headers.map((h) =>
-    createNewTable ? newColumnIdentifier(columnMapping[h] || h, capabilities) : columnMapping[h] || h,
+    createNewTable
+      ? newColumnIdentifier(columnMapping[h] || h, engine, capabilities)
+      : mappedColumnIdentifier(columnMapping[h] || h, engine, capabilities),
   );
   const batchSize = capabilities?.supportsMultiRowInsert === false ? 1 : 100;
 
@@ -305,7 +416,7 @@ export function generateImportSQL(
         if (sqlType === "NUMERIC" && NUMERIC_VALUE.test(val)) return val;
         // A value the engine will refuse for its column is better than one it
         // reads as SQL: the type error names the row, and nothing executes.
-        return escapeSQL(val, dialect);
+        return escapeSQL(val, writing);
       });
       return `  (${values.join(", ")})`;
     });
@@ -324,6 +435,10 @@ export function DataImportModal({
   databaseType,
   capabilities,
 }: DataImportModalProps) {
+  // The connection's served engine, whose catalog entry the import's names are quoted by: the modal opens only on an
+  // active connection, which the connection manager decided against the page's catalog before it opened.
+  const engineCatalog = useEngineCatalog();
+  const engine = databaseType === undefined ? undefined : servedEngine(engineCatalog, databaseType);
   const [step, setStep] = useState<ImportStep>("upload");
   const [parsedData, setParsedData] = useState<ParsedData | null>(null);
   const [fileName, setFileName] = useState("");
@@ -348,7 +463,8 @@ export function DataImportModal({
   // A view has columns and is a relation, and an INSERT into it is meaningless on most
   // engines, so only the provider's own per-kind declaration can tell the two apart (#789).
   const targets = useMemo(() => rowWritableObjects(tables, capabilities), [tables, capabilities]);
-  const refusal = importRefusal(capabilities);
+  // Read from the served engine and its declaration, memoized on both as `targets` is above.
+  const refusal = useMemo(() => dialogRefusal(engine, capabilities), [engine, capabilities]);
   const newTableOffered = offersNewTableImport(capabilities);
 
   const resetState = useCallback(() => {
@@ -444,16 +560,12 @@ export function DataImportModal({
     ? { kind: "new", name: newTableName }
     : selectedTarget && { kind: "existing", path: selectedTarget.path };
 
+  // A name the statement cannot spell yet is shown in place of the statement, never raised out of the render.
+  const nameRefusal = importNameRefusal(parsedData, importTarget, columnMapping, engine, capabilities);
   const generatedSQL = useMemo(
     () =>
-      generateImportSQL(
-        parsedData,
-        importTarget,
-        columnMapping,
-        databaseType as DatabaseType | undefined,
-        capabilities,
-      ),
-    [parsedData, importTarget, columnMapping, databaseType, capabilities],
+      nameRefusal === null ? generateImportSQL(parsedData, importTarget, columnMapping, engine, capabilities) : "",
+    [nameRefusal, parsedData, importTarget, columnMapping, engine, capabilities],
   );
 
   /**
@@ -846,12 +958,18 @@ export function DataImportModal({
               </div>
 
               {/* SQL Preview */}
-              <div className="border border-hairline rounded-lg bg-raised overflow-auto max-h-60">
-                <pre className="p-3 text-xs text-fg-tertiary font-mono whitespace-pre-wrap">
-                  {generatedSQL.substring(0, 3000)}
-                  {generatedSQL.length > 3000 && "\n\n... (truncated for preview)"}
-                </pre>
-              </div>
+              {nameRefusal === null ? (
+                <div className="border border-hairline rounded-lg bg-raised overflow-auto max-h-60">
+                  <pre className="p-3 text-xs text-fg-tertiary font-mono whitespace-pre-wrap">
+                    {generatedSQL.substring(0, 3000)}
+                    {generatedSQL.length > 3000 && "\n\n... (truncated for preview)"}
+                  </pre>
+                </div>
+              ) : (
+                <p data-testid="import-name-refused" className="text-xs text-danger">
+                  {nameRefusal}
+                </p>
+              )}
 
               {importError && (
                 <div
@@ -889,7 +1007,7 @@ export function DataImportModal({
                     size="sm"
                     className="bg-success-solid hover:bg-success-solid-hover h-8 text-xs gap-1"
                     onClick={handleImport}
-                    disabled={isImporting}
+                    disabled={isImporting || nameRefusal !== null}
                   >
                     {isImporting ? (
                       <>

@@ -2,7 +2,7 @@ import "../../setup-dom";
 import "../../helpers/mock-navigation";
 
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ObjectTree } from "@/components/object-tree";
 import { menuPlacement, RowMenu } from "@/components/object-tree/RowMenu";
@@ -11,6 +11,10 @@ import type { TreeRowActionHandlers } from "@/components/object-tree/row-actions
 import type { DatabaseObject, ProviderCapabilities } from "@/lib/db/types";
 import type { DatabaseConnection } from "@/lib/types";
 import { TEST_CREATE_TABLE_SPEC } from "../../helpers/mock-provider";
+import { DIALECT_GENERATORS_REFUSED_SENTENCE } from "@/lib/db/query-generators";
+import type { ClientCatalog } from "@/lib/catalog/client-catalog";
+import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
+import { craftedCatalog, engineIn, plantedEditorEngine } from "../../helpers/planted-editor-engine";
 
 /**
  * The object tree's row menu (U22, #789).
@@ -251,6 +255,85 @@ describe("the row menu is driven by the declaration", () => {
     fireEvent.contextMenu(row(/orders/));
     expect(screen.queryByRole("menu")).toBeNull();
     expect(row(/orders/).hasAttribute("aria-haspopup")).toBe(false);
+  });
+});
+
+describe("the row menu reads the engine's catalog entry", () => {
+  test("the row menu offers what the engine's catalog entry states for its dialect row", async () => {
+    // A planted package engine whose entry states a dialect row, and a crafted copy of the catalog whose row for it says
+    // the opposite about Generate Code: the menu answers the catalog it renders in, beside JSON capabilities that name
+    // no dialect. No bundled engine states a dialect row since LibreDB's moved into its provider package (#3182), so the
+    // row states whichever offer the planted one holds.
+    const planted = plantedEditorEngine();
+    const bundled = planted.catalog;
+    const engine = planted.engine;
+    const offers = engine.client.editor.dialect?.offersCodeGeneration === true;
+    const crafted = craftedCatalog(bundled, (copy) => {
+      const dialect = engineIn(copy, engine.id).client.editor.dialect;
+      if (dialect === null) throw new Error("the crafted copy lost its dialect row");
+      dialect.offersCodeGeneration = !offers;
+    });
+    const capabilities = { ...oneLevel, queryLanguage: "json" } as ProviderCapabilities;
+    const connection: DatabaseConnection = { ...connectionOf(), type: engine.id as DatabaseConnection["type"] };
+    const menuOf = async (catalog: ClientCatalog): Promise<string[]> => {
+      installFetch();
+      render(<ObjectTree connection={connection} capabilities={capabilities} actions={allHandlers([])} />, { catalog });
+      await screen.findByRole("treeitem", { name: /Tables/ });
+      await userEvent.click(row(/Tables/));
+      await waitFor(() => expect(screen.getByText("orders")).toBeTruthy());
+      fireEvent.contextMenu(row(/orders/));
+      return menuItems();
+    };
+
+    expect((await menuOf(bundled)).includes("Generate Code")).toBe(offers);
+    cleanup();
+    expect((await menuOf(crafted)).includes("Generate Code")).toBe(!offers);
+  });
+});
+
+describe("the row menu draws refused statements", () => {
+  test("Generate Query and Generate Count Query are drawn disabled with Studio's sentence where the engine's statements are refused", async () => {
+    const onGenerateSelect = mock(() => {});
+    const onGenerateCount = mock(() => {});
+    const onProfileObject = mock(() => {});
+    await openTree([], {
+      onGenerateSelect,
+      onGenerateCount,
+      onProfileObject,
+      statementsRefused: DIALECT_GENERATORS_REFUSED_SENTENCE,
+    });
+    fireEvent.contextMenu(row(/orders/));
+    const menu = screen.getByRole("menu");
+    for (const name of ["Generate Query", "Generate Count Query"]) {
+      const item = within(menu).getByRole("menuitem", { name });
+      expect(item.getAttribute("aria-disabled")).toBe("true");
+      expect(item.getAttribute("title")).toBe(DIALECT_GENERATORS_REFUSED_SENTENCE);
+      const described = document.getElementById(item.getAttribute("aria-describedby") ?? "");
+      expect(described?.textContent).toBe(DIALECT_GENERATORS_REFUSED_SENTENCE);
+      await userEvent.click(item);
+      expect(screen.getByRole("menu")).toBe(menu);
+    }
+    // Enter on a refused item runs nothing either, and keeps the menu open.
+    within(menu).getByRole("menuitem", { name: "Generate Query" }).focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onGenerateSelect).not.toHaveBeenCalled();
+    expect(onGenerateCount).not.toHaveBeenCalled();
+    expect(screen.getByRole("menu")).toBe(menu);
+    // An item the refusal does not cover still runs.
+    const profile = within(menu).getByRole("menuitem", { name: "Profile Table" });
+    expect(profile.getAttribute("aria-disabled")).toBeNull();
+    await userEvent.click(profile);
+    expect(onProfileObject).toHaveBeenCalledWith(objects.table[0]);
+  });
+
+  test("with no refusal the two items are drawn enabled", async () => {
+    await openTree([], { onGenerateSelect: mock(() => {}), onGenerateCount: mock(() => {}), statementsRefused: null });
+    fireEvent.contextMenu(row(/orders/));
+    for (const name of ["Generate Query", "Generate Count Query"]) {
+      const item = within(screen.getByRole("menu")).getByRole("menuitem", { name });
+      expect(item.getAttribute("aria-disabled")).toBeNull();
+      expect(item.getAttribute("title")).toBeNull();
+    }
   });
 });
 

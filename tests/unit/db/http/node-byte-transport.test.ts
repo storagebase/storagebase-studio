@@ -33,6 +33,7 @@ import {
   silentListener,
   type TransportCertificates,
 } from "../../../helpers/node-transport-fixtures";
+import { ALLOWS_PRIVATE_HOSTS } from "../../../helpers/egress-decisions";
 
 const MIB = 1024 * 1024;
 const CLOSED = "The connection was closed, so the request did not complete";
@@ -60,8 +61,15 @@ function connect(
   extra: Partial<NodeByteTransportOptions> = {},
   host = "127.0.0.1",
 ): NodeByteTransport {
-  const origin = httpOrigin("http", host, listener.port);
-  const transport = createNodeByteTransport({ origin, tls: null, maxSockets: 4, headers: {}, ...extra });
+  const origin = httpOrigin("http", host, listener.port, ALLOWS_PRIVATE_HOSTS);
+  const transport = createNodeByteTransport({
+    origin,
+    tls: null,
+    maxSockets: 4,
+    egress: ALLOWS_PRIVATE_HOSTS,
+    headers: {},
+    ...extra,
+  });
   transports.push(transport);
   return transport;
 }
@@ -173,10 +181,11 @@ describe("the connection headers meet the rule a request's own headers meet, whe
 
   test("the text transport still takes those headers as it did", () => {
     const transport = createNodeTransport({
-      origin: httpOrigin("http", "127.0.0.1", 9),
+      origin: httpOrigin("http", "127.0.0.1", 9, ALLOWS_PRIVATE_HOSTS),
       tls: null,
       maxSockets: 1,
-      headers: { authorization: "Bearer fixed", connection: "close" },
+      egress: ALLOWS_PRIVATE_HOSTS,
+      headers: { authorization: `Bearer ${crypto.randomUUID()}`, connection: "close" },
     });
     transport.close();
   });
@@ -622,8 +631,8 @@ describe("HEAD and the byte answer", () => {
     const listener = await rawHttpListener(() =>
       rawAnswer("200 OK", ["content-encoding: gzip", `content-length: ${stored.length}`], stored),
     );
-    const origin = httpOrigin("http", "127.0.0.1", listener.port);
-    const text = createNodeTransport({ origin, tls: null, maxSockets: 1, headers: {} });
+    const origin = httpOrigin("http", "127.0.0.1", listener.port, ALLOWS_PRIVATE_HOSTS);
+    const text = createNodeTransport({ origin, tls: null, maxSockets: 1, egress: ALLOWS_PRIVATE_HOSTS, headers: {} });
     try {
       const error = await failure(() =>
         text.request({
@@ -680,11 +689,12 @@ describe("deadline, cancel and close", () => {
 describe("TLS", () => {
   test("a GET over https with a verify-full CA reaches the listener, and the explicit Host leaves the server name alone", async () => {
     const listener = await httpsListener(certificates.local, jsonAnswer(200, "{}"));
-    const origin = httpOrigin("https", "localhost", listener.port);
+    const origin = httpOrigin("https", "localhost", listener.port, ALLOWS_PRIVATE_HOSTS);
     const transport = createNodeByteTransport({
       origin,
       tls: nodeTlsMaterial({ mode: "verify-full", caCert: certificates.ca }, "localhost"),
       maxSockets: 1,
+      egress: ALLOWS_PRIVATE_HOSTS,
       headers: {},
     });
     transports.push(transport);
@@ -737,9 +747,16 @@ describe("the response-header selection, checked when the transport is built", (
     ["set-cookie", { names: ["etag", "set-cookie"] }, NEVER_RETURNED],
   ] as const)("%s is refused before any socket", async (_label, responseHeaders, sentence) => {
     const listener = await rawHttpListener(OK);
-    const origin = httpOrigin("http", "127.0.0.1", listener.port);
+    const origin = httpOrigin("http", "127.0.0.1", listener.port, ALLOWS_PRIVATE_HOSTS);
     const error = refusal(() =>
-      createNodeByteTransport({ origin, tls: null, maxSockets: 1, headers: {}, responseHeaders }),
+      createNodeByteTransport({
+        origin,
+        tls: null,
+        maxSockets: 1,
+        egress: ALLOWS_PRIVATE_HOSTS,
+        headers: {},
+        responseHeaders,
+      }),
     );
     expect(error).toBeInstanceOf(DatabaseConfigError);
     expect(error.message).toBe(sentence);
@@ -747,13 +764,14 @@ describe("the response-header selection, checked when the transport is built", (
   });
 
   test("32 names and 8 prefixes of three characters are accepted", () => {
-    const origin = httpOrigin("http", "127.0.0.1", 9000);
+    const origin = httpOrigin("http", "127.0.0.1", 9000, ALLOWS_PRIVATE_HOSTS);
     expect(() => {
       transports.push(
         createNodeByteTransport({
           origin,
           tls: null,
           maxSockets: 1,
+          egress: ALLOWS_PRIVATE_HOSTS,
           headers: {},
           responseHeaders: {
             names: Array.from({ length: 32 }, (_, index) => `x-h${index}`),
@@ -1152,12 +1170,13 @@ describe("the signer's names, checked when the transport is built", () => {
     ],
   ] as const)("%s is refused before any socket", async (_label, headerNames, sentence) => {
     const listener = await rawHttpListener(OK);
-    const origin = httpOrigin("http", "127.0.0.1", listener.port);
+    const origin = httpOrigin("http", "127.0.0.1", listener.port, ALLOWS_PRIVATE_HOSTS);
     const error = refusal(() =>
       createNodeByteTransport({
         origin,
         tls: null,
         maxSockets: 1,
+        egress: ALLOWS_PRIVATE_HOSTS,
         headers: { "x-api": "k" },
         requestHeaderNames: ["range"],
         signer: { headerNames, sign: () => ({}) },
@@ -1187,9 +1206,18 @@ describe("the signer's names, checked when the transport is built", () => {
   });
 
   test("authorization is accepted", () => {
-    const origin = httpOrigin("http", "127.0.0.1", 9000);
+    const origin = httpOrigin("http", "127.0.0.1", 9000, ALLOWS_PRIVATE_HOSTS);
     expect(() =>
-      transports.push(createNodeByteTransport({ origin, tls: null, maxSockets: 1, headers: {}, signer: signer() })),
+      transports.push(
+        createNodeByteTransport({
+          origin,
+          tls: null,
+          maxSockets: 1,
+          egress: ALLOWS_PRIVATE_HOSTS,
+          headers: {},
+          signer: signer(),
+        }),
+      ),
     ).not.toThrow();
   });
 });
@@ -1501,9 +1529,14 @@ describe("link-local origins", () => {
   test.each(["169.254.169.254", "[fd00:ec2::254]", "[fe80::1]"])(
     "%s is refused when the transport is built, with the guard off",
     (host) => {
-      delete process.env.DB_HTTP_BLOCK_PRIVATE_HOSTS;
       const error = refusal(() =>
-        createNodeByteTransport({ origin: { scheme: "http", host, port: 80 }, tls: null, maxSockets: 1, headers: {} }),
+        createNodeByteTransport({
+          origin: { scheme: "http", host, port: 80 },
+          tls: null,
+          maxSockets: 1,
+          egress: ALLOWS_PRIVATE_HOSTS,
+          headers: {},
+        }),
       );
       expect(error).toBeInstanceOf(DatabaseConfigError);
       expect(error.message).toBe(

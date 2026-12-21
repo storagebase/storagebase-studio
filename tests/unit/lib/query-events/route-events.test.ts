@@ -5,6 +5,7 @@
  * multi-query.test.ts.
  */
 import { beforeEach, describe, expect, mock, test } from "bun:test";
+import type { EngineConnection } from "@/lib/db/server-catalog";
 import type { QueryEventInput } from "@/lib/query-events/types";
 
 const recorded: QueryEventInput[] = [];
@@ -17,7 +18,8 @@ mock.module("@/lib/query-events/sink", () => ({
 const { queryEventRequest, recordExecutedUnit, recordRefusedRequest, requestedConnectionId } = await import(
   "@/lib/query-events/route-events"
 );
-const { QueryCancelledError } = await import("@/lib/db/errors");
+const { QueryCancelledError, QueryError } = await import("@/lib/db/errors");
+const { withheldErrorMessage } = await import("@/lib/db/operations/provider-text");
 const { mapDatabaseError } = await import("@/lib/db/map-database-error");
 const { queryEventStart } = await import("@/lib/query-events/build");
 
@@ -88,8 +90,8 @@ describe("recordExecutedUnit", () => {
     const started = queryEventStart();
     const fail = (error: unknown) =>
       recordExecutedUnit(request, { connection, statement: "SELECT x", started, ended: { error } });
-    fail(mapDatabaseError(Object.assign(new Error("column x does not exist"), { code: "42703" }), "postgres"));
-    fail(mapDatabaseError(new Error("column x does not exist"), "postgres"));
+    fail(mapDatabaseError(Object.assign(new Error("column x does not exist"), { code: "42703" }), "libredb"));
+    fail(new QueryError("column x does not exist", "libredb"));
     fail(Object.assign(new Error("refused"), { code: "SOME_CODE" }));
     fail("a thrown string");
     expect(recorded.map(({ status, errorCode, errorMessage }) => [status, errorCode, errorMessage])).toEqual([
@@ -108,6 +110,80 @@ describe("recordExecutedUnit", () => {
       ended: { error: new QueryCancelledError("The query was cancelled.") },
     });
     expect(recorded[0].status).toBe("cancelled");
+  });
+});
+
+describe("recordExecutedUnit with a failure that holds the connection's credential", () => {
+  const password = crypto.randomUUID();
+  const held = { ...connection, password };
+
+  test("a failure whose text holds the connection's credential records the withheld sentence and its API code, never its SQLSTATE", () => {
+    const started = queryEventStart();
+    const inMessage = new QueryError(`syntax error near ${password}`, "postgres");
+    inMessage.sqlstate = "42601";
+    recordExecutedUnit(request, { connection: held, statement: "SELECT 1", started, ended: { error: inMessage } });
+    expect(recorded[0]).toMatchObject({
+      status: "error",
+      errorCode: "QUERY_ERROR",
+      errorMessage: withheldErrorMessage("QueryError"),
+    });
+    recordExecutedUnit(request, {
+      connection: held,
+      statement: "SELECT 1",
+      started,
+      ended: { error: `failed for ${password}` },
+    });
+    expect(recorded[1]).toMatchObject({ status: "error", errorMessage: withheldErrorMessage("thrown string") });
+    expect(JSON.stringify(recorded)).not.toContain(password);
+  });
+
+  test("a cancel whose text holds the credential still records status cancelled", () => {
+    recordExecutedUnit(request, {
+      connection: held,
+      statement: "SELECT 1",
+      started: queryEventStart(),
+      ended: { error: new QueryCancelledError(`cancelled ${password}`, "postgres") },
+    });
+    expect(recorded[0]).toMatchObject({
+      status: "cancelled",
+      errorCode: "QUERY_CANCELLED",
+      errorMessage: withheldErrorMessage("QueryCancelledError"),
+    });
+    expect(JSON.stringify(recorded)).not.toContain(password);
+  });
+});
+
+describe("recordExecutedUnit on a connection of any engine the server serves", () => {
+  test("an executed unit on a package engine's connection names its engine by its id, and a failure whose text holds that connection's credential records the withheld sentence", () => {
+    const password = crypto.randomUUID();
+    const keys: EngineConnection = {
+      id: "seed:keys",
+      name: "Keys",
+      type: "acmeevents",
+      password,
+      createdAt: new Date(0),
+    };
+    const started = queryEventStart();
+    recordExecutedUnit(request, { connection: keys, statement: "MAIN", started, ended: { rowCount: 1 } });
+    recordExecutedUnit(request, {
+      connection: keys,
+      statement: "MAIN",
+      started,
+      ended: { error: new Error(`the package failed for ${password}`) },
+    });
+
+    expect(recorded[0]).toMatchObject({
+      status: "success",
+      statement: "MAIN",
+      connection: { id: "seed:keys", name: "Keys", engine: "acmeevents", accessLevel: null },
+    });
+    expect(recorded[1]).toMatchObject({
+      status: "error",
+      errorCode: "INTERNAL_ERROR",
+      errorMessage: withheldErrorMessage("Error"),
+      connection: { engine: "acmeevents" },
+    });
+    expect(JSON.stringify(recorded)).not.toContain(password);
   });
 });
 

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { ABSENT_TYPE_SENTENCE } from "@/lib/db/type-id-sentences";
 import {
   ConnectionStore,
   type ConnectionsChange,
@@ -83,6 +85,21 @@ describe("ConnectionStore", () => {
       ]);
     });
 
+    it("names each refused entry that has an id in its warning, since the reason may not", () => {
+      const { store, warnings } = setup([
+        { ...PG, type: "" },
+        { ...MONGO, type: "" },
+      ]);
+      assert.deepEqual(store.list(), [
+        { kind: "invalid", reason: ABSENT_TYPE_SENTENCE, id: PG.id, name: PG.name },
+        { kind: "invalid", reason: ABSENT_TYPE_SENTENCE, id: MONGO.id, name: MONGO.name },
+      ]);
+      assert.deepEqual(warnings, [
+        `Ignoring the libredb.connections entry ${PG.id}: ${ABSENT_TYPE_SENTENCE}`,
+        `Ignoring the libredb.connections entry ${MONGO.id}: ${ABSENT_TYPE_SENTENCE}`,
+      ]);
+    });
+
     it("lists one invalid item for a setting that is not an array", () => {
       const { store, warnings } = setup({ broken: true });
       const reason =
@@ -109,6 +126,23 @@ describe("ConnectionStore", () => {
       setting.events = "before-settle";
       await store.add(NEW, { password: TEST_PASSWORD });
       assert.deepEqual(events, [{ added: [NEW.id], removed: [], changed: [] }]);
+    });
+
+    it("stores a secret field its engine declares for itself in SecretStorage under its path, and the rest in the setting", async () => {
+      const { store, setting, secrets, ops } = setup();
+      // As the add-connection flow splits a connection of an engine whose grants call tenantPhrase secret and viewNote
+      // public: the load reads no catalog, so it admits the declared path by its form.
+      const declared = { ...NEW, viewNote: "a note", secretFields: ["password", "tenantPhrase"] } as ProfileEntry;
+      const phrase = randomUUID();
+      await store.add(declared, { password: TEST_PASSWORD, tenantPhrase: phrase });
+      const phraseKey = ["connection", NEW.id, "tenantPhrase"].join("/");
+      assert.deepEqual(ops, [["store", NEW_PASSWORD_KEY], ["store", phraseKey], ["write"]]);
+      assert.deepEqual(setting.writes, [[PG, MONGO, declared]]);
+      assert.equal(secrets.values.get(phraseKey), phrase);
+      assert.deepEqual(await store.readSecrets(NEW.id), {
+        values: { password: TEST_PASSWORD, tenantPhrase: phrase },
+        missing: [],
+      });
     });
 
     it("writes an entry with no secret and stores nothing", async () => {

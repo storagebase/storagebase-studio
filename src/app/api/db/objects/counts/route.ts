@@ -1,5 +1,7 @@
 import { NextRequest } from "next/server";
 import { assertContainerAddress, handleObjectRequest, requireStringArray } from "@/lib/api/object-route";
+import { objectTree } from "@/lib/api/object-tree";
+import { scrubKindCounts } from "@/lib/db/operations/provider-text";
 
 export const dynamic = "force-dynamic";
 
@@ -15,11 +17,23 @@ export const dynamic = "force-dynamic";
  * is a FLOOR rather than a total and the tree badges it with a trailing `+`. Collapsing any of
  * them into another here would be the defect this surface replaced, and the fourth is the one
  * most easily lost, because dropping `sampledFrom` leaves a number that still renders.
+ *
+ * The count is a host core tree call (`objectTree`, src/lib/api/object-tree.ts), under its own deadline and the
+ * request's signal.
+ *
+ * The count runs on the record's metadata session (`{ reads: "tree" }`), a provider package's through its package,
+ * beside the editor's, so it never waits for the editor's statements, except on a connection that serves one session.
  */
 export async function POST(req: NextRequest) {
-  return handleObjectRequest(req, "api/db/objects/counts", async (provider, body) => {
-    const container = requireStringArray(body, "container");
-    assertContainerAddress(provider, "container", container);
-    return provider.countObjects(container);
-  });
+  return handleObjectRequest(
+    req,
+    "api/db/objects/counts",
+    async (target, body, context) => {
+      const container = requireStringArray(body, "container");
+      const tree = objectTree(target, req.signal, context.route);
+      assertContainerAddress(tree.objectModel, context.engine.id, "container", container);
+      return scrubKindCounts(context.words, await tree.countObjects(container));
+    },
+    { reads: "tree" },
+  );
 }

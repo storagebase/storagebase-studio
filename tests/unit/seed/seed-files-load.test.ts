@@ -4,11 +4,18 @@
  * The agent fields are new keys, and no file that sets neither may change outcome: a refine that read them wrongly
  * would refuse a file nobody edited, and with it every connection that file holds.
  */
-import { describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { SeedConfigSchema } from "@/lib/seed/types";
+import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
+import { servingCommittedPackages } from "../../helpers/committed-package-catalog";
+
+// LibreDB, the type of the files' embedded entries, is served from its provider package (#3182), whose seed schema reads
+// its entries: with nothing installed its type names no provider and its entry is unavailable, read by no rule.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-libredb")));
+afterAll(forgetServerCatalog);
 
 const ROOT = path.resolve(import.meta.dir, "../../..");
 const FIXTURES = path.join(ROOT, "tests/fixtures/seed-connections");
@@ -16,7 +23,6 @@ const FIXTURES = path.join(ROOT, "tests/fixtures/seed-connections");
 /** The fixtures that are refused on purpose, each by what it tests. A fixture that is not YAML or JSON is not here. */
 const REFUSED_ON_PURPOSE: Readonly<Record<string, string>> = {
   "invalid-config.yaml": "a file that breaks the schema's basic rules",
-  "kafka-mechanism-reference.yaml": "a SASL mechanism written as a reference",
   "readonly-defaults.yaml": "readOnly in defaults",
   "readonly-reference.yaml": "readOnly written as a reference",
 };

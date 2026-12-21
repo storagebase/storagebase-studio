@@ -1,16 +1,16 @@
 /**
  * Embedded samples: the zero-config first-run promise, end to end — log in on
  * a fresh install and find ready-to-query sample connections in the sidebar:
- * Sample (LibreDB) (seeded synchronously at boot) and Sample (Employees)
- * (a SQLite copy seeded asynchronously; the client polls the managed API so
- * it appears without a page refresh).
+ * Sample (LibreDB) and Sample (Employees), both copied asynchronously at
+ * boot; the client polls the managed API so they appear without a page
+ * refresh.
  *
  * Channel-agnostic by design: the spec only talks to baseURL. It runs in two
  * harnesses — the regular Playwright config (webServer boots the repo build;
  * the next-dev channel) and playwright.channel.config.ts, where
  * scripts/channel-embedded-sample-e2e.sh boots a packaged artifact (tarball,
  * npx, docker, deb, rpm, snap, homebrew) and passes CHANNEL_E2E_BASE_URL.
- * Packaging bugs (a payload missing seed-assets/) only surface in the
+ * Packaging bugs (a payload missing providers/) only surface in the
  * channel harness, which is why one `bun run test:e2e` is not enough.
  *
  * Credentials are the fixed test env from playwright.config.ts webServer.env;

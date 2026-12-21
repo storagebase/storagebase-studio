@@ -3,7 +3,9 @@ import { mockRouterPush } from "../../helpers/mock-navigation";
 
 import React from "react";
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { cleanup, render, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
+import { plantedClientCatalog, publishedPlantedClientCatalog, withGrants } from "../../helpers/planted-client-catalog";
 import { mockToastError } from "../../helpers/mock-sonner";
 
 // The insecure-context harness, as in tests/components/copy-button.test.tsx: an absent
@@ -70,6 +72,7 @@ mock.module("lucide-react", () => {
 import { StudioMobileHeader } from "@/components/studio/StudioMobileHeader";
 import { CANCEL_UNAVAILABLE_REASON } from "@/components/studio/QueryToolbar";
 import type { DatabaseConnection } from "@/lib/types";
+import { unknownTypeSentence } from "@/lib/db/type-id";
 
 const conn: DatabaseConnection = {
   id: "1",
@@ -154,6 +157,43 @@ describe("StudioMobileHeader", () => {
     const { queryAllByText, container } = render(<StudioMobileHeader {...defaults} />);
     expect(queryAllByText("prod-db").length).toBeGreaterThan(0);
     expect(container.textContent).toContain("Online");
+  });
+
+  // FND-1: every list says the same thing of a connection whose type names no provider; a pick of it goes to the
+  // shell's setter, which refuses it by name.
+  test("marks a connection whose type names no provider as unavailable in the connection menu", () => {
+    const unknown = { ...conn, id: "u-1", name: "Acme Store", type: "acmefoo" } as unknown as typeof conn;
+    const onSelectConnection = mock<(c: unknown) => void>(() => {});
+    const { getByTitle, getByText } = render(
+      <StudioMobileHeader {...defaults} connections={[conn, unknown]} onSelectConnection={onSelectConnection} />,
+    );
+
+    expect(getByTitle(unknownTypeSentence("acmefoo")).textContent).toBe("Unavailable");
+    fireEvent.click(getByText("Acme Store"));
+    expect(onSelectConnection).toHaveBeenCalledWith(unknown);
+  });
+
+  test("a planted package engine's active connection renders the mobile header and its menu lists it with no marker", () => {
+    // Planted beside the published engines, so the PostgreSQL connection listed beside it is one the catalog serves.
+    const planted = publishedPlantedClientCatalog(["acmeview"]);
+    const acmeview = { ...conn, id: "a-1", name: "Acme View", type: "acmeview" } as unknown as typeof conn;
+    const onSelectConnection = mock<(c: unknown) => void>(() => {});
+    const { getAllByText, queryByText } = render(
+      <StudioMobileHeader
+        {...defaults}
+        connections={[conn, acmeview]}
+        activeConnection={acmeview}
+        onSelectConnection={onSelectConnection}
+      />,
+      { catalog: planted.client },
+    );
+
+    expect(getAllByText("Acme View").length).toBeGreaterThan(0);
+    expect(queryByText("Unavailable")).toBeNull();
+    const menuItem = getAllByText("Acme View").find((node) => node.closest('[role="menuitem"]') !== null);
+    expect(menuItem).toBeDefined();
+    fireEvent.click(menuItem as HTMLElement);
+    expect(onSelectConnection).toHaveBeenCalledWith(acmeview);
   });
 
   test("keeps the healthy, degraded and error pulse dots as they were", () => {
@@ -548,7 +588,12 @@ describe("StudioMobileHeader", () => {
     });
 
     test("renders for a connection to an engine Studio has no write path on, without the field", () => {
-      const { getByText } = render(<StudioMobileHeader {...defaults} activeConnection={{ ...conn, type: "s3" }} />);
+      // A planted engine whose grant of write reach is none: Studio has no write path on it.
+      const catalog = withGrants(plantedClientCatalog(["acmeheadnowrite"]).client, "acmeheadnowrite", {
+        writeReach: "none",
+      });
+      const noWrite = { ...conn, type: "acmeheadnowrite" } as unknown as typeof conn;
+      const { getByText } = render(<StudioMobileHeader {...defaults} activeConnection={noWrite} />, { catalog });
 
       expect(getByText("Read-only").getAttribute("title")).toBe(
         "Writes, value edits and maintenance are refused on this connection",

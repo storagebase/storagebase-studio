@@ -191,7 +191,9 @@ describe("Kafka workbench routes", () => {
   });
 
   test("readOnly connections cannot write, and a non-messaging connection is refused", async () => {
-    mockResolveConnection.mockImplementation(async () => ({ ...upstreamConnection, readOnly: true }));
+    mockResolveConnection.mockImplementation(
+      async () => ({ connection: { ...upstreamConnection, readOnly: true } }) as never,
+    );
     const refused = await create(
       createMockRequest("/api/sb/kafka/topic/create", {
         method: "POST",
@@ -201,7 +203,9 @@ describe("Kafka workbench routes", () => {
     expect(refused.status).toBe(403);
     expect(await parseResponseJSON(refused)).toMatchObject({ code: "SB_RESOURCE_ACCESS_DENIED" });
 
-    mockResolveConnection.mockImplementation(async () => ({ ...upstreamConnection, type: "postgres" }));
+    mockResolveConnection.mockImplementation(
+      async () => ({ connection: { ...upstreamConnection, type: "postgres" } }) as never,
+    );
     const wrong = await cluster(createMockRequest("/api/sb/kafka/cluster", { method: "POST", body: connection }));
     expect(wrong.status).toBe(400);
     expect(await parseResponseJSON(wrong)).toMatchObject({ code: "SB_RESOURCE_INVALID_REQUEST" });

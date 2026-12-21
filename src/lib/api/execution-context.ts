@@ -1,10 +1,10 @@
 import type { EditorExecutionContext } from "@/lib/db/types";
 import { governanceEnabled } from "@/lib/governance/config";
 import { runtimeSetting } from "@/lib/governance/settings";
-import type { DatabaseConnection } from "@/lib/types";
+import type { EngineConnection } from "@/lib/db/server-catalog";
 
 /**
- * The namespace `resolveConnection` fills from the operator's seed configuration. A body that claims
+ * The namespace `resolveServedConnection` fills from the operator's seed configuration. A body that claims
  * an id in it is replaced by the operator's own record before any route sees it, so an id here is the
  * operator's, and so is the record: its `roles` are the operator's narrowed to those its caller holds,
  * and its `sharedWithNonAdminRoles` was read from the operator's roles before that narrowing.
@@ -28,7 +28,7 @@ const SUBJECT_MISSING_MESSAGE =
  * to `user`, to every role (`*`) or to a custom role. Every role it is offered to resolves its own copy
  * of the SAME seed, so whatever posture its handle opens under is the posture all of them share.
  *
- * A copy names only the roles its caller holds (`projectSeedConnection`), so an admin's copy of a seed
+ * A copy names only the roles its caller holds (`projectSeedFileConnection`), so an admin's copy of a seed
  * offered to `["admin", "user"]` reads `["admin"]`. The audience is read first from
  * `sharedWithNonAdminRoles`, which the projection sets from the operator's roles before it narrows them;
  * the roles on the record decide only a seed record built without that projection.
@@ -36,7 +36,7 @@ const SUBJECT_MISSING_MESSAGE =
  * An inline connection is never shared this way, whatever its body carries: it is one requester's own
  * record, so the requester decides it.
  */
-function openToNonAdminRoles(connection: DatabaseConnection): boolean {
+function openToNonAdminRoles(connection: EngineConnection): boolean {
   if (connection.id?.startsWith(SEED_NAMESPACE) !== true) return false;
   if ((connection as { sharedWithNonAdminRoles?: unknown }).sharedWithNonAdminRoles === true) return true;
   const roles: unknown = (connection as { roles?: unknown }).roles;
@@ -67,16 +67,16 @@ export function sessionOwner(session: { idpSubject?: string }): string | undefin
 }
 
 /**
- * The server-derived execution context for an ordinary (editor) database request (non-admin DuckDB file access).
+ * The server-derived execution context for an ordinary (editor) database request (a non-admin role's file access).
  *
  * Built from the VERIFIED session role and the RESOLVED connection, never from the request body, so a
  * caller cannot widen what the provider is allowed to do. The db routes pass the result to
- * `getOrCreateProvider` (and `createDatabaseProvider` on the routes that build their own provider),
+ * `getOrCreateProvider` (and the factory's one-shot open, `openEngineOnce`, on Test Connection, which opens its own),
  * which hands it to the provider and folds it into the handle cache key.
  *
- * SQLite and DuckDB read the field it sets. SQLite refuses a denied connection because its
- * drivers cannot confine statement-level file access. For DuckDB, `false` opens the handle with
- * `enable_external_access: 'false'`, so no statement reaches the network, or a file other than the
+ * The embedded file engines read the field it sets. An engine whose drivers cannot confine statement-level file
+ * access refuses a denied connection. An engine that can confine it opens the handle with external access turned
+ * off when the field is `false`, so no statement reaches the network, or a file other than the
  * database's own and the handle's private temp directory, while that database stays writable; `true`
  * keeps the full editor reach. It closes statement-level reach only: the database path itself is
  * still the connection's.
@@ -85,10 +85,10 @@ export function sessionOwner(session: { idpSubject?: string }): string | undefin
  *
  * - On a connection only its requester uses (an inline connection, or a seed only admins can use),
  *   the requester decides: an admin keeps the full reach and every other role is denied.
- * - On a seed a non-admin role can use, every requester, admin included, is denied. DuckDB serves one
- *   file through one read-write handle per process: a second read-write handle beside the first opens
- *   on Linux and macOS, keeps its own copy of the catalog, and whichever closes last checkpoints over
- *   the other's committed rows, while Windows refuses it. Two postures on one record would be two
+ * - On a seed a non-admin role can use, every requester, admin included, is denied. An engine whose record grants
+ *   a single-writer file serves one file through one read-write handle per process: a second read-write handle
+ *   beside the first opens on Linux and macOS, keeps its own copy of the catalog, and whichever closes last
+ *   checkpoints over the other's committed rows, while Windows refuses it. Two postures on one record would be two
  *   cache keys and so two handles, so the record keeps one posture, the narrower one.
  *
  * It is deliberately NOT the agent read-only profile: this closes file access without making the
@@ -104,7 +104,7 @@ export function sessionOwner(session: { idpSubject?: string }): string | undefin
  */
 export function editorExecutionContext(
   session: { role: string; idpSubject?: string },
-  connection: DatabaseConnection,
+  connection: EngineConnection,
 ): EditorExecutionContext {
   const allowExternalFileAccess = session.role === "admin" && !openToNonAdminRoles(connection);
   const owner = sessionOwner(session);

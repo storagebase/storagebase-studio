@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { CONNECTION_FORM, CONNECTION_PICKER_ORDER } from "@/lib/db/connection-form";
+import type { EngineRecord } from "@/lib/db/server-catalog";
 import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
 import { ICON_OUTPUT } from "../../scripts/marketplace-icon.mjs";
-import { ENABLED_PROVIDERS, HELD_BACK } from "../../src/host/channel";
+import { channelEnabledEngines, HELD_BACK } from "../../src/backend/channel";
+import { ENVIRONMENTS } from "../../src/host/connections/profile";
 import { CONNECTIONS_VIEW, RESULTS_CONTAINER, RESULTS_VIEW, VIEW_CONTAINER } from "../../src/host/names";
 import { FLOOR_NODE, STABLE_RUNTIME } from "../vscode-floor";
+import { publishedPackageCatalog } from "../fakes/package-catalog";
 
 const root = join(__dirname, "..", "..");
 const read = (path: string) => JSON.parse(readFileSync(join(root, path), "utf8"));
 const manifest = read("package.json");
 const nls = read("package.nls.json");
+/** The engines the VSIX's backend serves: the published catalog's, every one served by a bundled provider package. */
+const PUBLISHED = publishedPackageCatalog().engines;
+/** The engines the backend enables over them. */
+const ENABLED = channelEnabledEngines(PUBLISHED);
 const versions = read("test/vscode-versions.json");
 const rootManifest = read("../package.json");
 
@@ -37,6 +43,7 @@ const CONNECTIONS_SCHEMA = {
       authSource: { type: "string" },
       ssl: { type: "object", required: ["mode"], properties: { mode: { type: "string" } } },
       createdAt: { type: "string" },
+      environment: { type: "string", enum: ["production", "staging", "development", "local", "other"] },
       secretFields: { type: "array", uniqueItems: true, items: { type: "string" } },
     },
   },
@@ -60,7 +67,7 @@ const atLeast = (a: number[], b: number[]): boolean =>
 describe("the manifest", () => {
   it("asks for VS Code ^1.123.0, the minor of the pinned floor build", () => {
     assert.equal(manifest.engines.vscode, "^1.123.0");
-    assert.deepEqual(versions, { floor: "1.123.2", stable: "1.142.0" });
+    assert.deepEqual(versions, { floor: "1.123.2", stable: "1.149.1" });
     assert.equal(versions.floor.split(".").slice(0, 2).join("."), "1.123");
   });
 
@@ -73,7 +80,7 @@ describe("the manifest", () => {
   it("pins the stable build that STABLE_RUNTIME in test/vscode-floor.ts describes, whose Node meets engines.node", () => {
     // The integration leg's vscode run checks the child's runtime against STABLE_RUNTIME, so a bump of the pin
     // updates both.
-    assert.equal(versions.stable, "1.142.0");
+    assert.equal(versions.stable, "1.149.1");
     const floor = /^>=(\d+\.\d+\.\d+)$/.exec(rootManifest.engines.node);
     assert.ok(floor, `engines.node is ${rootManifest.engines.node}, not a >= floor this test can read`);
     assert.ok(atLeast(triple(STABLE_RUNTIME.node), triple(floor[1])), `${STABLE_RUNTIME.node} is below ${floor[1]}`);
@@ -110,7 +117,7 @@ describe("the manifest", () => {
   });
 
   it("pins vscode-jsonrpc exactly, as the bundles' one runtime package", () => {
-    assert.deepEqual(manifest.dependencies, { "vscode-jsonrpc": "10.0.0" });
+    assert.deepEqual(manifest.dependencies, { "vscode-jsonrpc": "10.0.2" });
   });
 
   it("contributes the nine commands in category LibreDB", () => {
@@ -155,18 +162,26 @@ describe("the manifest", () => {
       manifest.description,
       "Browse and query PostgreSQL, MySQL, SQL Server, MongoDB, Redis, ClickHouse, Elasticsearch, Kafka and many more databases with LibreDB Studio.",
     );
+    // A held-back engine is named by its record's display name, its package manifest's.
     for (const type of Object.keys(HELD_BACK)) {
-      const label = CONNECTION_FORM[type as keyof typeof HELD_BACK].label;
+      const label = (PUBLISHED.get(type) as EngineRecord).displayName;
       assert.ok(!manifest.description.includes(label), label);
     }
     assert.deepEqual(manifest.categories, ["Other"]);
   });
 
-  it("lists the first 29 enabled engines' labels in picker order as keywords, then SQL: the Marketplace takes at most 30", () => {
-    const labels = CONNECTION_PICKER_ORDER.filter((type) => ENABLED_PROVIDERS.includes(type)).map(
-      (type) => CONNECTION_FORM[type].label,
-    );
-    assert.deepEqual(manifest.keywords, [...labels.slice(0, 29), "SQL"]);
+  it("lists 29 distinct enabled engines' labels as keywords, then SQL: the Marketplace takes at most 30", () => {
+    // The keywords are search terms, kept by hand: the engines a person searches the Marketplace for, in no order the
+    // connection picker states (its order is by display name, and would drop SQLite, SQL Server and Redis here).
+    // An engine of a provider package distribution/bundled-providers.json lists is published on every channel, named by
+    // its manifest's displayName; the VSIX ships those packages in dist/providers, and the extension's backend admits
+    // and serves them, enabling those the channel does not hold back.
+    const labels = new Set(ENABLED.map((type) => (PUBLISHED.get(type) as EngineRecord).displayName));
+    const engines = manifest.keywords.slice(0, -1) as string[];
+    assert.equal(engines.length, 29);
+    assert.equal(new Set(engines).size, 29);
+    for (const keyword of engines) assert.ok(labels.has(keyword), keyword);
+    assert.equal(manifest.keywords.at(-1), "SQL");
   });
 
   it("names the 128x128 Marketplace icon the build writes, and lets it into the VSIX", () => {
@@ -194,6 +209,11 @@ describe("the manifest", () => {
     });
     assert.equal("ignoreSync" in manifest.contributes.configuration.properties["libredb.connections"], false);
     assert.equal("restrictedConfigurations" in manifest.capabilities.untrustedWorkspaces, false);
+  });
+
+  it("declares the environments the profile accepts", () => {
+    const declared = manifest.contributes.configuration.properties["libredb.connections"].items.properties.environment;
+    assert.deepEqual(declared.enum, ENVIRONMENTS);
   });
 
   it("declares libredb.query.rowLimit from 1 to 10000, application-scoped, defaulting to DEFAULT_QUERY_LIMIT", () => {

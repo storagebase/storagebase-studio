@@ -7,28 +7,36 @@
  * statement only what `queryLog.statementCapture` allows (docs/GOVERNANCE.md, "Query events"):
  *
  * - `none`, the default: no statement, no fingerprint and no error text.
- * - `redacted`: `redactStatement()`, the statement with every literal, number and comment replaced by `?`, and its
- *   fingerprint, the SHA-256 of the whole redacted text.
- * - `full`: the statement and the error text through `maskCredentials()`, which masks the value after `PASSWORD` or
- *   `IDENTIFIED BY` and the userinfo of every URI, with the error text cut to 1000 characters.
+ * - `redacted`: `redactRecordStatement()`, the statement with every literal, number and comment replaced by `?`, and
+ *   its fingerprint, the SHA-256 of the whole redacted text.
+ * - `full`: the statement and the error text through `maskRecordCredentials()`, which masks the value after `PASSWORD`
+ *   or `IDENTIFIED BY` and the userinfo of every URI, with the error text cut to 1000 characters.
  *
  * A stored statement is cut at `queryLog.maxStatementBytes` UTF-8 bytes on a character boundary, with
  * `statement_truncated` set. A refused request whose connection did not resolve keeps no statement and no error text
- * in any mode, because the engine that would read them is unknown.
+ * in any mode, because the engine that would read them is unknown. Every other unit is read from its engine's record in
+ * the server's catalog (src/lib/db/server-catalog.ts): its text under
+ * the record's grammar, `statementGrammar`, and the redaction and `readsSqlText` its register row grants for that
+ * grammar (`EngineGrants` in src/lib/db/claim-grants.ts). A unit of an engine whose
+ * grammar no register row reviewed, `grants.reviewedGrammar` false, keeps no statement and no error text in any mode,
+ * and its statement is read as `OTHER`: so is every unit of an engine that states no SQL text, whose record holds no
+ * grammar for a row to review. An event naming an engine the server serves no record of is the caller's defect
+ * and throws, and so is one whose record's grants say a row reviewed a grammar the record does not hold, a host
+ * defect no composed record gives.
  *
  * Every row has exactly the columns of the manifest and keeps their rules, so the governance source never refuses a
- * row for its shape: a bounded text column is cut to its limit by character, the unit PostgreSQL's `char_length`
- * counts, a NUL, which no PostgreSQL text value holds, becomes U+FFFD, and a client address that is not an IP address
- * is left out. An input no row can be made of, such as a connection id outside the `seed:` namespace or a duration
- * measured across two clocks, is the caller's defect and throws.
+ * row for its shape: a bounded text column is cut to its limit by character, the unit the governance store's
+ * `char_length` counts, a NUL, which no text value of that store holds, becomes U+FFFD, and a client address that is
+ * not an IP address is left out. An input no row can be made of, such as a connection id outside the `seed:`
+ * namespace or a duration measured across two clocks, is the caller's defect and throws.
  */
 import { isIP } from "node:net";
-import { analyzeQuery } from "@/lib/db/utils/query-limiter";
-import type { ExplainMode } from "@/lib/explain";
+import { analyzeQuery, analyzeUnderGrammar } from "@/lib/db/utils/query-limiter";
+import type { PlanMode } from "@libredb/provider-sdk/plan";
 import { runtimeSetting } from "@/lib/governance/settings";
-import { readsSqlText } from "@/lib/sql/grammar";
-import type { DatabaseType } from "@/lib/types";
-import { maskCredentials, redactStatement } from "./redact";
+import { type EngineRecord, servedEngineRecord } from "@/lib/db/server-catalog";
+import { grantsWithoutGrammarDefect } from "@/lib/sql/dangerous-query";
+import { maskRecordCredentials, redactRecordStatement } from "./redact";
 import type {
   QueryEventContext,
   QueryEventInput,
@@ -55,7 +63,7 @@ const CONNECTION_ID = /^[a-z0-9-]{1,64}$/;
 
 /** The CHECK on `statement`, in every capture mode: at most this many UTF-8 bytes. */
 const STATEMENT_MAX_BYTES = 65536;
-/** The largest PostgreSQL `integer`, the type of `unit_index` and `duration_ms`. */
+/** The largest `integer` of the governance store, the type of `unit_index` and `duration_ms`. */
 const INTEGER_MAX = 2_147_483_647;
 
 /**
@@ -74,7 +82,7 @@ const LIMITS = {
 } as const;
 
 /** The `explain` column of each plan mode a request can ask for. */
-const EXPLAIN: Readonly<Record<ExplainMode, QueryEventRow["explain"]>> = { estimate: "plan", analyze: "analyze" };
+const EXPLAIN: Readonly<Record<PlanMode, QueryEventRow["explain"]>> = { estimate: "plan", analyze: "analyze" };
 
 /** What a row keeps of its statement. */
 interface CapturedStatement {
@@ -113,12 +121,12 @@ export function contractConnectionId(id: string): string | null {
   return CONNECTION_ID.test(connectionId) ? connectionId : null;
 }
 
-/** `text` with every NUL replaced by U+FFFD, since a PostgreSQL text value cannot hold one and the insert would fail. */
+/** `text` with every NUL replaced by U+FFFD, since the store's text cannot hold one and the insert would fail. */
 function storable(text: string): string {
   return text.replaceAll("\u0000", "�");
 }
 
-/** `text` cut to its first `max` characters: code points, the unit PostgreSQL's `char_length` counts in UTF-8. */
+/** `text` cut to its first `max` characters: code points, the unit the store's `char_length` counts in UTF-8. */
 function clampCharacters(text: string, max: number): string {
   let count = 0;
   let end = 0;
@@ -173,47 +181,81 @@ function wholeNumber(name: string, value: number, max: number): number {
 }
 
 /**
- * The client address when PostgreSQL's `inet` reads it, else NULL: `clientAddress()` answers `unknown` without a
- * trusted proxy header, and a forwarded entry can carry a port, brackets or an IPv6 zone index, which `inet` refuses.
+ * The client address when the governance store's `inet` reads it, else NULL: `clientAddress()` answers `unknown`
+ * without a trusted proxy header, and a forwarded entry can carry a port, brackets or an IPv6 zone index, which
+ * `inet` refuses.
  */
 function clientIp(address: string | undefined): string | null {
   return address !== undefined && isIP(address) !== 0 && !address.includes("%") ? address : null;
 }
 
-/**
- * What the statement is as `analyzeQuery()` reads it under the engine's grammar, and OTHER for a unit without text and
- * for an engine whose statements are not SQL. A refused request whose connection did not resolve is read under the
- * compatibility grammar, because its engine is unknown.
- */
-function statementType(text: string | null, engine: DatabaseType | null): StatementType {
-  if (text === null || (engine !== null && !readsSqlText(engine))) return "OTHER";
-  return analyzeQuery(text, engine ?? undefined).type;
+/** An engine record that holds a statement grammar, as every record whose grants say a row reviewed one does. */
+type GrammarRecord = EngineRecord & { readonly statementGrammar: NonNullable<EngineRecord["statementGrammar"]> };
+
+/** Whether `record` holds a statement grammar. */
+function holdsGrammar(record: EngineRecord): record is GrammarRecord {
+  return record.statementGrammar !== null;
 }
 
-/** What the capture mode keeps of the statement, read the way `engine` reads it. */
+/**
+ * The record a row's statement and error text are read under, read from the record of `engine` in the server's
+ * catalog: the record where a register row reviewed the engine's grammar (`grants.reviewedGrammar`), null for a request
+ * whose connection did not resolve, and `undefined` for an engine whose grammar no row reviewed, such as one only a
+ * provider package with no register row serves, or one that states no SQL text, whose text no grant covers, so none of
+ * it is kept.
+ *
+ * @throws {UnknownProviderError} When `engine` names no engine the server serves: the caller's defect.
+ * @throws {ProviderUnavailableError} When every package naming `engine` was refused at boot: the caller's defect.
+ * @throws {Error} `grantsWithoutGrammarDefect`, a host defect: when the record's grants say a row reviewed its grammar
+ * and it holds none.
+ */
+function readingEngine(engine: string | null): GrammarRecord | null | undefined {
+  if (engine === null) return null;
+  const record = servedEngineRecord(engine);
+  if (!record.grants.reviewedGrammar) return undefined;
+  if (!holdsGrammar(record)) throw new Error(grantsWithoutGrammarDefect(record.id));
+  return record;
+}
+
+/**
+ * What the statement is as `analyzeQuery()` reads it under the record's grammar, and OTHER for a unit without text, for
+ * an engine whose granted `readsSqlText` is false and for an engine whose grammar no register row reviewed. A refused
+ * request whose connection did not resolve is read under the compatibility grammar, because its engine is unknown.
+ */
+function statementType(text: string | null, engine: GrammarRecord | null | undefined): StatementType {
+  if (text === null || engine === undefined) return "OTHER";
+  if (engine === null) return analyzeQuery(text).type;
+  return engine.grants.readsSqlText ? analyzeUnderGrammar(text, engine.statementGrammar).type : "OTHER";
+}
+
+/** What the capture mode keeps of the statement, read the way `engine`'s record reads it. */
 function captureStatement(
   text: string | null,
-  engine: DatabaseType | null,
+  engine: EngineRecord | null | undefined,
   policy: QueryEventPolicy,
 ): CapturedStatement {
-  if (policy.statementCapture === "none" || text === null || engine === null) return NOTHING_CAPTURED;
+  if (policy.statementCapture === "none" || text === null || engine === null || engine === undefined) {
+    return NOTHING_CAPTURED;
+  }
   if (policy.statementCapture === "redacted") {
-    const redacted = redactStatement(text, engine);
+    const redacted = redactRecordStatement(text, engine);
     const cut = cutToBytes(redacted.statement, policy.maxStatementBytes);
     return { statement: cut.text, truncated: cut.truncated, fingerprint: redacted.statement_fingerprint };
   }
-  const cut = cutToBytes(maskCredentials(text, engine), policy.maxStatementBytes);
+  const cut = cutToBytes(maskRecordCredentials(text, engine), policy.maxStatementBytes);
   return { statement: cut.text, truncated: cut.truncated, fingerprint: null };
 }
 
 /** The error text, which only capture `full` keeps: masked as the statement is, then cut to its column's limit. */
 function captureErrorMessage(
   message: string | undefined,
-  engine: DatabaseType | null,
+  engine: EngineRecord | null | undefined,
   policy: QueryEventPolicy,
 ): string | null {
-  if (policy.statementCapture !== "full" || message === undefined || engine === null) return null;
-  return clampCharacters(maskCredentials(storable(message), engine), LIMITS.error_message);
+  if (policy.statementCapture !== "full" || message === undefined || engine === null || engine === undefined) {
+    return null;
+  }
+  return clampCharacters(maskRecordCredentials(storable(message), engine), LIMITS.error_message);
 }
 
 /**
@@ -242,7 +284,8 @@ export function buildQueryEvent(
   }
   wholeNumber("queryLog.maxStatementBytes", policy.maxStatementBytes, STATEMENT_MAX_BYTES);
   const statement = input.statement === null ? null : storable(input.statement);
-  const captured = captureStatement(statement, connection.engine, policy);
+  const reading = readingEngine(connection.engine);
+  const captured = captureStatement(statement, reading, policy);
   return {
     event_id: uuidv7(),
     started_at: new Date(input.started.wallClockMs).toISOString(),
@@ -258,7 +301,7 @@ export function buildQueryEvent(
     engine: connection.engine,
     access_level: connection.accessLevel,
     source: input.source,
-    statement_type: input.statementType ?? statementType(statement, connection.engine),
+    statement_type: input.statementType ?? statementType(statement, reading),
     explain: input.explain === undefined ? null : EXPLAIN[input.explain],
     statement_capture: policy.statementCapture,
     statement: captured.statement,
@@ -269,7 +312,7 @@ export function buildQueryEvent(
     duration_ms: wholeNumber("duration_ms", durationMs, INTEGER_MAX),
     status: input.status,
     error_code: boundedText(input.errorCode, LIMITS.error_code),
-    error_message: captureErrorMessage(input.errorMessage, connection.engine, policy),
+    error_message: captureErrorMessage(input.errorMessage, reading, policy),
     correlation_id: boundedText(input.correlationId, LIMITS.correlation_id),
     transaction_id: boundedText(input.transactionId, LIMITS.transaction_id),
     transaction_outcome: input.transactionOutcome ?? null,

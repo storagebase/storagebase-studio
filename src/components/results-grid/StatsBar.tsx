@@ -18,7 +18,7 @@ import {
   WrapText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { CellChange } from "@/components/ResultsGrid";
+import type { CellChange } from "@/components/results-grid/ResultsGridView";
 import { describeWarning } from "@/components/results-grid/utils";
 
 const MASKED_LABEL = "masked";
@@ -40,7 +40,7 @@ const loadMoreLabel = (pageSize: number) => `load ${pageSize} more`;
  * A statement of fact and not a warning: an unordered query paginates, and this is what
  * paging it means. It is not styled as an error and it blocks nothing, because Studio
  * will not inject an `ORDER BY` to prevent the condition and the user may well not care
- * about it. `ResultsGrid` decides when it is shown and will not show it where no next
+ * about it. `ResultsGridView` decides when it is shown and will not show it where no next
  * page can be asked for.
  *
  * A badge rather than a sentence, with the sentence itself on the `title` and in an
@@ -62,7 +62,7 @@ const ORDER_NOTICE = "Without an ORDER BY the engine may return rows that repeat
 /**
  * What a filtered count counted, said only where it is not the whole story (#870).
  *
- * The filter runs over `result.rows` (`ResultsGrid.tsx`), the rows loaded so far. While
+ * The filter runs over `result.rows` (`ResultsGridView.tsx`), the rows loaded so far. While
  * another page can still be fetched that is a strict subset of the object, so "1 shown"
  * is read as a count over the table and nothing on screen contradicts it.
  *
@@ -92,7 +92,7 @@ const ORDER_NOTICE = "Without an ORDER BY the engine may return rows that repeat
  * The sentence is true of every bound that sets `pagination.wasLimited`, and since #1085
  * (section 5.4) that is not only the limiter's: `POST /api/db/query` also keeps a bound a
  * provider applied to its own result. It used to say "Rows beyond the bound were not
- * fetched.", which is the limiter's bound alone. The Prometheus provider applies its bounds
+ * fetched.", which is the limiter's bound alone. A metrics engine's provider applies its bounds
  * once the answer has arrived: its matrix cell budget leaves out whole series, which are
  * columns of the wide grid, and on an engine that ignores `limit` its series cap leaves out
  * series the server sent. So the sentence names neither rows nor fetching. It points at no
@@ -129,7 +129,7 @@ export interface StatsBarProps {
   /**
    * Whether this result is pageable AND its statement carries no `ORDER BY` (#816).
    *
-   * A decision, not the inputs to one. It is made once in `ResultsGrid`, from the same
+   * A decision, not the inputs to one. It is made once in `ResultsGridView`, from the same
    * value that decides whether the load-more control renders, so the notice cannot appear
    * beside a control that is not there.
    */
@@ -137,7 +137,7 @@ export interface StatsBarProps {
   /**
    * The offer of a next page, or absent where there is none (#816).
    *
-   * A decision for the same reason `orderAcrossPagesUnspecified` is: `ResultsGrid` makes
+   * A decision for the same reason `orderAcrossPagesUnspecified` is: `ResultsGridView` makes
    * it once, from the provider's `supportsResultPagination`, the route's `hasMore` and
    * whether this surface will fetch at all. Passing the three inputs here instead would
    * be a second place for them to be combined, and the notice above is the proof that
@@ -157,7 +157,7 @@ export interface StatsBarProps {
   /**
    * The fields currently hidden from the grid, and the writer that flips one (#870).
    *
-   * `columnVisibilityFeature` was registered in `ResultsGrid` with nothing calling
+   * `columnVisibilityFeature` was registered in `ResultsGridView` with nothing calling
    * `toggleVisibility`, so the capability was live and unreachable. The entry point is
    * the column count already printed here, made clickable the way #816 made
    * "(more available)" the load-more control, so the grid gains no chrome for it.
@@ -210,8 +210,8 @@ export function StatsBar({
   /*
    * ONE ROW PER WARNING, KEYED UNIQUELY, which neither of the two obvious keys is. The index alone
    * re-labels a surviving row when an earlier warning is dropped. The sentence alone COLLIDES: a
-   * driver can emit the same notice twice (Postgres keeps every notice verbatim and nothing here
-   * de-duplicates them), and two identical keys make React reuse one row's DOM for the other. So the
+   * driver can emit the same notice twice (an engine may keep every notice verbatim and nothing
+   * here de-duplicates them), and two identical keys make React reuse one row's DOM for the other. So the
    * key is the sentence, and the repeats carry which repeat they are.
    */
   const warningRows = warnings
@@ -279,7 +279,7 @@ export function StatsBar({
                 className="hover:text-fg-secondary transition-colors"
                 onClick={() => setColumnMenuOpen((open) => !open)}
                 /*
-                Escape closes it, which is what the column filter popover in `ResultsGrid`
+                Escape closes it, which is what the column filter popover in `ResultsGridView`
                 binds too. Bound on the TRIGGER and not on the wrapping span: the trigger
                 keeps focus while the menu is open so the key lands here anyway, and a
                 span carrying a handler is a `jsx-a11y(no-static-element-interactions)`
@@ -303,7 +303,7 @@ export function StatsBar({
                   editor's stacking context: visible, and with every click swallowed by
                   `.view-lines`. Measured in the running app, not reachable from jsdom,
                   where nothing is mounted above this component. Same direction and the
-                  same `z-30` as the column filter popover in `ResultsGrid`.
+                  same `z-30` as the column filter popover in `ResultsGridView`.
                 */
                   className="absolute top-full left-0 mt-1 z-30 bg-overlay border border-hairline-strong rounded-lg shadow-xl p-1 w-48 max-h-64 overflow-auto"
                 >
@@ -341,7 +341,7 @@ export function StatsBar({
               {/*
               THE COUNT, AND NOT "2 filters" BESIDE IT. Which columns carry a filter is
               already on screen: the funnel in each filtered header renders in `text-brand`
-              while an unfiltered one is invisible until hover (`ResultsGrid`), so the
+              while an unfiltered one is invisible until hover (`ResultsGridView`), so the
               number here only restated what the headers show, in the one strip whose
               width is scarce. The icon on this chip says a filter is active; the text says
               the one thing nothing else does, which is how many rows came through it.
@@ -373,8 +373,8 @@ export function StatsBar({
           A WARNING NOBODY CAN READ IS NOT A WARNING. This chip said "1 warning" and kept the sentence
           in a `title` and a 1x1 screen-reader span, so a sighted reader had to guess that hovering a
           count would explain it - measured in a browser on a capped history read, where the sentence
-          that says the read stopped short was on screen nowhere. It is the MQTT lesson in a second
-          shape: there the sentence shipped in an invisible colour, here it was never drawn.
+          that says the read stopped short was on screen nowhere. It is the earlier contrast lesson in a
+          second shape: there the sentence shipped in an invisible colour, here it was never drawn.
 
           Open by default, because that is what the no-rows panel below already does with the same
           list, and shut by pressing the chip. The count stays the chip's own text, so nothing that

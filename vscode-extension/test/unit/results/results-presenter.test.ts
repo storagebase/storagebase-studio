@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { BackendError, BackendExitedError } from "../../../src/host/backend-client";
+import { RunNotConfirmedError } from "../../../src/host/editor/run-confirmation";
 import { ALREADY_RUNNING, RunInFlightError } from "../../../src/host/editor/run-registry";
 import { LogResultsPresenter } from "../../../src/host/results/log-presenter";
 import {
@@ -21,6 +22,7 @@ import {
   FAILURES,
   LOAD_MORE_ON_POSTGRES,
   MONGODB_DOCUMENTS,
+  MONGODB_GRID,
   POSTGRES_GRID,
   RUN_A,
   RUN_B,
@@ -37,7 +39,8 @@ function described(capabilities: Partial<ProviderDescription["capabilities"]>): 
   return { ...ZERO_LEVELS, capabilities: { ...ZERO_LEVELS.capabilities, ...capabilities } };
 }
 
-const PAGINATED = described({ supportsResultPagination: true });
+/** A paging description whose span grammar is the one POSTGRES_GRID carries, as the recorded sequences' runs had. */
+const PAGINATED = { ...described({ supportsResultPagination: true }), spanGrammar: POSTGRES_GRID.resultGrammar };
 
 function start(over: Partial<RunStart> = {}): RunStart {
   return {
@@ -46,7 +49,6 @@ function start(over: Partial<RunStart> = {}): RunStart {
     documentLabel: "Untitled-1",
     connectionId: "c1",
     connectionName: "shop",
-    connectionType: "postgres",
     description: PAGINATED,
     statement: "select 1",
     limit: 500,
@@ -128,27 +130,33 @@ function setup(runIds: string[] = [RUN_A, RUN_B], now = NOW) {
 }
 
 describe("gridContextOf", () => {
-  it("builds the grid context from the type and the description, with no masking key unless declared", () => {
-    const grid = gridContextOf("postgres", PAGINATED);
+  it("builds the grid context from the description, with no masking key unless declared", () => {
+    const grid = gridContextOf(PAGINATED);
     assert.deepEqual(grid, POSTGRES_GRID);
     assert.equal(Object.hasOwn(grid, "maskingExemptColumns"), false);
 
     const exempt = { column: "_id", reason: "the document key" };
     assert.deepEqual(
-      gridContextOf("postgres", described({ supportsResultPagination: true, maskingExemptColumns: exempt })),
+      gridContextOf({
+        ...PAGINATED,
+        capabilities: { ...PAGINATED.capabilities, maskingExemptColumns: exempt },
+      }),
       {
         ...POSTGRES_GRID,
         maskingExemptColumns: exempt,
       },
     );
-    assert.equal(gridContextOf("postgres", ZERO_LEVELS).supportsResultPagination, false);
+    assert.equal(gridContextOf(ZERO_LEVELS).supportsResultPagination, false);
+  });
+
+  it("gridContextOf carries the description's span grammar as the grid's result grammar, null included", () => {
+    assert.equal(gridContextOf(PAGINATED).resultGrammar, PAGINATED.spanGrammar);
+    assert.equal(gridContextOf({ ...PAGINATED, spanGrammar: null }).resultGrammar, null);
+    assert.equal(Object.hasOwn(gridContextOf(PAGINATED), "databaseType"), false);
   });
 
   it("names the description's commit keyword", () => {
-    assert.equal(
-      gridContextOf("postgres", { ...PAGINATED, commitKeyword: "COMMIT WORK" }).commitKeyword,
-      "COMMIT WORK",
-    );
+    assert.equal(gridContextOf({ ...PAGINATED, commitKeyword: "COMMIT WORK" }).commitKeyword, "COMMIT WORK");
   });
 });
 
@@ -156,7 +164,7 @@ describe("ResultsViewPresenter: runs", () => {
   it("starts a run with a host-minted runId, reveals the view and describes the document", () => {
     const view = setup();
     view.presenter.runStarted(start());
-    assert.deepEqual(view.posted, [{ v: 1, type: "runStarted", runId: RUN_A, statement: "select 1", startedAt: NOW }]);
+    assert.deepEqual(view.posted, [{ v: 2, type: "runStarted", runId: RUN_A, statement: "select 1", startedAt: NOW }]);
     assert.notEqual(RUN_A, "q1");
     assert.equal(view.reveals, 1);
     assert.deepEqual(view.descriptions, ["Untitled-1 on shop"]);
@@ -167,13 +175,13 @@ describe("ResultsViewPresenter: runs", () => {
     view.presenter.runStarted(start());
     const answered = page([{ n: 1 }]);
     view.presenter.runSucceeded("q1", answered);
-    assert.deepEqual(view.posted[1], { v: 1, type: "runSucceeded", runId: RUN_A, page: answered, grid: POSTGRES_GRID });
+    assert.deepEqual(view.posted[1], { v: 2, type: "runSucceeded", runId: RUN_A, page: answered, grid: POSTGRES_GRID });
     assert.equal((view.posted[1] as { page: QueryPage }).page, answered);
 
     view.presenter.runStarted(start({ queryId: "q2" }));
     view.presenter.runFailed("q2", new BackendError(400, "QUERY_ERROR", "boom"));
     assert.deepEqual(view.posted.at(-1), {
-      v: 1,
+      v: 2,
       type: "runFailed",
       runId: RUN_B,
       failure: { kind: "error", message: "boom" },
@@ -210,7 +218,7 @@ describe("ResultsViewPresenter: runs", () => {
 
   it("replays the live sequence: clear with no record, then running, succeeded and failed", () => {
     const view = setup();
-    assert.deepEqual(view.presenter.replay(), [{ v: 1, type: "clear" }]);
+    assert.deepEqual(view.presenter.replay(), [{ v: 2, type: "clear" }]);
 
     view.presenter.runStarted(start());
     assert.deepEqual(view.presenter.replay(), view.posted);
@@ -284,7 +292,7 @@ describe("fanOut", () => {
     both.runFailed("q1", error);
     assert.deepEqual(view.lines, [["error", `Run q1 failed: ${error.message}\n${error.stack}`]]);
     assert.deepEqual(view.posted.at(-1), {
-      v: 1,
+      v: 2,
       type: "runFailed",
       runId: RUN_A,
       failure: { kind: "error", message: ALREADY_RUNNING },
@@ -325,14 +333,21 @@ describe("ResultsViewPresenter: Load More", () => {
     const count = view.posted.length;
 
     const first = view.presenter.loadMore(RUN_A);
-    assert.deepEqual(view.posted.slice(count), [{ v: 1, type: "pageStarted", runId: RUN_A }]);
+    assert.deepEqual(view.posted.slice(count), [{ v: 2, type: "pageStarted", runId: RUN_A }]);
     assert.deepEqual(view.reads, [
-      { documentUri: UNTITLED, connectionId: "c1", statement: "select n from t", limit: 2, offset: 2 },
+      {
+        documentUri: UNTITLED,
+        connectionId: "c1",
+        connectionName: "shop",
+        statement: "select n from t",
+        limit: 2,
+        offset: 2,
+      },
     ]);
     const second = page([{ n: 3 }, { n: 4 }], { limit: 2, offset: 2, hasMore: true });
     view.answers[0].resolve(second);
     await first;
-    assert.deepEqual(view.posted.at(-1), { v: 1, type: "pageAppended", runId: RUN_A, page: second });
+    assert.deepEqual(view.posted.at(-1), { v: 2, type: "pageAppended", runId: RUN_A, page: second });
 
     const readTwo = view.presenter.loadMore(RUN_A);
     assert.equal(view.reads[1].offset, 4);
@@ -340,7 +355,7 @@ describe("ResultsViewPresenter: Load More", () => {
     const third = page([{ n: 5 }], { limit: 2, offset: 4, hasMore: false });
     view.answers[1].resolve(third);
     await readTwo;
-    assert.deepEqual(view.posted.at(-1), { v: 1, type: "pageAppended", runId: RUN_A, page: third });
+    assert.deepEqual(view.posted.at(-1), { v: 2, type: "pageAppended", runId: RUN_A, page: third });
 
     const posted = view.posted.length;
     await view.presenter.loadMore(RUN_A);
@@ -357,6 +372,7 @@ describe("ResultsViewPresenter: Load More", () => {
       {
         documentUri: UNTITLED,
         connectionId: "c9",
+        connectionName: "shop",
         statement: "select * from orders",
         catalog: "sales",
         limit: 2,
@@ -416,15 +432,15 @@ describe("ResultsViewPresenter: Load More", () => {
     view.answers[0].reject(new BackendError(400, "QUERY_ERROR", "canceling statement due to statement timeout"));
     await read;
     const failure = { kind: "error", message: "canceling statement due to statement timeout" };
-    assert.deepEqual(view.posted.at(-1), { v: 1, type: "pageFailed", runId: RUN_A, failure });
+    assert.deepEqual(view.posted.at(-1), { v: 2, type: "pageFailed", runId: RUN_A, failure });
     const replay = view.presenter.replay();
-    assert.deepEqual(replay, [...rows, { v: 1, type: "pageStarted", runId: RUN_A }, view.posted.at(-1)]);
+    assert.deepEqual(replay, [...rows, { v: 2, type: "pageStarted", runId: RUN_A }, view.posted.at(-1)]);
 
     const again = view.presenter.loadMore(RUN_A);
-    assert.deepEqual(view.posted.at(-1), { v: 1, type: "pageStarted", runId: RUN_A });
+    assert.deepEqual(view.posted.at(-1), { v: 2, type: "pageStarted", runId: RUN_A });
     assert.equal(view.reads[1].offset, 2);
     const during = view.presenter.replay();
-    assert.deepEqual(during.at(-1), { v: 1, type: "pageStarted", runId: RUN_A });
+    assert.deepEqual(during.at(-1), { v: 2, type: "pageStarted", runId: RUN_A });
     assert.equal(
       during.some((message) => message.type === "pageFailed"),
       false,
@@ -434,13 +450,33 @@ describe("ResultsViewPresenter: Load More", () => {
     assert.equal(view.presenter.replay().at(-1)?.type, "pageAppended");
   });
 
+  it("a page read carries the run's connection name", async () => {
+    const name = randomUUID();
+    const view = answered(undefined, { connectionName: name });
+    void view.presenter.loadMore(RUN_A);
+    assert.equal(view.reads[0].connectionName, name);
+  });
+
+  it("shows a declined confirmation of a page read as cancelled", async () => {
+    const view = answered();
+    const read = view.presenter.loadMore(RUN_A);
+    view.answers[0].reject(new RunNotConfirmedError());
+    await read;
+    assert.deepEqual(view.posted.at(-1), {
+      v: 2,
+      type: "pageFailed",
+      runId: RUN_A,
+      failure: { kind: "cancelled" },
+    });
+  });
+
   it("shows a cancelled read as cancelled and a read refused by a preparing Run as that refusal (H6)", async () => {
     const cancelled = answered();
     const read = cancelled.presenter.loadMore(RUN_A);
     cancelled.answers[0].reject(new BackendError(499, "QUERY_CANCELLED", "Query was cancelled"));
     await read;
     assert.deepEqual(cancelled.posted.at(-1), {
-      v: 1,
+      v: 2,
       type: "pageFailed",
       runId: RUN_A,
       failure: { kind: "cancelled" },
@@ -452,7 +488,7 @@ describe("ResultsViewPresenter: Load More", () => {
     preparing.answers[0].reject(new RunInFlightError());
     await refusedRead;
     assert.deepEqual(preparing.posted.at(-1), {
-      v: 1,
+      v: 2,
       type: "pageFailed",
       runId: RUN_A,
       failure: { kind: "error", message: ALREADY_RUNNING },
@@ -554,8 +590,7 @@ describe("ResultsViewPresenter: the recorded sequences the browser leg renders",
 
   it("posts MONGODB_DOCUMENTS for a run on a connection that does not page its results", () => {
     const view = replaying(MONGODB_DOCUMENTS, {
-      connectionType: "mongodb",
-      description: described({ supportsResultPagination: false }),
+      description: { ...described({ supportsResultPagination: false }), spanGrammar: MONGODB_GRID.resultGrammar },
     });
     view.presenter.runSucceeded("q1", field(MONGODB_DOCUMENTS[1], "runSucceeded", "page"));
     assert.deepEqual(view.posted, MONGODB_DOCUMENTS);
@@ -625,9 +660,9 @@ describe("ResultsViewPresenter: the active editor, a close and a move", () => {
     assert.deepEqual(view.descriptions.at(-1), "a.sql on shop");
 
     view.presenter.documentClosed(FILE_A);
-    assert.deepEqual(view.posted.slice(count), [{ v: 1, type: "clear" }]);
+    assert.deepEqual(view.posted.slice(count), [{ v: 2, type: "clear" }]);
     assert.equal(view.descriptions.at(-1), undefined);
-    assert.deepEqual(view.presenter.replay(), [{ v: 1, type: "clear" }]);
+    assert.deepEqual(view.presenter.replay(), [{ v: 2, type: "clear" }]);
 
     count = view.posted.length;
     const described = view.descriptions.length;
@@ -649,10 +684,10 @@ describe("ResultsViewPresenter: the active editor, a close and a move", () => {
     const appended = page([{ n: 3 }], { limit: 2, offset: 2 });
     view.answers[0].resolve(appended);
     await read;
-    assert.deepEqual(view.posted.at(-1), { v: 1, type: "pageAppended", runId: RUN_A, page: appended });
+    assert.deepEqual(view.posted.at(-1), { v: 2, type: "pageAppended", runId: RUN_A, page: appended });
     assert.deepEqual(view.presenter.replay(), [
       ...before,
-      { v: 1, type: "pageStarted", runId: RUN_A },
+      { v: 2, type: "pageStarted", runId: RUN_A },
       view.posted.at(-1),
     ]);
 
@@ -689,7 +724,7 @@ describe("ResultsViewPresenter: the active editor, a close and a move", () => {
     const count = view.posted.length;
     view.presenter.documentMoved(UNTITLED, "file:///w/q.sql");
     assert.deepEqual(view.posted.slice(count), [
-      { v: 1, type: "runStarted", runId: RUN_A, statement: "select 1", startedAt: NOW },
+      { v: 2, type: "runStarted", runId: RUN_A, statement: "select 1", startedAt: NOW },
     ]);
     assert.deepEqual(view.descriptions.at(-1), "q.sql on shop");
     view.presenter.runSucceeded("qa", page([{ n: 1 }]));

@@ -1,0 +1,297 @@
+/**
+ * Every relative link in the tracked Markdown resolves to a tracked file or directory, so a change that moves or
+ * deletes a file retargets the links to it in the same pull request.
+ *
+ * What is read: every tracked file whose path ends in `.md`, as `git ls-files` lists it.
+ *
+ * The reading rules, per line (lines split on `\r?\n`, so a CRLF checkout reads the same links):
+ * - a link is an inline link or image `[text](target ...)` or `![alt](target ...)`, an angle-bracket target
+ *   `(<target>)`, a reference definition `[label]: target`, or an HTML `href="..."` or `src="..."` attribute;
+ *   an image nested in a link's text, as in a linked badge `[![alt](image)](target)`, is read besides the link;
+ * - lines inside a fenced code block are not read: the fence opens with three or more backticks or tildes at any
+ *   indentation (list items nest fences past three spaces, so indentation cannot mean code) and closes with the same
+ *   character, at least as long, with nothing after it; a backtick opener whose info string holds a backtick is not a
+ *   fence (CommonMark); an unclosed fence is refused by file and line, since it would hide every link after it;
+ * - an inline code span is blanked before its line is read; indented code blocks and HTML comments are read;
+ * - a link split over two lines, or a code span that spans lines, is read per line: this is a line reader, not a
+ *   CommonMark parser;
+ * - a target with a URI scheme (`https:`, `mailto:`), a protocol-relative `//` target and an anchor alone are not
+ *   relative; a relative target loses its `#anchor` and `?query` (anchors are not checked) and is percent-decoded,
+ *   and a malformed escape is refused by file and line.
+ *
+ * A target resolves against its file's directory with `path.posix`, a leading `/` against the repository root (as
+ * GitHub reads it), and is live when it names a tracked file or a directory that holds one. Resolution is against the
+ * tracked list, never the disk, so a wrong-case name fails on macOS and Windows as on Linux, and an untracked local
+ * file never passes. A path that leaves the root is dead.
+ *
+ * A link to this repository's main branch, `https://github.com/libredb/libredb-studio/blob/main/<path>` or
+ * `.../tree/main/<path>`, is read by the same link reader and names a path in the same tree: it loses its anchor and
+ * query, is percent-decoded and resolves against the root. A bare URL that is not a link target is not read.
+ */
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { trackedFiles } from "../helpers/repo-text-scope";
+
+const ROOT = path.resolve(import.meta.dir, "../..");
+
+interface Link {
+  readonly line: number;
+  readonly target: string;
+}
+
+const FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
+const CODE_SPAN = /(`+)(?:.*?[^`])?\1(?!`)/g;
+const INLINE = /!?\[((?:[^[\]]|\[[^\]]*\])*)\]\(\s*(<[^>]*>|[^)\s]+)/g;
+const NESTED_IMAGE = /!\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)/g;
+const REFERENCE = /^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)/g;
+const HTML = /\b(?:href|src)\s*=\s*["']([^"']*)["']/g;
+const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/** Every link target `text` holds outside code, by line, under the reading rules of the module docblock. */
+function readLinks(file: string, text: string): Link[] {
+  const links: Link[] = [];
+  let fence: { readonly marker: string; readonly line: number } | null = null;
+  const lines = text.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = index + 1;
+    const content = lines[index];
+    const opener = FENCE.exec(content);
+    if (fence !== null) {
+      const closes =
+        opener !== null &&
+        opener[1][0] === fence.marker[0] &&
+        opener[1].length >= fence.marker.length &&
+        opener[2].trim() === "";
+      if (closes) fence = null;
+      continue;
+    }
+    if (opener !== null && !(opener[1].startsWith("`") && opener[2].includes("`"))) {
+      fence = { marker: opener[1], line };
+      continue;
+    }
+    const scanned = content.replace(CODE_SPAN, (span) => " ".repeat(span.length));
+    const push = (raw: string) =>
+      links.push({ line, target: raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw });
+    for (const match of scanned.matchAll(INLINE)) {
+      push(match[2]);
+      for (const nested of match[1].matchAll(NESTED_IMAGE)) push(nested[1]);
+    }
+    for (const pattern of [REFERENCE, HTML]) {
+      for (const match of scanned.matchAll(pattern)) push(match[1]);
+    }
+  }
+  if (fence !== null) throw new Error(`${file}: the code fence opened on line ${fence.line} is never closed`);
+  return links;
+}
+
+/** The path a relative target names, decoded and without its anchor or query; null for a target that is not relative. */
+function relativePath(file: string, link: Link): string | null {
+  const { target } = link;
+  if (target === "" || target.startsWith("#") || target.startsWith("//") || SCHEME.test(target)) return null;
+  const bare = target.split(/[#?]/, 1)[0];
+  if (bare === "") return null;
+  try {
+    return decodeURIComponent(bare);
+  } catch {
+    throw new Error(`${file}: line ${link.line} ${target} holds a malformed percent escape`);
+  }
+}
+
+/** The repository path the relative `target` in `file` names, normalized; it starts with `..` when it leaves the root. */
+function resolvedPath(file: string, target: string): string {
+  const resolved = target.startsWith("/")
+    ? path.posix.normalize(target.replace(/^\/+/, "") || ".")
+    : path.posix.normalize(path.posix.join(path.posix.dirname(file), target));
+  return resolved.replace(/\/$/, "") || ".";
+}
+
+/** Whether `target` in `file` names a tracked file, or a directory holding one, of `tracked`. */
+function resolvesIn(tracked: readonly string[]): (file: string, target: string) => boolean {
+  const files = new Set(tracked);
+  const directories = new Set<string>(["."]);
+  for (const name of tracked) {
+    const parts = name.split("/");
+    for (let end = 1; end < parts.length; end++) directories.add(parts.slice(0, end).join("/"));
+  }
+  return (file, target) => {
+    const inside = resolvedPath(file, target);
+    if (inside === ".." || inside.startsWith("../")) return false;
+    return files.has(inside) || directories.has(inside);
+  };
+}
+
+const MAIN_BRANCH = /^https:\/\/github\.com\/libredb\/libredb-studio\/(?:blob|tree)\/main\/([^#?]*)/;
+
+/** The repository path a link to this repository's main branch names, decoded; null for any other target. */
+function mainBranchPath(file: string, link: Link): string | null {
+  const match = MAIN_BRANCH.exec(link.target);
+  if (match === null) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    throw new Error(`${file}: line ${link.line} ${link.target} holds a malformed percent escape`);
+  }
+}
+
+/** Each link of `files` to this repository's main branch that names no tracked path, as `<file>: line <n> <target>`. */
+function deadMainBranchLinks(
+  files: readonly string[],
+  tracked: readonly string[],
+  read: (file: string) => string,
+): string[] {
+  const resolves = resolvesIn(tracked);
+  return files.flatMap((file) =>
+    readLinks(file, read(file)).flatMap((link) => {
+      const target = mainBranchPath(file, link);
+      return target === null || resolves(file, `/${target}`) ? [] : [`${file}: line ${link.line} ${link.target}`];
+    }),
+  );
+}
+
+/** Each dead relative link of `files` as `<file>: line <n> <target>`. */
+function deadLinks(files: readonly string[], tracked: readonly string[], read: (file: string) => string): string[] {
+  const resolves = resolvesIn(tracked);
+  return files.flatMap((file) =>
+    readLinks(file, read(file)).flatMap((link) => {
+      const target = relativePath(file, link);
+      return target === null || resolves(file, target) ? [] : [`${file}: line ${link.line} ${link.target}`];
+    }),
+  );
+}
+
+describe("relative links in the tracked Markdown", () => {
+  test("every relative link in the tracked Markdown resolves to a tracked file", () => {
+    const tracked = trackedFiles(ROOT);
+    const markdown = tracked.filter((file) => file.endsWith(".md"));
+    const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
+    expect(readLinks("CLAUDE.md", read("CLAUDE.md")).map((link) => link.target)).toContain("docs/DISTRIBUTION.md");
+
+    expect(deadLinks(markdown, tracked, read), "dead relative links: fix or remove each link").toEqual([]);
+  });
+});
+
+describe("absolute links in the tracked Markdown", () => {
+  test("every link to this repository's main branch in the tracked Markdown names a tracked file", () => {
+    const tracked = trackedFiles(ROOT);
+    const markdown = tracked.filter((file) => file.endsWith(".md"));
+    const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
+    expect(
+      deadMainBranchLinks(markdown, tracked, read),
+      "links to this repository's main branch that name no tracked file: fix or remove each link",
+    ).toEqual([]);
+  });
+});
+
+describe("the link reader finds each link form and nothing else", () => {
+  test.each([
+    ["an inline link", "see [the guide](guide.md) here", "guide.md"],
+    ["an image", "![a diagram](img/a.png)", "img/a.png"],
+    ["a link with a title", '[x](a.md "A title")', "a.md"],
+    ["an angle-bracket target", "[x](<a b.md>)", "a b.md"],
+    ["a reference definition", "[label]: ./ref.md", "./ref.md"],
+    ["an HTML href", '<a href="docs/a.md">a</a>', "docs/a.md"],
+    ["an HTML src", "<img src='logo.png' />", "logo.png"],
+  ])("finds %s", (_name, text, target) => {
+    expect(readLinks("x.md", text)).toEqual([{ line: 1, target }]);
+  });
+
+  test.each([
+    ["a percent-encoded path, decoded", "[x](a%20b.md)", "a b.md"],
+    ["a target with an anchor, stripped", "[x](a.md#a-heading)", "a.md"],
+    ["a target with a query, stripped", "[x](a.md?plain=1)", "a.md"],
+  ])("reads %s", (_name, text, target) => {
+    const [link] = readLinks("x.md", text);
+    expect(relativePath("x.md", link)).toBe(target);
+  });
+
+  test.each([
+    ["an https target", "[x](https://example.com/a.md)"],
+    ["a mailto target", "[x](mailto:someone@example.com)"],
+    ["a protocol-relative target", "[x](//example.com/a.md)"],
+    ["an anchor alone", "[x](#a-heading)"],
+  ])("does not take %s as relative", (_name, text) => {
+    const [link] = readLinks("x.md", text);
+    expect(relativePath("x.md", link)).toBeNull();
+  });
+
+  test.each([
+    ["inside a backtick fence", "```md\n[x](gone.md)\n```"],
+    ["inside a tilde fence", "~~~\n[x](gone.md)\n~~~"],
+    ["inside a fence indented in a list item", "1. item\n\n        ```ts\n        [x](gone.md)\n        ```"],
+    ["inside an inline code span", "write `[x](gone.md)` for a link"],
+  ])("finds no link %s", (_name, text) => {
+    expect(readLinks("x.md", text)).toEqual([]);
+  });
+
+  test("finds an image nested in a link's text as well as the link", () => {
+    expect(readLinks("x.md", "[![badge](img/gone.svg)](https://example.com)")).toEqual([
+      { line: 1, target: "https://example.com" },
+      { line: 1, target: "img/gone.svg" },
+    ]);
+  });
+
+  test("reads the line after a closed fence, and a backtick line whose info string holds a backtick opens no fence", () => {
+    expect(readLinks("x.md", "```\ncode\n```\n[x](after.md)")).toEqual([{ line: 4, target: "after.md" }]);
+    expect(readLinks("x.md", "```a`b\n[x](after.md)")).toEqual([{ line: 2, target: "after.md" }]);
+  });
+
+  test("reads a CRLF text as it reads an LF one", () => {
+    expect(readLinks("x.md", "a\r\n[x](b.md)\r\n")).toEqual([{ line: 2, target: "b.md" }]);
+  });
+
+  test("an unclosed code fence is refused by file and the line it opened on", () => {
+    expect(() => readLinks("docs/x.md", "text\n```ts\n[x](a.md)\n")).toThrow(
+      "docs/x.md: the code fence opened on line 2 is never closed",
+    );
+  });
+
+  test("a malformed percent escape is refused by file and line", () => {
+    const [link] = readLinks("docs/x.md", "\n[x](a%zz.md)");
+    expect(() => relativePath("docs/x.md", link)).toThrow("docs/x.md: line 2 a%zz.md holds a malformed percent escape");
+  });
+});
+
+describe("a link to this repository's main branch", () => {
+  test("names the path after main, without its anchor or query and decoded; any other URL names none", () => {
+    const at = (target: string) => mainBranchPath("x.md", { line: 1, target });
+    expect(at("https://github.com/libredb/libredb-studio/blob/main/docs/A%20B.md#part")).toBe("docs/A B.md");
+    expect(at("https://github.com/libredb/libredb-studio/tree/main/deploy/koyeb?x=1")).toBe("deploy/koyeb");
+    expect(at("https://github.com/libredb/libredb-studio/blob/0.9.28/docs/A.md")).toBeNull();
+    expect(at("https://github.com/libredb/other/blob/main/docs/A.md")).toBeNull();
+    expect(at("docs/A.md")).toBeNull();
+  });
+
+  test("names each one that names no tracked file or directory by file, line and target", () => {
+    const base = "https://github.com/libredb/libredb-studio";
+    const texts: Record<string, string> = {
+      "deploy/a.md": `[ok](${base}/blob/main/docs/b.md)\n[dir](${base}/tree/main/docs)\n[gone](${base}/tree/main/docs/gone)`,
+    };
+    expect(deadMainBranchLinks(["deploy/a.md"], ["deploy/a.md", "docs/b.md"], (file) => texts[file])).toEqual([
+      `deploy/a.md: line 3 ${base}/tree/main/docs/gone`,
+    ]);
+  });
+});
+
+describe("a link target resolves", () => {
+  test("against its file's directory, a leading slash against the root, and a directory when a tracked file lies under it; a path that leaves the root, an untracked file and a wrong-case name do not", () => {
+    const resolves = resolvesIn(["README.md", "docs/GUIDE.md", "docs/sub/deep.md", "packages/p/docs/p.md"]);
+    expect(resolves("docs/GUIDE.md", "sub/deep.md")).toBe(true);
+    expect(resolves("docs/GUIDE.md", "../packages/p/docs/p.md")).toBe(true);
+    expect(resolves("docs/sub/deep.md", "/README.md")).toBe(true);
+    expect(resolves("docs/GUIDE.md", "sub/")).toBe(true);
+    expect(resolves("docs/GUIDE.md", "../packages/p")).toBe(true);
+    expect(resolves("README.md", "./")).toBe(true);
+    expect(resolves("docs/GUIDE.md", "../../outside.md")).toBe(false);
+    expect(resolves("docs/GUIDE.md", "untracked.md")).toBe(false);
+    expect(resolves("docs/GUIDE.md", "guide.md")).toBe(false);
+    expect(resolves("README.md", "docs/empty/")).toBe(false);
+  });
+
+  test("names each dead link by file, line and target", () => {
+    const texts: Record<string, string> = { "docs/a.md": "[ok](b.md)\n\n[gone](./c.md#part)", "docs/b.md": "" };
+    expect(deadLinks(["docs/a.md"], ["docs/a.md", "docs/b.md"], (file) => texts[file])).toEqual([
+      "docs/a.md: line 3 ./c.md#part",
+    ]);
+  });
+});

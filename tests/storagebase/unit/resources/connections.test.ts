@@ -157,7 +157,7 @@ describe("createStoredResourceConnection", () => {
     expect(puts[0]).toMatchObject({ kind: RESOURCE_CONNECTION_KIND, actor: "alice" });
     const stored = JSON.stringify(puts[0]?.value);
     expect(stored).not.toContain("hvs.root-token");
-    expect((puts[0]?.value as StoredResourceConnection | undefined)?.token).toMatch(/^v1:/);
+    expect((puts[0]?.value as StoredResourceConnection | undefined)?.token).toMatch(/^v2:/);
     expect(record.updatedBy).toBe("alice");
   });
 
@@ -230,7 +230,7 @@ describe("updateStoredResourceConnection", () => {
   test("a freshly typed secret replaces the envelope with a fresh one", async () => {
     const existing = await createStoredResourceConnection(input(), "alice");
     const updated = await updateStoredResourceConnection(existing.id, input({ token: "hvs.new-token" }), "bob");
-    expect(updated.token).toMatch(/^v1:/);
+    expect(updated.token).toMatch(/^v2:/);
     expect(updated.token).not.toBe(existing.token);
     expect(JSON.stringify(updated)).not.toContain("hvs.new-token");
   });

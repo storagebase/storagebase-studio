@@ -21,7 +21,7 @@
  *     fencing, so TWO loops driving one run concurrently would both read "not
  *     invoked" and both execute. Nothing in this repository enforces single
  *     ownership of a running run — the durable backend's queue is what would, and
- *     `docs/BACKLOG.md` B5 records both the gap and what would lift it. The
+ *     backlog B5 records both the gap and what would lift it. The
  *     milestone's criterion is about a RESTART, where the dead process is gone by
  *     construction, and that case this does cover.
  *  3. **Cancellation is enforced here, not by a driver.** `cancel` records a
@@ -47,9 +47,10 @@ import { releaseExecutionRun } from "@/lib/db/operations/execution";
 import { logger } from "@/lib/logger";
 import { AGENT_WORKFLOW_BUDGETS } from "./execution-policy";
 import type { AgentStatementLanguageId } from "./agent-manifest";
-import { type AgentGoalVerifierId, verifyRunGoal } from "./goal-verifier";
+import { type AgentGoalVerifierId, verifyRunGoal, withheldGoalRule } from "./goal-verifier";
 import type { AgentHistoryCursor, AgentHistoryPage } from "./history";
 import type { AgentPackEvidenceRunEvent } from "./languages/client";
+import { servedClientPacks } from "./languages/server";
 import type { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import type { RunReadAllowance } from "@/lib/db/read-allowance";
 import type { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
@@ -77,10 +78,13 @@ import type {
  * died before or outside the loop, `stopReason` says how the loop itself ended. An
  * options bag rather than two positional optionals, because `finish(id, s, undefined,
  * x)` is exactly the call site that eventually passes one in the other's place.
+ * `packageSentence` goes only beside `reason`: the provider package's own sentence for the profile refusal it names,
+ * already scrubbed by the caller (the `run-finished` member of the same name says when one is written).
  */
 export interface AgentRunEnding {
   readonly reason?: AgentRunFailureReason;
   readonly stopReason?: AgentRunStopReason;
+  readonly packageSentence?: string;
 }
 
 /**
@@ -88,10 +92,14 @@ export interface AgentRunEnding {
  * outside this set is written by the lifecycle methods below, which is what keeps
  * the write-ahead ordering in one place.
  *
- * The core's own narrative kinds, and every evidence event a language pack declares: each of those is written by the
- * drive beside a step that settles on its own, so none settles one.
+ * The core's own narrative kinds, every evidence event a language pack declares, and the evidence event of a curated
+ * reading a statement language declares as data (`declared-evidence`): each of those is written by the drive beside a
+ * step that settles on its own, so none settles one.
  */
-export type AgentRunNarrativeEvent = CoreNarrativeEvent | AgentPackEvidenceRunEvent;
+export type AgentRunNarrativeEvent = CoreNarrativeEvent | AgentPackEvidenceRunEvent | DeclaredEvidenceRunEvent;
+
+/** The evidence event of a declared curated reading, written inside its settled step (`readDeclaredReading`). */
+type DeclaredEvidenceRunEvent = Extract<AgentRunEvent, { kind: "declared-evidence" }>;
 
 type CoreNarrativeEvent = Extract<
   AgentRunEvent,
@@ -186,6 +194,8 @@ export interface AgentRunStartInput {
   readonly toolProtocol?: AgentToolProtocol;
   /** Defaults to `sql`; see `AgentRunRecord.statementLanguage`. */
   readonly statementLanguage?: AgentStatementLanguageId;
+  /** The connection's engine id; see `AgentRunRecord.engine`. */
+  readonly engine?: string;
   /** Defaults to the variant's verifier; see `AgentRunRecord.verifier`. */
   readonly verifier?: AgentGoalVerifierId;
   /** The conversation this run continues; the route derives it, the store persists it. */
@@ -274,7 +284,7 @@ export type AgentRunServiceReason =
    * serializes its read-then-append per store instance, which two OS processes
    * over the same ledger do not share: both could read "no claim" and both
    * append one. Making the durable half hold needs a conditional append on the
-   * stream's tail index, which the world does not offer (`docs/BACKLOG.md` B5,
+   * stream's tail index, which the world does not offer (backlog B5,
    * B16).
    */
   | "RUN_ALREADY_DRIVEN";
@@ -304,7 +314,7 @@ const DRIVE_CLAIM_GRACE_MS = 60_000;
 /**
  * The runs this process is currently driving, and the drive id each one holds.
  * Process memory plus the durable claim in the ledger: the set refuses fast and
- * the ledger refuses across processes (`docs/BACKLOG.md` B5).
+ * the ledger refuses across processes (backlog B5).
  */
 const activeDrives = new Map<string, string>();
 
@@ -706,6 +716,11 @@ export class AgentRunService {
    * Ends a run: nothing in flight, then the ledger entry, then the resources, then
    * the stream.
    *
+   * It first waits until the run has no live execution. A statement Studio stopped
+   * waiting for at its timeout keeps its execution live until the provider's call
+   * settles (`executeAuditedOperation`), while the loop has already moved on, so the
+   * run's end waits for that call, as it waits for every statement the loop sends.
+   *
    * The live-execution check has to come FIRST, and the reason is a state that is
    * otherwise unrecoverable. `ExecutionBudgetTracker.endRun` refuses while an
    * execution is live — correctly, since dropping live usage would reset the
@@ -718,11 +733,12 @@ export class AgentRunService {
    *
    * The check's strength is exactly the single-writer premise and no more: it
    * reads process-local accounting before an `await`, so an execution starting
-   * during that append, or one live on another replica, is invisible to it. Both
-   * need a second writer on one run, which `docs/BACKLOG.md` B5 puts outside this
+   * during that append, or one live on another replica, is invisible to it, and
+   * only an execution begun while the wait above settled is refused by it. Both
+   * need a second writer on one run, which backlog B5 puts outside this
    * layer's contract; within one loop the reading is reliable, because
-   * `execution.ts` pairs `beginExecution`/`endExecution` on the throwing path too,
-   * so nothing is in flight while the loop sits at a checkpoint.
+   * `execution.ts` releases every execution it begins, on the throwing path too,
+   * and the wait above outlasts every provider call one still holds.
    *
    * Closing the stream sits in a `finally` for the same reason: whatever else
    * fails, a run whose ending is recorded must not leave readers waiting forever.
@@ -732,7 +748,8 @@ export class AgentRunService {
     status: AgentRunTerminalStatus,
     ending: AgentRunEnding,
   ): Promise<AgentRunLedgerView> {
-    const { reason, stopReason } = ending;
+    const { reason, stopReason, packageSentence } = ending;
+    await this.resources.tracker.whenIdle(runId);
     const live = this.resources.tracker.usage(runId).activeExecutions;
     if (live > 0) {
       throw new AgentRunServiceError(
@@ -759,9 +776,16 @@ export class AgentRunService {
       review on #347.
     */
     const record = (await this.readOrThrow(runId)).record;
-    const verdict = record.status === "queued" ? null : verifyRunGoal({ ...record, status });
+    // A run whose goal rule its provider package no longer states is judged by no rule: it is written with no verdict
+    // and the rule's id, which the timeline names in Studio's sentence.
+    const withheld = record.status === "queued" ? null : withheldGoalRule(record);
+    // The run's language facts are read from the server's registry composed from the installed catalog.
+    const verdict =
+      record.status === "queued" || withheld !== null
+        ? null
+        : verifyRunGoal({ ...record, status }, servedClientPacks());
 
-    // Spread rather than the fields outright: an ending that has neither writes the
+    // Spread rather than the fields outright: an ending that has none of them writes the
     // entry it always wrote, so a ledger from before these fields and one after them
     // are the same bytes for the same event. The finish timestamp is computed once
     // and shared with the history index below, so the two records of one ending
@@ -772,7 +796,9 @@ export class AgentRunService {
       atMs: finishedAt,
       status,
       ...(reason === undefined ? {} : { reason }),
+      ...(packageSentence === undefined ? {} : { packageSentence }),
       ...(stopReason === undefined ? {} : { stopReason }),
+      ...(withheld === null ? {} : { goalRuleWithdrawn: withheld }),
       ...(verdict === null
         ? {}
         : {

@@ -63,37 +63,22 @@ mock.module("@/lib/storage", () => ({
   },
 }));
 
-// Mock db-ui-config
-mock.module("@/lib/db-ui-config", () => ({
-  getDBIcon: () => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const React = require("react");
-    const MockDBIcon = (props: Record<string, unknown>) =>
-      React.createElement("span", { ...props, "data-testid": "db-icon" });
-    MockDBIcon.displayName = "MockDBIcon";
-    return MockDBIcon;
-  },
-  getDBConfig: () => ({ icon: () => null, color: "text-hue-blue", label: "PostgreSQL", defaultPort: "5432" }),
-  getDBColor: () => "text-hue-blue",
-}));
-
 import { describe, test, expect, afterEach } from "bun:test";
-import { render, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { fireEvent, cleanup, waitFor } from "@testing-library/react";
 import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { defaultClientCatalog, renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 
 import { CommandPalette } from "@/components/CommandPalette";
 import { storage } from "@/lib/storage";
-import {
-  mockPostgresConnection,
-  mockMySQLConnection,
-  mockSQLiteConnection,
-  mockMongoDBConnection,
-  mockRedisConnection,
-  mockOracleConnection,
-} from "../fixtures/connections";
+import { enginePresentation } from "@/lib/engine-presentation";
+import { servedEngine } from "@/lib/catalog/client-catalog";
+import { mockPostgresConnection, mockMySQLConnection } from "../fixtures/connections";
+import { plantedClientCatalog } from "../helpers/planted-client-catalog";
 import { mockSchema } from "../fixtures/schemas";
 import type { DetailedObject } from "@/lib/db/detailed-object";
 import type { ProviderCapabilities } from "@/lib/db/types";
+import type { DatabaseConnection } from "@/lib/types";
 
 // =============================================================================
 // CommandPalette Tests
@@ -300,14 +285,42 @@ describe("CommandPalette", () => {
     expect(queryByText("Schema Diagram (ERD)")).toBeNull();
   });
 
-  test("Schema Diagram is hidden on a connection declaring Cypher (SR20)", () => {
-    const capabilities = { queryLanguage: "cypher", objectKinds: [] } as unknown as ProviderCapabilities;
-    const props = createDefaultProps({ activeConnection: mockPostgresConnection, capabilities });
-    const { queryByText } = render(<CommandPalette {...props} />);
+  test("Schema Diagram is hidden for an engine whose catalog entry withholds it, and shown for one that states nothing", () => {
+    const { client: catalog } = plantedClientCatalog(["acmediagramwithheld", "acmediagramoffered"], [], {
+      acmediagramwithheld: (engine) => {
+        engine.editor.withholdsSchemaDiagram = true;
+      },
+    });
+    const withheld = {
+      ...mockPostgresConnection,
+      id: "w-1",
+      type: "acmediagramwithheld",
+    } as unknown as DatabaseConnection;
+    const offered = {
+      ...mockPostgresConnection,
+      id: "o-1",
+      type: "acmediagramoffered",
+    } as unknown as DatabaseConnection;
+    const answered = { queryLanguage: "sql", objectKinds: [] } as unknown as ProviderCapabilities;
+    for (const [connection, shown] of [
+      [withheld, false],
+      [offered, true],
+    ] as const) {
+      for (const capabilities of [answered, undefined]) {
+        const props = createDefaultProps({ connections: [connection], activeConnection: connection, capabilities });
+        const { queryByText, unmount } = render(<CommandPalette {...props} />, { catalog });
 
-    fireEvent.keyDown(document, { key: "k", code: "KeyK", metaKey: true });
+        fireEvent.keyDown(document, { key: "k", code: "KeyK", metaKey: true });
 
-    expect(queryByText("Schema Diagram (ERD)")).toBeNull();
+        const item = queryByText("Schema Diagram (ERD)");
+        expect([connection.type, capabilities === undefined, item !== null]).toEqual([
+          connection.type,
+          capabilities === undefined,
+          shown,
+        ]);
+        unmount();
+      }
+    }
   });
 
   test("Schema Diagram is visible with activeConnection", () => {
@@ -594,21 +607,25 @@ describe("CommandPalette", () => {
     const props = createDefaultProps({
       connections: [
         mockPostgresConnection,
-        mockMySQLConnection,
-        mockSQLiteConnection,
-        mockMongoDBConnection,
-        mockRedisConnection,
-        mockOracleConnection,
+        { ...mockPostgresConnection, id: "test-libredb-1", name: "Test LibreDB", type: "libredb" },
       ],
     });
-    const { getAllByTestId } = render(<CommandPalette {...props} />);
+    const { getByTestId } = render(<CommandPalette {...props} />);
 
     // Open dialog
     fireEvent.keyDown(document, { key: "k", code: "KeyK", metaKey: true });
 
-    // Each connection should render a db-icon via the mocked getDBIcon
-    const dbIcons = getAllByTestId("db-icon");
-    expect(dbIcons.length).toBe(6);
+    // Each connection draws its engine's own icon, read from the real presentation of the catalog it renders in: a
+    // bundled engine's row, a package engine's declared icon.
+    const catalog = defaultClientCatalog();
+    const items = getByTestId("command-group-Connections").querySelectorAll('[role="option"]');
+    expect(items.length).toBe(2);
+    props.connections.forEach((connection, index) => {
+      const { icon } = enginePresentation(servedEngine(catalog, connection.type));
+      expect(items[index].querySelector("svg")?.outerHTML).toBe(
+        renderToStaticMarkup(React.createElement(icon, { className: "w-3.5 h-3.5" })),
+      );
+    });
   });
 
   test('"No results found" is shown in empty command state', () => {

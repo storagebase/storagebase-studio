@@ -2,7 +2,11 @@
 // win32-x64 standalone zip (issue #114), installed by winget (portable) and
 // Chocolatey. The win32 sibling of packaging/linux/libredb-studio: it execs
 // the bundled private Node runtime against the standalone server payload
-// sitting next to the executable, with the same local-first defaults.
+// sitting next to the executable, with the same local-first defaults, and
+// refuses a first argument `providers` by one sentence, exit 2, as that
+// launcher does. It sets LIBREDB_BUNDLED_PROVIDERS_DIR to the payload's
+// providers directory and refuses one already in its environment by one
+// sentence, exit 1 (docs/DISTRIBUTION.md, "Bundled providers directory").
 //
 // Go (CGO_ENABLED=0, cross-compiled from any OS) so Linux/macOS
 // contributors can rebuild the shim without a Windows box; see
@@ -19,6 +23,19 @@ import (
 )
 
 func main() {
+	// Refused before anything else, so no server starts (launch.go,
+	// providersRefusal); exit 2 as the image wrapper's usage.
+	if refusesProviders(os.Args[1:]) {
+		fmt.Fprintln(os.Stderr, providersRefusal)
+		os.Exit(2)
+	}
+	// Only Studio sets the bundled providers directory: a preset, in any
+	// letter case and the empty one included, is refused before the payload
+	// check, so no server starts (launch.go, bundledProvidersRefusal).
+	if refusesBundledProviders(os.Environ()) {
+		fmt.Fprintln(os.Stderr, bundledProvidersRefusal)
+		os.Exit(1)
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		fatal(fmt.Sprintf("could not resolve the launcher path: %v", err))
@@ -42,7 +59,7 @@ func main() {
 		}
 	}
 
-	env := launcherEnv(os.Environ())
+	env := launcherEnv(os.Environ(), paths.Providers)
 	// The default storage path's parent directories may not exist yet
 	// (fresh %LOCALAPPDATA%); the server expects the directory to be there
 	// (the deb/Homebrew packages pre-create theirs the same way). An empty

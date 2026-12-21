@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { isFileBased } from "@/lib/db-ui-config";
+import { type EngineRecord, servedEngineRecord, servedEngineRefusal } from "@/lib/db/server-catalog";
 import type { ManagedConnection } from "@/lib/seed";
 import { newMcpCorrelationId, recordMcpDecision, type McpCallRecord } from "../audit";
 import { mcpConnectionUnavailable } from "../availability";
@@ -20,7 +20,13 @@ import {
   resultBytes,
   type ToolResult,
 } from "../output";
-import { MCP_STATEMENT_TOOLS, mcpStatementToolFor, mcpWithholdsDatabase } from "./statement-arms";
+import {
+  type McpStatementSurface,
+  type McpStatementTool,
+  mcpStatementSurface,
+  mcpStatementToolFor,
+  mcpWithholdsDatabase,
+} from "./statement-arms";
 
 /**
  * list_connections (#246): the connections this deployment opted in for MCP that the token's role
@@ -30,7 +36,16 @@ import { MCP_STATEMENT_TOOLS, mcpStatementToolFor, mcpWithholdsDatabase } from "
  * A connection no MCP open can serve for this caller (`mcpConnectionUnavailable`, `src/lib/mcp/availability.ts`) lists
  * null too, with `unavailable`, the sentence that says why and what an operator changes.
  * A connection whose database setting is a stored value on its engine (a topic filter, a group id),
- * as its language's facet says, lists no database.
+ * as its language's facet says, lists no database, and neither does one whose engine record grants no statement
+ * language, since no reviewed facet then says what that setting is (`mcpWithholdsDatabase`).
+ * A connection whose type names no provider this Studio has (FND-1), such as a seed entry of a newer Studio, lists its
+ * type as written in `engine`, null in `read_tool` and the refusal's sentence in `unavailable`, and no per-engine fact
+ * is read for it, so it lists no database. So does a connection of an engine only refused provider packages name, with
+ * the server's engine catalog's refusal (`servedEngineRefusal`), which names the refusal codes. Every other
+ * connection is listed from its engine's record, an admitted package's engine's: its database is
+ * cut to a file name where the record grants `opensLocalFile`, since the file admission then reads that setting as a
+ * file on Studio's host, and availability answers by the record's grants, so an engine no register row offers to MCP
+ * lists `unavailable`.
  *
  * Connection metadata comes from the operator's seed file, not from anyone who can write to a
  * database, so the result carries no untrusted-content notice. No provider is called, so one audit
@@ -43,25 +58,51 @@ export const ListConnectionsInputSchema = z.object({
   offset: z.number().int().min(0).default(0),
 });
 
-export const ListedConnectionSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  engine: z.string(),
-  database: z.string().optional(),
-  environment: z.string().optional(),
-  read_tool: z.enum(MCP_STATEMENT_TOOLS).nullable(),
-  unavailable: z.string().optional(),
-});
+/**
+ * One listed connection, whose `read_tool` is one of `tools`, the statement tools of the installed catalog's
+ * composition (`mcpStatementSurface`), read when the tool registers rather than when this module loads, and built once
+ * per composition (`outputSchemaOf`).
+ */
+export function listedConnectionSchema(tools: readonly McpStatementTool[]) {
+  return z.object({
+    id: z.string(),
+    name: z.string(),
+    engine: z.string(),
+    database: z.string().optional(),
+    environment: z.string().optional(),
+    read_tool: z.enum(tools).nullable(),
+    unavailable: z.string().optional(),
+  });
+}
 
-const ListConnectionsOutputSchema = z.object({
-  connections: z.array(ListedConnectionSchema),
-  total_connections: z.number().int(),
-  has_more: z.boolean(),
-  next_offset: z.number().int().nullable(),
-});
+/** list_connections' output, its rows' `read_tool` one of `tools`. */
+function listConnectionsOutputSchema(tools: readonly McpStatementTool[]) {
+  return z.object({
+    connections: z.array(listedConnectionSchema(tools)),
+    total_connections: z.number().int(),
+    has_more: z.boolean(),
+    next_offset: z.number().int().nullable(),
+  });
+}
+
+/** Each statement surface's list_connections output schema, built once per surface, as the tool input schemas are. */
+const OUTPUT_SCHEMAS = new WeakMap<McpStatementSurface, ReturnType<typeof listConnectionsOutputSchema>>();
+
+/**
+ * list_connections' output schema for `surface`, its rows' `read_tool` one of the surface's statement tools: built on
+ * the surface's first request and read by every later one.
+ */
+function outputSchemaOf(surface: McpStatementSurface): ReturnType<typeof listConnectionsOutputSchema> {
+  let schema = OUTPUT_SCHEMAS.get(surface);
+  if (schema === undefined) {
+    schema = listConnectionsOutputSchema(surface.tools);
+    OUTPUT_SCHEMAS.set(surface, schema);
+  }
+  return schema;
+}
 
 export type ListConnectionsInput = z.infer<typeof ListConnectionsInputSchema>;
-type ListedConnection = z.infer<typeof ListedConnectionSchema>;
+type ListedConnection = z.infer<ReturnType<typeof listedConnectionSchema>>;
 
 const LIST_CONNECTIONS_TITLE = "List connections";
 export const LIST_CONNECTIONS_DESCRIPTION =
@@ -72,8 +113,28 @@ function fileName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
 }
 
+/**
+ * Whether `engine`'s connections hold a host file path in their database setting: an engine whose record grants
+ * `opensLocalFile`, an admitted package's, whose database setting the file admission
+ * (`admittedFile` in src/lib/db/provider-files.ts) reads as a file on Studio's host whatever other fields it declares.
+ */
+function databaseIsHostFile(engine: EngineRecord): boolean {
+  return engine.grants.opensLocalFile;
+}
+
 function listed(connection: ManagedConnection, caller: McpCaller): ListedConnection {
   const { database, environment } = connection;
+  const refusal = servedEngineRefusal(connection.type);
+  if (refusal !== null) {
+    return {
+      id: connection.id,
+      name: connection.name,
+      engine: connection.type,
+      ...(environment === undefined ? {} : { environment }),
+      read_tool: null,
+      unavailable: refusal.message,
+    };
+  }
   const unavailable = mcpConnectionUnavailable(caller, connection);
   return {
     id: connection.id,
@@ -81,7 +142,7 @@ function listed(connection: ManagedConnection, caller: McpCaller): ListedConnect
     engine: connection.type,
     ...(database === undefined || mcpWithholdsDatabase(connection.type)
       ? {}
-      : { database: isFileBased(connection.type) ? fileName(database) : database }),
+      : { database: databaseIsHostFile(servedEngineRecord(connection.type)) ? fileName(database) : database }),
     ...(environment === undefined ? {} : { environment }),
     read_tool: unavailable === null ? mcpStatementToolFor(connection.type) : null,
     ...(unavailable === null ? {} : { unavailable }),
@@ -132,6 +193,11 @@ async function listConnections(args: ListConnectionsInput, call: McpToolCall): P
   return recordOrRefuse(() => recordMcpDecision(record, result.isError ? "mcp_result_too_large" : undefined)) ?? result;
 }
 
+/**
+ * @throws {McpCompositionOrderError} While boot has begun and not yet installed the server's engine catalog.
+ * @throws {McpCatalogBootUnfinishedError} After a boot that ended by an error before it installed the server's engine
+ *   catalog.
+ */
 export function registerListConnections(server: McpServer, context: McpConnectionContext): void {
   server.registerTool(
     "list_connections",
@@ -139,7 +205,7 @@ export function registerListConnections(server: McpServer, context: McpConnectio
       title: LIST_CONNECTIONS_TITLE,
       description: LIST_CONNECTIONS_DESCRIPTION,
       inputSchema: ListConnectionsInputSchema,
-      outputSchema: ListConnectionsOutputSchema,
+      outputSchema: outputSchemaOf(mcpStatementSurface()),
       annotations: MCP_READ_ONLY_ANNOTATIONS,
     },
     (args, ctx) => listConnections(args, { context, signal: ctx.mcpReq.signal }),

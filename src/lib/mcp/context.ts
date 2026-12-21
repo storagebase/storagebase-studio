@@ -1,10 +1,12 @@
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import type { Role } from "@/lib/auth";
-import { editorExecutionContext } from "@/lib/api/execution-context";
-import { MCP_AGENT_CREDENTIAL_REQUIRED, READ_ROOTS_REQUIRED } from "@/lib/db/compatibility";
-import { ExecutionProfileError } from "@/lib/db/errors";
-import { acquireExecutionProfileProvider, profiledCacheKey, type ExecutionProfile } from "@/lib/db/factory";
-import type { DatabaseProvider } from "@/lib/db/types";
+import { readOnlyMetadataSession, readOnlyStatementSession } from "@/lib/api/editor-provider";
+import type { ReadOnlyStatementTarget, TreeTarget } from "@/lib/api/session-target";
+import type { EngineGrants } from "@/lib/db/claim-grants";
+import { StudioProfileRefusal } from "@/lib/db/errors";
+import { servedEngineRecord } from "@/lib/db/server-catalog";
+import type { OpenWait } from "@/lib/provider-host/core/open-once";
+import { connectionTextScrub, type ProviderTextScrub } from "@/lib/db/operations/provider-text";
 import { logger } from "@/lib/logger";
 import { getManagedConnections, seedRolesOf, type ManagedConnection } from "@/lib/seed";
 import { resolveVaultCredentials } from "@/lib/seed/credential-resolver";
@@ -25,18 +27,20 @@ export const MCP_CONNECTIONS_UNREADABLE_TEXT =
  * which engines the caller reaches (`reachableTypes`), so initialize and server/discover never
  * depend on it, and within one request it is read once.
  *
- * Acquisition goes through acquireExecutionProfileProvider and nothing else. Concurrent first
- * acquisitions of one connection and profile are joined here, keyed on the factory's own
- * profiledCacheKey, because a second derivation of that key would reopen the divergence
- * GHSA-3wh2-8x78-jfw4 closed (src/lib/db/provider-cache-key.ts). After the key is awaited, the
- * lookup and the insertion happen in one synchronous step, and a settled acquisition leaves the
- * map, so a failed one is retried by the next caller.
+ * Acquisition goes through the provider factory alone: a provider package's record's read-only sessions open through its package as the seed's agent credential where
+ * the connection states one and handed the seed's read roots where its engine's grant requires them, its read-only metadata session for its schema (`metadataTarget`, `readOnlyMetadataSession` in
+ * src/lib/api/editor-provider.ts) and its read-only statement session for its own language's statements
+ * (`statementTarget`, `readOnlyStatementSession` there). The factory joins concurrent first opens of one connection and
+ * session into one open, on its own key, and a failed one is retried by the next caller,
+ * so this context keeps no table of its own. Every acquisition hands the
+ * factory the caller's wait, so the open releases a call that stopped waiting (`metadataTargetWithinCall`
+ * and `statementTargetWithinCall`).
  *
  * A seed file that cannot be loaded answers MCP_CONNECTIONS_UNREADABLE, which every tool turns
  * into its own explicit error.
  *
  * The listing hands a `${vault:...}` reference back unresolved, as the managed list does, so it is
- * read at acquisition, after the role filter and before the cache key, exactly as resolveConnection
+ * read at acquisition, after the role filter and before the cache key, exactly as resolveServedConnection
  * reads it for the editor and agent routes; a literal connection is the text it carries and is never
  * resolved. A reference that cannot be read refuses the open, with no fallback.
  */
@@ -73,23 +77,21 @@ export function mcpCaller(authInfo: AuthInfo): McpCaller {
   };
 }
 
-const pendingAcquisitions = new Map<string, Promise<DatabaseProvider>>();
-
 /**
- * The connection with its `${vault:...}` references read, or an ExecutionProfileError naming it, so both tools answer
+ * The connection with its `${vault:...}` references read, or a StudioProfileRefusal naming it, so both tools answer
  * the refusal in Studio's words. The VaultError's own text stays in the server log: it may quote the reference.
  */
 async function resolvedSecrets(connection: ManagedConnection): Promise<ManagedConnection> {
   if (connection.literal) return connection;
   try {
-    return await resolveVaultCredentials(connection);
+    return await resolveVaultCredentials(connection, servedEngineRecord(connection.type).connection.resolvableFields);
   } catch (error) {
     if (!(error instanceof VaultError)) throw error;
     logger.error("Could not read a seed connection's Vault reference for MCP", redactError(error), {
       route: "/api/mcp",
       connectionId: connection.id,
     });
-    throw new ExecutionProfileError(
+    throw new StudioProfileRefusal(
       `Connection "${connection.id}" could not be opened: a secret reference in its seed entry could not be read from Vault, so nothing was sent to the database. The server log names the cause.`,
       "CONNECTION_SECRET_UNRESOLVABLE",
     );
@@ -100,16 +102,28 @@ async function resolvedSecrets(connection: ManagedConnection): Promise<ManagedCo
  * Refuses a connection of an engine MCP reads only under an agent credential of the seed's own when it carries
  * neither `agentUser` nor `agentPassword`, so it is never read under its own login: the seed schema refuses such a
  * seed at load, and this is the open's own check, for a connection built in memory or loaded past the schema. One
- * that sets either field is the factory's to hold to the engine's form. Read from the registry by the connection's
- * type, never a type-id branch; the sentence names no engine.
+ * that sets either field is the factory's to hold to the engine's form. Read from the connection's engine record, its
+ * `agentCredentialRequired` grant (`grantsOf`, injectable for the tests), never a type-id branch; the sentence names no
+ * engine. A type the server's engine catalog serves no record of is refused through it (`servedEngineRecord`) before
+ * any grant is read; `acquire` and `metadataTarget` call this check first, so such a connection is refused before any
+ * secret is read or any provider built. A provider package's read-only sessions open as the seed's agent credential,
+ * held to the engine's form by the factory
+ * (`agentSessionConnection` in src/lib/db/factory.ts).
+ *
+ * @throws {ProviderUnavailableError} For an engine only refused provider packages name.
+ * @throws {UnknownProviderError} For a type that names no engine (FND-1).
+ * @throws {StudioProfileRefusal} `AGENT_CREDENTIAL_REQUIRED`, for a connection with no agent credential where its
+ * engine record requires one.
  */
 export function assertAgentCredentialWhereRequired(
   connection: ManagedConnection,
-  required: Readonly<Record<ManagedConnection["type"], boolean>> = MCP_AGENT_CREDENTIAL_REQUIRED,
+  grantsOf: (type: string) => Pick<EngineGrants, "agentCredentialRequired"> = (type) => servedEngineRecord(type).grants,
 ): void {
-  if (!required[connection.type]) return;
+  // Refuses a type the catalog serves no record of, before any grant is read, whatever `grantsOf` reads.
+  servedEngineRecord(connection.type);
+  if (!grantsOf(connection.type).agentCredentialRequired) return;
   if (connection.agentUser !== undefined || connection.agentPassword !== undefined) return;
-  throw new ExecutionProfileError(
+  throw new StudioProfileRefusal(
     `Connection "${connection.id}" is read by MCP only under a read credential of its own (agentUser and agentPassword), and it has none: an operator sets agentUser and agentPassword on this seed.`,
     "AGENT_CREDENTIAL_REQUIRED",
   );
@@ -118,22 +132,48 @@ export function assertAgentCredentialWhereRequired(
 /**
  * Refuses a connection of an engine MCP reads only beneath read roots its seed declares when it declares none, so it is
  * never read across the whole server: the seed schema refuses such a seed at load, and this is the open's own check,
- * for a connection built in memory or loaded past the schema. Read from the registry by the connection's type, never
- * a type-id branch.
+ * for a connection built in memory or loaded past the schema. Read from the connection's engine record, its
+ * `readRootsRequired` grant (`grantsOf`, injectable for the tests), never a type-id branch. A type the server's engine
+ * catalog serves no record of is refused through it, as `assertAgentCredentialWhereRequired` refuses it, before any
+ * grant is read. A provider package's open is handed the roots the connection declares (`handedReadRoots` in
+ * src/lib/db/read-roots.ts).
+ *
+ * @throws {ProviderUnavailableError} For an engine only refused provider packages name.
+ * @throws {UnknownProviderError} For a type that names no engine (FND-1).
+ * @throws {StudioProfileRefusal} `READ_ROOTS_REQUIRED`, for a connection with no read roots where its engine record
+ * requires them.
  */
 export function assertReadRootsWhereRequired(
   connection: ManagedConnection,
-  required: Readonly<Record<ManagedConnection["type"], boolean>> = READ_ROOTS_REQUIRED,
+  grantsOf: (type: string) => Pick<EngineGrants, "readRootsRequired"> = (type) => servedEngineRecord(type).grants,
 ): void {
-  if (!required[connection.type] || connection.agentReadRoots !== undefined) return;
-  throw new ExecutionProfileError(
+  servedEngineRecord(connection.type);
+  if (!grantsOf(connection.type).readRootsRequired) return;
+  if (connection.agentReadRoots !== undefined) return;
+  throw new StudioProfileRefusal(
     `Connection "${connection.id}" is read by MCP only beneath read roots its seed entry declares, and it declares none: an operator sets agentReadRoots on this seed.`,
     "READ_ROOTS_REQUIRED",
   );
 }
 
+/**
+ * The scrub of the sessions MCP opens for `connection` (src/lib/db/operations/provider-text.ts): every secret of the
+ * connection, its own password beside the agent's: its read-only sessions receive the agent credential where the seed
+ * states one and the connection's own otherwise, and `"any"` is a superset of what either receives.
+ */
+export function mcpTextScrub(connection: ManagedConnection): ProviderTextScrub {
+  return connectionTextScrub(connection, undefined, "any");
+}
+
 export class McpConnectionContext {
   private visible: Promise<readonly ManagedConnection[] | typeof MCP_CONNECTIONS_UNREADABLE> | null = null;
+  /**
+   * The open of each listed connection this request made, keyed by the listed record itself, so two records that
+   * share an id and not their credentials are never joined: the open's own checks, then its Vault
+   * references read. `textScrub` and `acquire` share it, so Vault is read once per call and in the order it always
+   * was, before any provider is built. An open that refused stays refused for the rest of the request.
+   */
+  private readonly opened = new Map<ManagedConnection, Promise<ManagedConnection>>();
 
   constructor(readonly caller: McpCaller) {}
 
@@ -163,23 +203,61 @@ export class McpConnectionContext {
     );
   }
 
-  async acquire(listed: ManagedConnection, profile: ExecutionProfile): Promise<DatabaseProvider> {
-    assertAgentCredentialWhereRequired(listed);
-    assertReadRootsWhereRequired(listed);
-    const connection = await resolvedSecrets(listed);
-    // The caller's editor posture on this connection (non-admin DuckDB file access): it decides whether a
-    // SQLite handle opens at all and which open single-writer handle an operations acquisition may
-    // borrow, and it is part of the key, so it is derived first; every caller that can resolve one seed
-    // shares it.
-    const requester = editorExecutionContext(this.caller, connection);
-    const key = await profiledCacheKey(connection, profile, requester);
-    const pending = pendingAcquisitions.get(key);
-    if (pending !== undefined) return pending;
-    const acquisition = acquireExecutionProfileProvider(connection, profile, {}, requester).finally(() => {
-      pendingAcquisitions.delete(key);
-    });
-    pendingAcquisitions.set(key, acquisition);
-    return acquisition;
+  /**
+   * The scrub of the connection a call opens (src/lib/db/operations/provider-text.ts), over its secrets as resolved:
+   * a Vault-backed secret is a reference on the listed connection and a value only once the open has read it, so
+   * the scrub is taken from the open, which a tool asks for before it acquires, over the providers the connection's
+   * engine record has MCP open (`mcpTextScrub`). It refuses as the open refuses.
+   */
+  async textScrub(listed: ManagedConnection): Promise<ProviderTextScrub> {
+    const connection = await this.open(listed);
+    return mcpTextScrub(connection);
+  }
+
+  /**
+   * The tree target of the listed connection's read-only metadata session, for a provider package's record, opened
+   * with the caller's `wait` (`readOnlyMetadataSession` in src/lib/api/editor-provider.ts):
+   * under the caller's editor posture, through the package's own `open`
+   * under the read-only policy that sends no statement, shared with agent mode's grounding walk and curated readings
+   * of the same connection, owner and posture, never with the editor's tree reads, opened as the seed's agent
+   * credential where the connection states one and refused by name by the opener for one the engine's grant does not
+   * take.
+   *
+   * @throws As `getOrCreateReadOnlyMetadataSession` in src/lib/db/factory.ts throws.
+   */
+  async metadataTarget(listed: ManagedConnection, wait: OpenWait): Promise<TreeTarget> {
+    const connection = await this.open(listed);
+    const engine = servedEngineRecord(connection.type);
+    return (await readOnlyMetadataSession(this.caller, connection, engine, wait)).tree;
+  }
+
+  /**
+   * The read-only execute's target of the listed connection's read-only statement session, for a provider package's
+   * record, opened with the caller's `wait` as `metadataTarget` opens its read-only metadata session
+   * (`readOnlyStatementSession` in src/lib/api/editor-provider.ts): through the package's own
+   * `open` under the read-only statement policy and the caller's editor posture, shared with agent mode's session of
+   * the same connection, owner and posture, and refused by name by the opener for every engine it opens none for.
+   *
+   * @throws As `getOrCreateReadOnlyStatementSession` in src/lib/db/factory.ts throws.
+   */
+  async statementTarget(listed: ManagedConnection, wait: OpenWait): Promise<ReadOnlyStatementTarget> {
+    const connection = await this.open(listed);
+    const engine = servedEngineRecord(connection.type);
+    return (await readOnlyStatementSession(this.caller, connection, engine, wait)).statements;
+  }
+
+  /** The listed connection checked and its Vault references read, once per request (`opened`). */
+  private open(listed: ManagedConnection): Promise<ManagedConnection> {
+    let opening = this.opened.get(listed);
+    if (opening === undefined) {
+      opening = (async () => {
+        assertAgentCredentialWhereRequired(listed);
+        assertReadRootsWhereRequired(listed);
+        return resolvedSecrets(listed);
+      })();
+      this.opened.set(listed, opening);
+    }
+    return opening;
   }
 
   /**

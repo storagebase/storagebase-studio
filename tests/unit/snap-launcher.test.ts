@@ -35,6 +35,21 @@ const DEFAULTED_KEYS = [
   "HOSTNAME",
 ] as const;
 
+/**
+ * The exit owner the launcher hands the server (docs/DISTRIBUTION.md, "Stopping the server"). Not a defaulted key:
+ * those cases clear every key to empty, and an empty value of this one is the operator's choice of Next.js's handler,
+ * so the launcher must keep it. The helper below removes it unless a case sets it.
+ */
+const MANUAL_SIGNAL_HANDLING = "NEXT_MANUAL_SIG_HANDLE";
+
+/**
+ * glibc's malloc tunables, which the launcher fixes to glibc's own initial mmap threshold (mallopt(3),
+ * M_MMAP_THRESHOLD) when the operator set none; the snap's base is glibc. Not a defaulted key either, for the same
+ * reason as the exit owner: an operator's empty value is kept. The helper below removes it unless a case sets it.
+ */
+const MALLOC_TUNABLES = "GLIBC_TUNABLES";
+const FIXED_MMAP_THRESHOLD = "glibc.malloc.mmap_threshold=131072";
+
 const SYSTEMD_INVOCATION_ID = "e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2";
 /** Looks like what Docker exports as HOSTNAME for every container process. */
 const CONTAINER_ID = "3f9a1c2b4d5e";
@@ -49,9 +64,12 @@ describe("snap/snapcraft.yaml app environment (#807)", () => {
     expect(app.command).toBe("bin/libredb-studio-launch");
   });
 
-  test.each([...DEFAULTED_KEYS])("does not set %s, which would shadow a systemd override", (key) => {
-    expect(Object.keys(app.environment ?? {})).not.toContain(key);
-  });
+  test.each([...DEFAULTED_KEYS, MANUAL_SIGNAL_HANDLING, MALLOC_TUNABLES])(
+    "does not set %s, which would shadow a systemd override",
+    (key) => {
+      expect(Object.keys(app.environment ?? {})).not.toContain(key);
+    },
+  );
 });
 
 describeIf(CANNOT_RUN, "snap/local/launch.sh defaults (#807)", () => {
@@ -61,34 +79,53 @@ describeIf(CANNOT_RUN, "snap/local/launch.sh defaults (#807)", () => {
     for (const root of fixtureRoots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
 
-  function runLauncher(env: Record<string, string> = {}): Record<string, string> {
+  /** Run the launcher and return the environment the stub node saw. Each defaulted key reaches the launcher empty. */
+  function runLauncher(env: Record<string, string> = {}): { env: Record<string, string> } {
     const root = mkdtempSync(join(tmpdir(), "libredb-snap-launcher-"));
     fixtureRoots.push(root);
     const snap = join(root, "snap");
     mkdirSync(join(snap, "node/bin"), { recursive: true });
     const stubNode = join(snap, "node/bin/node");
-    writeFileSync(stubNode, `#!/bin/sh\n${DEFAULTED_KEYS.map((k) => `echo "${k}=$${k}"`).join("\n")}\n`);
+    writeFileSync(
+      stubNode,
+      `#!/bin/sh\n${DEFAULTED_KEYS.map((k) => `echo "${k}=$${k}"`).join("\n")}\n` +
+        `echo "${MANUAL_SIGNAL_HANDLING}=\${${MANUAL_SIGNAL_HANDLING}-<unset>}"\n` +
+        `echo "${MALLOC_TUNABLES}=\${${MALLOC_TUNABLES}-<unset>}"\n`,
+    );
     chmodSync(stubNode, 0o755);
     writeFileSync(join(snap, "server.js"), "");
 
     const cleared = Object.fromEntries([...DEFAULTED_KEYS, "INVOCATION_ID", "LIBREDB_BIND"].map((k) => [k, ""]));
+    const childEnv: Record<string, string | undefined> = {
+      ...process.env,
+      ...cleared,
+      SNAP: snap,
+      SNAP_DATA: join(root, "data"),
+      ...env,
+    };
+    if (!Object.hasOwn(env, MANUAL_SIGNAL_HANDLING)) delete childEnv[MANUAL_SIGNAL_HANDLING];
+    if (!Object.hasOwn(env, MALLOC_TUNABLES)) delete childEnv[MALLOC_TUNABLES];
     const result = Bun.spawnSync([SHELL!, LAUNCHER], {
-      env: { ...process.env, ...cleared, SNAP: snap, SNAP_DATA: join(root, "data"), ...env },
+      env: childEnv,
       stdout: "pipe",
       stderr: "pipe",
     });
     expect(result.exitCode).toBe(0);
-    return Object.fromEntries(
+    const seen = Object.fromEntries(
       result.stdout
         .toString()
         .trim()
         .split("\n")
         .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
     );
+    return { env: seen };
   }
 
   test("applies the local-first defaults when systemd passes nothing", () => {
-    const env = runLauncher({ INVOCATION_ID: SYSTEMD_INVOCATION_ID, SNAP_DATA: "/var/snap/libredb-studio/69" });
+    const { env } = runLauncher({
+      INVOCATION_ID: SYSTEMD_INVOCATION_ID,
+      SNAP_DATA: "/var/snap/libredb-studio/69",
+    });
     expect(env).toEqual({
       NODE_ENV: "production",
       NEXT_TELEMETRY_DISABLED: "1",
@@ -96,6 +133,8 @@ describeIf(CANNOT_RUN, "snap/local/launch.sh defaults (#807)", () => {
       STORAGE_SQLITE_PATH: "/var/snap/libredb-studio/69/libredb-storage.db",
       PORT: "3000",
       HOSTNAME: "127.0.0.1",
+      NEXT_MANUAL_SIG_HANDLE: "true",
+      GLIBC_TUNABLES: FIXED_MMAP_THRESHOLD,
     });
   });
 
@@ -107,15 +146,32 @@ describeIf(CANNOT_RUN, "snap/local/launch.sh defaults (#807)", () => {
       STORAGE_SQLITE_PATH: "/var/snap/libredb-studio/common/other.db",
       PORT: "3999",
       HOSTNAME: "0.0.0.0",
+      NEXT_MANUAL_SIG_HANDLE: "",
+      GLIBC_TUNABLES: "",
     };
-    expect(runLauncher({ INVOCATION_ID: SYSTEMD_INVOCATION_ID, ...overrides })).toEqual(overrides);
+    expect(runLauncher({ INVOCATION_ID: SYSTEMD_INVOCATION_ID, ...overrides }).env).toEqual(overrides);
   });
 
   test("forces loopback on a direct run that inherits HOSTNAME (e.g. Docker container ID)", () => {
-    expect(runLauncher({ HOSTNAME: CONTAINER_ID }).HOSTNAME).toBe("127.0.0.1");
+    expect(runLauncher({ HOSTNAME: CONTAINER_ID }).env.HOSTNAME).toBe("127.0.0.1");
   });
 
   test("honours LIBREDB_BIND as the opt-in on a direct run", () => {
-    expect(runLauncher({ HOSTNAME: CONTAINER_ID, LIBREDB_BIND: "0.0.0.0" }).HOSTNAME).toBe("0.0.0.0");
+    expect(runLauncher({ HOSTNAME: CONTAINER_ID, LIBREDB_BIND: "0.0.0.0" }).env.HOSTNAME).toBe("0.0.0.0");
+  });
+
+  test("hands the server NEXT_MANUAL_SIG_HANDLE=true on a direct run too", () => {
+    expect(runLauncher().env.NEXT_MANUAL_SIG_HANDLE).toBe("true");
+  });
+
+  test("sets GLIBC_TUNABLES when the operator set none", () => {
+    expect(runLauncher().env.GLIBC_TUNABLES).toBe(FIXED_MMAP_THRESHOLD);
+  });
+
+  test("keeps the operator's GLIBC_TUNABLES", () => {
+    expect(runLauncher({ GLIBC_TUNABLES: "glibc.malloc.arena_max=2" }).env.GLIBC_TUNABLES).toBe(
+      "glibc.malloc.arena_max=2",
+    );
+    expect(runLauncher({ INVOCATION_ID: SYSTEMD_INVOCATION_ID, GLIBC_TUNABLES: "" }).env.GLIBC_TUNABLES).toBe("");
   });
 });

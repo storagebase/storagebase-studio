@@ -1,13 +1,12 @@
 import { NextResponse } from "next/server";
-import { getOrCreateProvider, type MaintenanceOperation } from "@/lib/db";
 import { emitAuditEvent } from "@/lib/audit";
-import { createErrorResponse } from "@/lib/api/errors";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
+import { scrubMaintenanceResult } from "@/lib/db/operations/provider-text";
 import { maintenanceControl, type MaintenancePlacement } from "@/lib/db/types";
-import { resolveConnection } from "@/lib/seed/resolve-connection";
 import { auditRoleDenial, guardRoute, adminRequiredResponse } from "@/lib/api/require-session";
-import { requestCatalog } from "@/lib/db/catalog-scope";
-import { editorProvider } from "@/lib/api/editor-provider";
+import { handleMaintenanceRequest, type MaintenanceRouteForm } from "@/lib/api/maintenance-route";
+import { type MaintenanceRunOutcome, providerMaintenance } from "@/lib/api/provider-maintenance";
+import type { EngineConnection } from "@/lib/db/server-catalog";
+import { QueryCancelledError } from "@/lib/db/errors";
 import { clientAddress } from "@/lib/api/client-address";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import type { UserPayload } from "@/lib/auth";
@@ -16,9 +15,50 @@ import { admitQueryExecution } from "@/lib/query-events/admission";
 import { queryEventStart } from "@/lib/query-events/build";
 import { recordQueryEvent } from "@/lib/query-events/sink";
 import type { QueryEventInput, QueryEventStatus } from "@/lib/query-events/types";
-import type { DatabaseConnection } from "@/lib/types";
 import { logger } from "@/lib/logger";
 
+const ROUTE = "POST /api/db/maintenance";
+
+/**
+ * The run's form of the shared path: a `target` text or absent, an empty one the whole-database form, so no provider is
+ * sent empty text; a kill on the record's metadata session.
+ */
+const RUN: MaintenanceRouteForm<string | undefined> = {
+  route: ROUTE,
+  errorRoute: "api/db/maintenance",
+  readTarget: (target) =>
+    target !== undefined && typeof target !== "string"
+      ? { refusal: `"target" must be a string naming the object to run against` }
+      : { target: target || undefined },
+  killOnMetadata: true,
+};
+
+/**
+ * Runs one maintenance operation, for an admin, on any engine the server serves, on its provider package's session.
+ * The request is checked in this order, and
+ * nothing is run or recorded for a request refused on the way: the guard and the admin check; the checks the preview
+ * shares, in `handleMaintenanceRequest` (src/lib/api/maintenance-route.ts): a JSON object body; the connection and the
+ * record of its engine (`resolveServedConnection`); `type` present and text; `container` and `target` text or absent;
+ * the operation listed in the record's maintenance, before any session opens (`400 FACET_NOT_OFFERED`, outcome
+ * not-sent); a catalog on a connection that serves no catalog session, refused by name before any open,
+ * while on one that does the operation runs in that catalog's session; then, on the opened
+ * session, the operation its server accepts (the same code and outcome, before any call); and the placement its spec
+ * declares.
+ *
+ * The run goes through the host core: after those checks the route builds the
+ * opening's target and runs the
+ * operation through `providerMaintenance` on the session's maintenance, the package's narrowed maintenance, until the
+ * statement timeout plus ten
+ * seconds and until the request leaves. A run the host refused before the call, or failed before it by an error the
+ * host raised, reached no provider and writes no audit row; a run Studio stopped waiting for is audited as an unknown
+ * outcome, since the engine may still complete it, and answers 499 or 504 with outcome unknown. Each row names the
+ * engine user the session acts as, where it names one.
+ *
+ * A kill runs on the record's metadata session, in the request's catalog, opened under the same editor
+ * posture and checks, so it never waits behind the editor's statements; every other operation runs on the editor's
+ * session. A package's failure, of its open or of the run, is answered and logged once through the request's
+ * `PackageAnswers`, and the run's sentence reaches the client under the record's grant of its words.
+ */
 export async function POST(request: Request) {
   // Session, rate limit and denial audit share the same door as every other provider-reaching
   // route, on the "query" bucket: an admin session is still one identity, and a stolen or
@@ -26,90 +66,33 @@ export async function POST(request: Request) {
   // Authentication now yields 401 (was folded into a blanket 403 before); role is checked
   // separately below so "no session" and "wrong role" stay distinguishable, matching every
   // other guarded route's contract.
-  const guard = await guardRoute({ route: "POST /api/db/maintenance", bucket: "query", request });
+  const guard = await guardRoute({ route: ROUTE, bucket: "query", request });
   if ("response" in guard) return guard.response;
 
   if (guard.session.role !== "admin") {
-    auditRoleDenial({ route: "POST /api/db/maintenance", user: guard.session.username, request });
+    auditRoleDenial({ route: ROUTE, user: guard.session.username, request });
     return adminRequiredResponse();
   }
 
-  try {
-    // A body that is not JSON, or JSON that is not an object (`null`, an array, a number), is the caller's mistake and
-    // answers 400 in a fixed sentence, rather than reaching the destructuring below as a raw runtime error.
-    const body = await request.json().catch(() => null);
-    if (body === null || typeof body !== "object" || Array.isArray(body)) {
-      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
-    }
-    const { type, target, container } = body;
+  return await handleMaintenanceRequest(request, guard.session, RUN, async (served) => {
+    const { connection, type, target, container: requestedContainer, answers, words } = served;
+    const capabilities = served.accepted;
 
-    const connection = await resolveConnection(body, guard.session);
-
-    if (!type) {
-      return NextResponse.json({ error: "Maintenance type is required" }, { status: 400 });
-    }
-
-    // `container` is the row's `schemaName`: a string naming the container the target lives in,
-    // or absent for a request that names none. A non-string one is a malformed request, and it
-    // is answered HERE rather than allowed through to a provider, where the first use - an
-    // `identifier.replace` - threw a TypeError and the client read a 500 for a request this
-    // route could have refused by reading the field's type (#1091 review). Nothing is opened
-    // and nothing is run for it.
-    if (container !== undefined && typeof container !== "string") {
-      return NextResponse.json(
-        { error: `"container" must be a string naming the target's container` },
-        { status: 400 },
-      );
-    }
-
-    // `target` is the same kind of field: a string naming the object the operation runs against,
-    // or absent for the whole-database form. A non-string one reached the provider, where a number
-    // failed as `identifier.replace is not a function` and the client read a 500 quoting provider
-    // source, and the audit row below recorded the serialized value. It is refused here, before
-    // any provider opens and before any audit row.
-    if (target !== undefined && typeof target !== "string") {
-      return NextResponse.json(
-        { error: `"target" must be a string naming the object to run against` },
-        { status: 400 },
-      );
-    }
-
-    // An EMPTY string reads as the absence of a container, the same way an empty `target` reads
-    // as the whole-database form below. Nothing here may hand a provider a value that its own
-    // falsy test would have refused anyway, because the audit row below records what arrived.
-    const requestedContainer: string | undefined = container || undefined;
-
-    const provider = await editorProvider(guard.session, connection, requestCatalog(body));
-    const capabilities = provider.getCapabilities();
-
-    if (!capabilities.supportsMaintenance) {
-      return NextResponse.json({ error: `Maintenance operations not supported for this database` }, { status: 400 });
-    }
-
-    if (!capabilities.maintenanceOperations.includes(type as MaintenanceOperation)) {
-      return NextResponse.json(
-        {
-          error: `Operation '${type}' not supported for this database. Supported: ${capabilities.maintenanceOperations.join(", ")}`,
-        },
-        { status: 400 },
-      );
-    }
-
-    // `maintenanceOperations` above says only that the operation EXISTS here. What KIND of
-    // target it takes is a separate declaration - `maintenanceOperationSpecs` - and until
+    // The session's `maintenanceOperations`, checked on the shared path, says only that the
+    // operation EXISTS here. What KIND of target it takes is a separate declaration - `maintenanceOperationSpecs` - and until
     // U20 this route never read it, while both UI surfaces gated on it. The gap is the one
-    // the U20 backlog entry reports from a live SQLite run: POST {type:"vacuum",
+    // the U20 backlog entry reports from a live run on an embedded engine: POST {type:"vacuum",
     // target:"users"} answered 200 and vacuumed the whole file, which is exactly the reading
     // `vacuum: { perEntity: false }` exists to withhold. What THIS change measured is
     // narrower and should not be read as that run repeated: the status code only, against
-    // SQLite-SHAPED mock capabilities rather than a live engine - the request that answered
+    // mock capabilities shaped like that engine's rather than a live engine - the request that answered
     // 200 now answers 400 and never reaches `runMaintenance`. `maintenanceControl` is asked
     // here rather than the spec read directly so the route cannot disagree with the two
     // surfaces about what a provider declared.
     //
     // A non-empty `target` is the "perEntity" request and its absence the "global" one - the
-    // same reading the audit row below already uses (`target || "all"`), so `target: ""` is a
-    // whole-database request, not an unnamed object.
+    // same reading the audit row below uses (`target ?? "all"`), and `RUN` reads `target: ""`
+    // as absent, so it is a whole-database request, not an unnamed object.
     //
     // Both halves false is NOT "takes no target": every provider that declares `kill`
     // declares it false/false because its target is a session or query id, which neither a
@@ -122,11 +105,11 @@ export async function POST(request: Request) {
     // callers (`TableItem`, `OperationsTab`) resolve it before sending - the request carries
     // the resolved operation id, never the literal `vacuum`. Rewriting a caller's stated
     // operation into a different one is the opposite of what a gate does, and it would make
-    // the existing "operation not supported" 400 unreachable for exactly the four providers
+    // the shared path's `FACET_NOT_OFFERED` refusal unreachable for exactly the four providers
     // whose vacuum wording names something else.
     const placement: MaintenancePlacement = target ? "perEntity" : "global";
-    const perEntityControl = maintenanceControl(capabilities, type as MaintenanceOperation, "perEntity");
-    const globalControl = maintenanceControl(capabilities, type as MaintenanceOperation, "global");
+    const perEntityControl = maintenanceControl(capabilities, type, "perEntity");
+    const globalControl = maintenanceControl(capabilities, type, "global");
     const requestedControl = placement === "perEntity" ? perEntityControl : globalControl;
 
     if (!requestedControl.offered && (perEntityControl.offered || globalControl.offered)) {
@@ -148,16 +131,20 @@ export async function POST(request: Request) {
       return NextResponse.json({ error }, { status: 400 });
     }
 
-    // The engine principal this connection acts as, for a provider that can name one (spec 3.11): a user name, never
-    // any part of a secret, so it is recorded beside the Studio user on every row below.
-    const engineUser = provider.engineUser?.();
+    // The target the run is made on, built only now the checks above passed, under the session's editor posture.
+    const runTarget = await served.opened.target();
+    const maintenance = providerMaintenance(runTarget, answers, request.signal);
+
+    // The engine principal the session acts as, where it names one (spec 3.11): a user name, never any part
+    // of a secret, so it is recorded beside the Studio user on every row below.
+    const engineUser = runTarget.engineUser();
 
     // The fields every row of this run shares, built once so the completed row and the thrown row
     // cannot disagree about which operation was run against what.
     const auditFields = {
       type: type === "kill" ? "kill_session" : "maintenance",
       action: type.toUpperCase(),
-      target: target || "all",
+      target: target ?? "all",
       // The container the request named, omitted when it named none. `app.orders` and
       // `public.orders` recorded identically while this row carried only `target`, and an
       // operator reconstructing what was done to a database could not tell the two apart
@@ -166,7 +153,7 @@ export async function POST(request: Request) {
       container: requestedContainer,
       connectionName: connection.name || connection.database || "unknown",
       user: guard.session.username || "admin",
-      // Omitted, not undefined, for a provider that names no engine principal, so its rows keep their shape.
+      // Omitted, not undefined, for a session that names no engine principal, so its rows keep their shape.
       ...(engineUser === undefined ? {} : { engineUser }),
     } as const;
 
@@ -184,9 +171,9 @@ export async function POST(request: Request) {
     }
 
     const startTime = Date.now();
-    let result: Awaited<ReturnType<typeof provider.runMaintenance>>;
+    let outcome: MaintenanceRunOutcome;
     try {
-      result = await provider.runMaintenance(type, target, requestedContainer);
+      outcome = await maintenance.run(type, target, requestedContainer);
     } catch (error) {
       recordMaintenanceEvent("error");
       // A run that THREW is still a run: it may have reached the engine before it failed, and
@@ -203,28 +190,48 @@ export async function POST(request: Request) {
           duration: Date.now() - startTime,
         });
       } catch (auditError) {
-        logger.error("Failed to record maintenance audit event", auditError, { route: "POST /api/db/maintenance" });
+        logger.error("Failed to record maintenance audit event", auditError, { route: ROUTE });
       }
-      // The driver's error, typed (#1387). A provider hands the engine's refusal on as the driver
-      // raised it, and the outer catch read every untyped error as Studio's own failure: an engine
-      // that refuses the statement (CockroachDB's `VACUUM` syntax error, TiDB's `CHECK TABLE`)
-      // answered 500 INTERNAL_ERROR. Mapped here, a refusal the driver codes as the statement's
-      // own fault answers 400 with the engine's sentence, and anything else keeps a 5xx.
-      throw mapDatabaseError(error, connection.type);
+      // A provider package's failure is already the request's answer of it (`PackageAnswers`), never mapped.
+      throw error;
     }
+    // A run that ended without the provider's answer is Studio's own error, answered as the accessor built it and
+    // never mapped as the engine's: a caller that left is `cancelled`, every other end an `error`.
+    if (outcome.kind !== "answered") {
+      recordMaintenanceEvent(outcome.error instanceof QueryCancelledError ? "cancelled" : "error");
+    }
+    // Refused, or failed by an error the host raised, before the call: nothing reached the provider, so no maintenance
+    // row is written.
+    if (outcome.kind === "not-sent") throw outcome.error;
+    if (outcome.kind === "stopped") {
+      // Studio stopped waiting while the provider ran: the engine may still complete the operation, so the row records
+      // an unknown outcome and the time waited, never a failure the engine answered. Isolated as the rows below are.
+      try {
+        emitAuditEvent({
+          ...auditFields,
+          result: "failure",
+          reason: "maintenance_outcome_unknown",
+          duration: Date.now() - startTime,
+        });
+      } catch (auditError) {
+        logger.error("Failed to record maintenance audit event", auditError, { route: ROUTE });
+      }
+      throw outcome.error;
+    }
+    const result = outcome.result;
     const duration = Date.now() - startTime;
     // The engine's verdict, read as the audit row below reads it.
     recordMaintenanceEvent(result.success === false ? "error" : "success");
 
     // Isolated in its own try/catch: runMaintenance() above has already succeeded and its result
     // is already decided by the time this runs, so a broken audit sink must never turn a
-    // completed maintenance operation into a 500 that invites the client to retry it - the outer
-    // catch below is for failures of the operation itself, not for failures to record it.
+    // completed maintenance operation into a 500 that invites the client to retry it - the shared
+    // path's catch is for failures of the operation itself, not for failures to record it.
     try {
       emitAuditEvent({
         ...auditFields,
         // The engine's verdict, not the request's. `runMaintenance` resolving is only the
-        // statement having reached the engine: since 2026-08-25 MySQL and Oracle read the
+        // statement having reached the engine: since 2026-08-25 two shipped providers read the
         // server's own answer, so `success: false` on a 200 is the ordinary reply for a
         // target the engine would not touch - and recording that as a completed operation
         // is worse than not recording it, because this log is where an operator
@@ -234,13 +241,14 @@ export async function POST(request: Request) {
         duration,
       });
     } catch (auditError) {
-      logger.error("Failed to record maintenance audit event", auditError, { route: "POST /api/db/maintenance" });
+      logger.error("Failed to record maintenance audit event", auditError, { route: ROUTE });
     }
 
-    return NextResponse.json(result);
-  } catch (error) {
-    return createErrorResponse(error, { route: "api/db/maintenance" });
-  }
+    // The message is the engine's sentence, answered under the record's grant of its words: through the connection's
+    // scrub, or Studio's sentence where no register row grants a package its words; the verdict above reads
+    // `success`, which neither changes.
+    return NextResponse.json(scrubMaintenanceResult(words, result));
+  });
 }
 
 /**
@@ -250,7 +258,7 @@ export async function POST(request: Request) {
  */
 function maintenanceEvent(
   session: UserPayload,
-  connection: DatabaseConnection,
+  connection: EngineConnection,
   request: Request,
   started: QueryEventInput["started"],
   status: QueryEventStatus,

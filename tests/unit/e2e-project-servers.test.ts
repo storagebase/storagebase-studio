@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { typeIdRefusal } from "@/lib/db/type-id";
 import config from "../../playwright.config";
+import { shippedEngineIds } from "../helpers/shipped-engines";
 
 // Every spec signs in as the same shared account, and the server keeps one "query" rate-limit
-// bucket per account per process (src/lib/api/rate-limit.ts, 120 requests a minute), so a spec
-// that reaches a db route late in file order can meet a budget the specs before it spent. On CI
+// bucket per account per process (src/lib/api/rate-limit.ts, 120 requests a minute by default), so a
+// spec that reaches a db route late in file order can meet a budget the specs before it spent. On CI
 // run 36263561882, e2e/kafka-provider.spec.ts got "Too many requests. Try again in 38 seconds."
 // on all three attempts of its Test Connection check. Such a spec runs against the second server
 // process instead, whose counters only it and the other specs listed below touch;
-// this pins that choice.
+// this pins that choice. Since then playwright.config.ts raises the bucket to 10000 on the main
+// server too (pinned further down), so the budget alone no longer sends a new spec here.
 
 const SECOND_SERVER = `http://localhost:${Number(process.env.E2E_OFFLINE_PORT ?? 3010)}`;
 const SECOND_SERVER_SPECS = [
@@ -32,6 +35,7 @@ const SECOND_SERVER_SPECS = [
   "firestore-connection.spec.ts",
   "rabbitmq-provider.spec.ts",
   "mqtt-provider.spec.ts",
+  "unknown-provider-connection.spec.ts",
 ];
 
 type Project = NonNullable<typeof config.projects>[number];
@@ -126,6 +130,89 @@ describe("the Firestore browse spec runs against a server of its own that sends 
     expect(server?.env?.STORAGE_SQLITE_PATH).toBe("./data-e2e-firestore/libredb-storage.db");
     const source = readFileSync(path.join(import.meta.dir, "../../e2e", "firestore-provider.spec.ts"), "utf8");
     expect(source.split("\n").filter((line) => /\bexpect\b/.test(line) && /Too many requests/.test(line))).toEqual([]);
+  });
+});
+
+// e2e/unknown-provider-seed.spec.ts reads a seed file that holds an entry whose type names no provider (FND-1). The
+// seed file is the server's own, so a spec on the same server would list its entries and could pick one as its default.
+describe("the unknown-provider seed spec runs against a server of its own with its own seed file", () => {
+  const SEED_SERVER = `http://localhost:${Number(process.env.E2E_UNKNOWN_SEED_PORT ?? 3015)}`;
+  const FIXTURE = "./e2e/fixtures/unknown-provider-seed-connections.json";
+  const projects = config.projects ?? [];
+  const servers = Array.isArray(config.webServer) ? config.webServer : [];
+
+  test("it is left out of the shared chromium project and runs only on its server", () => {
+    const shared = projects.find((project) => project.name === "chromium");
+    expect(matches(shared?.testIgnore, "unknown-provider-seed.spec.ts")).toBe(true);
+    const owners = projects.filter((project) => matches(project.testMatch, "unknown-provider-seed.spec.ts"));
+    expect(owners.map((project) => [project.name, project.use?.baseURL])).toEqual([
+      ["chromium-unknown-provider-seed", SEED_SERVER],
+    ]);
+  });
+
+  test("no other spec runs on that server", () => {
+    const others = projects.filter(
+      (project) => project.use?.baseURL === SEED_SERVER && project.name !== "chromium-unknown-provider-seed",
+    );
+    expect(others).toEqual([]);
+  });
+
+  test("its SEED_CONFIG_PATH names the fixture, which holds one entry no shipped engine serves and one a shipped engine serves", () => {
+    const server = servers.find((candidate) => candidate.url === SEED_SERVER);
+    expect(server?.env?.SEED_CONFIG_PATH).toBe(FIXTURE);
+    expect(server?.env?.STORAGE_SQLITE_PATH).toBe("./data-e2e-unknown-seed/libredb-storage.db");
+    const fixture = JSON.parse(readFileSync(path.join(import.meta.dir, "../..", FIXTURE), "utf8")) as {
+      connections: { type: unknown }[];
+    };
+    const [unserved, served] = fixture.connections;
+    expect(fixture.connections).toHaveLength(2);
+    expect(typeIdRefusal(unserved?.type)?.reason).toBe("unknown");
+    expect<readonly unknown[]>(shippedEngineIds()).not.toContain(unserved?.type);
+    // Served by a shipped engine whatever its layout: the e2e server's catalog holds the bundled packages too, which
+    // this test process has not installed.
+    expect<readonly unknown[]>(shippedEngineIds()).toContain(served?.type);
+  });
+});
+
+// The main server takes every spec the projects above do not, and nearly all of them sign in as user@libredb.org, so
+// they share one "query" bucket there too. With the production 120 a minute, a local run of
+// `e2e/security-headers.spec.ts e2e/object-edit.spec.ts --repeat-each=5 --retries=0` in CI mode failed 2 of its 40
+// runs on 2026-11-21 (and 10 more did not run), the object tree reading "Too many requests". So the main server raises
+// the bucket as the second server does, and no spec that runs there may assert the limiter's refusal.
+describe("the main server raises the query bucket its specs share", () => {
+  const MAIN_SERVER = `http://localhost:${Number(process.env.E2E_PORT ?? 3000)}`;
+  const projects = config.projects ?? [];
+  const servers = Array.isArray(config.webServer) ? config.webServer : [];
+  const main = servers.find((server) => server.url === MAIN_SERVER);
+  const onMain = projects.filter((project) => (project.use?.baseURL ?? config.use?.baseURL) === MAIN_SERVER);
+  const specs = readdirSync(path.join(import.meta.dir, "../../e2e"))
+    .filter((file) => file.endsWith(".spec.ts"))
+    .filter((file) =>
+      onMain.some(
+        (project) =>
+          (project.testMatch === undefined || matches(project.testMatch, file)) && !matches(project.testIgnore, file),
+      ),
+    );
+
+  test("the main server is one of the configured web servers, and specs run against it", () => {
+    expect(main).toBeDefined();
+    expect(specs).toContain("security-headers.spec.ts");
+    expect(specs).toContain("object-edit.spec.ts");
+    expect(specs).not.toContain("kafka-provider.spec.ts");
+  });
+
+  test("its RATE_LIMIT_QUERY_MAX is far above the 120 a production server defaults to", () => {
+    expect(Number(main?.env?.RATE_LIMIT_QUERY_MAX)).toBeGreaterThanOrEqual(10_000);
+  });
+
+  test("no spec that runs against it asserts a rate-limit refusal", () => {
+    const assertions = specs.flatMap((file) =>
+      readFileSync(path.join(import.meta.dir, "../../e2e", file), "utf8")
+        .split("\n")
+        .filter((line) => /\bexpect\b/.test(line) && /Too many requests/.test(line))
+        .map((line) => `${file}: ${line.trim()}`),
+    );
+    expect(assertions).toEqual([]);
   });
 });
 

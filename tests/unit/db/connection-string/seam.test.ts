@@ -1,23 +1,25 @@
 /**
  * The seam around each engine's connection string module: an engine module reads only the registry's leaves
- * (`types`, `shared`) and the modules of its own provider directory (Snowflake's browser-safe `account-host`, a paste
- * reader beside its provider), never the parser, the seed loader, the dialog's table, the registry index or another
- * engine's module, so one engine's scheme, URL TLS, paste or seed checks can never reach another's output. The seed loader and the connection-field record reach neither the icon set nor the
- * dialog's table at run time, and every module loads in a fresh process on its own.
+ * (`types`, `shared`) and the modules of its own provider directory (a paste reader beside its provider), never the parser, the seed loader, the dialog's table, the registry index or another
+ * engine's module, so one engine's URL TLS reader, paste reader or seed check can never reach another's output. Only an
+ * engine whose declaration names a connection string function has a module: the registry index imports its
+ * `<ID>_URL_TLS`, `<ID>_PASTE_READER` and `<ID>_SEED_CHECK` exports. The seed loader and the connection-field record
+ * reach neither the icon set nor the dialog's table at run time, and every module loads in a fresh process on its own.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, extname, join, relative } from "node:path";
 import ts from "typescript";
-import { EXTERNAL_DATABASE_TYPES } from "@/lib/db/compatibility";
 
 const ROOT = join(import.meta.dir, "..", "..", "..", "..");
 const REGISTRY = join(ROOT, "src/lib/db/connection-string");
-const ALL: readonly string[] = [...EXTERNAL_DATABASE_TYPES, "libredb"].sort();
+/** An export the registry index binds: an engine's id, upper-cased, then the slot it fills. */
+const BOUND_EXPORT = /^([A-Z0-9]+)_(URL_TLS|PASTE_READER|SEED_CHECK)$/;
 
 const TYPES = "@/lib/db/connection-string/types";
 const SHARED = "@/lib/db/connection-string/shared";
-const ACCOUNT_HOST = "@/lib/db/providers/sql/snowflake/account-host";
+/** A module of the DuckDB provider's own directory, which no other engine's connection string module may import. */
+const DUCKDB_OWN = "@/lib/db/providers/sql/duckdb/client";
 const PARSER = join(ROOT, "src/lib/connection-string-parser.ts");
 const PROVIDERS = join(ROOT, "src/lib/db/providers");
 
@@ -74,7 +76,9 @@ function importFacts(path: string, source: string): ImportFact[] {
   return found;
 }
 
-/** The repository file a specifier names, or null for a package. */
+/**
+ * The repository file a specifier names, or null for a package. A JSON import names its file with its extension.
+ */
 function resolveLocal(from: string, specifier: string): string | null {
   const base = specifier.startsWith("@/")
     ? join(ROOT, "src", specifier.slice(2))
@@ -82,13 +86,14 @@ function resolveLocal(from: string, specifier: string): string | null {
       ? join(dirname(from), specifier)
       : null;
   if (base === null) return null;
+  if (extname(base) === ".json" && existsSync(base)) return base;
   for (const candidate of [`${base}.ts`, `${base}.tsx`, join(base, "index.ts"), join(base, "index.tsx")]) {
     if (existsSync(candidate)) return candidate;
   }
   throw new Error(`${specifier}, imported by ${from}, resolves to no file`);
 }
 
-/** The engine modules as the registry index imports them, keyed by the type id each one's export names. */
+/** The engine modules as the registry index imports them, keyed by the type id their exports name, each once. */
 function engineModules(): { id: string; specifier: string; path: string }[] {
   const index = join(REGISTRY, "index.ts");
   const file = parse(index, readFileSync(index, "utf8"));
@@ -99,10 +104,16 @@ function engineModules(): { id: string; specifier: string; path: string }[] {
     if (!specifier.startsWith("@/lib/db/providers/")) continue;
     const bindings = statement.importClause?.namedBindings;
     if (bindings === undefined || !ts.isNamedImports(bindings)) throw new Error(`${specifier} has no named import`);
-    for (const element of bindings.elements) {
-      const id = element.name.text.replace(/_CONNECTION_STRING$/, "").toLowerCase();
-      found.push({ id, specifier, path: resolveLocal(index, specifier) as string });
-    }
+    const ids = new Set(
+      bindings.elements.map((element) => {
+        const bound = BOUND_EXPORT.exec(element.name.text);
+        if (bound === null)
+          throw new Error(`${specifier} exports ${element.name.text}, which the index binds no slot to`);
+        return (bound[1] as string).toLowerCase();
+      }),
+    );
+    if (ids.size !== 1) throw new Error(`${specifier} exports the functions of ${[...ids].join(", ")}`);
+    found.push({ id: [...ids][0] as string, specifier, path: resolveLocal(index, specifier) as string });
   }
   return found;
 }
@@ -111,7 +122,7 @@ const MODULES = engineModules();
 
 /**
  * The provider directory an engine module owns: the directory it sits in when that directory is named for the engine
- * (`sql/snowflake/connection-string.ts`), otherwise none, since a flat module shares its directory with other engines.
+ * (`sql/<id>/connection-string.ts`), otherwise none, since a flat module shares its directory with other engines.
  */
 function ownDirectory(id: string, path: string): string | null {
   return basename(dirname(path)) === id ? slashed(dirname(path)) : null;
@@ -138,7 +149,10 @@ function engineFindings(id: string, path: string, source: string): string[] {
     .map(({ specifier }) => `${id}: ${relative(ROOT, path)} imports ${specifier}`);
 }
 
-/** Every value import the run-time graph of `entry` reaches, followed through repository files, with its importer. */
+/**
+ * Every value import the run-time graph of `entry` reaches, followed through repository files, with its importer. A
+ * JSON file is a leaf: it imports nothing.
+ */
 function reachedImports(entry: string): { from: string; specifier: string; resolved: string | null }[] {
   const seen = new Set<string>();
   const reached: { from: string; specifier: string; resolved: string | null }[] = [];
@@ -151,16 +165,17 @@ function reachedImports(entry: string): { from: string; specifier: string; resol
       if (typeOnly) continue;
       const resolved = resolveLocal(path, specifier);
       reached.push({ from: path, specifier, resolved });
-      if (resolved !== null) queue.push(resolved);
+      if (resolved !== null && extname(resolved) !== ".json") queue.push(resolved);
     }
   }
   return reached;
 }
 
 describe("the engine connection string modules", () => {
-  test("the registry index imports each engine's module exactly once", () => {
-    expect(MODULES.map(({ id }) => id).sort()).toEqual([...ALL]);
-    expect(new Set(MODULES.map(({ specifier }) => specifier)).size).toBe(ALL.length);
+  test("the registry index imports no engine's module", () => {
+    // PostgreSQL's, the last engine's connection string function, left with its move into its provider package (#3177):
+    // an engine's URL TLS reader, paste reader and seed check are its package's.
+    expect(MODULES.map(({ id }) => id)).toEqual([]);
   });
 
   test.each(MODULES.map(({ id, path }) => [id, path] as const))("%s imports only the registry's leaves", (id, path) => {
@@ -168,11 +183,12 @@ describe("the engine connection string modules", () => {
   });
 
   test("an engine module that imports another engine's module fails by name", () => {
-    const mysql = MODULES.find(({ id }) => id === "mysql");
-    if (mysql === undefined) throw new Error("no mysql module");
-    const planted = 'import { POSTGRES_CONNECTION_STRING } from "@/lib/db/providers/sql/postgres-connection-string";\n';
-    expect(engineFindings("mysql", mysql.path, planted)).toEqual([
-      `mysql: ${relative(ROOT, mysql.path)} imports @/lib/db/providers/sql/postgres-connection-string`,
+    // A planted flat module stands in for the flat modules the moves into provider packages took with them, the last
+    // PostgreSQL's (#3177); the seam reads only its path and the text handed to it.
+    const flat = join(PROVIDERS, "sql", "acmeflat.ts");
+    const planted = 'import { x } from "@/lib/db/providers/sql/duckdb/client";\n';
+    expect(engineFindings("acmeflat", flat, planted)).toEqual([
+      `acmeflat: ${relative(ROOT, flat)} imports @/lib/db/providers/sql/duckdb/client`,
     ]);
     for (const forbidden of [
       "@/lib/connection-string-parser",
@@ -180,25 +196,13 @@ describe("the engine connection string modules", () => {
       "@/lib/db-ui-config",
       "@/lib/db/connection-string/index",
       "@/lib/db/connection-string",
-      "./no-connection",
     ]) {
-      expect(engineFindings("mysql", mysql.path, `import { x } from "${forbidden}";\n`)).toHaveLength(1);
+      expect(engineFindings("acmeflat", flat, `import { x } from "${forbidden}";\n`)).toHaveLength(1);
     }
-    expect(engineFindings("mysql", mysql.path, `import { x } from "${ACCOUNT_HOST}";\n`)).toHaveLength(1);
-    const snowflake = MODULES.find(({ id }) => id === "snowflake");
-    if (snowflake === undefined) throw new Error("no snowflake module");
-    expect(engineFindings("snowflake", snowflake.path, `import { x } from "${ACCOUNT_HOST}";\n`)).toEqual([]);
-    expect(engineFindings("snowflake", snowflake.path, 'import { x } from "./paste";\n')).toEqual([]);
-    expect(
-      engineFindings("snowflake", snowflake.path, 'import { x } from "@/lib/db/providers/sql/databend/paste";\n'),
-    ).toHaveLength(1);
-    const influxdb = MODULES.find(({ id }) => id === "influxdb");
-    if (influxdb === undefined) throw new Error("no influxdb module");
-    expect(engineFindings("influxdb", influxdb.path, 'import { x } from "./influxdb3-connection-string";\n')).toEqual([
-      `influxdb: ${relative(ROOT, influxdb.path)} imports ./influxdb3-connection-string`,
-    ]);
-    expect(engineFindings("mysql", mysql.path, 'import { SSL } from "@/lib/types";\n')).toHaveLength(1);
-    expect(engineFindings("mysql", mysql.path, 'import type { SSLMode } from "@/lib/types";\n')).toEqual([]);
+    expect(engineFindings("acmeflat", flat, `import { x } from "${DUCKDB_OWN}";\n`)).toHaveLength(1);
+    // No engine's connection string module sits in a directory of its own since Db2's moved into its provider package.
+    expect(engineFindings("acmeflat", flat, 'import { SSL } from "@/lib/types";\n')).toHaveLength(1);
+    expect(engineFindings("acmeflat", flat, 'import type { SSLMode } from "@/lib/types";\n')).toEqual([]);
   });
 
   test.each(MODULES.map(({ id, path }) => [id, path] as const))(
@@ -224,8 +228,8 @@ describe("the engine connection string modules", () => {
     expect(specifiers.filter((specifier) => specifier !== "./types" && specifier !== TYPES)).toEqual([]);
   });
 
-  test("no engine module imports the no-connection or unknown-type spec", () => {
-    const targets = new Set([join(REGISTRY, "no-connection.ts"), join(REGISTRY, "unknown-type.ts")]);
+  test("no engine module imports the no-connection spec", () => {
+    const targets = new Set([join(REGISTRY, "no-connection.ts")]);
     const found = MODULES.flatMap(({ id, path }) =>
       importFacts(path, readFileSync(path, "utf8"))
         .filter(({ specifier }) => targets.has(resolveLocal(path, specifier) ?? ""))

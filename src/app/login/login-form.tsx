@@ -13,19 +13,14 @@ import LibreDBLogo from "@/components/libredb-logo";
 import { CommunitySection } from "@/components/community-section";
 import { ConnectionSignature } from "@/components/login/connection-signature";
 import { DatabaseShowcase } from "@/components/login/database-showcase";
-import { HeroProof, HERO_CLAIMS } from "@/components/login/hero-proof";
+import { HeroProof, heroClaims } from "@/components/login/hero-proof";
 import { WireCompatibleLine } from "@/components/login/wire-compatible-line";
 import type { AuditReason } from "@/lib/audit";
+import type { LoginCatalogFacts } from "@/lib/catalog/client-catalog";
 import { OPENSHIFT_LOGIN_PATH } from "@/lib/openshift-auth/config";
 import type { PasskeySignInOffer } from "@/lib/passkey/api-types";
 import { passkeysUsableHere, signInWithPasskey } from "@/lib/passkey/client";
 import { RETURN_PATH_PARAM, safeReturnPath } from "@/lib/api/session-ended";
-
-/**
- * The agent half of the mobile summary. Pulled from `HERO_CLAIMS` rather than retyped, so
- * the mobile line states exactly what the desktop figure states about the two modes.
- */
-const agentClaimDetail = HERO_CLAIMS.find((claim) => claim.key === "agent")?.detail ?? "";
 
 /**
  * One fixed sentence per failure class, keyed by the `?error=` code the OIDC routes redirect with.
@@ -96,6 +91,8 @@ interface LoginFormProps {
   authProvider: string;
   /** The server's passkey offer, or null when passkeys are not ready for this deployment. */
   passkey: PasskeySignInOffer | null;
+  /** The engine facts the hero and the wire-compatible line draw, composed on the server from the served records. */
+  catalog: LoginCatalogFacts;
 }
 
 /**
@@ -104,9 +101,13 @@ interface LoginFormProps {
  * content into a hidden segment that a script moves into place, which on a loaded CI runner left the hidden copy beside
  * the form the client had drawn, two `input#email` (Functional Smoke, run 37022597426).
  */
-export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
+export default function LoginForm({ authProvider, passkey, catalog }: LoginFormProps) {
   const isOIDC = authProvider === "oidc";
   const isOpenShift = authProvider === "openshift";
+  const claims = heroClaims(catalog);
+  // The agent half of the mobile summary. Pulled from the hero's claims rather than retyped, so
+  // the mobile line states exactly what the desktop figure states about the two modes.
+  const agentClaimDetail = claims.find((claim) => claim.key === "agent")?.detail ?? "";
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
@@ -173,6 +174,20 @@ export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
       const data = await response.json();
 
       if (data.success) {
+        // A browser keeps a Secure cookie only on a secure context, so over plain HTTP on a host that is not
+        // loopback it can discard the session cookie of a login POST that succeeded. The page's own context
+        // decides, so HTTPS terminated at a reverse proxy skips the check (as passkeyPageBlocker does).
+        if (window.isSecureContext === false) {
+          const session = await appFetch("/api/auth/me", { cache: "no-store" });
+          if (!session.ok) {
+            toast.error(
+              session.status === 401
+                ? "Could not start a session over HTTP. Use HTTPS or ask your administrator to set AUTH_COOKIE_SECURE=false for a trusted HTTP-only deployment."
+                : "Could not verify your session. Please try again.",
+            );
+            return;
+          }
+        }
         toast.success(`Welcome back, ${data.role}!`);
         router.push(landingFor(data.role));
         router.refresh();
@@ -256,10 +271,10 @@ export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
           twenty-second showcase entry (#786) wrapped the engine list into a fourth row at 1366x768
           and scrolled the page by 7px; no column gap that still separates the entries keeps it at
           three rows with room for one more, so the 16px came from the padding instead (48 to 40).
-          The thirtieth entry (Kubernetes) wrapped it into a fifth row at 1366x768 and scrolled the
+          The thirtieth entry wrapped it into a fifth row at 1366x768 and scrolled the
           page to 781px, with the column gap already at its 6px floor (database-showcase.tsx), so
           another 16px comes from the padding (40 to 32).
-          The forty-second entry (Sparkplug B, #1720) wrapped it into a SEVENTH row at 1280x800 and
+          The forty-second entry (#1720) wrapped it into a SEVENTH row at 1280x800 and
           scrolled that size to 802px of its 800. The row gap is at 2px and the column gap at its
           6px floor, so the padding pays again, 32 to 24. Swept in a container at the four sizes,
           with only the one lever moved each time: the row gap at 1px leaves 4px of 800 and at 0px
@@ -315,7 +330,7 @@ export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
               </p>
             </div>
 
-            <ConnectionSignature />
+            <ConnectionSignature showcase={catalog.showcase} />
 
             {/*
               The pills and the relatives line are ONE block with an 8px gap, not two
@@ -328,11 +343,11 @@ export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
               12px to 8px to close the overflow the relatives line later reopened.
             */}
             <div className="space-y-2">
-              <DatabaseShowcase variant="desktop" />
-              <WireCompatibleLine variant="desktop" />
+              <DatabaseShowcase variant="desktop" showcase={catalog.showcase} />
+              <WireCompatibleLine variant="desktop" names={catalog.wireCompatibleNames} />
             </div>
 
-            <HeroProof />
+            <HeroProof catalog={catalog} />
           </div>
 
           {/* `mt-6`, not `mt-8`: the fifth engine name in the agent claim (#1612)
@@ -597,18 +612,18 @@ export default function LoginForm({ authProvider, passkey }: LoginFormProps) {
             these tokens follow the viewer's theme, unlike the pinned-dark hero above.
           */}
           <div className="lg:hidden space-y-4">
-            <DatabaseShowcase variant="mobile" />
-            <WireCompatibleLine variant="mobile" />
+            <DatabaseShowcase variant="mobile" showcase={catalog.showcase} />
+            <WireCompatibleLine variant="mobile" names={catalog.wireCompatibleNames} />
             {/*
               The same three claims the desktop hero makes, joined into one line rather than
-              re-worded for mobile: `HERO_CLAIMS` is the single source, so a change to the
+              re-worded for mobile: `heroClaims` is the single source, so a change to the
               agent copy cannot land on one surface and miss the other.
             */}
             <p
               data-testid="agent-claim"
               className="text-[10px] text-center text-muted-foreground leading-relaxed select-none"
             >
-              {HERO_CLAIMS.map((claim) => `${claim.value} ${claim.unit}`).join(" · ")} — {agentClaimDetail}
+              {claims.map((claim) => `${claim.value} ${claim.unit}`).join(" · ")}: {agentClaimDetail}
             </p>
             <CommunitySection variant="mobile" />
           </div>

@@ -9,19 +9,51 @@ import (
 	"strings"
 )
 
+// providersRefusal is the one sentence the launcher prints for a first
+// argument `providers`, the same sentence as packaging/linux/libredb-studio
+// and the Homebrew wrapper: server.js ignores its arguments, so the lock
+// command would start a second server here, and serving it waits for a
+// providers directory of this channel's own.
+const providersRefusal = "libredb-studio: this install does not run providers lock; run npx @libredb/studio providers lock --dir <absolute directory>, or libredb-studio providers lock --dir <absolute directory> in a LibreDB Studio container image."
+
+// refusesProviders reports whether the launcher's arguments (os.Args[1:])
+// name the providers command: an exact first argument `providers`, as the
+// image wrapper matches it.
+func refusesProviders(args []string) bool {
+	return len(args) > 0 && args[0] == "providers"
+}
+
+// bundledProvidersRefusal is the one sentence the launcher prints, exit 1,
+// when the environment it starts in already holds
+// LIBREDB_BUNDLED_PROVIDERS_DIR: only Studio sets it (docs/DISTRIBUTION.md,
+// "Bundled providers directory"). It is the npx launcher's
+// BUNDLED_PROVIDERS_REFUSAL (bin/lib/launcher-utils.mjs), held equal by
+// tests/unit/packaging-bundled-providers-dir.test.ts.
+const bundledProvidersRefusal = "libredb-studio: LIBREDB_BUNDLED_PROVIDERS_DIR is set in the environment this launcher runs in, and only Studio sets it: this launcher sets it to the providers directory of its payload, so unset it (docs/DISTRIBUTION.md#bundled-providers-directory)."
+
+// refusesBundledProviders reports whether the environment already holds
+// LIBREDB_BUNDLED_PROVIDERS_DIR, in any letter case, the empty value
+// included: presence decides, as in every other launcher.
+func refusesBundledProviders(environ []string) bool {
+	_, found := envValue(environ, "LIBREDB_BUNDLED_PROVIDERS_DIR")
+	return found
+}
+
 // launchPaths are the payload files the launcher composes, resolved
 // relative to the directory of the real executable (the zip root).
 type launchPaths struct {
-	Node   string // bundled private runtime: <exeDir>/node/node.exe
-	Server string // standalone Next.js server: <exeDir>/server.js
+	Node      string // bundled private runtime: <exeDir>/node/node.exe
+	Server    string // standalone Next.js server: <exeDir>/server.js
+	Providers string // Studio's bundled providers directory: <exeDir>/providers
 }
 
 // resolveLaunchPaths maps the launcher's directory to the payload layout
 // packed by scripts/lib/pack-standalone-zip.sh (flat zip, issue #114).
 func resolveLaunchPaths(exeDir string) launchPaths {
 	return launchPaths{
-		Node:   filepath.Join(exeDir, "node", "node.exe"),
-		Server: filepath.Join(exeDir, "server.js"),
+		Node:      filepath.Join(exeDir, "node", "node.exe"),
+		Server:    filepath.Join(exeDir, "server.js"),
+		Providers: filepath.Join(exeDir, "providers"),
 	}
 }
 
@@ -75,8 +107,19 @@ func resolveLocalAppData(environ []string) string {
 //   - STORAGE_SQLITE_PATH defaults under LOCALAPPDATA when unset, so the
 //     zero-config first run can persist generated credentials outside the
 //     (potentially read-only or replaced-on-upgrade) install directory.
+//   - LIBREDB_BUNDLED_PROVIDERS_DIR is ALWAYS set to bundledProviders, the
+//     payload's own providers directory (docs/DISTRIBUTION.md, "Bundled
+//     providers directory"): main has refused a preset before this runs.
 //   - NODE_ENV defaults to production (parity with the npx launcher).
-func launcherEnv(environ []string) []string {
+//   - NEXT_MANUAL_SIG_HANDLE is set to true when the key is absent in any
+//     letter case, so Studio's shutdown handler ends the bundled Node.js
+//     server (docs/DISTRIBUTION.md, "Stopping the server"). Presence, not
+//     emptiness: an operator's value is kept as given, and an empty one
+//     leaves the exit to Next.js's handler. cmd.exe and PowerShell before
+//     7.5 remove a variable set to the empty string, so an empty one
+//     arrives only from a parent that keeps it, such as PowerShell 7.5 or
+//     later.
+func launcherEnv(environ []string, bundledProviders string) []string {
 	env := append([]string(nil), environ...)
 
 	bind := "127.0.0.1"
@@ -94,8 +137,14 @@ func launcherEnv(environ []string) []string {
 		}
 	}
 
+	env = append(env, "LIBREDB_BUNDLED_PROVIDERS_DIR="+bundledProviders)
+
 	if value, ok := envValue(environ, "NODE_ENV"); !ok || value == "" {
 		env = append(env, "NODE_ENV=production")
+	}
+
+	if _, ok := envValue(environ, "NEXT_MANUAL_SIG_HANDLE"); !ok {
+		env = append(env, "NEXT_MANUAL_SIG_HANDLE=true")
 	}
 	return env
 }

@@ -6,7 +6,8 @@
 import { NextResponse } from "next/server";
 import { logger } from "@/lib/logger";
 import { ApiErrorCode } from "./error-codes";
-import { databaseErrorBody, internalErrorBody, type ApiErrorResponse } from "./error-body";
+import { databaseErrorBody, internalErrorBody, withWithheldText, type ApiErrorResponse } from "./error-body";
+import { type ProviderTextScrub, errorRecord, withheldProviderError } from "@/lib/db/operations/provider-text";
 import {
   LLMError,
   LLMAuthError,
@@ -19,6 +20,7 @@ import {
 import { RateLimitError } from "@/lib/api/rate-limit";
 import { SeedConnectionError } from "@/lib/seed/resolve-connection";
 import { VaultError } from "@/lib/seed/vault-client";
+import { ConnectionWriteRefused } from "@/lib/storage/types";
 
 // ============================================================================
 // Types
@@ -30,12 +32,34 @@ export type { ApiErrorResponse } from "./error-body";
 // Error → HTTP Mapping
 // ============================================================================
 
-export function createErrorResponse(error: unknown, context?: { route?: string }): NextResponse<ApiErrorResponse> {
+/**
+ * The answer and the log line for a thrown value. `scrub` is the calling connection's core scrub, passed by a route
+ * once its connection is resolved. Given a scrub, the detection (`withheldProviderError`) runs once over the error,
+ * whatever its class, and every branch reads it: an error whose text holds a credential of the connection answers its
+ * branch's own status, code, kind, outcome and `retryable` with only its texts replaced by the withheld error's
+ * message (`withWithheldText` on a database error's body), and every log line given the error is given the withheld
+ * error instead, so no answer or log line built under a scrub carries a credential of that connection. A branch that
+ * answers a fixed sentence of Studio's keeps it. Given a scrub, a database error's body also carries the `sqlState`
+ * of its error record (`errorRecord`), which the record holds only when the error's text was not withheld, so the body
+ * is the record's fields beside its texts; without a scrub no body carries one, because the record's string fields
+ * are only built through the scrub. `logged` is true for a failure its caller logged already, a provider package's
+ * failure `packageFailureAnswer` answered (src/lib/api/package-errors.ts): no branch then writes its line, so the
+ * failure is logged once, and every branch answers the same body.
+ */
+export function createErrorResponse(
+  error: unknown,
+  context?: { route?: string; scrub?: ProviderTextScrub; logged?: boolean },
+): NextResponse<ApiErrorResponse> {
   const route = context?.route;
+  /** Whether this failure gets its branch's log line: not when its caller logged it already. */
+  const logs = context?.logged !== true;
+  const withheld = context?.scrub === undefined ? null : withheldProviderError(context.scrub, error);
+  /** The error's own text for an answer, or the withheld error's message when the detection found a credential. */
+  const answered = (text: string): string => withheld?.message ?? text;
 
   // --- Seed Connection Error ---
   if (error instanceof SeedConnectionError) {
-    logger.warn("Seed connection error", { route, statusCode: error.statusCode });
+    if (logs) logger.warn("Seed connection error", { route, statusCode: error.statusCode });
     // A refusal that names its own code keeps it (the custom-connections switch); every other one
     // takes the code its status implies, as before.
     const code =
@@ -46,7 +70,7 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
           ? ApiErrorCode.CONFIG_ERROR
           : undefined);
     return NextResponse.json(
-      { error: error.message, ...(code ? { code } : {}), statusCode: error.statusCode },
+      { error: answered(error.message), ...(code ? { code } : {}), statusCode: error.statusCode },
       { status: error.statusCode },
     );
   }
@@ -59,25 +83,39 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
   // the generic 500, and the message - which names the variable or the path - is what
   // an operator reads to fix it.
   if (error instanceof VaultError) {
-    logger.warn("Vault reference error", { route });
+    if (logs) logger.warn("Vault reference error", { route });
     return NextResponse.json(
-      { error: error.message, code: ApiErrorCode.CONFIG_ERROR, statusCode: 400 },
+      { error: answered(error.message), code: ApiErrorCode.CONFIG_ERROR, statusCode: 400 },
       { status: 400 },
     );
+  }
+
+  // --- Storage: a connections list a write refused ---
+  // The client sent a connection that cannot be sealed for its place (a secret that is not text, a record with no
+  // binding, or a sealed value the store does not hold at that connection and field). The message names the list index
+  // and the field path, never a value, and nothing was written. The log line carries it too: no client renders the
+  // refusal of a background save, so the operator reads it here.
+  if (error instanceof ConnectionWriteRefused) {
+    const message = answered(error.message);
+    if (logs) logger.warn("Connection write refused", { route, message });
+    return NextResponse.json({ error: message, statusCode: 400 }, { status: 400 });
   }
 
   // --- DB: every DatabaseError class, answered by the Next-free error body ---
   const answer = databaseErrorBody(error);
   if (answer !== null) {
     const { level, message, context: logContext } = answer.log;
-    if (level === "error") logger.error(message, error, { route, ...logContext });
-    else logger[level](message, { route, ...logContext });
-    return NextResponse.json(answer.body, { status: answer.body.statusCode });
+    if (logs && level === "error") logger.error(message, withheld ?? error, { route, ...logContext });
+    else if (logs) logger[level](message, { route, ...logContext });
+    const texts = withheld === null ? answer.body : withWithheldText(answer.body, withheld.message);
+    const sqlState = context?.scrub === undefined ? undefined : errorRecord(context.scrub, error).sqlState;
+    const body = sqlState === undefined ? texts : { ...texts, sqlState };
+    return NextResponse.json(body, { status: body.statusCode });
   }
 
   // --- LLM: Safety ---
   if (error instanceof LLMSafetyError) {
-    logger.warn("LLM safety filter triggered", { route, provider: error.provider });
+    if (logs) logger.warn("LLM safety filter triggered", { route, provider: error.provider });
     return NextResponse.json(
       { error: "The prompt was blocked by safety filters.", code: ApiErrorCode.LLM_SAFETY, statusCode: 400 },
       { status: 400 },
@@ -86,7 +124,7 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
 
   // --- LLM: Auth ---
   if (error instanceof LLMAuthError) {
-    logger.warn("LLM auth error", { route, provider: error.provider });
+    if (logs) logger.warn("LLM auth error", { route, provider: error.provider });
     return NextResponse.json(
       { error: "Invalid API key. Please check your configuration.", code: ApiErrorCode.LLM_AUTH, statusCode: 401 },
       { status: 401 },
@@ -95,7 +133,7 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
 
   // --- LLM: Rate Limit ---
   if (error instanceof LLMRateLimitError) {
-    logger.warn("LLM rate limit", { route, provider: error.provider });
+    if (logs) logger.warn("LLM rate limit", { route, provider: error.provider });
     return NextResponse.json(
       {
         error: "AI usage limit reached. Please try again later or check your billing status.",
@@ -109,15 +147,15 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
 
   // --- LLM: Config ---
   if (error instanceof LLMConfigError) {
-    logger.warn("LLM config error", { route, provider: error.provider });
+    if (logs) logger.warn("LLM config error", { route, provider: error.provider });
     // Missing credentials may be intentional; a malformed model, URL or provider is still a setup error.
     const code = error.reason === "missing_credentials" ? ApiErrorCode.LLM_UNCONFIGURED : ApiErrorCode.LLM_CONFIG;
-    return NextResponse.json({ error: error.message, code, statusCode: 503 }, { status: 503 });
+    return NextResponse.json({ error: answered(error.message), code, statusCode: 503 }, { status: 503 });
   }
 
   // --- LLM: Stream ---
   if (error instanceof LLMStreamError) {
-    logger.error("LLM stream error", error, { route, provider: error.provider });
+    if (logs) logger.error("LLM stream error", withheld ?? error, { route, provider: error.provider });
     if (isContextLengthError(error)) {
       return NextResponse.json(
         {
@@ -130,7 +168,7 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
       );
     }
     return NextResponse.json(
-      { error: error.message, code: ApiErrorCode.LLM_STREAM, statusCode: 502, retryable: true },
+      { error: answered(error.message), code: ApiErrorCode.LLM_STREAM, statusCode: 502, retryable: true },
       { status: 502 },
     );
   }
@@ -138,8 +176,11 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
   // --- LLM: generic LLMError (base class catch-all) ---
   if (error instanceof LLMError) {
     const status = error.statusCode ?? 500;
-    logger.error("LLM error", error, { route, provider: error.provider });
-    return NextResponse.json({ error: error.message, code: ApiErrorCode.LLM_ERROR, statusCode: status }, { status });
+    if (logs) logger.error("LLM error", withheld ?? error, { route, provider: error.provider });
+    return NextResponse.json(
+      { error: answered(error.message), code: ApiErrorCode.LLM_ERROR, statusCode: status },
+      { status },
+    );
   }
 
   // --- Application rate limit ---
@@ -166,6 +207,7 @@ export function createErrorResponse(error: unknown, context?: { route?: string }
   }
 
   // --- Generic Error ---
-  logger.error("Unhandled error", error, { route });
-  return NextResponse.json(internalErrorBody(error), { status: 500 });
+  if (logs) logger.error("Unhandled error", withheld ?? error, { route });
+  const body = internalErrorBody(error);
+  return NextResponse.json(withheld === null ? body : withWithheldText(body, withheld.message), { status: 500 });
 }

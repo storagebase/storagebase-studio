@@ -176,6 +176,16 @@
               "createdAt": {
                 "type": "string"
               },
+              "environment": {
+                "type": "string",
+                "enum": [
+                  "production",
+                  "staging",
+                  "development",
+                  "local",
+                  "other"
+                ]
+              },
               "secretFields": {
                 "type": "array",
                 "uniqueItems": true,
@@ -325,17 +335,18 @@
     "test:e2e": "node esbuild.mjs --e2e-tests && node scripts/coexistence-extensions.mjs && vscode-test",
     "test:browser": "playwright test -c playwright.config.mjs",
     "test:vsix": "node scripts/vsix-install-check.mjs",
+    "test:upgrade": "node esbuild.mjs --e2e-tests && node scripts/upgrade-check.mjs",
     "package": "node scripts/package.mjs",
     "publish:marketplace": "node scripts/publish.mjs",
     "vscode:prepublish": "npm run build"
   },
   "devDependencies": {
     "@happy-dom/global-registrator": "21.0.4",
-    "@playwright/test": "1.65.0",
-    "@sinonjs/fake-timers": "15.4.0",
+    "@playwright/test": "1.65.2",
+    "@sinonjs/fake-timers": "15.5.0",
     "@tailwindcss/cli": "4.3.5",
     "@types/mocha": "10.0.10",
-    "@types/node": "24.19.2",
+    "@types/node": "24.19.4",
     "@types/vscode": "1.120.0",
     "@vscode/test-cli": "0.0.15",
     "@vscode/test-electron": "3.1.0",
@@ -352,9 +363,11 @@
   "overrides": {
     "@vscode/test-cli": {
       "mocha": "$mocha"
-    }
+    },
+    "glob": "^14.0.9",
+    "minimatch": "^11.0.12"
   },
   "dependencies": {
-    "vscode-jsonrpc": "10.0.0"
+    "vscode-jsonrpc": "10.0.2"
   }
 }

@@ -21,6 +21,7 @@ import { offersTestDataGeneration } from "@/lib/db/object-kinds";
 import {
   declaredEntityOperations,
   maintenanceControl,
+  type DialectOffers,
   offersCodeGeneration,
   offersColumnProfiling,
   offersCountQuery,
@@ -54,6 +55,11 @@ interface TableItemProps {
   // carries `undefined`; NonNullable keeps the `?` from restating it (#427).
   labels?: NonNullable<ProviderMetadata["labels"]>;
   capabilities?: ProviderMetadata["capabilities"];
+  /**
+   * The engine's dialect row, from its catalog entry; null where it states none. Profile, Generate Code and Generate
+   * Count Query read it, as the desktop tree's row menu does (`TreeRowActionContext.dialect`).
+   */
+  dialect: DialectOffers | null;
   isAdmin: boolean;
   onTableClick?: (path: readonly string[]) => void;
   onGenerateSelect?: (path: readonly string[]) => void;
@@ -64,6 +70,12 @@ interface TableItemProps {
   onGenerateCode?: (path: readonly string[]) => void;
   onGenerateTestData?: (path: readonly string[]) => void;
   onOpenMaintenance?: (tab?: "global" | "tables" | "sessions", path?: readonly string[]) => void;
+  /**
+   * Why Studio writes no generated statement for the active engine's objects, or null where it writes them: the sentence
+   * the desktop tree's row menu reads (`TreeRowActionHandlers.statementsRefused`). Where it is a sentence, Generate Query
+   * and Generate Count Query are drawn disabled with it.
+   */
+  statementsRefused?: string | null;
 }
 
 type TableItemCallbacks = Pick<
@@ -86,10 +98,12 @@ interface MenuItemsContext {
   table: DetailedObject;
   labels: TableItemProps["labels"];
   capabilities: TableItemProps["capabilities"];
+  dialect: DialectOffers | null;
   isAdmin: boolean;
   callbacks: TableItemCallbacks;
+  statementsRefused: string | null;
   copyToClipboard: (text: string, label: string) => void;
-  Item: React.ComponentType<{ onClick?: () => void; children: React.ReactNode }>;
+  Item: React.ComponentType<{ onClick?: () => void; disabled?: boolean; children: React.ReactNode }>;
   Separator: React.ComponentType;
 }
 
@@ -97,13 +111,20 @@ function renderMenuItems({
   table,
   labels,
   capabilities,
+  dialect,
   isAdmin,
   callbacks,
+  statementsRefused,
   copyToClipboard,
   Item,
   Separator,
 }: MenuItemsContext): React.ReactNode {
-  // Rows that are derived groupings are not addressable objects: a Redis `user:*`
+  // The engine's refusal of its generated statements, drawn under each of the two items it disables.
+  const refusalLine =
+    statementsRefused === null ? null : (
+      <span className="block text-[0.6875rem] text-muted-foreground">{statementsRefused}</span>
+    );
+  // Rows that are derived groupings are not addressable objects: a key-value `user:*`
   // row is this server's summary of a key prefix, so profiling it has no target and
   // the provider answers 400 (#427). Gate on the declared capability, never on
   // connection.type. Absent capabilities read as "ordinary objects", matching the
@@ -114,20 +135,21 @@ function renderMenuItems({
   // `src/components/object-tree/row-actions.ts`, so the two menus cannot disagree about
   // what a provider declared (#1085, decision D-M). Profile needs a language
   // `POST /api/db/profile` can profile as well as an addressable row. Generate Code needs a
-  // language whose columns model a stored record. Generate Test Data writes rows, so it asks
+  // language whose columns model a stored record. Both read the engine's dialect row as its catalog
+  // entry states it (`dialect`), as the count item below does. Generate Test Data writes rows, so it asks
   // `offersTestDataGeneration`: the row's KIND accepts row writes, and the engine declares
   // `supportsTestDataGeneration` (#1468). This menu used to ask only the grouping flag for it,
   // which offered the generator on every view and on every engine the tree withholds it from. Unknown
   // capabilities offer none of the three: `/api/db/provider-meta` answers with nothing both
   // while it is in flight and when it failed.
-  const offersProfile = rowsAreAddressable && offersColumnProfiling(capabilities);
-  const offersCode = offersCodeGeneration(capabilities);
+  const offersProfile = rowsAreAddressable && offersColumnProfiling(capabilities, dialect);
+  const offersCode = offersCodeGeneration(capabilities, dialect);
   const offersTestData = capabilities !== undefined && offersTestDataGeneration(capabilities, table.kind);
 
   // The SAME question the monitoring Tables tab and the admin Operations tab ask, so
   // that three surfaces cannot disagree about what a provider declared (#496). Gating
-  // on `supportsMaintenance` alone is what put "Vacuum Table" on ONE SQLite table
-  // while the Tables tab correctly withheld it - SQLite's VACUUM takes no target, and
+  // on `supportsMaintenance` alone is what put "Vacuum Table" on ONE table of an engine
+  // whose VACUUM takes no target, while the Tables tab correctly withheld it, and
   // the page this item deep-links to therefore has no such control. Unknown
   // capabilities read as a denial here too: `/api/db/provider-meta` answers with
   // nothing both while it is in flight and when it failed.
@@ -135,7 +157,7 @@ function renderMenuItems({
   // The vacuum item follows `vacuumActionOperation`, not the literal `vacuum`: four
   // providers point that wording at an operation that is not a vacuum, and it is the
   // operation - not the label - whose targeting decides whether a table can be named.
-  // The row's kind too, as the desktop tree asks it: Db2's RUNSTATS runs on a table, not a view (#786).
+  // The row's kind too, as the desktop tree asks it: one engine's statistics run takes a table, not a view (#786).
   const analyzeControl = maintenanceControl(capabilities, "analyze", "perEntity", table.kind);
   const vacuumControl = maintenanceControl(
     capabilities,
@@ -153,14 +175,26 @@ function renderMenuItems({
         <Play strokeWidth={1.5} className="w-3.5 h-3.5 mr-2 text-hue-green" />
         {labels?.selectAction || "Select Top 50"}
       </Item>
-      <Item onClick={() => callbacks.onGenerateSelect?.(table.path)}>
+      <Item
+        disabled={statementsRefused !== null}
+        onClick={statementsRefused === null ? () => callbacks.onGenerateSelect?.(table.path) : undefined}
+      >
         <Funnel strokeWidth={1.5} className="w-3.5 h-3.5 mr-2 text-hue-blue" />
-        {labels?.generateAction || "Generate Query"}
+        <span>
+          {labels?.generateAction || "Generate Query"}
+          {refusalLine}
+        </span>
       </Item>
-      {callbacks.onGenerateCount !== undefined && offersCountQuery(capabilities) && (
-        <Item onClick={() => callbacks.onGenerateCount?.(table.path)}>
+      {callbacks.onGenerateCount !== undefined && offersCountQuery(capabilities, dialect) && (
+        <Item
+          disabled={statementsRefused !== null}
+          onClick={statementsRefused === null ? () => callbacks.onGenerateCount?.(table.path) : undefined}
+        >
           <Hash strokeWidth={1.5} className="w-3.5 h-3.5 mr-2 text-hue-blue" />
-          {"Generate Count Query"}
+          <span>
+            {"Generate Count Query"}
+            {refusalLine}
+          </span>
         </Item>
       )}
       <Item onClick={() => copyToClipboard(table.name, `${labels?.entityName || "Table"} name`)}>
@@ -168,7 +202,7 @@ function renderMenuItems({
         {"Copy Name"}
       </Item>
       {/* One rule heads the three row actions below, so it is drawn only when one of them is:
-          a PromQL row, or a menu whose capabilities are still unknown, offers none, and a rule
+          a metrics row, or a menu whose capabilities are still unknown, offers none, and a rule
           with nothing after it would end the menu on a line (#1085). */}
       {(offersProfile || offersCode || offersTestData) && <Separator />}
       {offersProfile && (
@@ -192,16 +226,16 @@ function renderMenuItems({
       {/* A PER-ROW maintenance action needs an addressable row AND an engine with
           maintenance to run: both items call `onOpenMaintenance("tables", table.path)`,
           and for a derived grouping there is no such object to name — which is exactly
-          the dead end #427 reported for Redis "Key Info".
+          the dead end #427 reported for a key-value engine's "Key Info".
 
           The rest of the condition is the same dead end reached the other way, and the
           #427 gate reached only its first case. Measured in the browser on 2026-08-19
-          against Elasticsearch 9.1.4: an index IS addressable, so both items rendered
+          against a search engine: an index IS addressable, so both items rendered
           on an engine that declares `supportsMaintenance: false`, and the page they
           open gates its Global Operations card on that same capability — so clicking
           "Merge Segments" landed on a page with no maintenance controls, no error and
           no explanation. `maintenanceControl` above closes the rest of it: an engine
-          that declares the operation but not for a single table (SQLite's VACUUM) is
+          that declares the operation but not for a single table (a whole-file VACUUM) is
           the same dead end with the capability flag switched on (#496).
 
           Global maintenance is unaffected wherever an engine has any: it lives on the
@@ -254,6 +288,7 @@ export const TableItem = React.memo(function TableItem({
   onToggle,
   labels,
   capabilities,
+  dialect,
   isAdmin,
   onTableClick,
   onGenerateSelect,
@@ -262,6 +297,7 @@ export const TableItem = React.memo(function TableItem({
   onGenerateCode,
   onGenerateTestData,
   onOpenMaintenance,
+  statementsRefused = null,
 }: TableItemProps) {
   const copyToClipboard = (text: string, label: string) => {
     // The toast waits for the write to report an outcome (B43). It used to fire in the
@@ -354,8 +390,10 @@ export const TableItem = React.memo(function TableItem({
                     table,
                     labels,
                     capabilities,
+                    dialect,
                     isAdmin,
                     callbacks,
+                    statementsRefused,
                     copyToClipboard,
                     Item: DropdownMenuItem,
                     Separator: DropdownMenuSeparator,
@@ -370,8 +408,10 @@ export const TableItem = React.memo(function TableItem({
             table,
             labels,
             capabilities,
+            dialect,
             isAdmin,
             callbacks,
+            statementsRefused,
             copyToClipboard,
             Item: ContextMenuItem,
             Separator: ContextMenuSeparator,

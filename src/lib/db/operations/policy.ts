@@ -28,9 +28,9 @@
  */
 
 import type { Role } from "@/lib/auth";
-import type { ProviderCapabilities } from "@/lib/db/types";
 import type { ExecutionBudget, ExecutionUsage } from "./budgets";
 import type { OperationRegistry } from "./registry";
+import type { BooleanProviderCapability } from "./types";
 
 /**
  * Execution modes this layer serves today. The normal editor path is
@@ -89,7 +89,11 @@ export interface PolicyEvaluationParams {
   readonly actor: ExecutionActor;
   readonly scope: TargetScope;
   readonly request: OperationRequest;
-  readonly capabilities: ProviderCapabilities;
+  /**
+   * The engine's boolean affordance flags the capability stage reads, a provider's `ProviderCapabilities` or any view
+   * holding the flags it states (the agent's `AgentEngineCapabilities`); a flag left out reads as not offered.
+   */
+  readonly capabilities: Readonly<Partial<Record<BooleanProviderCapability, boolean>>>;
   readonly usage: ExecutionUsage;
 }
 
@@ -304,7 +308,7 @@ export function evaluateOperation(params: PolicyEvaluationParams): PolicyDecisio
   if (!parsed.success) return deny("INPUT_VALIDATION_FAILED");
 
   // Stage 4 — provider capability (fast deny; never the security boundary).
-  const capabilityView: Partial<ProviderCapabilities> = capabilities ?? {};
+  const capabilityView: Readonly<Partial<Record<BooleanProviderCapability, boolean>>> = capabilities ?? {};
   if (!descriptor.requiredCapabilities.every((key) => capabilityView[key] === true)) {
     return deny("CAPABILITY_UNSUPPORTED");
   }
@@ -317,7 +321,7 @@ export function evaluateOperation(params: PolicyEvaluationParams): PolicyDecisio
   // Stage 6 — budgets. This request counts as one statement: the input model
   // admits exactly one statement string, and the execution profiles enforce a
   // single statement: database-natively on the SQL engines, and in Studio's own
-  // reader on MongoDB and Kubernetes.
+  // reader on a document engine and a cluster API.
   if (usage.activeExecutions >= effectiveBudget.maxConcurrentExecutions) return deny("CONCURRENCY_BUDGET_EXCEEDED");
   if (usage.executedStatements + 1 > effectiveBudget.maxStatementsPerRun) return deny("STATEMENT_BUDGET_EXCEEDED");
   if (usage.totalElapsedMs >= effectiveBudget.maxTotalRunMs) return deny("TOTAL_RUN_BUDGET_EXCEEDED");

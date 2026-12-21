@@ -8,7 +8,7 @@ import type { VaultObjectSummary, VaultObjectType } from "@/storagebase/resource
  * tests/api/resources/vault-route-harness.ts). Importing this module registers
  * the process-wide mocks — the guard and the provider factory — so each test
  * file imports it BEFORE the routes. The guard is doubled rather than
- * @/lib/auth (docs/BACKLOG.md D85 pins that mock). The fork's audit sink is
+ * @/lib/auth (the retired backlog's D85 pinned that mock). The fork's audit sink is
  * NOT doubled: events are read from the real ring
  * (`storagebaseBufferedAuditEvents`) and reset per test.
  *

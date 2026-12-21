@@ -31,7 +31,11 @@ import { relationObjects, type DetailedObject } from "@/lib/db/detailed-object";
 import { pathKey } from "@/lib/db/object-path";
 import { offersSchemaDiagram, type ProviderCapabilities } from "@/lib/db/types";
 import { storage } from "@/lib/storage";
-import { getDBIcon } from "@/lib/db-ui-config";
+import { engineOf, engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
+import { enginePresentation, UNAVAILABLE_CONNECTION_ICON } from "@/lib/engine-presentation";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { unavailableSavedQueryNotice } from "@/lib/connection-availability";
+import { useToast } from "@/hooks/use-toast";
 
 interface CommandPaletteProps {
   connections: DatabaseConnection[];
@@ -96,6 +100,8 @@ export function CommandPalette({
   onLogout,
 }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
+  const { toast } = useToast();
+  const engineCatalog = useEngineCatalog();
 
   // Relations only, by the kind's declared ROLE and never by its id: an item here runs a
   // generated query the moment it is selected (#789).
@@ -184,13 +190,14 @@ export function CommandPalette({
             <Gauge strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-purple" />
             <span>Monitoring</span>
           </CommandItem>
-          {/* Not on a Cypher connection: its relationship types are no tables (SR20). */}
-          {activeConnection && offersSchemaDiagram(capabilities) && (
-            <CommandItem onSelect={() => runAction(onShowDiagram)}>
-              <Layers strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-cyan" />
-              <span>Schema Diagram (ERD)</span>
-            </CommandItem>
-          )}
+          {/* Not for an engine whose catalog entry withholds the diagram, nor where the session offers no tree. */}
+          {activeConnection &&
+            offersSchemaDiagram(capabilities, servedEngine(engineCatalog, activeConnection.type).client.editor) && (
+              <CommandItem onSelect={() => runAction(onShowDiagram)}>
+                <Layers strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-cyan" />
+                <span>Schema Diagram (ERD)</span>
+              </CommandItem>
+            )}
           <CommandItem onSelect={() => runAction(onLogout)}>
             <LogOut strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-red" />
             <span>Logout</span>
@@ -201,11 +208,21 @@ export function CommandPalette({
         {connections.length > 0 && (
           <CommandGroup heading="Connections">
             {connections.map((conn) => {
-              const Icon = getDBIcon(conn.type);
+              // A connection whose type no served engine has (FND-1, or an engine only refused packages name) is
+              // listed with the unavailable icon and the refusal, and a pick of it reaches onSelectConnection, which
+              // refuses it by name.
+              const engine = engineOf(engineCatalog, conn.type);
+              const refusal = engine === null ? engineRefusal(engineCatalog, conn.type) : null;
+              const Icon = engine === null ? UNAVAILABLE_CONNECTION_ICON : enginePresentation(engine).icon;
               return (
                 <CommandItem key={conn.id} onSelect={() => runAction(() => onSelectConnection(conn))}>
                   <Icon className="w-3.5 h-3.5" />
                   <span>{conn.name}</span>
+                  {refusal !== null && (
+                    <span className="ml-auto text-xs text-fg-muted font-medium" title={refusal.sentence}>
+                      Unavailable
+                    </span>
+                  )}
                   {activeConnection?.id === conn.id && (
                     <span className="ml-auto text-xs text-success font-medium">Active</span>
                   )}
@@ -234,15 +251,35 @@ export function CommandPalette({
         {/* Saved Queries */}
         {savedQueries.length > 0 && (
           <CommandGroup heading="Saved Queries">
-            {savedQueries.map((sq: SavedQuery) => (
-              <CommandItem key={sq.id} onSelect={() => runAction(() => onLoadSavedQuery(sq.query))}>
-                <Bookmark strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-purple" />
-                <span>{sq.name}</span>
-                <span className="ml-auto text-xs text-fg-subtle truncate max-w-[150px]">
-                  {sq.query.length > 40 ? sq.query.substring(0, 40) + "..." : sq.query}
-                </span>
-              </CommandItem>
-            ))}
+            {savedQueries.map((sq: SavedQuery) => {
+              // A saved query whose type no served engine has is listed with the reason, and a pick of it is refused
+              // by name: nothing is loaded into the active tab, which may belong to another engine.
+              const refusal = engineRefusal(engineCatalog, sq.connectionType);
+              return (
+                <CommandItem
+                  key={sq.id}
+                  onSelect={() =>
+                    runAction(() =>
+                      refusal === null
+                        ? onLoadSavedQuery(sq.query)
+                        : toast({ ...unavailableSavedQueryNotice(sq, refusal.sentence), variant: "destructive" }),
+                    )
+                  }
+                >
+                  <Bookmark strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-purple" />
+                  <span>{sq.name}</span>
+                  {refusal === null ? (
+                    <span className="ml-auto text-xs text-fg-subtle truncate max-w-[150px]">
+                      {sq.query.length > 40 ? sq.query.substring(0, 40) + "..." : sq.query}
+                    </span>
+                  ) : (
+                    <span className="ml-auto text-xs text-fg-muted font-medium" title={refusal.sentence}>
+                      Unavailable
+                    </span>
+                  )}
+                </CommandItem>
+              );
+            })}
           </CommandGroup>
         )}
 

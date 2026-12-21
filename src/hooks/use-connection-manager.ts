@@ -7,12 +7,22 @@ import type { DatabaseConnection } from "@/lib/types";
 import { detailedObjects, schemaContextOf, type DetailedObject } from "@/lib/db/detailed-object";
 import { containerDepth, declaresCatalogSessions, relationKindIds } from "@/lib/db/object-kinds";
 import { sessionDefaultContainer } from "@/lib/db/container-walk";
-import type { Container, DatabaseObject, ObjectDetail, ProviderCapabilities } from "@/lib/db/types";
+import {
+  type Container,
+  type DatabaseObject,
+  type ObjectDetail,
+  offersObjectTree,
+  type ProviderCapabilities,
+} from "@/lib/db/types";
 import { useReadGeneration } from "@/hooks/use-read-generation";
 import { useToast } from "@/hooks/use-toast";
 import { storage } from "@/lib/storage";
+import type { UnavailableSample } from "@/lib/seed/types";
 import { logger } from "@/lib/logger";
 import { startManagedListRefresh } from "@/lib/connection-refresh";
+import { type ClientCatalog, engineRefusal } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { unavailableConnectionNotice } from "@/lib/connection-availability";
 import {
   connectionAllowed,
   connectionsUnderPolicy,
@@ -26,6 +36,17 @@ import {
   type ManagedConnectionPayload,
   type ServedSeeds,
 } from "./use-connection-payload";
+
+/**
+ * The connections of `list` whose type names an engine `catalog` serves (FND-1,
+ * `engineRefusal`). Every selection the hook makes by itself chooses among these: a stored connection whose type names
+ * no served engine is listed, marked unavailable by each list, and never made active, so no per-engine table, editor or
+ * agent surface is ever handed its type. Availability is derived here and never written into the record, so a later
+ * save cannot change what was stored.
+ */
+function availableConnections(catalog: ClientCatalog, list: readonly DatabaseConnection[]): DatabaseConnection[] {
+  return list.filter((connection) => engineRefusal(catalog, connection.type) === null);
+}
 
 /** Pending-seed poll: 1s ticks, give up after 30. NEXT_PUBLIC_MANAGED_POLL_MS
  * shortens the tick in source builds and tests only — NEXT_PUBLIC_ values are
@@ -70,8 +91,8 @@ function takeLinkedConnectionId(): string | null {
  * two-level engine so a multi-catalog cluster is not walked whole on every connect (#1402).
  *
  * Left unscoped (`undefined`), `/api/db/objects/inventory` enumerates every container itself: on a
- * depth-2 engine (catalog → schema) that is one `listContainers()` call per catalog, which on a
- * Trino cluster with Hive or Iceberg catalogs is a full metastore walk on every page load. The top
+ * depth-2 engine (catalog to schema) that is one `listContainers()` call per catalog, which on a
+ * federated cluster with metastore-backed catalogs is a full metastore walk on every page load. The top
  * level alone marks which catalog is the session default (every provider sets `isSessionDefault`
  * there, #789), so one cheap top-level listing decides whether a second, narrower listing is worth
  * making at all - the other catalogs are left for the tree to read lazily, same as it always has.
@@ -118,6 +139,7 @@ async function scopedContainers(payload: object, depth: 0 | 1 | 2): Promise<Scop
 }
 
 export function useConnectionManager(storageReady = false) {
+  const engineCatalog = useEngineCatalog();
   const [connections, setConnections] = useState<DatabaseConnection[]>([]);
   const [activeConnection, setActiveConnection] = useState<DatabaseConnection | null>(null);
   /**
@@ -140,7 +162,7 @@ export function useConnectionManager(storageReady = false) {
    *
    * A connection the page made active by itself (the one open last time at sign-in or on a reload, a linked one, a
    * fallback) has not been used, and while it has not, a connection whose provider declares `resumesBilledCompute`
-   * reads nothing past its declaration (CL-CORE-2): measured on Databend Cloud, a sign-in with no click read the
+   * reads nothing past its declaration (CL-CORE-2): measured on one shipped cloud engine, a sign-in with no click read the
    * inventory twice, and each read resumes a suspended warehouse, which is billed while it runs. The ref is what a read
    * already in flight asks, so a pick made while it waits for the declaration is honoured by it.
    */
@@ -177,6 +199,12 @@ export function useConnectionManager(storageReady = false) {
    * list. The next managed read that answers clears it. Never set without governance.
    */
   const [connectionAccessUnavailable, setConnectionAccessUnavailable] = useState(false);
+  /**
+   * The built-in samples whose copy failed on the server, as the managed route last answered them (an absent or
+   * non-list field reads as none), without the ones this browser dismissed. Each is drawn as a row with its reason and
+   * no action, and is never a connection. A managed read that fails leaves it as it was.
+   */
+  const [unavailableSamples, setUnavailableSamples] = useState<readonly UnavailableSample[]>([]);
   const visibleConnections = useMemo(() => connectionsUnderPolicy(connections, policy), [connections, policy]);
   /** Null rather than a connection the server refuses, whichever path made it active. */
   const visibleActive =
@@ -236,10 +264,11 @@ export function useConnectionManager(storageReady = false) {
 
     `/api/db/provider-meta` still comes first, and it is the cheapest read in the app: it
     constructs the provider and reads its capabilities WITHOUT opening a connection, so the extra
-    request costs no socket, no pool client and no catalog statement. Its answer decides which
-    kinds are asked for.
+    request costs no socket, no pool client and no catalog statement; for a provider package's
+    engine it composes them from its record, opening nothing. Its answer decides which kinds are
+    asked for, and whether any is: an engine whose session offers no object tree is read nothing.
 
-    ONLY THE RELATION KINDS ARE ASKED FOR. Measured against dvdrental on PostgreSQL 18 while the
+    ONLY THE RELATION KINDS ARE ASKED FOR. Measured against the dvdrental sample on one shipped engine while the
     join still existed: 7 listings returning 59 objects for every kind against 3 listings
     returning 22 for the relation kinds, per container, on every connection select and every
     DDL-triggered refresh (`use-query-execution.ts`). The consumers of this list draw rows,
@@ -276,6 +305,18 @@ export function useConnectionManager(storageReady = false) {
           if (isCurrent()) {
             heldIdRef.current = conn.id;
             // Nothing was read for THIS connection, so the previous one's objects may not stay as its own (D31).
+            setSchema([]);
+            setDefaultContainer(undefined);
+            setSchemaError(null);
+          }
+          return;
+        }
+
+        // A true statement about the engine, as the no-relation-kind return below, not a failure: its session offers no
+        // object tree, so none of its objects is read and nothing is reported.
+        if (!offersObjectTree(capabilities)) {
+          if (isCurrent()) {
+            setCatalogState(null);
             setSchema([]);
             setDefaultContainer(undefined);
             setSchemaError(null);
@@ -471,23 +512,46 @@ export function useConnectionManager(storageReady = false) {
   }, [visibleActive, readSchema, markUsed]);
 
   /**
-   * The setter the shell picks connections with. A selection of the reader's own cancels a pending
-   * link, so a refresh that lists the linked connection later does not switch away from the
-   * reader's choice and discard its editor state. The hook's own selections use the raw setter.
+   * Says that `connection` cannot be opened and why, in the refusal's own sentence (FND-1). The same toast answers a
+   * pick from any list, a link that names the connection and a saved active id that names it. Its wording is
+   * `unavailableConnectionNotice`'s, which also calls a record with no name "This connection", as the delete dialog
+   * calls it.
+   */
+  const refuseUnavailable = useCallback(
+    (connection: DatabaseConnection, sentence: string) => {
+      toast({ ...unavailableConnectionNotice(connection, sentence), variant: "destructive" });
+    },
+    [toast],
+  );
+
+  /**
+   * The setter the shell picks connections with, and every picker gets it (sidebar, mobile list and header, command
+   * palette). A selection of the reader's own cancels a pending link, so a refresh that lists the linked connection
+   * later does not switch away from the reader's choice and discard its editor state. The hook's own selections use
+   * the raw setter.
    *
    * A pick is a use of the connection. Picking the one already active changes nothing the shell's
    * connection effect reads, so the read a restore held for it is taken here.
+   *
+   * Answers whether it selected: a connection whose type names no provider is refused by name and changes nothing,
+   * not the active connection, not the used id, not a pending link (FND-1).
    */
   const selectConnection = useCallback(
-    (next: DatabaseConnection | null) => {
+    (next: DatabaseConnection | null): boolean => {
+      const refusal = next === null ? null : engineRefusal(engineCatalog, next.type);
+      if (next !== null && refusal !== null) {
+        refuseUnavailable(next, refusal.sentence);
+        return false;
+      }
       pendingLinkIdRef.current = null;
       markUsed(next?.id ?? null);
       setActiveConnection(next);
       if (next !== null && next === activeConnectionRef.current && heldIdRef.current === next.id) {
         void fetchSchema(next);
       }
+      return true;
     },
-    [fetchSchema, markUsed],
+    [engineCatalog, fetchSchema, markUsed, refuseUnavailable],
   );
 
   /**
@@ -527,7 +591,7 @@ export function useConnectionManager(storageReady = false) {
    * The schema as the AI panels and the agent rail are handed it.
    *
    * MEASURED after the object surface was joined in, because the review asked what the two
-   * new fields cost the prompt (#789). Against the live PostgreSQL 18 `dvdrental` database,
+   * new fields cost the prompt (#789). Against a live `dvdrental` database on one shipped engine,
    * 15 objects with their columns, indexes and foreign keys: 13,179 bytes before, 13,825
    * after. That is 646 bytes, +4.9 percent, roughly 160 tokens, and it is a per-OBJECT
    * constant of about 43 bytes rather than anything that scales with columns, so a 500-object
@@ -539,7 +603,7 @@ export function useConnectionManager(storageReady = false) {
    * have to measure it again.
    *
    * `schemaContextOf` rather than a bare `JSON.stringify`, for the one field a prompt may not
-   * carry: a group's `readRanges`, which can name a key (etcd spec E13). Every other byte is
+   * carry: a group's `readRanges`, which can name a key (spec E13). Every other byte is
    * the same.
    */
   const schemaContext = useMemo(() => schemaContextOf(schema), [schema]);
@@ -569,6 +633,9 @@ export function useConnectionManager(storageReady = false) {
 
       // Add managed:true connections (always from server)
       for (const mc of managedConns) {
+        // A seed whose type names no provider is listed managed whatever the file says (FND-1), so a dismissal the
+        // user recorded by deleting their copy of it is kept while it is listed so.
+        if (mc.seedId && dismissed.has(mc.seedId) && engineRefusal(engineCatalog, mc.type) !== null) continue;
         if (mc.managed) {
           merged.push({ ...mc, createdAt: new Date(mc.createdAt) });
         } else {
@@ -640,14 +707,22 @@ export function useConnectionManager(storageReady = false) {
         connections: managedConns,
         pendingSeeds,
         cacheHint,
+        unavailableSamples: failedSamples,
       } = (await managedRes.json()) as {
         connections?: ManagedConnectionPayload[];
         pendingSeeds?: string[];
         cacheHint?: unknown;
+        unavailableSamples?: unknown;
       };
       if (!cancelled) {
         setServedSeeds({ loaded: true, seeds: managedConns ?? [] });
         setConnectionAccessUnavailable(false);
+        const dismissed = new Set(storage.getDismissedSeeds());
+        setUnavailableSamples(
+          Array.isArray(failedSamples)
+            ? (failedSamples as UnavailableSample[]).filter((sample) => !dismissed.has(sample.seedId))
+            : [],
+        );
       }
       return {
         merged: managedConns && managedConns.length > 0 ? mergeManagedConnections(managedConns) : null,
@@ -661,7 +736,7 @@ export function useConnectionManager(storageReady = false) {
       };
     };
 
-    // A seed being created asynchronously on the server (e.g. the SQLite
+    // A seed being created asynchronously on the server (e.g. the embedded
     // sample file copy at boot) is advertised via pendingSeeds. Poll quietly
     // until it appears so the sample shows up without a page refresh; give up
     // after the attempt budget and never surface errors — the sample is a
@@ -685,7 +760,7 @@ export function useConnectionManager(storageReady = false) {
               setActiveConnection((prev) =>
                 prev !== null && connectionAllowed(prev, currentPolicy)
                   ? prev
-                  : (connectionsUnderPolicy(merged, currentPolicy)[0] ?? null),
+                  : (availableConnections(engineCatalog, connectionsUnderPolicy(merged, currentPolicy))[0] ?? null),
               );
             }
             if (failed) return; // transient HTTP failure — keep polling until the attempt budget runs out
@@ -724,7 +799,10 @@ export function useConnectionManager(storageReady = false) {
       const linked = connectionsUnderPolicy(next, currentPolicy).find((c) => c.id === linkedId);
       if (linked !== undefined) {
         pendingLinkIdRef.current = null;
-        setActiveConnection(linked);
+        // Listed now but no provider can open it: decided at once by name, as the first load decides it (FND-1).
+        const refusal = engineRefusal(engineCatalog, linked.type);
+        if (refusal === null) setActiveConnection(linked);
+        else refuseUnavailable(linked, refusal.sentence);
         return;
       }
       if (Date.now() < firstLoadAnsweredAt + (firstLoadCacheHint ?? 0)) return;
@@ -748,12 +826,20 @@ export function useConnectionManager(storageReady = false) {
       Listed means listed for the user: the policy's view of the new list, the view this hook
       returns, so a connection ALLOW_CUSTOM_CONNECTIONS hides is never kept, chosen or made
       active. The hidden ones stay in the list state, as they do after the first load.
+
+      The active object is kept only while its refreshed record is available. A refresh that lists
+      the active id with a type that names no provider (FND-1: the operator changed the type, or a
+      Studio without that provider now serves the list) lists the refreshed record, moves to the
+      first available connection, and says why in the refusal's own sentence rather than that the
+      connection was removed.
     */
     const applyManagedRefresh = (next: DatabaseConnection[]) => {
       const active = activeConnectionRef.current;
-      const selectable = connectionsUnderPolicy(next, currentPolicy);
+      const selectable = availableConnections(engineCatalog, connectionsUnderPolicy(next, currentPolicy));
+      const refreshed = active === null ? undefined : next.find((c) => c.id === active.id);
+      const refusal = refreshed === undefined ? null : engineRefusal(engineCatalog, refreshed.type);
       setConnections(
-        active !== null && next.some((c) => c.id === active.id)
+        active !== null && refreshed !== undefined && refusal === null
           ? next.map((c) => (c.id === active.id ? active : c))
           : next,
       );
@@ -765,7 +851,8 @@ export function useConnectionManager(storageReady = false) {
       }
       if (selectable.some((c) => c.id === active.id)) return;
       setActiveConnection(selectable[0] ?? null);
-      toast({ title: "Connection removed", description: `${active.name} is no longer available.` });
+      if (refreshed !== undefined && refusal !== null) refuseUnavailable(refreshed, refusal.sentence);
+      else toast({ title: "Connection removed", description: `${active.name} is no longer available.` });
     };
 
     const refreshManaged = async () => {
@@ -800,15 +887,20 @@ export function useConnectionManager(storageReady = false) {
       list: DatabaseConnection[],
       { answered, sessionEnded }: { answered: boolean; sessionEnded: boolean },
     ) => {
-      const selectable = connectionsUnderPolicy(list, currentPolicy);
+      const listed = connectionsUnderPolicy(list, currentPolicy);
+      const selectable = availableConnections(engineCatalog, listed);
       const linkedId = sessionEnded ? null : takeLinkedConnectionId();
-      const linked = linkedId === null ? undefined : selectable.find((c) => c.id === linkedId);
-      if (linked !== undefined) {
+      const linked = linkedId === null ? undefined : listed.find((c) => c.id === linkedId);
+      const linkRefusal = linked === undefined ? null : engineRefusal(engineCatalog, linked.type);
+      // A link naming a connection the list shows but no provider can open is decided now, by name, and the default
+      // selection below applies: waiting for a refresh would only repeat the answer (FND-1).
+      if (linked !== undefined && linkRefusal !== null) refuseUnavailable(linked, linkRefusal.sentence);
+      if (linked !== undefined && linkRefusal === null) {
         setActiveConnection(linked);
         return;
       }
-      if (linkedId !== null && answered) pendingLinkIdRef.current = linkedId;
-      if (linkedId !== null && !answered) {
+      if (linkedId !== null && linked === undefined && answered) pendingLinkIdRef.current = linkedId;
+      if (linkedId !== null && linked === undefined && !answered) {
         toast({
           title: "Connections not loaded",
           description:
@@ -816,8 +908,13 @@ export function useConnectionManager(storageReady = false) {
           variant: "destructive",
         });
       }
-      if (selectable.length === 0) return;
       const savedId = storage.getActiveConnectionId();
+      // The connection the reader had open last time, when no provider can open it, is not replaced or left closed in
+      // silence, even when nothing else can be opened. A link naming that same connection has already said so above.
+      const savedListed = savedId && savedId !== linkedId ? listed.find((c) => c.id === savedId) : undefined;
+      const savedRefusal = savedListed === undefined ? null : engineRefusal(engineCatalog, savedListed.type);
+      if (savedListed !== undefined && savedRefusal !== null) refuseUnavailable(savedListed, savedRefusal.sentence);
+      if (selectable.length === 0) return;
       const saved = savedId ? selectable.find((c: DatabaseConnection) => c.id === savedId) : null;
       setActiveConnection(saved ?? selectable[0]);
     };
@@ -895,7 +992,7 @@ export function useConnectionManager(storageReady = false) {
       stopPoll();
       stopRefresh?.();
     };
-  }, [storageReady, toast]);
+  }, [storageReady, toast, refuseUnavailable, engineCatalog]);
 
   // Persist active connection ID
   useEffect(() => {
@@ -949,5 +1046,7 @@ export function useConnectionManager(storageReady = false) {
     statementCapture: policy.statementCapture,
     /** Whether governance could not serve the granted connections at the last read; the refresh keeps trying. */
     connectionAccessUnavailable,
+    /** The built-in samples whose copy failed, each with the reason the sidebar shows; never connections. */
+    unavailableSamples,
   };
 }

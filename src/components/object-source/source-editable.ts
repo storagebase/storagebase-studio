@@ -20,13 +20,14 @@ import type { ObjectSourcePart } from "@/lib/db/types";
  * standalone app, which reads through `/api/db/objects/source`, and the embedded library
  * surface, where a HOST supplies the document and no route of ours runs at all. That second
  * half is the one the server-side stripping cannot cover. The route deletes `edit` from any part
- * whose kind the CONNECTED provider does not declare editable: `boundSourceDocument` reads
- * `kindAcceptsSourceEdits(capabilities, document.kind)` and passes the answer to `stripEdit`
- * (`boundSourceDocument` in `src/lib/api/object-route.ts`). This paragraph said that stripping was NOT
- * WRITTEN YET, which was true when this file landed and stopped being true in the same phase;
+ * whose kind the CONNECTED provider does not declare editable, or whose engine's record offers no object edit:
+ * `offeredSourceEdits` reads `kindAcceptsSourceEdits(model, document.kind)` and the record's offer, and passes the
+ * conjunction to `stripEdit`
+ * (`offeredSourceEdits` in `src/lib/api/object-route.ts`). This paragraph said that stripping was
+ * NOT WRITTEN YET, which was true when this file landed and stopped being true in the same phase;
  * corrected here rather than left, because a stale claim about a guard reads as a statement that
  * the guard is absent. What did NOT change is the half that matters to this file: a host never
- * reaches `boundSourceDocument`, so on the embedded shell `edit` arrives exactly as the host
+ * reaches `offeredSourceEdits`, so on the embedded shell `edit` arrives exactly as the host
  * wrote it, and the route's stripping covers the standalone path only.
  * Ordering the core facts first is what lets the embedded shell inherit the truncation and form
  * refusals with no route in the path, and it is what gives three of the four false arms a
@@ -37,7 +38,7 @@ import type { ObjectSourcePart } from "@/lib/db/types";
  * `bounded` would be a host handing a well-formed truncated part through the embedded seam,
  * which no harness in this repository builds.
  *
- * THE TWO CORE FACTS ARE INDEPENDENT AND ARE NOT CONJOINED. MEASURED on PostgreSQL 18.4:
+ * THE TWO CORE FACTS ARE INDEPENDENT AND ARE NOT CONJOINED. MEASURED on one shipped engine:
  * `form` stays `complete` on a TRUNCATED part. That was backlog entry X17 while the CAPTION still
  * read `form` alone and told a reader the text was whole above a banner saying it was cut; the
  * caption reads both fields now and X17 is closed, so the sentence is left here as the ENGINE FACT
@@ -48,10 +49,10 @@ import type { ObjectSourcePart } from "@/lib/db/types";
  *
  * THE DECLARATION IS THE CONNECTED PROVIDER'S AND NEVER THE CLIENT'S COPY, which is why `edit`
  * is read off the part rather than off a capability the client already holds. MEASURED on
- * MariaDB 12.3.2: `provider-meta` never connects, so the client's own copy of a declaration can
+ * a wire-compatible server: `provider-meta` never connects, so the client's own copy of a declaration can
  * describe a different server than the one serving this document.
  *
- * THE POPULATION FOR EACH ARM, on ONE PostgreSQL connection plus one extra login. Three of the
+ * THE POPULATION FOR EACH ARM, on ONE connection of one shipped engine plus one extra login. Three of the
  * four are measured and the fourth is not yet, and this list says which is which.
  * - `bounded`: MEASURED. `app.over_limit_fn`, whose `pg_get_functiondef` text is 1,275,140
  *   characters, read against a bound of 1,000,000.
@@ -60,12 +61,12 @@ import type { ObjectSourcePart } from "@/lib/db/types";
  * - `not-offered`: MEASURED. Any `trigger` row, a readable kind that declares no
  *   `acceptsSourceEdits`.
  * - `provider-refused`: the ENGINE FACT is measured and the ARM HAS NOT BEEN DRIVEN through the
- *   product at the time this file is written. MEASURED on PostgreSQL 18.4: `CREATE OR REPLACE`
+ *   product at the time this file is written. MEASURED on that engine: `CREATE OR REPLACE`
  *   on somebody else's function is an OWNERSHIP check and not a privilege check, it answers
  *   `must be owner of function order_total` with SQLSTATE 42501, and the shipped error mapper
  *   turns that into HTTP 500 because the message matches none of its substrings. The producer
- *   this arm is built for is `app.order_total` read through the `src_probe` login in
- *   `docker/postgres-init/03-object-fixture.sql`, which owns nothing. Every test of this arm in
+ *   this arm is built for is `app.order_total` read through the `src_probe` login of
+ *   that engine's object fixture, which owns nothing. Every test of this arm in
  *   the unit suite is a driver double, and no claim here says otherwise.
  *
  * THE ARM BOUNDARY, stated because it is not obvious from the ids. A withheld affordance whose
@@ -83,7 +84,7 @@ import type { ObjectSourcePart } from "@/lib/db/types";
 /**
  * The text arm of a part. The refusal arm never reaches here: the refusal pane draws first, and
  * the hybrid that could defeat that ordering is refused at both seams, by `isSourceDocumentShape`
- * on the client and by `boundPart` on the route.
+ * on the client and by the host core's `checkSourceAnswer` on the route's source call.
  */
 export type SourceEditablePart = Extract<ObjectSourcePart, { readonly text: string }>;
 

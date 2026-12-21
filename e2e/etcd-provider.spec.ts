@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
  * Gate 2 and gate 5 for the etcd provider (#1089).
@@ -6,7 +7,7 @@ import { expect, test } from "@playwright/test";
  * The unit and integration tests drive the provider over a recorded transport, so they prove the code
  * is right and nothing about whether a user can reach it. What a new type-id needs in order to be
  * SELECTABLE lives outside the provider, and the connection dialog's fields for etcd are declarations
- * (`DatabaseUIConfig`, `READ_ONLY_ENFORCED`), which is why this runs in a browser.
+ * (`DatabaseUIConfig`, the engine record's `grants.readOnlyEnforced`), which is why this runs in a browser.
  *
  * The refusal a password without TLS gets is checked through Test Connection, which the server answers
  * before any socket opens, so no etcd is needed; it is asserted by its own text. It runs on the second
@@ -21,8 +22,7 @@ test.describe("etcd in the connection dialog", () => {
     await page.waitForURL("/");
     await expect(page.locator("text=Query 1").first()).toBeVisible({ timeout: 10000 });
 
-    const sidebarButtons = page.locator("text=LibreDB Studio").locator("..").locator("..").locator("button");
-    await sidebarButtons.last().click();
+    await openConnectionDialog(page);
     await expect(page.locator('[role="dialog"]')).toBeVisible({ timeout: 5000 });
   });
 
@@ -113,15 +113,19 @@ test.describe("etcd in the connection dialog", () => {
     await dialog.getByRole("button", { name: "Test Connection", exact: true }).click();
 
     const result = dialog.getByTestId("connection-test-result");
+    // Studio's open check refuses it before the provider package is reached, in Studio's words, which say where a
+    // scheme and a port go, as 1.3.0 said them.
     await expect(result).toContainText(
       "Host takes a name or address only; put the port in Port and choose TLS under SSL / TLS.",
-      { timeout: 15000 },
+      {
+        timeout: 15000,
+      },
     );
   });
 
   test("another engine draws no Read-only toggle", async ({ page }) => {
     // The control for the toggle: PostgreSQL's provider does not enforce the mode, so the locator the
-    // etcd test finds finds nothing here (READ_ONLY_ENFORCED).
+    // etcd test finds finds nothing here (the engine record's `grants.readOnlyEnforced`).
     const dialog = page.locator('[role="dialog"]');
     await dialog.getByRole("button", { name: "PostgreSQL", exact: true }).click();
 

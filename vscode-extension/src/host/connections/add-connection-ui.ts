@@ -19,7 +19,7 @@ export const SHOW_LOG = "Show Log";
 
 export interface AddConnectionDeps {
   readonly client: Pick<BackendApi, "parsePastedConnection" | "testConnection">;
-  /** cachedCatalog(() => client.listEngines({})) */
+  /** BackendCatalog.read (src/host/backend-catalog.ts): the catalogue of the current backend process. */
   readonly catalog: () => Promise<EngineCatalog>;
   readonly store: Pick<ConnectionStore, "list" | "add">;
   readonly window: Pick<
@@ -36,15 +36,6 @@ export interface AddConnectionDeps {
   now(): Date;
   /** ConnectionsTree.revealConnection, called once store.add has resolved (part 3: the flow reveals what it saved). */
   reveal(connectionId: string): Thenable<void>;
-}
-
-/** The first catalogue the backend answers, kept for the activation; a failed load is not kept (part 2: it changes only with a new VSIX). */
-export function cachedCatalog(load: () => Promise<EngineCatalog>): () => Promise<EngineCatalog> {
-  let catalog: EngineCatalog | undefined;
-  return async () => {
-    catalog ??= await load();
-    return catalog;
-  };
 }
 
 /** libredb.addConnection: answers the saved id, or undefined when the person ended the flow or the backend could not list the engines. */

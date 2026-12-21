@@ -7,7 +7,6 @@ import { PORT_REFUSAL, unreadablePaste } from "../../../src/host/connections/add
 import {
   type AddConnectionDeps,
   addConnection,
-  cachedCatalog,
   OPEN_USER_SETTINGS,
   SHOW_LOG,
 } from "../../../src/host/connections/add-connection-ui";
@@ -33,8 +32,13 @@ import {
   workspace,
 } from "../../fakes/vscode";
 import { TEST_PASSWORD } from "../../fakes/credentials";
+import { committedPackageCatalog } from "../../fakes/package-catalog";
 
-const CATALOG: EngineCatalog = engineCatalog(["postgres", "mssql", "mysql", "mongodb"]);
+// SQL Server and MongoDB, two of the four v0 engines, are served from their provider packages, as boot serves them.
+const CATALOG: EngineCatalog = engineCatalog(
+  committedPackageCatalog("provider-postgres", "provider-mssql", "provider-mongodb", "provider-mysql").engines,
+  ["postgres", "mssql", "mysql", "mongodb"],
+);
 const UNREADABLE_PASTE = unreadablePaste(CATALOG.pasteFormats);
 const NOW = new Date("2026-10-20T10:14:03.512Z");
 const PASS: TestConnectionResult = { success: true, message: "Connection successful", latency: 12 };
@@ -168,7 +172,7 @@ describe("addConnection", () => {
     assert.deepEqual([engines.title, engines.busy, engines.items.length], ["Add Connection", true, 0]);
     catalogue.resolve(CATALOG);
     await tick();
-    assert.deepEqual(labels(engines), ["PostgreSQL", "MySQL", "SQL Server", "MongoDB"]);
+    assert.deepEqual(labels(engines), ["MongoDB", "MySQL", "PostgreSQL", "SQL Server"]);
     assert.deepEqual([engines.busy, engines.step, engines.totalSteps], [false, 1, undefined]);
     assert.equal(engines.placeholder, "Choose a database engine");
     assert.deepEqual(engines.buttons, []);
@@ -633,20 +637,5 @@ describe("addConnection", () => {
     assert.deepEqual(client.tests[0].params.posture, { allowExternalFileAccess: false });
     inputs.escape();
     assert.equal(await running, undefined);
-  });
-});
-
-describe("cachedCatalog", () => {
-  it("loads once, and loads again after a failed load", async () => {
-    let loads = 0;
-    const failing = cachedCatalog(async () => {
-      loads += 1;
-      if (loads === 1) throw new Error("down");
-      return CATALOG;
-    });
-    await assert.rejects(failing(), { message: "down" });
-    assert.equal(await failing(), CATALOG);
-    assert.equal(await failing(), CATALOG);
-    assert.equal(loads, 2);
   });
 });

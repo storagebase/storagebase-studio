@@ -16,8 +16,6 @@
  * options.ts is a branch a malformed string can take, and each has a test that takes it.
  */
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import type { DatabaseConnection } from "@/lib/types";
 import {
   parseSentinelConnectionString,
@@ -338,28 +336,5 @@ describe("storagebaseSentinelOptions", () => {
     expect(() =>
       storagebaseSentinelOptions(connection({ connectionString: "redis-sentinel://\u0000\u0007?name=m" })),
     ).not.toThrow();
-  });
-});
-
-describe("the S4 seam", () => {
-  const PROVIDER = join(
-    import.meta.dir,
-    "..",
-    "..",
-    "..",
-    "..",
-    "src",
-    "lib",
-    "db",
-    "providers",
-    "keyvalue",
-    "redis.ts",
-  );
-
-  test("the upstream provider carries the ledgered import and spread, and nothing else of the fork", () => {
-    const provider = readFileSync(PROVIDER, "utf8");
-    expect(provider).toContain('import { storagebaseSentinelOptions } from "@/storagebase/redis-sentinel/options";');
-    expect(provider).toContain("...storagebaseSentinelOptions(this.config),");
-    expect(provider.match(/storagebaseSentinelOptions/g)?.length).toBe(2);
   });
 });

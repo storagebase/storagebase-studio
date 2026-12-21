@@ -1,8 +1,9 @@
 import { Fragment } from "react";
-import { WIRE_COMPATIBLE_ENGINES } from "@/lib/db/compatibility";
 
 interface WireCompatibleLineProps {
   variant: "desktop" | "mobile";
+  /** The wire-compatible products' names, from the login page's engine facts, composed on the server. */
+  names: readonly string[];
 }
 
 /**
@@ -12,12 +13,14 @@ interface WireCompatibleLineProps {
  * more named products than that: the others speak a wire protocol we already ship and
  * were published in README.md and the docs compatibility table, but nowhere a visitor to
  * the front door could see them. This line closes that gap and nothing else - the count and
- * every name come from `WIRE_COMPATIBLE_ENGINES`, so the next probed engine joins the
- * page by being added to the registry.
+ * every name come from its `names` prop, which the login page's server component reads from
+ * the login facts (`loginCatalogFacts` in src/lib/catalog/served-client-catalog.ts): each
+ * served engine's relatives its package's manifest declares, so the next probed engine joins
+ * the page by being added to its package's manifest.
  *
- * What it deliberately does NOT carry is the per-engine tier. `WireCompatibilityHint` shows
- * it in the connection dialog, where there is room to say that Materialize is query-editor
- * only and that a Citus distributed table reports row counts you should not trust. A hero
+ * What it deliberately does NOT carry is a relative's tested versions or its notes.
+ * `WireCompatibilityHint` shows them in the connection dialog, where there is room to say that a relative is
+ * query-editor only or reports row counts you should not trust. A hero
  * line has no room for one qualification per relative, and the alternative to qualifying them is
  * not to imply parity: the wording claims a measurement, which is the one thing every entry
  * here really has (issue #424's claim discipline - "connects is not supported"), and the
@@ -37,7 +40,7 @@ interface WireCompatibleLineProps {
  * budget: the hero column measured exactly 800px at a 1280x800 viewport before this line
  * existed, so this is the one block on the page that has to earn its lines.
  */
-export function WireCompatibleLine({ variant }: WireCompatibleLineProps) {
+export function WireCompatibleLine({ variant, names }: WireCompatibleLineProps) {
   const isDesktop = variant === "desktop";
   return (
     <p
@@ -48,12 +51,12 @@ export function WireCompatibleLine({ variant }: WireCompatibleLineProps) {
           : "text-[10px] text-center text-muted-foreground leading-snug pointer-events-none select-none"
       }
     >
-      Plus {WIRE_COMPATIBLE_ENGINES.length} wire-compatible engines, each measured on a live instance:{" "}
-      {WIRE_COMPATIBLE_ENGINES.map((engine, index) => (
-        <Fragment key={engine.name}>
+      Plus {names.length} wire-compatible engines, each measured on a live instance:{" "}
+      {names.map((name, index) => (
+        <Fragment key={name}>
           {index > 0 && ", "}
           <span data-relative-name className={isDesktop ? "text-fg-secondary" : "text-foreground"}>
-            {engine.name}
+            {name}
           </span>
         </Fragment>
       ))}

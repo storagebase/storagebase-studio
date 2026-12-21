@@ -3,14 +3,19 @@ import "../../helpers/mock-sonner";
 import "../../helpers/mock-navigation";
 
 import { describe, test, expect, afterEach, beforeEach, mock } from "bun:test";
-import { render, waitFor, cleanup } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
 import React from "react";
 import { mockGlobalFetch, restoreGlobalFetch } from "../../helpers/mock-fetch";
 
 import { StudioModals } from "@/components/studio/StudioModals";
 import { DEFAULT_MASKING_CONFIG } from "@/lib/data-masking";
+import type { DetailedObject } from "@/lib/db/detailed-object";
+import { pathKey } from "@/lib/db/object-path";
+import type { ProviderCapabilities } from "@/lib/db/types";
 import { mockPostgresConnection } from "../../fixtures/connections";
 import { mockSchema } from "../../fixtures/schemas";
+import { STAND_IN_TYPE, standInClientCatalog } from "../../helpers/stand-in-vocabulary";
 
 // =============================================================================
 // StudioModals hands the profiler the masking its shell hands the grid (#1421)
@@ -34,7 +39,11 @@ const profile = {
   ],
 };
 
-function renderModals(profilerMasking: React.ComponentProps<typeof StudioModals>["profilerMasking"]) {
+function renderModals(
+  profilerMasking: React.ComponentProps<typeof StudioModals>["profilerMasking"],
+  overrides: Partial<React.ComponentProps<typeof StudioModals>> = {},
+  catalog = standInClientCatalog(),
+) {
   const noop = mock(() => {});
   return render(
     <StudioModals
@@ -67,7 +76,9 @@ function renderModals(profilerMasking: React.ComponentProps<typeof StudioModals>
       unlimitedWarningOpen={false}
       onUnlimitedWarningChange={noop}
       onLoadAll={noop}
+      {...overrides}
     />,
+    { catalog },
   );
 }
 
@@ -98,5 +109,71 @@ describe("StudioModals: the profiler's masking", () => {
       expect(container.textContent).toContain("Column Profiles");
     });
     expect(container.textContent).toContain("alice@example.com");
+  });
+});
+
+// =============================================================================
+// StudioModals hands its dialogs the connection's type, which picks an SQL engine's quoting (FND-1)
+// =============================================================================
+
+describe("StudioModals: the connection's type reaches the Test Data and import dialogs", () => {
+  const orderItems = {
+    name: "Order Items",
+    kind: "table",
+    path: ["shop", "Order Items"],
+    columns: [{ name: "order date", type: "VARCHAR(50)", nullable: false, isPrimary: false }],
+    indexes: [],
+  } as unknown as DetailedObject;
+  // Oracle's own declaration names no identifierQuoting: its quoting is its SQL engine row, read by the type alone, and
+  // it quotes the lower-case schema it would fold to upper case, which PostgreSQL leaves bare.
+  const oracleShaped = {
+    queryLanguage: "sql",
+    defaultPort: 1521,
+    objectKinds: [{ id: "table", role: "relation", label: "Table", labelPlural: "Tables", acceptsRowWrites: true }],
+  } as unknown as ProviderCapabilities;
+  const db2 = {
+    activeConnection: { ...mockPostgresConnection, type: "db2" as const },
+    databaseType: "db2" as const,
+    schema: [orderItems],
+    capabilities: oracleShaped,
+  };
+
+  afterEach(() => {
+    cleanup();
+  });
+});
+
+// =============================================================================
+// StudioModals hands the safety dialog the typed confirmation its shell already read (FND-5 slice 6c)
+// =============================================================================
+
+describe("StudioModals: the safety check's typed confirmation", () => {
+  // The stand-in's entry keeps the statement from the analysis, so only the typed confirmation holds Proceed
+  // (tests/helpers/stand-in-vocabulary.ts).
+  afterEach(() => {
+    cleanup();
+  });
+
+  test("hands the safety check's typed confirmation to the dialog, and its typed value to onProceedSafety", () => {
+    const name = crypto.randomUUID();
+    const onProceedSafety = mock((_typed?: string) => {});
+    const { baseElement } = renderModals(
+      { config: DEFAULT_MASKING_CONFIG, enabled: false, role: "admin" },
+      {
+        databaseType: STAND_IN_TYPE,
+        connectionName: name,
+        showCodeGenerator: false,
+        profilerPath: null,
+        safetyCheckQuery: "wipe-two /a/ /b/",
+        safetyCheckTypedConfirmation: { type: "connection-name", expected: name, targets: ["/a"] },
+        onProceedSafety,
+      },
+      standInClientCatalog({ safetyAnalysis: false }),
+    );
+    const dialog = within(baseElement).getByRole("alertdialog");
+    expect(dialog.textContent).toContain("/a");
+    act(() => fireEvent.change(within(dialog).getByLabelText(`Type ${name} to confirm`), { target: { value: name } }));
+    act(() => fireEvent.click(within(dialog).getByRole("button", { name: "Execute Query" })));
+    expect(onProceedSafety.mock.calls).toEqual([[name]]);
   });
 });

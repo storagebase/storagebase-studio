@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useCallback } from "react";
+import React, { useState, useMemo, useCallback, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -67,6 +67,22 @@ import { useCatalogs } from "@/hooks/use-catalogs";
 import { catalogOfPath, declaresCatalogSessions } from "@/lib/db/object-kinds";
 import { sessionActivityFigure } from "@/lib/session-activity";
 import { CatalogSelect } from "@/components/catalog-select";
+import { ConnectionTypeLabel } from "@/components/connection-type-label";
+import { engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import {
+  savedConnectionNotice,
+  shownConnection,
+  unavailableConnectionNotice,
+  type UnavailableNotice,
+} from "@/lib/connection-availability";
+import { useToast } from "@/hooks/use-toast";
+import {
+  CONFIRMATION_REFUSED_TITLE,
+  confirmationRefusal,
+  raisedOn,
+  type RaisedOn,
+} from "@/lib/confirmation-connection";
 
 /**
  * The per-row maintenance controls this tab can render, in display order, with the
@@ -75,8 +91,8 @@ import { CatalogSelect } from "@/components/catalog-select";
  *
  * `optimize` and `check` are candidates because five providers declare those
  * operations and no per-row control anywhere offered them; each is filtered out again
- * wherever the provider says its statement takes no object (SQL Server's
- * `DBCC CHECKDB`, SQLite's `VACUUM`) - see `maintenanceControl` (#496).
+ * wherever the provider says its statement takes no object (a whole-database
+ * check, a whole-file vacuum) - see `maintenanceControl` (#496).
  */
 const TABLE_ACTIONS: { type: MaintenanceType; label: string; Icon: LucideIcon; hover: string }[] = [
   { type: "analyze", label: "Analyze", Icon: Search, hover: "hover:text-hue-yellow" },
@@ -116,7 +132,7 @@ function declaresPerObjectMaintenance(capabilities: ProviderCapabilities | undef
  * A row for the object a maintenance deep link named, when the statistics rows do not
  * contain it and the provider declares the operation per object (#1412).
  *
- * Couchbase's `getTableStats()` returns one bucket row, so a collection path
+ * A document engine's `getTableStats()` may return one bucket row, so a collection path
  * (`bucket`, `scope`, `collection`) never matches and the page used to refuse an
  * action the tree had already offered. The path's last segment is the target a click
  * sends and the segment above it is the container (`schemaName`), which is the pair
@@ -215,6 +231,8 @@ interface DeclaredCard {
 /** One opening of a declared card's typed dialog, keyed so that every opening mounts a fresh dialog. */
 interface TypedDialogOpening {
   card: DeclaredCard;
+  /** The connection shown when it opened: the name the dialog asks for, and the only connection it runs on. */
+  raisedOn: RaisedOn | null;
   /** False keeps the dialog in place while it animates out. */
   open: boolean;
   key: number;
@@ -233,8 +251,8 @@ const UNNAMED_CONNECTION =
   "This operation is confirmed by typing the connection's name, and this connection has none. Give it a name in its connection settings first.";
 
 /**
- * The table a maintenance call handed back. Redis Run Info is the one that has rows:
- * each `INFO` metric is one row, and the panel scrolls because a full reply is a
+ * The table a maintenance call handed back. A key-value engine's Run Info is the one that has rows:
+ * each server metric is one row, and the panel scrolls because a full reply is a
  * couple of hundred of them (#1453).
  */
 function MaintenanceResultTable({ report }: { report: Pick<MaintenanceResult, "rows" | "fields"> }) {
@@ -277,20 +295,50 @@ function MaintenanceResultTable({ report }: { report: Pick<MaintenanceResult, "r
 }
 
 export function OperationsTab() {
-  // Only the operator's CHOICE is state; the list and the selected object are both
-  // calculated during render from it. `useAllConnections` is read here, above the
+  // The id of the connection shown is state (`shownId` below: the operator's pick, or the
+  // connection the tab opened on); the list and the selected object are both calculated
+  // during render from it. `useAllConnections` is read here, above the
   // hooks that take `selectedConnection` as an argument, because the derivation has
   // to happen before they run.
   const { connections } = useAllConnections();
-  const [selectedId, setSelectedId] = useState<string | null>(() => storage.getActiveConnectionId());
-  // The explicit length check rather than `?? connections[0] ?? null`:
-  // noUncheckedIndexedAccess is off, so `connections[0]` types as non-optional and a
-  // bare `??` chain would claim this can never be null while being undefined on an
-  // empty list.
-  const selectedConnection =
-    connections.find((c) => c.id === selectedId) ?? (connections.length > 0 ? connections[0] : null);
+  // The stored active connection is read once, at mount, and seeds the default.
+  const [savedId] = useState(() => storage.getActiveConnectionId());
+  // The id of the connection the tab shows, whether the operator picked it or the tab opened on it. It is held while
+  // that connection is listed, whatever its type: a later list that names no provider for it draws it as unavailable
+  // with the refusal (FND-1), so the tab never moves the maintenance target to another database by itself. Only a
+  // connection that leaves the list is replaced, by `defaultConnection`, which skips any whose type names no provider.
+  const [shownId, setShownId] = useState<string | null>(null);
+  const engineCatalog = useEngineCatalog();
+  const selectedConnection = shownConnection(engineCatalog, connections, shownId, savedId);
+  // Adjusting state during render, as SavedQueries does for its refresh trigger: the id recorded is the one drawn.
+  if (selectedConnection !== null && selectedConnection.id !== shownId) setShownId(selectedConnection.id);
+  const selectedRefusal = selectedConnection === null ? null : engineRefusal(engineCatalog, selectedConnection.type);
+  // The monitoring panels the connection's engine offers (FND-4), read from its entry in the served catalog: its
+  // package's declared panels. Read only for a served engine: the refusal above answers any
+  // other. A Sessions or Tables card is drawn only for a panel the engine offers.
+  const monitoringOffer =
+    selectedConnection !== null && selectedRefusal === null
+      ? servedEngine(engineCatalog, selectedConnection.type).client.monitoring
+      : null;
+  // An engine that offers no panel has nothing for the monitoring read to fetch, and a package whose session offers no
+  // panel call refuses the read by name, so the hook below is told not to read the panels. It still holds the
+  // connection: the manifest validator and `defineProvider` admit an engine that lists maintenance with no panel, and
+  // its whole-database cards run through the hook. Its kill needs no guard here, since the Terminate control is drawn
+  // only on the session list, a panel.
+  const offersNoPanel =
+    monitoringOffer !== null && Object.values(monitoringOffer).every((state) => state === "not-offered");
+  // The saved active connection, when the first list names no provider for its type, is not replaced in silence: the
+  // notice is decided once, on the first list, and raised by the effect below (FND-1).
+  const [savedNotice, setSavedNotice] = useState<UnavailableNotice | null | undefined>(undefined);
+  if (savedNotice === undefined && connections.length > 0)
+    setSavedNotice(savedConnectionNotice(engineCatalog, connections, savedId));
   const [operationLog, setOperationLog] = useState<OperationLogEntry[]>([]);
-  const [confirmKill, setConfirmKill] = useState<ActiveSessionDetails | null>(null);
+  // Each pending confirmation below records the connection shown when it opened (`raisedOn`), and its confirm handler
+  // sends nothing when the tab shows another one by then: a held connection that leaves the list is replaced during
+  // render with no act of the operator, so the dialog's answer was given about the first (U203).
+  const [confirmKill, setConfirmKill] = useState<{ session: ActiveSessionDetails; raisedOn: RaisedOn | null } | null>(
+    null,
+  );
   const confirmKillReturnFocus = useReturnFocus();
   const [killingPid, setKillingPid] = useState<number | string | null>(null);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
@@ -299,11 +347,29 @@ export function OperationsTab() {
   const [typedDialog, setTypedDialog] = useState<TypedDialogOpening | null>(null);
   const [typedDialogOpenings, setTypedDialogOpenings] = useState(0);
   // A whole-database run waiting for its confirmation (#1438), with the name its card gave it.
-  const [confirmGlobal, setConfirmGlobal] = useState<{ type: MaintenanceOperation; name: string } | null>(null);
+  const [confirmGlobal, setConfirmGlobal] = useState<{
+    type: MaintenanceOperation;
+    name: string;
+    raisedOn: RaisedOn | null;
+  } | null>(null);
   const confirmGlobalReturnFocus = useReturnFocus();
   // A per-row operation's dialog, keyed per opening the same way (spec 3.11).
-  const [entityDialog, setEntityDialog] = useState<EntityDialogOpening | null>(null);
+  const [entityDialog, setEntityDialog] = useState<(EntityDialogOpening & { raisedOn: RaisedOn | null }) | null>(null);
   const [entityDialogOpenings, setEntityDialogOpenings] = useState(0);
+  // A confirmation asks about the connection it was opened on. When the tab draws no sections, with no connection or
+  // with one whose type names no provider (FND-1), the dialogs are not drawn either, so each pending confirmation is
+  // dropped here, during render as for `shownId`: kept, it would open again over the next connection picked. One still
+  // drawn over another connection is refused when it is confirmed (`refusedConfirmation`).
+  const drawsSections = selectedConnection !== null && selectedRefusal === null;
+  if (
+    !drawsSections &&
+    (confirmKill !== null || confirmGlobal !== null || typedDialog !== null || entityDialog !== null)
+  ) {
+    setConfirmKill(null);
+    setConfirmGlobal(null);
+    setTypedDialog(null);
+    setEntityDialog(null);
+  }
 
   /*
     The object an Explorer deep link named (`onOpenMaintenance("tables", object.path)` →
@@ -318,7 +384,7 @@ export function OperationsTab() {
 
     The list this page renders is per schema and per table, so the LAST segment is the row's
     name and the one above it is the container the row declares as `schemaName` - the schema
-    on PostgreSQL, Oracle and SQL Server, the database on MySQL. A row is marked only when
+    on some engines, the database on others. A row is marked only when
     both agree; an address whose container this engine spells differently marks nothing,
     which is the honest answer where the alternative is marking a row the operator did not
     ask for.
@@ -339,7 +405,7 @@ export function OperationsTab() {
   // would put the dead buttons back on exactly the connections this gate is for.
   const { metadata, error: metadataError } = useProviderMetadata(selectedConnection);
 
-  // Redis and the embedded engine declare `tablesAreDerivedGroupings`: their rows
+  // An engine that declares `tablesAreDerivedGroupings`: their rows
   // are key-prefix/namespace groupings, not addressable tables, so a Tables panel
   // there could only ever read "Tables (0)". Both the request and the panel hang
   // off that one capability — the same one TableItem reads — rather than a new
@@ -367,13 +433,19 @@ export function OperationsTab() {
     error: catalogsError,
     retry: retryCatalogs,
   } = useCatalogs(selectedConnection, metadata?.capabilities);
-  const [pickedCatalog, setPickedCatalog] = useState<string | null>(null);
+  // The database the operator picked, with the connection it was picked on. It is read only while that connection is
+  // shown: a held connection that leaves the list is replaced during render, and the replacement reads its own
+  // database, never one of the connection before it (U206). Read by id, so no render computes another connection's
+  // database, not even one React discards while `shownId` is adjusted.
+  const [pickedCatalog, setPickedCatalog] = useState<{ connectionId: string; catalog: string } | null>(null);
+  const pickedHere =
+    pickedCatalog !== null && pickedCatalog.connectionId === selectedConnection?.id ? pickedCatalog.catalog : undefined;
   const linkedCatalog =
     metadata === null || deepLinkedPath === null ? undefined : catalogOfPath(metadata.capabilities, deepLinkedPath);
   const catalog =
-    pickedCatalog ?? (linkedCatalog !== undefined && catalogs.includes(linkedCatalog) ? linkedCatalog : storedCatalog);
-  const chooseCatalog = (next: string) => {
-    setPickedCatalog(next);
+    pickedHere ?? (linkedCatalog !== undefined && catalogs.includes(linkedCatalog) ? linkedCatalog : storedCatalog);
+  const chooseCatalog = (connectionId: string, next: string) => {
+    setPickedCatalog({ connectionId, catalog: next });
     setCatalog(next);
   };
   // Nothing is read before the database is known, nor while the declaration that says whether
@@ -385,7 +457,7 @@ export function OperationsTab() {
       : declaresCatalogSessions(metadata.capabilities) && catalog === undefined);
 
   const { data, loading, error, refresh, killSession, runMaintenanceOutcome, maintenanceReport, previewMaintenance } =
-    useMonitoringData(waitingForCatalog ? null : selectedConnection, monitoringOptions, catalog);
+    useMonitoringData(waitingForCatalog ? null : selectedConnection, monitoringOptions, catalog, !offersNoPanel);
   // Both maintenance surfaces ask ONE question - `maintenanceControl` in
   // src/lib/db/types.ts - so that neither can offer a control the other's engine
   // rejects. `capabilities` may be undefined here (provider-meta in flight, or its
@@ -393,8 +465,8 @@ export function OperationsTab() {
   //
   // The maintenance half comes from the monitoring payload when it carries one (#1387): that is
   // read off the CONNECTED provider, which measured what this server accepts, where provider-meta
-  // answers the type id's declaration and so offered PostgreSQL's and MySQL's whole sets to
-  // CockroachDB, RisingWave, TiDB and the rest.
+  // answers the type id's declaration and so offered an engine's whole set to every
+  // wire-compatible server that connects through it.
   const declaredCapabilities = metadata?.capabilities;
   const connectedMaintenance = data?.maintenance;
   const capabilities = useMemo(
@@ -407,26 +479,26 @@ export function OperationsTab() {
   const offersTerminate = offersSessionTermination(capabilities);
   // The six analyze/vacuum global ProviderLabels fields were declared, set by
   // seven providers, and read by no component, so every engine rendered
-  // Postgres's query-planner copy (#427).
+  // one engine's query-planner copy (#427).
   //
   // Which card each provider's wording reaches follows from the gates below, not from
   // the labels: the analyze card renders wherever `analyze` has a whole-database form,
-  // so Redis says "Server Info" and MongoDB "Validate Collections", while the vacuum
-  // card follows `vacuumActionOperation` and now reaches SQL Server's, Oracle's and
-  // MySQL's own wording too.
+  // so each engine's own analyze wording shows there, while the vacuum card follows
+  // `vacuumActionOperation` and now reaches the engines that point that wording at
+  // another operation too.
   //
   // The `??` fallbacks stay: `metadata` may carry capabilities without labels.
   const labels = metadata?.labels;
   // The vacuum CARD is the provider's vacuum wording, and four engines point that
   // wording at an operation that is not `vacuum` (`vacuumActionOperation`, #U9). It is
   // the operation - not the label - that decides whether the card renders and what the
-  // button sends: gating the card on the literal `vacuum` is what kept SQL Server's,
-  // Oracle's, MySQL's and ClickHouse's own words written and never shown, and sending
+  // button sends: gating the card on the literal `vacuum` is what kept those four
+  // engines' own words written and never shown, and sending
   // `vacuum` to any of those four is a 400 from /api/db/maintenance.
   const vacuumOperation = labels?.vacuumActionOperation ?? "vacuum";
   // One card per operation the gate offers globally with a `title`, in declaration order and in the provider's own
   // words (#1089, section 7.2). Keyed on the title, not on "offered globally with no card of its own": that rule
-  // would give cards to DuckDB's optimize and to the global check of SQL Server, SQLite, libSQL and MySQL, and a
+  // would give cards to one engine's optimize and to the global check of four others, and a
   // kill card with no target to every engine on the base default, none of which asked for one.
   const declaredCards = [...new Set(capabilities?.maintenanceOperations ?? [])].flatMap((type): DeclaredCard[] => {
     const control = maintenanceControl(capabilities, type, "global");
@@ -457,6 +529,21 @@ export function OperationsTab() {
   };
   // Declared cards count: an engine may offer none of the operations the three worded cards send.
   const anyMaintenance = globalAnalyze || globalVacuum || globalReindex || declaredCards.length > 0;
+  const drawsTablesCard = rowsAreAddressable && monitoringOffer?.tables === "offered";
+  const drawsSessionsCard = monitoringOffer?.activeSessions === "offered";
+  // With no maintenance and neither card the page would hold only the connection picker, so it says why. Each claim is
+  // read from what decides it: "no maintenance" from known capabilities (`metadata` is null while provider-meta is in
+  // flight or has failed, and then nothing is claimed), "no session list" and "no table statistics" from the engine's
+  // offer. An engine that offers table statistics whose rows are derived groupings gets its own sentence, because the
+  // Tables card is withheld there for that reason and not because the engine offers none.
+  const noMaintenanceKnown = metadata !== null && !anyMaintenance && !drawsSessionsCard;
+  const nothingOffered = noMaintenanceKnown && monitoringOffer?.tables === "not-offered";
+  const derivedTablesOnly = noMaintenanceKnown && monitoringOffer?.tables === "offered" && !rowsAreAddressable;
+  // A failed provider-meta read (`metadata` is then null) withholds every maintenance control, so the page names that
+  // failure; what the engine's catalog entry says it does not offer still holds, since provider-meta does not answer
+  // it.
+  const capabilitiesFailed = metadataError !== null;
+  const noPanelsOffered = !drawsSessionsCard && monitoringOffer?.tables === "not-offered";
 
   // The per-row controls, in the provider's own words: the tab's own candidates, then every declared operation outside
   // `MaintenanceType` that runs on one row, in declaration order and under a generic icon (spec 3.11).
@@ -478,13 +565,35 @@ export function OperationsTab() {
   const readOnly = selectedConnection?.readOnly === true;
   const tableActions = readOnly ? [] : declaredTableActions;
   // The section's own line already explains the missing controls wherever it is drawn. An engine whose only
-  // operations run on one row (Milvus's Load and Release) draws no such section, so the rows say it themselves.
+  // operations run on one row (a vector engine's Load and Release) draws no such section, so the rows say it themselves.
   const rowsSayReadOnly = readOnly && !anyMaintenance && declaredTableActions.length > 0;
+
+  const { toast } = useToast();
+
+  // The id makes a second run of this effect, as React's development mode does, replace the notice instead of adding one.
+  useEffect(() => {
+    if (savedNotice) toast({ ...savedNotice, variant: "destructive", id: "saved-connection-unavailable" });
+  }, [savedNotice, toast]);
+
+  // The connection a confirmation opened now is raised on. The confirmation controls are drawn only with the sections,
+  // so a connection is shown whenever one opens; the type still allows none, and `confirmationRefusal` answers that.
+  const shownRaisedOn = (): RaisedOn | null => (selectedConnection === null ? null : raisedOn(selectedConnection));
+  // Why a confirmation raised on `raised` must not run on the connection shown now, or null when it may.
+  const refusedConfirmation = (raised: RaisedOn | null): string | null =>
+    confirmationRefusal(raised, selectedConnection);
 
   const handleConnectionChange = (id: string) => {
     const conn = connections.find((c) => c.id === id);
-    if (conn) setSelectedId(conn.id);
-    // A database picked for one connection is not a database of the next.
+    // A pick of a connection whose type names no provider is refused by name and changes
+    // nothing, with the notice the editor raises for the same pick (FND-1).
+    const refusal = conn === undefined ? null : engineRefusal(engineCatalog, conn.type);
+    if (conn !== undefined && refusal !== null) {
+      toast({ ...unavailableConnectionNotice(conn, refusal.sentence), variant: "destructive" });
+      return;
+    }
+    if (conn) setShownId(conn.id);
+    // A database picked for one connection is not a database of the next. The pick is also read only on its own
+    // connection (`pickedHere`), which covers a replacement the operator did not make.
     setPickedCatalog(null);
   };
 
@@ -550,45 +659,63 @@ export function OperationsTab() {
   const handleRunMaintenance = async (type: MaintenanceOperation, target?: string, container?: string) => {
     const typedCard = target === undefined ? declaredCards.find((card) => card.type === type && card.typed) : undefined;
     if (typedCard !== undefined) {
-      setTypedDialog({ card: typedCard, open: true, key: typedDialogOpenings });
+      setTypedDialog({ card: typedCard, open: true, key: typedDialogOpenings, raisedOn: shownRaisedOn() });
       setTypedDialogOpenings(typedDialogOpenings + 1);
       return;
     }
     // A whole-database run asks first (#1438). The cards warn that these operations are
-    // resource-intensive, and on PostgreSQL "Run Reindex" is REINDEX DATABASE, which locks every
+    // resource-intensive, and on one engine "Run Reindex" is REINDEX DATABASE, which locks every
     // table; terminating one session already asked, and these sent on the first click.
     if (target === undefined) {
-      setConfirmGlobal({ type, name: globalNames[type] ?? type.toUpperCase() });
+      setConfirmGlobal({ type, name: globalNames[type] ?? type.toUpperCase(), raisedOn: shownRaisedOn() });
       return;
     }
     const entity = entityRequest(capabilities, type, target, container);
     if (entity !== null) {
-      setEntityDialog({ request: entity, open: true, key: entityDialogOpenings });
+      setEntityDialog({ request: entity, open: true, key: entityDialogOpenings, raisedOn: shownRaisedOn() });
       setEntityDialogOpenings(entityDialogOpenings + 1);
       return;
     }
     await runMaintenanceNow(type, target, container);
   };
 
-  // The whole-database confirmation's own button (#1438): the run it was opened for, once.
+  // A plain confirmation closes on its own button, so a refusal is said in a notification, and the Operation Log
+  // records nothing, since nothing was sent.
+  const raiseRefusal = (refusal: string) => {
+    toast({ title: CONFIRMATION_REFUSED_TITLE, description: refusal, variant: "destructive" });
+  };
+
+  // The whole-database confirmation's own button (#1438): the run it was opened for, once, and only on the connection
+  // it was opened on.
   const handleConfirmGlobal = async () => {
     if (!confirmGlobal) return;
     setConfirmGlobal(null);
+    const refusal = refusedConfirmation(confirmGlobal.raisedOn);
+    if (refusal !== null) {
+      raiseRefusal(refusal);
+      return;
+    }
     await runMaintenanceNow(confirmGlobal.type);
   };
 
   const handleKillClick = (session: ActiveSessionDetails) => {
-    setConfirmKill(session);
+    setConfirmKill({ session, raisedOn: shownRaisedOn() });
   };
 
   const handleConfirmKill = async () => {
     if (!confirmKill) return;
-    setKillingPid(confirmKill.pid);
+    const { session } = confirmKill;
     setConfirmKill(null);
+    const refusal = refusedConfirmation(confirmKill.raisedOn);
+    if (refusal !== null) {
+      raiseRefusal(refusal);
+      return;
+    }
+    setKillingPid(session.pid);
     const start = Date.now();
-    const success = await killSession(confirmKill.pid);
+    const success = await killSession(session.pid);
     const duration = Date.now() - start;
-    addLogEntry("KILL", `PID:${confirmKill.pid}`, success ? "success" : "failure", duration);
+    addLogEntry("KILL", `PID:${session.pid}`, success ? "success" : "failure", duration);
     setKillingPid(null);
   };
 
@@ -628,7 +755,7 @@ export function OperationsTab() {
     tablesUnavailable !== undefined || (tables.length === 0 && (data?.overview?.tableCount ?? 0) > 0);
 
   // What the rows are, when the provider says they are only part of the database (#1085 6.2), read
-  // the way the monitoring `TablesTab` reads it. The Prometheus list is the metrics with the most head
+  // the way the monitoring `TablesTab` reads it. A metrics engine's list is the metrics with the most head
   // series, so "Tables (50)" read as the database's own count, and a filter for a metric outside the
   // list said no table was found. Only over a list that is there: a refused read, or an empty list
   // beside a counted overview, has nothing to scope and keeps the rendering below.
@@ -679,6 +806,36 @@ export function OperationsTab() {
     }
   };
 
+  // The connection picker, drawn above the sections, and alone above the states that draw no section: no connection can
+  // be selected, or the one shown names no provider. Refresh and the database select act on a connection that can be
+  // read, so they are drawn only with the sections.
+  const connectionPicker = (
+    <Select value={selectedConnection?.id || ""} onValueChange={handleConnectionChange}>
+      <SelectTrigger className="w-full sm:w-[280px] bg-panel border-hairline-strong text-fg-secondary">
+        <SelectValue placeholder="Select connection">
+          {selectedConnection && (
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 flex-shrink-0" />
+              <span className="truncate">{selectedConnection.name}</span>
+              <ConnectionTypeLabel type={selectedConnection.type} className="text-fg-muted hidden sm:inline" />
+            </div>
+          )}
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        {connections.map((conn) => (
+          <SelectItem key={conn.id} value={conn.id}>
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4" />
+              <span>{conn.name}</span>
+              <ConnectionTypeLabel type={conn.type} />
+            </div>
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+
   if (connections.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center">
@@ -689,52 +846,64 @@ export function OperationsTab() {
     );
   }
 
+  // Connections are listed, and a provider can open none of them (FND-1): the picker lists them as unavailable, and no
+  // section is drawn for a connection that was never read.
+  if (selectedConnection === null) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center">{connectionPicker}</div>
+        <div className="flex flex-col items-center justify-center p-12 text-center">
+          <Database className="h-12 w-12 text-fg-faint mb-4" />
+          <h3 className="text-lg font-semibold text-fg-secondary mb-2">No Connection Selected</h3>
+          <p className="text-fg-muted text-sm">No listed connection can be opened in this Studio.</p>
+        </div>
+      </div>
+    );
+  }
+
+  // The connection shown names no provider since a later list (FND-1): its refusal is drawn in place of the sections,
+  // so no data read before it, and no action, is offered for it.
+  if (selectedRefusal !== null) {
+    return (
+      <div className="space-y-6">
+        <div className="flex items-center">{connectionPicker}</div>
+        <div className="flex flex-col items-center justify-center p-12 text-center">
+          <Database className="h-12 w-12 text-fg-faint mb-4" />
+          <h3 className="text-lg font-semibold text-fg-secondary mb-2">Connection Unavailable</h3>
+          <p className="text-fg-muted text-sm">{selectedRefusal.sentence}</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Built here, where a connection is shown, so a database picked is recorded with the connection it was picked on.
+  const connectionSelector = (
+    <div className="flex items-center justify-between">
+      {connectionPicker}
+      <CatalogSelect
+        catalogs={catalogs}
+        value={catalog}
+        onChange={(next) => chooseCatalog(selectedConnection.id, next)}
+        className="h-9 w-full sm:w-[220px] ml-2 bg-panel border-hairline-strong text-fg-secondary"
+      />
+      <Button
+        variant="ghost"
+        size="sm"
+        className="h-8 text-fg-muted hover:text-fg-secondary"
+        // A refused database list holds every read, so Refresh lists the databases again (#1530).
+        onClick={catalogsError === null ? refresh : retryCatalogs}
+        disabled={loading}
+      >
+        <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${loading ? "animate-spin" : ""}`} />
+        Refresh
+      </Button>
+    </div>
+  );
+
   return (
     <div className="space-y-6">
       {/* Connection Selector */}
-      <div className="flex items-center justify-between">
-        <Select value={selectedConnection?.id || ""} onValueChange={handleConnectionChange}>
-          <SelectTrigger className="w-full sm:w-[280px] bg-panel border-hairline-strong text-fg-secondary">
-            <SelectValue placeholder="Select connection">
-              {selectedConnection && (
-                <div className="flex items-center gap-2">
-                  <Database className="h-4 w-4 flex-shrink-0" />
-                  <span className="truncate">{selectedConnection.name}</span>
-                  <span className="text-xs text-fg-muted hidden sm:inline">({selectedConnection.type})</span>
-                </div>
-              )}
-            </SelectValue>
-          </SelectTrigger>
-          <SelectContent>
-            {connections.map((conn) => (
-              <SelectItem key={conn.id} value={conn.id}>
-                <div className="flex items-center gap-2">
-                  <Database className="h-4 w-4" />
-                  <span>{conn.name}</span>
-                  <span className="text-xs text-muted-foreground">({conn.type})</span>
-                </div>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <CatalogSelect
-          catalogs={catalogs}
-          value={catalog}
-          onChange={chooseCatalog}
-          className="h-9 w-full sm:w-[220px] ml-2 bg-panel border-hairline-strong text-fg-secondary"
-        />
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-8 text-fg-muted hover:text-fg-secondary"
-          // A refused database list holds every read, so Refresh lists the databases again (#1530).
-          onClick={catalogsError === null ? refresh : retryCatalogs}
-          disabled={loading}
-        >
-          <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${loading ? "animate-spin" : ""}`} />
-          Refresh
-        </Button>
-      </div>
+      {connectionSelector}
 
       {(catalogsError ?? error) && !data && (
         <div className="rounded-xl border border-danger-tint/20 bg-danger-tint/5 p-4 text-danger text-sm">
@@ -743,7 +912,7 @@ export function OperationsTab() {
       )}
 
       {/* Global Operations — hidden entirely where not one operation has a
-          whole-database form. On Couchbase every operation needs a keyspace, so this
+          whole-database form. Where every operation needs a keyspace, this
           section is absent rather than three cards that answer "requires a
           target" (#496). */}
       {anyMaintenance && selectedConnection?.readOnly !== true && (
@@ -885,265 +1054,303 @@ export function OperationsTab() {
 
       {maintenanceReport && <MaintenanceResultTable report={maintenanceReport} />}
 
+      {nothingOffered && (
+        <p className="text-sm text-fg-muted" data-testid="operations-nothing-offered">
+          This engine offers no maintenance, no session list and no table statistics in LibreDB Studio.
+        </p>
+      )}
+
+      {capabilitiesFailed && (
+        <div className="text-sm text-fg-muted" data-testid="operations-capabilities-unavailable">
+          <p>Maintenance is withheld because this engine&apos;s capabilities could not be read.</p>
+          <p className="text-xs break-words" data-testid="operations-capabilities-unavailable-message">
+            {metadataError}
+          </p>
+        </div>
+      )}
+
+      {capabilitiesFailed && noPanelsOffered && (
+        <p className="text-sm text-fg-muted" data-testid="operations-no-panels-offered">
+          This engine offers no session list and no table statistics in LibreDB Studio.
+        </p>
+      )}
+
+      {derivedTablesOnly && (
+        <p className="text-sm text-fg-muted" data-testid="operations-derived-tables-only">
+          This engine offers no maintenance and no session list in LibreDB Studio. Its table statistics group keys
+          rather than name tables, so they are drawn on the Monitoring dashboard&apos;s Tables tab and not here.
+        </p>
+      )}
+
       {/* Tables + Sessions Split */}
-      <div className="grid gap-6 md:grid-cols-2">
-        {/* Table Operations — absent where the provider's rows are derived groupings */}
-        {rowsAreAddressable && (
-          <div className="rounded-xl border border-hairline bg-panel">
-            <div className="p-4 border-b border-hairline flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Table2 className="w-4 h-4 text-brand" />
-                <span className="text-xs font-bold text-fg-secondary">
-                  {tablesUnavailable ? "Tables" : `${listNoun} (${tables.length})`}
-                </span>
+      {(drawsTablesCard || drawsSessionsCard) && (
+        <div className="grid gap-6 md:grid-cols-2">
+          {/* Table Operations: absent where the provider's rows are derived groupings, or the engine offers no table
+            statistics */}
+          {drawsTablesCard && (
+            <div className="rounded-xl border border-hairline bg-panel">
+              <div className="p-4 border-b border-hairline flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Table2 className="w-4 h-4 text-brand" />
+                  <span className="text-xs font-bold text-fg-secondary">
+                    {tablesUnavailable ? "Tables" : `${listNoun} (${tables.length})`}
+                  </span>
+                </div>
+                <Input
+                  placeholder="Filter..."
+                  value={tableSearch}
+                  onChange={(e) => setTableSearch(e.target.value)}
+                  className="w-[140px] h-7 text-xs bg-raised border-hairline-strong"
+                />
               </div>
-              <Input
-                placeholder="Filter..."
-                value={tableSearch}
-                onChange={(e) => setTableSearch(e.target.value)}
-                className="w-[140px] h-7 text-xs bg-raised border-hairline-strong"
-              />
-            </div>
-            {/* Outside the scrolling list, so it heads every row however far the list is scrolled. */}
-            {listScope !== undefined && (
-              <p
-                className="px-4 py-2 border-b border-hairline text-xs text-fg-muted"
-                data-testid="operations-tables-list-scope"
-              >
-                {listScope}
-              </p>
-            )}
-            <div className="max-h-[350px] overflow-y-auto">
-              {loading && tables.length === 0 ? (
-                <div className="p-4 space-y-2">
-                  {[...Array(5)].map((_, i) => (
-                    <Skeleton key={i} className="h-10 w-full bg-overlay" />
-                  ))}
-                </div>
-              ) : visibleTables.length === 0 ? (
-                <div className="p-8 text-center text-fg-subtle text-sm" data-testid="operations-tables-empty">
-                  {/* A filter that matched none of a partial list saw only the listed rows, and a
+              {/* Outside the scrolling list, so it heads every row however far the list is scrolled. */}
+              {listScope !== undefined && (
+                <p
+                  className="px-4 py-2 border-b border-hairline text-xs text-fg-muted"
+                  data-testid="operations-tables-list-scope"
+                >
+                  {listScope}
+                </p>
+              )}
+              <div className="max-h-[350px] overflow-y-auto">
+                {loading && tables.length === 0 ? (
+                  <div className="p-4 space-y-2">
+                    {[...Array(5)].map((_, i) => (
+                      <Skeleton key={i} className="h-10 w-full bg-overlay" />
+                    ))}
+                  </div>
+                ) : visibleTables.length === 0 ? (
+                  <div className="p-8 text-center text-fg-subtle text-sm" data-testid="operations-tables-empty">
+                    {/* A filter that matched none of a partial list saw only the listed rows, and a
                       table outside them may match, so it must not say no table was found. */}
-                  {tablesUnavailable ??
-                    (listScope !== undefined && tables.length > 0
-                      ? "No listed table matches the filter."
-                      : "No tables found.")}
-                </div>
-              ) : (
-                <div className="divide-y divide-hairline">
-                  {visibleTables.map((table) => (
-                    <div
-                      key={`${table.schemaName}.${table.tableName}`}
-                      data-selected={isDeepLinkedRow(table) ? "true" : undefined}
-                      className={`group flex items-center justify-between px-4 py-2 hover:bg-fill transition-colors ${
-                        isDeepLinkedRow(table) ? "bg-fill" : ""
-                      }`}
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-baseline min-w-0 text-sm font-medium text-fg-secondary">
-                          {/* A row with no schema (a Prometheus metric, a search index) prints its bare name. */}
-                          {table.schemaName !== "" && (
-                            <>
-                              <span className="shrink-0 text-fg-muted">{table.schemaName}</span>
-                              <span className="shrink-0 text-fg-subtle">.</span>
-                            </>
-                          )}
-                          <span className="truncate max-w-[160px]">{table.tableName}</span>
-                        </div>
-                        <div className="flex items-center gap-2 text-xs text-fg-muted">
-                          {table.addressed ? (
-                            <span data-testid="operations-addressed-unmeasured">Not measured</span>
-                          ) : (
-                            <>
-                              {/* Dropped whole, separator included, where the catalog published no
-                                  estimate - CockroachDB's NULL `reltuples` (#1540). */}
-                              {table.rowCount !== undefined && (
-                                <>
-                                  <span className="font-mono">{table.rowCount.toLocaleString()} rows</span>
-                                  <span>-</span>
-                                </>
-                              )}
-                              <span className="font-mono">{table.tableSize}</span>
-                              {(table.bloatRatio ?? 0) > 10 && (
-                                <Badge
-                                  variant="outline"
-                                  className="text-[0.625rem] text-hue-yellow border-hue-yellow-tint/20 h-4"
-                                >
-                                  {(table.bloatRatio ?? 0).toFixed(0)}% bloat
-                                </Badge>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                        {tableActions.map(({ type, label, Icon, hover }) => (
-                          <Button
-                            key={type}
-                            size="icon"
-                            variant="ghost"
-                            className={`w-7 h-7 text-fg-muted ${hover}`}
-                            title={label}
-                            onClick={() => handleRunMaintenance(type, table.tableName, table.schemaName)}
-                            disabled={!!actionLoading}
-                          >
-                            {actionLoading === `${type}-${table.tableName}` ? (
-                              <LoaderCircle className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Icon className="w-3 h-3" />
+                    {tablesUnavailable ??
+                      (listScope !== undefined && tables.length > 0
+                        ? "No listed table matches the filter."
+                        : "No tables found.")}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-hairline">
+                    {visibleTables.map((table) => (
+                      <div
+                        key={`${table.schemaName}.${table.tableName}`}
+                        data-selected={isDeepLinkedRow(table) ? "true" : undefined}
+                        className={`group flex items-center justify-between px-4 py-2 hover:bg-fill transition-colors ${
+                          isDeepLinkedRow(table) ? "bg-fill" : ""
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-baseline min-w-0 text-sm font-medium text-fg-secondary">
+                            {/* A row with no schema (a metric, a search index) prints its bare name. */}
+                            {table.schemaName !== "" && (
+                              <>
+                                <span className="shrink-0 text-fg-muted">{table.schemaName}</span>
+                                <span className="shrink-0 text-fg-subtle">.</span>
+                              </>
                             )}
-                          </Button>
-                        ))}
+                            <span className="truncate max-w-[160px]">{table.tableName}</span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-fg-muted">
+                            {table.addressed ? (
+                              <span data-testid="operations-addressed-unmeasured">Not measured</span>
+                            ) : (
+                              <>
+                                {/* Dropped whole, separator included, where the catalog published no
+                                  estimate - a NULL `reltuples` (#1540). */}
+                                {table.rowCount !== undefined && (
+                                  <>
+                                    <span className="font-mono">{table.rowCount.toLocaleString()} rows</span>
+                                    <span>-</span>
+                                  </>
+                                )}
+                                <span className="font-mono">{table.tableSize}</span>
+                                {(table.bloatRatio ?? 0) > 10 && (
+                                  <Badge
+                                    variant="outline"
+                                    className="text-[0.625rem] text-hue-yellow border-hue-yellow-tint/20 h-4"
+                                  >
+                                    {(table.bloatRatio ?? 0).toFixed(0)}% bloat
+                                  </Badge>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                          {tableActions.map(({ type, label, Icon, hover }) => (
+                            <Button
+                              key={type}
+                              size="icon"
+                              variant="ghost"
+                              className={`w-7 h-7 text-fg-muted ${hover}`}
+                              title={label}
+                              onClick={() => handleRunMaintenance(type, table.tableName, table.schemaName)}
+                              disabled={!!actionLoading}
+                            >
+                              {actionLoading === `${type}-${table.tableName}` ? (
+                                <LoaderCircle className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Icon className="w-3 h-3" />
+                              )}
+                            </Button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {rowsSayReadOnly && (
+                <p className="px-4 pb-4 text-xs text-fg-muted leading-relaxed" data-testid="operations-rows-read-only">
+                  {READ_ONLY_MAINTENANCE}
+                </p>
+              )}
+              {maintenanceUnreachable && (
+                <TableMaintenanceUnreachableNote
+                  actions={tableActions.map((a) => a.label)}
+                  missingTable={deepLinkRowMissing ? deepLinkedTable : null}
+                />
               )}
             </div>
-            {rowsSayReadOnly && (
-              <p className="px-4 pb-4 text-xs text-fg-muted leading-relaxed" data-testid="operations-rows-read-only">
-                {READ_ONLY_MAINTENANCE}
-              </p>
-            )}
-            {maintenanceUnreachable && (
-              <TableMaintenanceUnreachableNote
-                actions={tableActions.map((a) => a.label)}
-                missingTable={deepLinkRowMissing ? deepLinkedTable : null}
-              />
-            )}
-          </div>
-        )}
+          )}
 
-        {/* Session Manager */}
-        <div className="rounded-xl border border-hairline bg-panel">
-          <div className="p-4 border-b border-hairline">
-            <div className="flex items-center gap-2 mb-3">
-              <Users className="w-4 h-4 text-hue-green" />
-              <span className="text-xs font-bold text-fg-secondary">
-                {sessionsUnavailable ? "Sessions" : `Sessions (${sessions.length})`}
-              </span>
-            </div>
-            <div className="grid grid-cols-4 gap-2">
-              <div className="rounded-lg bg-fill p-2 text-center">
-                <div className="text-lg font-bold text-fg tabular-nums" data-testid="operations-session-stat-active">
-                  {activeCount}
+          {/* Session Manager: absent where the engine offers no session list */}
+          {drawsSessionsCard && (
+            <div className="rounded-xl border border-hairline bg-panel">
+              <div className="p-4 border-b border-hairline">
+                <div className="flex items-center gap-2 mb-3">
+                  <Users className="w-4 h-4 text-hue-green" />
+                  <span className="text-xs font-bold text-fg-secondary">
+                    {sessionsUnavailable ? "Sessions" : `Sessions (${sessions.length})`}
+                  </span>
                 </div>
-                <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Active</div>
-              </div>
-              <div className="rounded-lg bg-fill p-2 text-center">
-                <div className="text-lg font-bold text-fg tabular-nums" data-testid="operations-session-stat-idle">
-                  {idleCount}
+                <div className="grid grid-cols-4 gap-2">
+                  <div className="rounded-lg bg-fill p-2 text-center">
+                    <div
+                      className="text-lg font-bold text-fg tabular-nums"
+                      data-testid="operations-session-stat-active"
+                    >
+                      {activeCount}
+                    </div>
+                    <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Active</div>
+                  </div>
+                  <div className="rounded-lg bg-fill p-2 text-center">
+                    <div className="text-lg font-bold text-fg tabular-nums" data-testid="operations-session-stat-idle">
+                      {idleCount}
+                    </div>
+                    <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Idle</div>
+                  </div>
+                  <div className="rounded-lg bg-fill p-2 text-center">
+                    <div
+                      className={`text-lg font-bold tabular-nums ${highlighted(idleInTxCount) ? "text-hue-yellow" : "text-fg"}`}
+                      data-testid="operations-session-stat-in-tx"
+                    >
+                      {idleInTxCount}
+                    </div>
+                    <div className="text-[0.625rem] text-fg-muted uppercase font-bold">In TX</div>
+                  </div>
+                  <div className="rounded-lg bg-fill p-2 text-center">
+                    <div
+                      className={`text-lg font-bold tabular-nums ${highlighted(waitingCount) ? "text-hue-orange" : "text-fg"}`}
+                      data-testid="operations-session-stat-wait"
+                    >
+                      {waitingCount}
+                    </div>
+                    <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Wait</div>
+                  </div>
                 </div>
-                <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Idle</div>
               </div>
-              <div className="rounded-lg bg-fill p-2 text-center">
-                <div
-                  className={`text-lg font-bold tabular-nums ${highlighted(idleInTxCount) ? "text-hue-yellow" : "text-fg"}`}
-                  data-testid="operations-session-stat-in-tx"
-                >
-                  {idleInTxCount}
-                </div>
-                <div className="text-[0.625rem] text-fg-muted uppercase font-bold">In TX</div>
-              </div>
-              <div className="rounded-lg bg-fill p-2 text-center">
-                <div
-                  className={`text-lg font-bold tabular-nums ${highlighted(waitingCount) ? "text-hue-orange" : "text-fg"}`}
-                  data-testid="operations-session-stat-wait"
-                >
-                  {waitingCount}
-                </div>
-                <div className="text-[0.625rem] text-fg-muted uppercase font-bold">Wait</div>
-              </div>
-            </div>
-          </div>
-          <div className="max-h-[280px] overflow-y-auto">
-            {loading && sessions.length === 0 ? (
-              <div className="p-4 space-y-2">
-                {[...Array(4)].map((_, i) => (
-                  <Skeleton key={i} className="h-10 w-full bg-overlay" />
-                ))}
-              </div>
-            ) : sessions.length === 0 ? (
-              <div className="p-8 text-center text-fg-subtle text-sm" data-testid="operations-sessions-empty">
-                {/* The order is deliberate: `sessionsUnavailable` is set only when the
-                    READ failed, while `sessionsEmptyState` explains an engine that
-                    publishes no session list at all (#518). */}
-                {sessionsUnavailable ?? labels?.sessionsEmptyState ?? "No active sessions found."}
-              </div>
-            ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow className="border-hairline hover:bg-transparent">
-                    <TableHead className="text-xs text-fg-muted font-bold uppercase w-[60px]">PID</TableHead>
-                    <TableHead className="text-xs text-fg-muted font-bold uppercase">User</TableHead>
-                    <TableHead className="text-xs text-fg-muted font-bold uppercase">State</TableHead>
-                    <TableHead className="text-xs text-fg-muted font-bold uppercase hidden md:table-cell">
-                      Query
-                    </TableHead>
-                    <TableHead className="text-xs text-fg-muted font-bold uppercase">Time</TableHead>
-                    <TableHead className="text-right text-xs text-fg-muted font-bold uppercase w-10">Act</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {sessions.map((session) => (
-                    <TableRow key={session.pid} className="group border-hairline hover:bg-fill">
-                      <TableCell className="font-mono text-xs text-fg-tertiary py-2">{session.pid}</TableCell>
-                      <TableCell className="py-2">
-                        <span className="text-xs text-fg-secondary truncate max-w-[80px] block">{session.user}</span>
-                      </TableCell>
-                      <TableCell className="py-2">{getStateBadge(session.state)}</TableCell>
-                      <TableCell className="font-mono text-xs text-fg-muted hidden md:table-cell py-2">
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <div className="max-w-[120px] truncate cursor-help">{session.query || "-"}</div>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" className="max-w-lg">
-                              <pre className="text-xs whitespace-pre-wrap">{session.query || "No query"}</pre>
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                      </TableCell>
-                      <TableCell className="py-2">
-                        <Badge
-                          variant={
-                            session.durationMs > 60000
-                              ? "destructive"
-                              : session.durationMs > 10000
-                                ? "outline"
-                                : "secondary"
-                          }
-                          className="text-[0.625rem]"
-                        >
-                          {session.duration}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-right py-2">
-                        {offersTerminate && session.terminable !== false && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-6 w-6 text-fg-subtle hover:text-danger hover:bg-danger-tint/10 opacity-0 group-hover:opacity-100 transition-all"
-                            onClick={() => handleKillClick(session)}
-                            aria-label={`Terminate session ${session.pid}`}
-                            disabled={killingPid === session.pid}
-                          >
-                            {killingPid === session.pid ? (
-                              <LoaderCircle className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Skull className="h-3 w-3" />
+              <div className="max-h-[280px] overflow-y-auto">
+                {loading && sessions.length === 0 ? (
+                  <div className="p-4 space-y-2">
+                    {[...Array(4)].map((_, i) => (
+                      <Skeleton key={i} className="h-10 w-full bg-overlay" />
+                    ))}
+                  </div>
+                ) : sessions.length === 0 ? (
+                  <div className="p-8 text-center text-fg-subtle text-sm" data-testid="operations-sessions-empty">
+                    {/* The order is deliberate: `sessionsUnavailable` is set only when the
+                    READ failed, while `sessionsEmptyState` says what an empty answer of
+                    the engine's offered list means. */}
+                    {sessionsUnavailable ?? labels?.sessionsEmptyState ?? "No active sessions found."}
+                  </div>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow className="border-hairline hover:bg-transparent">
+                        <TableHead className="text-xs text-fg-muted font-bold uppercase w-[60px]">PID</TableHead>
+                        <TableHead className="text-xs text-fg-muted font-bold uppercase">User</TableHead>
+                        <TableHead className="text-xs text-fg-muted font-bold uppercase">State</TableHead>
+                        <TableHead className="text-xs text-fg-muted font-bold uppercase hidden md:table-cell">
+                          Query
+                        </TableHead>
+                        <TableHead className="text-xs text-fg-muted font-bold uppercase">Time</TableHead>
+                        <TableHead className="text-right text-xs text-fg-muted font-bold uppercase w-10">Act</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {sessions.map((session) => (
+                        <TableRow key={session.pid} className="group border-hairline hover:bg-fill">
+                          <TableCell className="font-mono text-xs text-fg-tertiary py-2">{session.pid}</TableCell>
+                          <TableCell className="py-2">
+                            <span className="text-xs text-fg-secondary truncate max-w-[80px] block">
+                              {session.user}
+                            </span>
+                          </TableCell>
+                          <TableCell className="py-2">{getStateBadge(session.state)}</TableCell>
+                          <TableCell className="font-mono text-xs text-fg-muted hidden md:table-cell py-2">
+                            <TooltipProvider>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <div className="max-w-[120px] truncate cursor-help">{session.query || "-"}</div>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom" className="max-w-lg">
+                                  <pre className="text-xs whitespace-pre-wrap">{session.query || "No query"}</pre>
+                                </TooltipContent>
+                              </Tooltip>
+                            </TooltipProvider>
+                          </TableCell>
+                          <TableCell className="py-2">
+                            <Badge
+                              variant={
+                                session.durationMs > 60000
+                                  ? "destructive"
+                                  : session.durationMs > 10000
+                                    ? "outline"
+                                    : "secondary"
+                              }
+                              className="text-[0.625rem]"
+                            >
+                              {session.duration}
+                            </Badge>
+                          </TableCell>
+                          <TableCell className="text-right py-2">
+                            {offersTerminate && session.terminable !== false && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-6 w-6 text-fg-subtle hover:text-danger hover:bg-danger-tint/10 opacity-0 group-hover:opacity-100 transition-all"
+                                onClick={() => handleKillClick(session)}
+                                aria-label={`Terminate session ${session.pid}`}
+                                disabled={killingPid === session.pid}
+                              >
+                                {killingPid === session.pid ? (
+                                  <LoaderCircle className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Skull className="h-3 w-3" />
+                                )}
+                              </Button>
                             )}
-                          </Button>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            )}
-          </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Operation Log */}
       {operationLog.length > 0 && (
@@ -1194,13 +1401,13 @@ export function OperationsTab() {
             <AlertDialogTitle className="text-fg">Terminate Session?</AlertDialogTitle>
             <AlertDialogDescription className="text-fg-tertiary">
               Are you sure you want to terminate session{" "}
-              <span className="font-mono font-bold text-fg">{confirmKill?.pid}</span>
+              <span className="font-mono font-bold text-fg">{confirmKill?.session.pid}</span>
               ?
               <br />
               <br />
-              User: <span className="font-medium text-fg-secondary">{confirmKill?.user}</span>
+              User: <span className="font-medium text-fg-secondary">{confirmKill?.session.user}</span>
               <br />
-              State: <span className="font-medium text-fg-secondary">{confirmKill?.state}</span>
+              State: <span className="font-medium text-fg-secondary">{confirmKill?.session.state}</span>
               <br />
               <br />
               This action will forcefully end the connection and may cause data loss if the session has uncommitted
@@ -1219,8 +1426,8 @@ export function OperationsTab() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* A whole-database run's confirmation (#1438): the operation, the connection and the database, as the
-          Terminate dialog above names the session it will end. */}
+      {/* A whole-database run's confirmation (#1438): the operation, and the connection and database it was opened on,
+          as the Terminate dialog above names the session it will end. */}
       <AlertDialog open={!!confirmGlobal} onOpenChange={() => setConfirmGlobal(null)}>
         <AlertDialogContent className="bg-surface border-hairline-strong" {...confirmGlobalReturnFocus}>
           <AlertDialogHeader>
@@ -1230,11 +1437,11 @@ export function OperationsTab() {
               the whole database.
               <br />
               <br />
-              Connection: <span className="font-medium text-fg-secondary">{selectedConnection?.name}</span>
-              {selectedConnection?.database ? (
+              Connection: <span className="font-medium text-fg-secondary">{confirmGlobal?.raisedOn?.name}</span>
+              {confirmGlobal?.raisedOn?.database ? (
                 <>
                   <br />
-                  Database: <span className="font-medium text-fg-secondary">{selectedConnection.database}</span>
+                  Database: <span className="font-medium text-fg-secondary">{confirmGlobal.raisedOn.database}</span>
                 </>
               ) : null}
               <br />
@@ -1249,7 +1456,8 @@ export function OperationsTab() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* A declared card's typed confirmation (#1089, section 7.2): the connection's name, typed exactly. */}
+      {/* A declared card's typed confirmation (#1089, section 7.2): the name of the connection it was opened on, typed
+          exactly. A refusal is shown in the dialog, as every other refusal it answers. */}
       {typedDialog && (
         <TypedConfirmDialog
           key={typedDialog.key}
@@ -1257,12 +1465,14 @@ export function OperationsTab() {
           onOpenChange={(open) => !open && setTypedDialog(closedDialog)}
           title={typedDialog.card.title}
           description={typedDialog.card.description}
-          expected={selectedConnection?.name ?? ""}
+          expected={typedDialog.raisedOn?.name ?? ""}
           match="exact"
-          unavailable={selectedConnection?.name ? undefined : UNNAMED_CONNECTION}
+          unavailable={typedDialog.raisedOn?.name ? undefined : UNNAMED_CONNECTION}
           confirmLabel={typedDialog.card.title}
           destructive
           onConfirm={async () => {
+            const refusal = refusedConfirmation(typedDialog.raisedOn);
+            if (refusal !== null) return refusal;
             // The outcome is the notification and the operation log, as for every other control on this tab, so
             // the dialog closes once the request has answered, whatever it answered.
             await runMaintenanceNow(typedDialog.card.type);
@@ -1281,6 +1491,9 @@ export function OperationsTab() {
           request={entityDialog.request}
           loadPreview={previewMaintenance}
           onConfirm={async () => {
+            // A confirmation raised on another connection is refused in the dialog, which stays open on the sentence.
+            const refusal = refusedConfirmation(entityDialog.raisedOn);
+            if (refusal !== null) return refusal;
             // A run that was sent closes the dialog on the notification and the operation log, as every other control
             // on this tab ends. A refused one keeps it open on the route's own sentence.
             const { type, target, container } = entityDialog.request;

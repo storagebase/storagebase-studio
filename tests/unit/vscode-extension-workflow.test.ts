@@ -2,7 +2,7 @@
  * The VS Code extension's workflow invariants (docs/TOOLCHAIN.md, "VS Code extension").
  *
  * Each failure here is silent. A cache of the whole `.vscode-test/` also saves the e2e leg's VS Code profile, its
- * `user-data/` and `extensions/`, and restores it into every later run, fork pull requests included. An upload that
+ * `user-data/` and `extensions/`, and restores it into every later run. An upload that
  * finds no VSIX only warns. An npm install without its cache still passes, it just downloads the extension's
  * closure inside the required job on every run.
  */
@@ -77,10 +77,10 @@ describe("vscode-extension.yml", () => {
 });
 
 describe("the coexistence leg", () => {
-  // It downloads ms-mssql.mssql from the Marketplace, so it stays out of the pull request job (PR 14 decision 3).
+  // It downloads ms-mssql.mssql from the Marketplace, so it stays out of ci.yml's job (PR 14 decision 3).
   const subsetOf = (step: Step) => step.env?.LIBREDB_E2E_SUBSET;
 
-  test("never runs in the pull request job", () => {
+  test("never runs in ci.yml's job", () => {
     for (const job of Object.keys(extension.jobs)) {
       const subsets = steps(extension, job).map(subsetOf);
       expect(subsets).not.toContain("coexistence");
@@ -95,6 +95,60 @@ describe("the coexistence leg", () => {
     expect(leg[0]?.env?.LIBREDB_VSCODE_VERSION).toBeUndefined();
     const caches = job.filter((step) => step.uses?.startsWith("actions/cache@"));
     expect(caches.map((step) => step.with?.path)).toEqual(["vscode-extension/.vscode-test/vscode-*"]);
+  });
+});
+
+describe("the upgrade leg", () => {
+  // It downloads the published VSIX from the Marketplace, so it runs in the daily workflow and never in ci.yml's job.
+  const UPGRADE = "xvfb-run -a npm run test:upgrade";
+  const job = () => steps(daily, "upgrade");
+
+  test("never runs in ci.yml or the reusable workflow", () => {
+    for (const workflow of [extension, read("ci.yml")]) {
+      for (const name of Object.keys(workflow.jobs)) {
+        expect(steps(workflow, name).some((step) => step.run?.includes("test:upgrade"))).toBe(false);
+      }
+    }
+  });
+
+  test("runs daily and on manual dispatch, under xvfb-run, in a job of its own", () => {
+    expect(Object.keys(daily.on ?? {}).sort()).toEqual(["schedule", "workflow_dispatch"]);
+    expect(
+      job()
+        .filter((step) => step.run?.includes("test:upgrade"))
+        .map((step) => step.run),
+    ).toEqual([UPGRADE]);
+    for (const name of ["insiders", "coexistence"]) {
+      expect(steps(daily, name).some((step) => step.run?.includes("test:upgrade"))).toBe(false);
+    }
+  });
+
+  test("names no secret and widens no permission", () => {
+    const text = readFileSync(join(WORKFLOWS, "vscode-extension-insiders.yml"), "utf8");
+    expect(text).not.toMatch(/secrets\./);
+    expect(daily.permissions).toEqual({ contents: "read" });
+    expect(daily.jobs.upgrade?.permissions).toBeUndefined();
+    expect(daily.jobs.upgrade?.environment).toBeUndefined();
+  });
+
+  test("caches the pinned VS Code builds and never the profile the leg seeds", () => {
+    const caches = job().filter((step) => step.uses?.startsWith("actions/cache@"));
+    expect(caches.map((step) => step.with?.path)).toEqual(["vscode-extension/.vscode-test/vscode-*"]);
+  });
+
+  test("compares test/upgrade-from.json with the Marketplace's newest release, after the leg", () => {
+    const leg = job().findIndex((step) => step.run === UPGRADE);
+    const compare = job().findIndex((step) => step.run === "node scripts/upgrade-check.mjs --published");
+    expect(leg).toBeGreaterThan(-1);
+    expect(compare).toBeGreaterThan(leg);
+  });
+
+  test("uploads its report, never the profile, as a short-lived artifact even when the leg failed", () => {
+    const uploads = job().filter((step) => step.uses?.startsWith("actions/upload-artifact@"));
+    expect(uploads.map((step) => step.with?.path)).toEqual(["vscode-extension/.vscode-test/upgrade/report/"]);
+    expect(Number(uploads[0]?.with?.["retention-days"])).toBeLessThanOrEqual(7);
+    expect(uploads[0]?.with?.["if-no-files-found"]).toBe("error");
+    expect((uploads[0] as Step & { if?: string }).if).toBe("${{ !cancelled() }}");
   });
 });
 
@@ -130,7 +184,7 @@ describe("vscode-extension-release.yml", () => {
     expect(job[onMain]?.run).toContain("The tag's commit is not on main.");
   });
 
-  test("gates run the same reusable workflow as every pull request, after verify", () => {
+  test("gates run the same reusable workflow as every push to main, after verify", () => {
     const gates = release().jobs.gates;
     expect(gates?.needs).toBe("verify");
     expect(gates?.uses).toBe("./.github/workflows/vscode-extension.yml");

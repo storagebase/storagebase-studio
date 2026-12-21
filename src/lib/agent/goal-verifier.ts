@@ -41,13 +41,34 @@
  * claims RESTED on, which is a fact about the run.
  */
 
-import { type AgentStatementLanguageId, planDeliverableOf, requiredVariant } from "./agent-manifest";
+import type { AgentReadingWorkflow } from "@libredb/provider-sdk/manifest";
+import { planDeliverableOf, requiredVariant } from "./agent-manifest";
+import { type AgentClientPacks, MODULE_CLIENT_PACKS } from "./languages/client";
 import { mergeDisjoint } from "./disjoint-merge";
 import { composedClaims, planArtifacts, recommendsIndex, verifyInvestigationGoal } from "./goal-claims";
 import type { AgentFamilyVerifierIds, AgentGoalRule, AgentPackShortfall } from "./languages/pack";
-import { LANGUAGE_GOAL_RULES } from "./languages/verifiers";
-import { readPlanStatement } from "./plan-draft";
+import { LANGUAGE_GOAL_RULES, servedDeclaredGoalRule } from "./languages/verifiers";
+import { isPlanRefusal } from "./plan-draft";
 import type { AgentRunMode, AgentRunRecord, AgentRunWorkflowType } from "./types";
+
+declare const declaredVerifier: unique symbol;
+
+/**
+ * The id of a goal rule a provider package's curated reading states (`goal.verifier` of the reading),
+ * `agent-<workflow>-<language>.<version>`, branded so a bare string is not one. Only `composeDeclaredReadings` in
+ * `languages/declared-readings.ts` brands one, from the installed catalog; `hasGoalRule` and `goalOf` resolve it after
+ * the core's and the module languages' ids.
+ */
+export type AgentDeclaredVerifierId = string & { readonly [declaredVerifier]: true };
+
+declare const declaredShortfall: unique symbol;
+
+/**
+ * A shortfall a provider package's curated reading states for its goal rule (`goal.shortfalls` of the reading), stored
+ * in a run's verdict by its id, branded so a bare string is not one: read back by the run's language, and said in
+ * Studio's own sentence where no words for it are at hand.
+ */
+export type AgentDeclaredShortfall = string & { readonly [declaredShortfall]: true };
 
 /**
  * Which rule judged a run. Versioned in the value, like the execution policy: a
@@ -63,14 +84,14 @@ export type AgentGoalVerifierId =
    * ledgers that outlive the rule, and this is the type a reader of one holds. What
    * a versioned id must never do is mean something else later, so `.1` still means
    * what it meant — a run judged to need a before/after comparison whatever it
-   * recommended.
+   * recommended. Listed in `RETIRED_GOAL_VERIFIERS`.
    */
   | "agent-query-optimization.1"
   /**
    * Released, and kept for the reason `.1` is kept: it shipped on `main`, real runs
    * were measured against it, and a reader of one of those ledgers holds this type.
    * `.2` still means what it meant — the two-arm rule, with a plan judged by the
-   * baseline's emptiness census like any other artifact.
+   * baseline's emptiness census like any other artifact. Listed in `RETIRED_GOAL_VERIFIERS`.
    */
   | "agent-query-optimization.2"
   /**
@@ -88,7 +109,8 @@ export type AgentGoalVerifierId =
    * Kept for the reason `agent-query-optimization.1` is kept: it shipped on `main` and
    * real runs were measured against it, so a reader of one of those ledgers holds this
    * type and `.1` still means what it meant — a composed report, with no arm asking
-   * what the report rested on, because at the time nothing else was citable.
+   * what the report rested on, because at the time nothing else was citable. Listed in
+   * `RETIRED_GOAL_VERIFIERS`.
    */
   | "agent-operations.1"
   /** #411: the same rule plus the reading arm, once the inventory became citable. */
@@ -109,8 +131,10 @@ export type AgentGoalVerifierId =
    * frozen and the next change to it is `.2`.
    */
   | "agent-data-analysis.1"
-  /** Every family's own verifiers, one row per family in `AgentFamilyVerifierIds`. */
-  | AgentFamilyVerifierIds[AgentStatementLanguageId];
+  /** Every module family's own verifiers, one row per family in `AgentFamilyVerifierIds`. */
+  | AgentFamilyVerifierIds[keyof AgentFamilyVerifierIds]
+  /** A rule a provider package's curated reading states, resolved from the installed catalog. */
+  | AgentDeclaredVerifierId;
 
 /**
  * What a run was required to produce and did not. Deliberately a closed union of
@@ -130,7 +154,7 @@ export type AgentGoalShortfall =
    *
    * The mode's own artifact, and the reason this shortfall exists is a measurement.
    * A live run on 2026-08-15 was asked what the popular films were, against a
-   * PostgreSQL connection holding the `dvdrental` sample database, and answered with
+   * connection holding the `dvdrental` sample database, and answered with
    * a four-step generic investigation plan that would have read identically against
    * any database in the world. Every field on this ledger called it answered, because
    * the only thing planning was asked for was non-empty prose — so the mode's central
@@ -170,7 +194,8 @@ export type AgentGoalShortfall =
   /**
    * A query-optimization run that cannot compare plans recommended no index, and its report cites no plan it read.
    *
-   * The MongoDB rule's own shortfall (`agent-query-optimization-mongo.1`). Kept apart from `no-plan-comparison`,
+   * A legacy document engine rule's own shortfall, which no rule of Studio's states now,
+   * kept so a stored run that rule judged reads as it was judged. Kept apart from `no-plan-comparison`,
    * which names an artifact this run could never produce: what it can produce is a plan, cited either by an index
    * recommendation or by a finding that nothing needs to change.
    */
@@ -218,6 +243,8 @@ export type AgentGoalShortfall =
   | "answer-uncited"
   /** A shortfall only one language's verifiers report, which its pack declares (`AgentPackShortfall`). */
   | AgentPackShortfall
+  /** A shortfall a provider package's curated reading states for its goal rule (`AgentDeclaredShortfall`). */
+  | AgentDeclaredShortfall
   /**
    * The run was stopped before it could conclude. Substituted for the missing
    * output rather than reported alongside it: a user's stop is not a defect of the
@@ -263,15 +290,15 @@ export type VerifiableAgentRun = Pick<
  *
  * **Two bars in one rule, because plan mode has two deliverables.** Every workflow but
  * `operations` is asked for a statement (each variant's `planDeliverable` in `agent-manifest.ts`),
- * except a variant whose own deliverable is prose, such as MQTT's investigation, and
+ * except a variant whose own deliverable is prose, such as a message broker's investigation, and
  * `operations` is asked for prose: it composes no SQL, so holding it to a
  * statement would fail every run that did exactly what the workflow is for. (It reads a
  * schema since #411, and since the Operate-statement fix its rules welcome a fenced
  * reading where the engine expresses one as a statement — but WELCOME is not REQUIRED,
  * and that distinction is the whole of what this exemption still rests on. Which
  * engines can express one is not the load-bearing part and should not be guessed at:
- * a Redis Operate plan was observed writing `INFO memory` and `CLIENT LIST` into a
- * block tagged `redis`, which that engine's editor runs, so "no SQL engine, therefore
+ * a key-value engine's Operate plan was observed writing `INFO memory` and `CLIENT LIST` into a
+ * block tagged with that engine's id, which that engine's editor runs, so "no SQL engine, therefore
  * no statement" is an inference this file should not make. What stays true whatever
  * the engine is that a run which produced no block may have answered its objective
  * perfectly, and a bar demanding one would fail it.) That exemption is read off the workflow type here rather than duplicated as a
@@ -289,21 +316,22 @@ export type VerifiableAgentRun = Pick<
  * question — a run on an engine this server cannot ground has no other correct output,
  * and failing it would push the model toward inventing table names to pass.
  *
- * The refusal is read with `readPlanStatement` rather than by searching the text for
- * the marker, so this agrees with the extractor about what a refusal IS — a marker
- * inside a fenced block is a statement's own text, not a refusal — and the verdict
+ * The refusal is read with `isPlanRefusal`, the refusal half of the scan the extractor
+ * `readPlanStatement` reads, rather than by searching the text for the marker, so this
+ * agrees with the extractor about what a refusal IS (a marker
+ * inside a fenced block is a statement's own text, not a refusal), and the verdict
  * stays a pure fold over the ledger: that reader touches no clock, model or database.
  */
-function verifyPlanningGoal(run: VerifiableAgentRun): readonly AgentGoalShortfall[] {
+function verifyPlanningGoal(run: VerifiableAgentRun, packs: AgentClientPacks): readonly AgentGoalShortfall[] {
   const closing = run.events.flatMap((event) =>
     event.kind === "closing-statement" && event.text.length > 0 ? [event.text] : [],
   );
   if (closing.length === 0) return run.status === "cancelled" ? ["cancelled"] : ["no-plan"];
   // The deliverable the plan-mode prompt asked for (`planDeliverableOf`, the same reading `systemPrompt` makes), so a
   // variant whose plan is prose is never failed for drafting no statement.
-  if (planDeliverableOf(run.statementLanguage, run.workflowType).kind === "prose") return [];
+  if (planDeliverableOf(run.statementLanguage, run.workflowType, packs).kind === "prose") return [];
   if (run.events.some((event) => event.kind === "plan-statement-drafted")) return [];
-  if (closing.some((text) => readPlanStatement(text).kind === "refusal")) return [];
+  if (closing.some((text) => isPlanRefusal(text))) return [];
   return run.status === "cancelled" ? ["cancelled"] : ["no-statement"];
 }
 
@@ -421,7 +449,7 @@ function verifyDatabaseAssessmentGoal(run: VerifiableAgentRun): readonly AgentGo
  *    workflow's rules ask for exactly that order. No valid answer is excluded: whatever
  *    the presentation, whatever the hand-over, and whether the answer is a chart, a
  *    table, one row or one number, the claim about it can cite it.
- *  - **Told (#350).** Stated in every language's `data-analysis` rules (`WORKFLOW_TOOL_RULES`
+ *  - **Told (#350).** Stated in every language's `data-analysis` rules (`workflowToolRules()`
  *    in `languages/server.ts`), in
  *    `present_answer`'s own description, and again in what that tool says back when it
  *    records the answer — where it can name the very id to cite.
@@ -514,19 +542,98 @@ const CORE_GOAL_RULES: Readonly<Partial<Record<AgentGoalVerifierId, AgentGoalRul
 });
 
 /**
- * Verifier id → the rule it names, for every id a run can still be judged under.
+ * Verifier id → the rule it names, for every id of Studio's own a run can still be judged under; a rule a provider
+ * package's curated reading states is resolved after these (`ruleOf`).
  *
  * Keyed by id rather than by workflow because a run persists the id it was opened
  * under, and a resumed drive must apply THAT rule. Partial on purpose: a retired id
  * stays in the union for the ledgers that carry it, but no new verdict is ever
  * measured against it, so it has no entry here and asking for one is an error.
+ * Each retired id is in `RETIRED_GOAL_VERIFIERS`. An id a run header can carry is
+ * never removed from here: a changed rule takes a new id instead.
  */
 const AGENT_GOAL_RULES: Readonly<Partial<Record<AgentGoalVerifierId, AgentGoalRule>>> = mergeDisjoint(
   [CORE_GOAL_RULES, LANGUAGE_GOAL_RULES],
   "AGENT_GOAL_RULES",
 );
 
-/** A verifier id with no rule: a retired id, or a ledger this build never wrote. */
+/**
+ * The verifier ids Studio has retired: their rules are gone and no run is judged by them again. Verdicts recorded under
+ * them stay on old ledgers (`run-finished.goalVerdict.verifier`), which nothing interprets; a run header naming one is
+ * refused when its ledger is read, as retired (`runHeaderRefusal` in `run-ledger-ids.ts`).
+ *
+ * All three were retired before a header could carry a verifier, so no header ever named one. A verifier a header can
+ * carry is never retired: its rule stays in `AGENT_GOAL_RULES`, and a changed rule takes a new id, so a run opened under
+ * one keeps that rule to its end. The census in `tests/unit/lib/agent/run-ledger-ids.test.ts` holds both.
+ */
+export const RETIRED_GOAL_VERIFIERS: ReadonlySet<AgentGoalVerifierId> = new Set<AgentGoalVerifierId>([
+  "agent-query-optimization.1",
+  "agent-query-optimization.2",
+  "agent-operations.1",
+]);
+
+/** Whether `value` names a rule of Studio's own: the core's or a module language's. */
+const isStudioGoalRule = (value: string): boolean => Object.hasOwn(AGENT_GOAL_RULES, value);
+
+/**
+ * The rule `verifier` names: Studio's own first, then a rule a provider package's curated reading states, read from
+ * the installed catalog (`servedDeclaredGoalRule` in `languages/declared-verifiers.ts`), so a core or module id never
+ * reads the catalog. `Object.hasOwn`, for the reason `goalOf` gives: a prototype key is not a rule.
+ *
+ * @throws {Error} The installed catalog's named errors, for an id that is not Studio's while boot composes the catalog
+ *   or after a boot that ended by an error, and a declared rule's composition errors.
+ */
+function ruleOf(verifier: string): AgentGoalRule | undefined {
+  if (isStudioGoalRule(verifier)) return AGENT_GOAL_RULES[verifier as AgentGoalVerifierId];
+  return servedDeclaredGoalRule(verifier, isStudioGoalRule);
+}
+
+/**
+ * Whether `goalOf` judges a run by `value`: a rule of Studio's own, or one a curated reading of the installed catalog
+ * states (`ruleOf`).
+ */
+export function hasGoalRule(value: string): value is AgentGoalVerifierId {
+  return ruleOf(value) !== undefined;
+}
+
+/** The workflows a curated reading may state, total over the SDK's `AgentReadingWorkflow["type"]`. */
+const READING_WORKFLOWS: Readonly<Record<AgentReadingWorkflow["type"], true>> = Object.freeze({
+  "query-optimization": true,
+  "database-assessment": true,
+});
+
+/**
+ * Whether `verifier` has the form a curated reading of `language`'s `workflow` states its goal rule in,
+ * `agent-<workflow>-<language>.<version>` (the SDK's `agent-reading-verifier-misnamed` rule), on a workflow a reading
+ * may state and a language declared as data: a module language states no rule as data, and an absent language reads
+ * as SQL's. A form check alone; whether a rule resolves it is `hasGoalRule`'s.
+ */
+export function namesDeclaredGoalRule(verifier: string, language: string | undefined, workflow: string): boolean {
+  if (language === undefined || Object.hasOwn(MODULE_CLIENT_PACKS, language)) return false;
+  if (!Object.hasOwn(READING_WORKFLOWS, workflow)) return false;
+  const prefix = `agent-${workflow}-${language}.`;
+  return verifier.startsWith(prefix) && /^[1-9][0-9]{0,3}$/.test(verifier.slice(prefix.length));
+}
+
+/**
+ * The goal rule an agent-mode run's header names where no rule resolves it and it has the declared form for the run's
+ * own language and workflow (`namesDeclaredGoalRule`): a rule the run's provider package stated when the run was
+ * opened and its language no longer states. Such a run is read, as the header check reads it (`runHeaderRefusal` in
+ * `run-ledger-ids.ts`), and judged by no rule: its verdict is withheld, which the caller says in Studio's sentence, so
+ * a package update never makes a stored run unavailable. `null` for every other run, which `verifyRunGoal` judges.
+ */
+export function withheldGoalRule(
+  run: Pick<VerifiableAgentRun, "mode" | "statementLanguage" | "workflowType" | "verifier">,
+): AgentGoalVerifierId | null {
+  const { mode, verifier, statementLanguage, workflowType } = run;
+  if (mode !== "agent" || verifier === undefined || hasGoalRule(verifier)) return null;
+  return namesDeclaredGoalRule(verifier, statementLanguage, workflowType) ? verifier : null;
+}
+
+/**
+ * A verifier id with no rule: a retired id, a ledger this build never wrote, or a rule its provider package no longer
+ * states, which a caller asks `withheldGoalRule` for first.
+ */
 class AgentGoalVerifierError extends Error {
   constructor(message: string) {
     super(message);
@@ -542,7 +649,7 @@ class AgentGoalVerifierError extends Error {
  * would otherwise find the inherited method and hand back a verdict measured against no rule at all.
  */
 function goalOf(verifier: AgentGoalVerifierId): AgentWorkflowGoal {
-  const verify = Object.hasOwn(AGENT_GOAL_RULES, verifier) ? AGENT_GOAL_RULES[verifier] : undefined;
+  const verify = ruleOf(verifier);
   if (verify === undefined) throw new AgentGoalVerifierError(`no rule for verifier ${verifier}`);
   return { verifier, verify };
 }
@@ -555,8 +662,6 @@ export const AGENT_WORKFLOW_GOALS: Readonly<Record<AgentRunWorkflowType, AgentWo
   "data-analysis": goalOf("agent-data-analysis.1"),
 } satisfies Record<AgentRunWorkflowType, AgentWorkflowGoal>);
 
-const PLANNING_GOAL: AgentWorkflowGoal = { verifier: AGENT_PLANNING_VERIFIER, verify: verifyPlanningGoal };
-
 /**
  * The goal this run is judged against. Mode decides first and the workflow cannot
  * override it, for the same reason it cannot in `selectAgentTools`: planning has no
@@ -566,9 +671,11 @@ const PLANNING_GOAL: AgentWorkflowGoal = { verifier: AGENT_PLANNING_VERIFIER, ve
  * before that field reads its variant's verifier, which for a run with no language
  * is the SQL workflow's: the rule that judged every run written then.
  */
-function goalFor(run: VerifiableAgentRun): AgentWorkflowGoal {
-  if (run.mode === "planning") return PLANNING_GOAL;
-  return goalOf(run.verifier ?? requiredVariant(run.statementLanguage, run.workflowType).verifier);
+function goalFor(run: VerifiableAgentRun, packs: AgentClientPacks): AgentWorkflowGoal {
+  if (run.mode === "planning") {
+    return { verifier: AGENT_PLANNING_VERIFIER, verify: (planned) => verifyPlanningGoal(planned, packs) };
+  }
+  return goalOf(run.verifier ?? requiredVariant(run.statementLanguage, run.workflowType, packs).verifier);
 }
 
 /**
@@ -578,11 +685,21 @@ function goalFor(run: VerifiableAgentRun): AgentWorkflowGoal {
  * resumed process reads the ledger, and an eval asserts against the ledger. A
  * verdict derived from anything else would be a claim about a run that the run's
  * own record could not support.
+ *
+ * The run's language facts (its variant's verifier, a plan's deliverable) are read from
+ * `packs`, the registry of client facets its caller hands: the server's composed from the
+ * installed catalog (`servedClientPacks` in `languages/server.ts`), which this module does
+ * not import, since verifying a goal loads no server facet. A rule a provider package's curated
+ * reading states is read from the installed catalog's readings (`languages/declared-verifiers.ts`),
+ * which load no server facet either.
+ *
+ * A run whose rule is withheld (`withheldGoalRule`) is judged by no rule, and a caller asks that
+ * first: asked here, its verifier is refused by name as every id with no rule is.
  */
-export function verifyRunGoal(run: VerifiableAgentRun): AgentGoalVerdict {
+export function verifyRunGoal(run: VerifiableAgentRun, packs: AgentClientPacks): AgentGoalVerdict {
   // One lookup, so the id in the verdict is by construction the id of the rule that
   // produced it.
-  const goal = goalFor(run);
+  const goal = goalFor(run, packs);
   const unmet = goal.verify(run);
   return { outcome: unmet.length === 0 ? "answered" : "unanswered", verifier: goal.verifier, unmet };
 }

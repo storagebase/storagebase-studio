@@ -393,7 +393,7 @@ The feature belongs inside `redis.ts`, which is a hot upstream file (27 commits 
 1. **First: open an upstream PR** that adds Sentinel to upstream's redis provider: fields,
    connection form, seed, docs §4.4, tests. Base it on the old fork's commits (`redis.ts`
    +92/−5 with `parseSentinelNodes`, `sentinelRetryStrategy`, `enableTLSForSentinelMode`, the
-   `end` → `setConnected(false)` handler) and on `docs/providers/redis.md` §4.4. Follow
+   `end` → `setConnected(false)` handler) and on the old fork's redis provider notes. Follow
    upstream's triad rule. Once it merges, the fork carries nothing.
 2. **Until then, the minimal interim** is seam S4 only.
    - The Sentinel settings travel in a field upstream already carries end to end, so no new
@@ -509,7 +509,7 @@ diffs from the old fork; re-express each one through the seams above. The old fo
 behavioural spec: port them into `tests/storagebase/` and keep them green.
 
 **Old fork documentation errors** (do not carry them over):
-- `STORAGEBASE.md`, `docs/UPSTREAM_SYNC.md` and the handoff name a `rename-patch.sh` that does
+- `STORAGEBASE.md`, the old fork's upstream-sync document and the handoff name a `rename-patch.sh` that does
   not exist; the real script is `scripts/rename-fork.mjs`. Under P6 neither is needed.
 - No CI job ran the rename check.
 - `STORAGEBASE_HANDOFF.md` §10 describes resource tabs in `ConnectionModal` / `Sidebar` /

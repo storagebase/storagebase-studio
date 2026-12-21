@@ -16,92 +16,129 @@
  *
  * Nothing here knows about a particular engine; each transport supplies its own
  * scheme, default port and paths.
+ *
+ * The host and port rules, the endpoint joiner and the redirect wording are the
+ * SDK's (`@libredb/provider-sdk/net`), the ones a provider package dials with;
+ * this module binds them to Studio's `DatabaseConfigError` and `ConnectionError`,
+ * adds the egress decision's literal check to `httpOrigin`, and keeps the rules no
+ * package needs yet: the loopback condition, the plaintext secret refusal, the
+ * RFC 3986 encoders of the byte request target and the foreign link refusal.
  */
 
 import { BlockList, isIP, isIPv6 } from "node:net";
+import {
+  expandIPv6,
+  type HttpOrigin,
+  type HttpScheme,
+  endpointUrl as sdkEndpointUrl,
+  originHost as sdkOriginHost,
+  redirectSentence,
+  validateHost as sdkValidateHost,
+  validatePort as sdkValidatePort,
+} from "@libredb/provider-sdk/net";
 import { ConnectionError, DatabaseConfigError } from "@/lib/db/errors";
+import type { EgressDecision } from "@/lib/db/types";
 import { assertPublicLiteralHost, LOOPBACK_NETWORKS } from "./egress-policy";
 
-export type HttpScheme = "http" | "https";
+export type { HttpOrigin, HttpScheme };
 
-/** A validated scheme, host and port. `host` is in URL form: lower case, IPv6 in brackets. */
-export interface HttpOrigin {
-  readonly scheme: HttpScheme;
-  readonly host: string;
-  readonly port: number;
-}
-
-/** The port a URL leaves out of its serialization for each scheme. */
-const DEFAULT_PORTS: Record<HttpScheme, number> = { http: 80, https: 443 };
-
-const MAX_PORT = 65535;
-const MAX_HOSTNAME_LENGTH = 253;
+/** A refusal of the SDK's endpoint functions as core raises it. */
+const configRefusal = (message: string): Error => new DatabaseConfigError(message);
 
 /**
- * One DNS label: letters, digits, hyphens and the underscore a Docker Compose
- * service name may carry, with no hyphen at either end.
- */
-const LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/i;
-
-/**
- * A final label a URL parser reads as a number, which turns the whole name into
- * an IPv4 address: `127.1` becomes `127.0.0.1` and `0x7f` becomes `0.0.0.127`.
- */
-const NUMERIC_LABEL = /^(?:\d+|0x[0-9a-f]*)$/i;
-
-/** A dotted quad with no leading zeros, which a URL parser would read as octal. */
-const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
-
-const PORT_DIGITS = /^\d{1,5}$/;
-
-const INVALID_HOST = "Invalid host: expected a hostname, an IPv4 address or an IPv6 address";
-const INVALID_PORT = `Invalid port: expected an integer from 1 to ${MAX_PORT}`;
-
-function isHostname(host: string): boolean {
-  const name = host.endsWith(".") ? host.slice(0, -1) : host;
-  if (name.length === 0 || name.length > MAX_HOSTNAME_LENGTH) return false;
-
-  const labels = name.split(".");
-  return labels.every((label) => LABEL.test(label)) && !NUMERIC_LABEL.test(labels[labels.length - 1]);
-}
-
-/**
- * An IPv6 literal without its brackets, or null. A zone (`fe80::1%eth0`) is
- * refused: a URL cannot carry one, and the percent sign is a smuggling vector.
- */
-function ipv6Literal(host: string): string | null {
-  const bracketed = host.startsWith("[") && host.endsWith("]");
-  const address = bracketed ? host.slice(1, -1) : host;
-  return !address.includes("%") && isIPv6(address) ? address : null;
-}
-
-/**
- * The host in URL form, or a refusal.
- * Exported for the Kafka bootstrap address, which is a TCP host and port rather than a URL.
+ * The host in URL form, or a DatabaseConfigError.
+ * Exported for the open check's host step (`assertOpenable` in ../open-check), and for the providers whose address is
+ * a host and port rather than a URL.
  */
 export function validateHost(host: unknown): string {
-  if (typeof host !== "string") throw new DatabaseConfigError(INVALID_HOST);
+  return sdkValidateHost(host, configRefusal);
+}
 
-  const ipv6 = ipv6Literal(host);
-  if (ipv6 !== null) {
-    return `[${ipv6.toLowerCase()}]`;
-  }
-  if (IPV4.test(host) || isHostname(host)) {
-    return host.toLowerCase();
-  }
+/** The refusal of a bare host holding `@`: no connection's host carries a user name or password. */
+const USERINFO_IN_HOST =
+  "Invalid host: a user name or password belongs in the connection's user and password fields, not in the host";
 
-  throw new DatabaseConfigError(INVALID_HOST);
+/** The opening of every endpoint-in-host sentence. */
+const NAME_ONLY = "Host takes a name or address only";
+
+/** What the bare host rule reads of an engine record's connection: the fields it takes and the TLS modes it lists. */
+export interface BareHostEngine {
+  readonly fields: readonly string[];
+  readonly tlsModes: readonly unknown[];
 }
 
 /**
- * An integer port from 1 to 65535, from a number or a string of digits alone.
- * Exported for the Kafka bootstrap address, which is a TCP host and port rather than a URL.
+ * The refusal of a whole endpoint typed into the Host field of an engine taking `connection`: where to put the port, for
+ * an engine that takes a port field, and to choose TLS under SSL / TLS, for one that also lists a TLS mode; for an
+ * engine that takes no port, that the host takes neither a scheme nor a port. The first is the sentence the gRPC host
+ * rule (`grpcEndpointHost` of the SDK) answered before the engines that read it moved into packages.
+ */
+function endpointInHostSentence(connection: BareHostEngine): string {
+  if (!connection.fields.includes("port")) return `${NAME_ONLY}, with no scheme or port.`;
+  if (connection.tlsModes.length === 0) return `${NAME_ONLY}; put the port in Port.`;
+  return `${NAME_ONLY}; put the port in Port and choose TLS under SSL / TLS.`;
+}
+
+/**
+ * `host` with one `/` at its end left off, where text remains before it that does not itself end with `/`: no part of a
+ * host name, so a host typed or saved as `127.0.0.1/` opens as `127.0.0.1`, as 1.3.0 opened it for the engines whose
+ * drivers read it so, and now for every engine whose host is a bare host. Any other value, a text included, as it is.
+ */
+export function bareHostOf(host: unknown): unknown {
+  if (typeof host !== "string" || !host.endsWith("/")) return host;
+  const name = host.slice(0, -1);
+  return name === "" || name.endsWith("/") ? host : name;
+}
+
+/** What the opened host reads of an engine record's connection: whether it states its host as an endpoint URL. */
+export interface HostFormEngine {
+  readonly hostEndpoint: unknown;
+}
+
+/**
+ * The host an open of an engine taking `connection` is handed for `host`: a bare host, of an engine whose declaration
+ * states no host endpoint, as `bareHostOf` reads it; a host stated as an endpoint URL as written, since it is the
+ * package's to read. The open context (src/lib/provider-host/open-context.ts) hands this host, and every reader that
+ * decides something about the host the open connects to, the billed compute reading (`recordResumesBilledCompute`)
+ * among them, reads it here.
+ */
+export function openedHostOf(connection: HostFormEngine, host: unknown): unknown {
+  return connection.hostEndpoint === null ? bareHostOf(host) : host;
+}
+
+/** Whether `host` is an IPv6 literal, bracketed or not. */
+function isIPv6Literal(host: string): boolean {
+  return isIPv6(host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host);
+}
+
+/**
+ * The one reading of a bare host, the host of an engine whose declaration states no host endpoint, which the open
+ * check's host step (../open-check), the tunnel decision's far end (../tunnel-decision) and the
+ * host a package's open is handed (src/lib/provider-host/open-context.ts) share: the host `bareHostOf` reads, a text
+ * holding `@` refused with `USERINFO_IN_HOST`, which never repeats the value, a text holding a scheme or a port (a `:`
+ * that is no IPv6 literal's) with `endpointInHostSentence`, and anything else held to `validateHost`, in the form it
+ * answers.
+ *
+ * @throws {DatabaseConfigError} With one of the three sentences, naming no provider.
+ */
+export function validateBareHost(connection: BareHostEngine, host: unknown): string {
+  const name = bareHostOf(host);
+  if (typeof name === "string") {
+    if (name.includes("@")) throw new DatabaseConfigError(USERINFO_IN_HOST);
+    if (name.includes(":") && !isIPv6Literal(name)) {
+      throw new DatabaseConfigError(endpointInHostSentence(connection));
+    }
+  }
+  return validateHost(name);
+}
+
+/**
+ * An integer port from 1 to 65535, from a number or a string of digits alone, or a DatabaseConfigError.
+ * Exported for the open check's port step (`assertOpenable` in ../open-check), and for the providers whose address is
+ * a host and port rather than a URL.
  */
 export function validatePort(port: unknown): number {
-  const value = typeof port === "string" && PORT_DIGITS.test(port) ? Number(port) : port;
-  if (typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_PORT) return value;
-
-  throw new DatabaseConfigError(INVALID_PORT);
+  return sdkValidatePort(port, configRefusal);
 }
 
 const loopback = new BlockList();
@@ -154,81 +191,22 @@ export function plaintextSecretRefusal(connection: {
   );
 }
 
-/** Validate a connection's host and port for one scheme. */
-export function httpOrigin(scheme: HttpScheme, host: unknown, port: unknown): HttpOrigin {
+/**
+ * Validate a connection's host and port for one scheme. `egress` is the decision the calling provider was built with:
+ * when it blocks private destinations an IP literal outside the public ranges is refused here, before any socket.
+ */
+export function httpOrigin(scheme: HttpScheme, host: unknown, port: unknown, egress: EgressDecision): HttpOrigin {
   const validatedHost = validateHost(host);
-  assertPublicLiteralHost(validatedHost);
+  assertPublicLiteralHost(validatedHost, egress);
   return { scheme, host: validatedHost, port: validatePort(port) };
 }
 
 /**
- * An IPv6 address as eight four-digit groups, so two spellings of one address
- * compare equal: a URL rewrites `::ffff:127.0.0.1` as `::ffff:7f00:1`. The input
- * has already passed `isIPv6`.
- */
-function expandIPv6(host: string): string {
-  let address = host.replace(/^\[|\]$/g, "").toLowerCase();
-
-  const ipv4Tail = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
-  if (ipv4Tail) {
-    const [a, b, c, d] = ipv4Tail.slice(1).map(Number);
-    address = `${address.slice(0, ipv4Tail.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  }
-
-  const [head, tail] = address.split("::");
-  const left = head === "" ? [] : head.split(":");
-  const right = tail === undefined || tail === "" ? [] : tail.split(":");
-  const zeros = tail === undefined ? [] : Array<string>(8 - left.length - right.length).fill("0");
-
-  return [...left, ...zeros, ...right].map((group) => group.padStart(4, "0")).join(":");
-}
-
-function sameHost(actual: string, intended: string): boolean {
-  if (!intended.startsWith("[")) return actual === intended;
-  return actual.startsWith("[") && expandIPv6(actual) === expandIPv6(intended);
-}
-
-function refuse(field: "host" | "port" | "path"): never {
-  throw new DatabaseConfigError(
-    `Invalid ${field}: the request URL would not address the configured ${field}, so it was not sent`,
-  );
-}
-
-/**
- * The URL of one fixed path on a validated origin, with optional query
- * parameters.
- *
- * The path must already be in the form a URL keeps: absolute, with every dynamic
- * segment passed through `encodeURIComponent`. A path the URL would rewrite, a
- * dot segment or a raw `?` for instance, is refused rather than sent somewhere
- * else.
+ * The URL of one fixed path on a validated origin, with optional query parameters: the SDK's `endpointUrl`, a refusal
+ * raised as a DatabaseConfigError.
  */
 export function endpointUrl(origin: HttpOrigin, pathname: string, params?: URLSearchParams): string {
-  let url: URL;
-  try {
-    url = new URL(`${origin.scheme}://${origin.host}`);
-  } catch {
-    refuse("host");
-  }
-
-  // The setters are used for everything after the host, so no part can reach
-  // another: a path cannot introduce a host, and a query cannot introduce a path.
-  url.port = String(origin.port);
-  url.pathname = pathname;
-  if (params) url.search = params.toString();
-
-  if (!sameHost(url.hostname, origin.host)) refuse("host");
-  if (Number(url.port || DEFAULT_PORTS[origin.scheme]) !== origin.port) refuse("port");
-  if (url.pathname !== pathname) refuse("path");
-
-  return url.toString();
-}
-
-/** The origin as a URL serializes it: scheme and host, with the port only when it is not the scheme's default. */
-function originString(origin: HttpOrigin): string {
-  const url = new URL(`${origin.scheme}://${origin.host}`);
-  url.port = String(origin.port);
-  return url.origin;
+  return sdkEndpointUrl(origin, pathname, configRefusal, params);
 }
 
 const INVALID_TEXT = "Invalid text: expected well-formed Unicode, so it cannot be percent-encoded";
@@ -267,52 +245,7 @@ export function rfc3986Query(pairs: readonly (readonly [name: string, value: str
  * scheme default. The byte transport sends it itself, so a signer signs exactly the Host that goes on the wire.
  */
 export function originHost(origin: HttpOrigin): string {
-  return new URL(endpointUrl(origin, "/")).host;
-}
-
-/**
- * Refuse a link the server handed back unless it sits on the configured origin.
- *
- * A transport that follows links from a response body (a `nextUri` chain) would
- * otherwise send the connection's credential wherever the body points. The
- * refusal names only the two origins: a link's path and query can identify a
- * running query or carry a token.
- */
-export function rejectForeignLink(link: string, origin: HttpOrigin): void {
-  let target: URL;
-  try {
-    target = new URL(link);
-  } catch {
-    throw new ConnectionError("The server advertised a link that is not a URL, so it was not followed");
-  }
-
-  if (target.protocol !== "http:" && target.protocol !== "https:") {
-    throw new ConnectionError("The server advertised a link that is not an http or https URL, so it was not followed");
-  }
-
-  const port = Number(target.port || DEFAULT_PORTS[target.protocol === "https:" ? "https" : "http"]);
-  if (target.protocol === `${origin.scheme}:` && sameHost(target.hostname, origin.host) && port === origin.port) return;
-
-  throw new ConnectionError(
-    `The server advertised a link on ${target.origin}, not on ${originString(origin)}, the address the connection uses, so it was not followed. A proxy that rewrites the Host header can cause this`,
-  );
-}
-
-/** Where a redirect points, reduced to its origin, or null when that is no http(s) URL. */
-function redirectOrigin(location: string, requestUrl: string): string | null {
-  try {
-    const target = new URL(location, requestUrl);
-    return target.protocol === "http:" || target.protocol === "https:" ? target.origin : null;
-  } catch {
-    return null;
-  }
-}
-
-function redirectTarget(location: string | null, requestUrl: string): string {
-  if (location === null) return "with no Location header";
-
-  const origin = redirectOrigin(location, requestUrl);
-  return origin === null ? "to a Location that is not an http or https URL" : `to ${origin}`;
+  return sdkOriginHost(origin, configRefusal);
 }
 
 /**
@@ -320,14 +253,11 @@ function redirectTarget(location: string | null, requestUrl: string): string {
  *
  * Every transport requests with `redirect: "manual"`, because a followed redirect
  * would carry the connection's credential to wherever the server pointed. The
- * refusal names the status and only the ORIGIN of the target: a Location path or
- * query can hold a token, and userinfo can hold a password.
+ * refusal is a ConnectionError with the SDK's `redirectSentence`, which names the
+ * status and only the ORIGIN of the target: a Location path or query can hold a
+ * token, and userinfo can hold a password.
  */
 export function rejectRedirect(response: Pick<Response, "status" | "headers">, requestUrl: string): void {
-  if (response.status < 300 || response.status > 399) return;
-
-  const target = redirectTarget(response.headers.get("location"), requestUrl);
-  throw new ConnectionError(
-    `The server answered HTTP ${response.status}, a redirect ${target}, and redirects are not followed`,
-  );
+  const sentence = redirectSentence(response.status, response.headers.get("location"), requestUrl);
+  if (sentence !== null) throw new ConnectionError(sentence);
 }

@@ -9,9 +9,11 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { type AddressInfo, createServer, type Server, type Socket } from "node:net";
+import { REFUSED_LOOPBACK_PORT } from "@libredb/provider-sdk/testing";
 import { ConnectionError } from "@/lib/db/errors";
 import { endpointUrl, httpOrigin } from "@/lib/db/http/endpoint";
 import { createNodeTransport, type NodeRequest, TransportError } from "@/lib/db/http/node-transport";
+import { ALLOWS_PRIVATE_HOSTS } from "../../../helpers/egress-decisions";
 
 const TRUNCATED = "The server ended the response before it was complete";
 const MIB = 1024 * 1024;
@@ -80,8 +82,14 @@ afterAll(async () => {
 });
 
 function send(path: string, extra: Partial<NodeRequest> = {}, at = port) {
-  const origin = httpOrigin("http", "127.0.0.1", at);
-  const transport = createNodeTransport({ origin, tls: null, maxSockets: 4, headers: {} });
+  const origin = httpOrigin("http", "127.0.0.1", at, ALLOWS_PRIVATE_HOSTS);
+  const transport = createNodeTransport({
+    origin,
+    tls: null,
+    maxSockets: 4,
+    egress: ALLOWS_PRIVATE_HOSTS,
+    headers: {},
+  });
   return transport
     .request({
       method: "GET",
@@ -131,11 +139,7 @@ describe("answers and failures that are not a truncation", () => {
   });
 
   test("a refused connection is network with truncated false", async () => {
-    const closed = createServer();
-    await new Promise<void>((resolve) => closed.listen(0, "127.0.0.1", resolve));
-    const unused = (closed.address() as AddressInfo).port;
-    await new Promise<void>((resolve) => closed.close(() => resolve()));
-    const error = await failure(() => send("/x", {}, unused));
+    const error = await failure(() => send("/x", {}, REFUSED_LOOPBACK_PORT));
     expect(summary(error)).toEqual({
       kind: "network",
       truncated: false,

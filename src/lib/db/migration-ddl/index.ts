@@ -1,118 +1,333 @@
 /**
- * The migration DDL registry: one row per type id, each the spec its engine module declares beside its provider
- * (spec 5.3). Total over the `DatabaseType` union, so a new id without a module is a compile error here.
+ * Every engine's migration DDL row, composed from the migration DDL its
+ * catalog entry states and Studio's shared migration DDL functions, `MIGRATION_DDL_FUNCTIONS`, which bind each function
+ * name a declaration gives to the function Studio's own source holds for that slot, for every engine alike.
+ *
+ * A refused form is its refusal line and no wrapper, and names no function; a written form is its
+ * transaction wrapper, its CREATE TABLE form and its nine statement writers, each bound through the table.
+ *
+ * The schema diff reads no row by type: it reads an engine's row from its catalog entry with `migrationDdlOf`, which
+ * composes the entry's declared migration DDL once per entry under the engine's id: an entry names only Studio's shared
+ * functions or states declined changes, or at `columnDef` and `modifyColumn`
+ * the data Studio writes the statement from (./column-statements). A package's engine may also name a function of its
+ * own at the column and drop slots of the SDK's `PACKAGE_MIGRATION_DDL_SLOTS`; such an engine's migration is written by
+ * Studio's server, which composes its row handed the package's functions (`PackageMigrationDdlFunctions`,
+ * src/lib/provider-host/server-sql-writing.ts), and the browser never composes it (`migrationWrittenOnServer`).
  */
-import { COUCHBASE_MIGRATION_DDL } from "@/lib/db/providers/document/couchbase/migration-ddl";
-import { FIRESTORE_MIGRATION_DDL } from "@/lib/db/providers/document/firestore/migration-ddl";
-import { MONGODB_MIGRATION_DDL } from "@/lib/db/providers/document/mongodb/migration-ddl";
-import { LIBREDB_MIGRATION_DDL } from "@/lib/db/providers/embedded/libredb-migration-ddl";
-import { NEO4J_MIGRATION_DDL } from "@/lib/db/providers/graph/neo4j/migration-ddl";
-import { MODBUS_MIGRATION_DDL } from "@/lib/db/providers/industrial/modbus/migration-ddl";
-import { MTCONNECT_MIGRATION_DDL } from "@/lib/db/providers/industrial/mtconnect/migration-ddl";
-import { OPCUA_MIGRATION_DDL } from "@/lib/db/providers/industrial/opcua/migration-ddl";
-import { SPARKPLUG_MIGRATION_DDL } from "@/lib/db/providers/industrial/sparkplug/migration-ddl";
-import { ETCD_MIGRATION_DDL } from "@/lib/db/providers/keyvalue/etcd/migration-ddl";
-import { MQTT_MIGRATION_DDL } from "@/lib/db/providers/keyvalue/mqtt/migration-ddl";
-import { OXIA_MIGRATION_DDL } from "@/lib/db/providers/keyvalue/oxia/migration-ddl";
-import { REDIS_MIGRATION_DDL } from "@/lib/db/providers/keyvalue/redis-migration-ddl";
-import { NETCONF_MIGRATION_DDL } from "@/lib/db/providers/network/netconf/migration-ddl";
-import { SNMP_MIGRATION_DDL } from "@/lib/db/providers/network/snmp/migration-ddl";
-import { S3_MIGRATION_DDL } from "@/lib/db/providers/objectstore/s3/migration-ddl";
-import { KUBERNETES_MIGRATION_DDL } from "@/lib/db/providers/platform/kubernetes/migration-ddl";
-import { BIGQUERY_MIGRATION_DDL } from "@/lib/db/providers/sql/bigquery/migration-ddl";
-import { CASSANDRA_MIGRATION_DDL } from "@/lib/db/providers/sql/cassandra/migration-ddl";
-import { CLICKHOUSE_MIGRATION_DDL } from "@/lib/db/providers/sql/clickhouse/migration-ddl";
-import { DATABEND_MIGRATION_DDL } from "@/lib/db/providers/sql/databend/migration-ddl";
-import { DB2_MIGRATION_DDL } from "@/lib/db/providers/sql/db2/migration-ddl";
-import { DRUID_MIGRATION_DDL } from "@/lib/db/providers/sql/druid/migration-ddl";
-import { DUCKDB_MIGRATION_DDL } from "@/lib/db/providers/sql/duckdb/migration-ddl";
-import { LIBSQL_MIGRATION_DDL } from "@/lib/db/providers/sql/libsql/migration-ddl";
-import { MSSQL_MIGRATION_DDL } from "@/lib/db/providers/sql/mssql-migration-ddl";
-import { MYSQL_MIGRATION_DDL } from "@/lib/db/providers/sql/mysql-migration-ddl";
-import { ORACLE_MIGRATION_DDL } from "@/lib/db/providers/sql/oracle-migration-ddl";
-import { POSTGRES_MIGRATION_DDL } from "@/lib/db/providers/sql/postgres-migration-ddl";
-import { ELASTICSEARCH_MIGRATION_DDL } from "@/lib/db/providers/sql/search/elasticsearch-migration-ddl";
-import { OPENSEARCH_MIGRATION_DDL } from "@/lib/db/providers/sql/search/opensearch-migration-ddl";
-import { SNOWFLAKE_MIGRATION_DDL } from "@/lib/db/providers/sql/snowflake/migration-ddl";
-import { SPARK_MIGRATION_DDL } from "@/lib/db/providers/sql/spark/migration-ddl";
-import { SQLITE_MIGRATION_DDL } from "@/lib/db/providers/sql/sqlite-migration-ddl";
-import { TRINO_MIGRATION_DDL } from "@/lib/db/providers/sql/trino/migration-ddl";
-import { KAFKA_MIGRATION_DDL } from "@/lib/db/providers/stream/kafka/migration-ddl";
-import { RABBITMQ_MIGRATION_DDL } from "@/lib/db/providers/stream/rabbitmq/migration-ddl";
-import { INFLUXDB_MIGRATION_DDL } from "@/lib/db/providers/timeseries/influxdb/influxdb-migration-ddl";
-import { INFLUXDB3_MIGRATION_DDL } from "@/lib/db/providers/timeseries/influxdb/influxdb3-migration-ddl";
-import { PROMETHEUS_MIGRATION_DDL } from "@/lib/db/providers/timeseries/prometheus/migration-ddl";
-import { MILVUS_MIGRATION_DDL } from "@/lib/db/providers/vector/milvus/migration-ddl";
-import { QDRANT_MIGRATION_DDL } from "@/lib/db/providers/vector/qdrant/migration-ddl";
-import { WEAVIATE_MIGRATION_DDL } from "@/lib/db/providers/vector/weaviate/migration-ddl";
-import { DEFAULT_CONNECTION_TYPE } from "@/lib/db/default-connection-type";
-import type { DatabaseType } from "@/lib/types";
-import { NO_CONNECTION_MIGRATION_DDL } from "./no-connection";
-import type { MigrationDdlSpec } from "./types";
-import { UNKNOWN_TYPE_MIGRATION_DDL } from "./unknown-type";
+import {
+  type MigrationDdlSlot,
+  type MigrationDeclineFill,
+  type MigrationDeclineSlot,
+  PACKAGE_MIGRATION_DDL_SLOTS,
+  type PackageMigrationDdlSlot,
+  SHARED_MIGRATION_DDL_FUNCTIONS,
+  type SharedMigrationDdlFunction,
+} from "@libredb/provider-sdk/sql";
+import type { MigrationDdlEntry } from "@/lib/db/engine-catalog/projection";
+import { declaredColumnDef, restatedModifyColumn } from "./column-statements";
+import {
+  bareDropForeignKey,
+  bareDropIndex,
+  bareDropTable,
+  declinedLine,
+  insideCreateTableForeignKey,
+  standardAddColumn,
+  standardAddForeignKey,
+  standardColumnDef,
+  standardCreateIndex,
+  standardCreateTableForeignKey,
+  standardDropColumn,
+  standardDropForeignKey,
+  standardDropIndex,
+  standardDropTable,
+  standardModifyColumn,
+  standardPrimaryKey,
+} from "./shared";
+import type {
+  CreateTableDdl,
+  MigrationDdlSpec,
+  RefusedCreateTable,
+  TableDdlWritten,
+  WrittenCreateTable,
+} from "./types";
 
-export const MIGRATION_DDL: Readonly<Record<DatabaseType, MigrationDdlSpec>> = Object.freeze({
-  bigquery: BIGQUERY_MIGRATION_DDL,
-  cassandra: CASSANDRA_MIGRATION_DDL,
-  clickhouse: CLICKHOUSE_MIGRATION_DDL,
-  couchbase: COUCHBASE_MIGRATION_DDL,
-  databend: DATABEND_MIGRATION_DDL,
-  db2: DB2_MIGRATION_DDL,
-  druid: DRUID_MIGRATION_DDL,
-  duckdb: DUCKDB_MIGRATION_DDL,
-  elasticsearch: ELASTICSEARCH_MIGRATION_DDL,
-  etcd: ETCD_MIGRATION_DDL,
-  firestore: FIRESTORE_MIGRATION_DDL,
-  influxdb: INFLUXDB_MIGRATION_DDL,
-  influxdb3: INFLUXDB3_MIGRATION_DDL,
-  kafka: KAFKA_MIGRATION_DDL,
-  kubernetes: KUBERNETES_MIGRATION_DDL,
-  libredb: LIBREDB_MIGRATION_DDL,
-  libsql: LIBSQL_MIGRATION_DDL,
-  milvus: MILVUS_MIGRATION_DDL,
-  modbus: MODBUS_MIGRATION_DDL,
-  mongodb: MONGODB_MIGRATION_DDL,
-  mqtt: MQTT_MIGRATION_DDL,
-  mssql: MSSQL_MIGRATION_DDL,
-  mtconnect: MTCONNECT_MIGRATION_DDL,
-  mysql: MYSQL_MIGRATION_DDL,
-  neo4j: NEO4J_MIGRATION_DDL,
-  netconf: NETCONF_MIGRATION_DDL,
-  opcua: OPCUA_MIGRATION_DDL,
-  opensearch: OPENSEARCH_MIGRATION_DDL,
-  oracle: ORACLE_MIGRATION_DDL,
-  oxia: OXIA_MIGRATION_DDL,
-  postgres: POSTGRES_MIGRATION_DDL,
-  prometheus: PROMETHEUS_MIGRATION_DDL,
-  qdrant: QDRANT_MIGRATION_DDL,
-  rabbitmq: RABBITMQ_MIGRATION_DDL,
-  redis: REDIS_MIGRATION_DDL,
-  s3: S3_MIGRATION_DDL,
-  snmp: SNMP_MIGRATION_DDL,
-  snowflake: SNOWFLAKE_MIGRATION_DDL,
-  spark: SPARK_MIGRATION_DDL,
-  sparkplug: SPARKPLUG_MIGRATION_DDL,
-  sqlite: SQLITE_MIGRATION_DDL,
-  trino: TRINO_MIGRATION_DDL,
-  weaviate: WEAVIATE_MIGRATION_DDL,
-});
+/** The function each slot of the shared vocabulary (`MigrationDdlSlot`) binds a name to. */
+interface SlotFunctions {
+  readonly createTablePrimaryKey: WrittenCreateTable["primaryKey"];
+  readonly createTableForeignKey: WrittenCreateTable["foreignKey"];
+  readonly createTableRefusal: RefusedCreateTable["createTableRefusal"];
+  readonly columnDef: TableDdlWritten["columnDef"];
+  readonly createIndex: TableDdlWritten["createIndex"];
+  readonly dropIndex: TableDdlWritten["dropIndex"];
+  readonly addForeignKey: TableDdlWritten["addForeignKey"];
+  readonly dropForeignKey: TableDdlWritten["dropForeignKey"];
+  readonly addColumn: TableDdlWritten["addColumn"];
+  readonly dropColumn: TableDdlWritten["dropColumn"];
+  readonly modifyColumn: TableDdlWritten["modifyColumn"];
+  readonly dropTable: TableDdlWritten["dropTable"];
+}
+
+/** The function slot `S` binds; a slot the SDK adds does not compile until `SlotFunctions` states it. */
+type SlotFunction<S extends MigrationDdlSlot> = SlotFunctions[S];
 
 /**
- * The spec for a connection's type: `undefined` (no connection) gives the no-connection spec, a member of the union
- * its row (checked with `Object.hasOwn`, so `"constructor"` is not a member), and any other string the unknown-type
- * spec.
+ * Studio's shared migration DDL functions by slot and vocabulary name, exactly the SDK's
+ * `SHARED_MIGRATION_DDL_FUNCTIONS`: a vocabulary name with no function, or a function under a name the vocabulary
+ * lacks, does not compile.
  */
-export function migrationDdlFor(type: string | undefined): MigrationDdlSpec {
-  if (type === undefined) return NO_CONNECTION_MIGRATION_DDL;
-  if (Object.hasOwn(MIGRATION_DDL, type)) return MIGRATION_DDL[type as DatabaseType];
-  return UNKNOWN_TYPE_MIGRATION_DDL;
+export type SharedMigrationDdlFunctions = {
+  readonly [S in MigrationDdlSlot]: Readonly<Record<SharedMigrationDdlFunction<S>, SlotFunction<S>>>;
+};
+
+/**
+ * A provider package's own migration DDL functions at the slots it may name one at (the SDK's
+ * `PACKAGE_MIGRATION_DDL_SLOTS`), each bound where the engine's entry names a function that is no shared one. Studio's
+ * server hands them to `composeMigrationDdl` per composition (src/lib/provider-host/server-sql-writing.ts); Studio holds
+ * none of its own.
+ */
+export type PackageMigrationDdlFunctions = { readonly [S in PackageMigrationDdlSlot]?: SlotFunction<S> };
+
+/** `table` and each of its slots frozen, so no importer changes a binding for another. */
+function frozenSlots<T extends object>(table: T): T {
+  for (const slot of Object.values(table)) Object.freeze(slot);
+  return Object.freeze(table);
 }
 
 /**
- * The word the migration's `-- Dialect:` header prints: the default connection type for `undefined`, which is what
- * `SchemaDiff.tsx` passed with no connection open, and the type string as given otherwise, so the generator holds no
- * type id of its own.
+ * Studio's shared migration DDL functions: the building blocks of ./shared.ts, each under its vocabulary name, which
+ * binds with no engine, at its own slot alone, so a drop writer is never run as a create writer.
+ * tests/unit/db/migration-ddl/compose.test.ts holds the table to the SDK's vocabulary.
+ *
+ * A migration DDL function runs in the browser, in the schema diff panel, so only Studio's own functions are bound
+ * here: a package's engine names shared functions, states a declined change, or at `columnDef` and
+ * `modifyColumn` the data a column statement is written from, and a name this table does not hold is refused when the
+ * row is composed. A package's own function at a slot of `PACKAGE_MIGRATION_DDL_SLOTS` is bound only on Studio's
+ * server, handed to `composeMigrationDdl` (src/lib/provider-host/server-sql-writing.ts).
  */
-export function migrationDialectHeader(type: string | undefined): string {
-  return type === undefined ? DEFAULT_CONNECTION_TYPE : type;
+export const MIGRATION_DDL_FUNCTIONS: SharedMigrationDdlFunctions = frozenSlots({
+  createTablePrimaryKey: { createTablePrimaryKeyStandard: standardPrimaryKey },
+  createTableForeignKey: {
+    createTableForeignKeyInside: insideCreateTableForeignKey,
+    createTableForeignKeyStandard: standardCreateTableForeignKey,
+  },
+  createTableRefusal: {},
+  columnDef: { columnDefStandard: standardColumnDef },
+  createIndex: { createIndexStandard: standardCreateIndex },
+  dropIndex: { dropIndexBare: bareDropIndex, dropIndexStandard: standardDropIndex },
+  addForeignKey: { addForeignKeyStandard: standardAddForeignKey },
+  dropForeignKey: { dropForeignKeyBare: bareDropForeignKey, dropForeignKeyStandard: standardDropForeignKey },
+  addColumn: { addColumnStandard: standardAddColumn },
+  dropColumn: { dropColumnStandard: standardDropColumn },
+  modifyColumn: { modifyColumnStandard: standardModifyColumn },
+  dropTable: { dropTableBare: bareDropTable, dropTableStandard: standardDropTable },
+} satisfies SharedMigrationDdlFunctions);
+
+type WrittenEntry = Extract<MigrationDdlEntry, { readonly tableDdl: "written" }>;
+
+/** What a declaration states at a slot: a function's name, or a declined change. */
+type SlotValue = WrittenEntry["dropTable"];
+
+/** `line` with each fill of slot `S` replaced by its value; a fill the SDK adds at `S` does not compile until it has one. */
+function filled<S extends MigrationDeclineSlot>(
+  line: string,
+  values: Readonly<Record<MigrationDeclineFill<S>, string>>,
+): string {
+  return declinedLine(line, values);
 }
+
+/**
+ * The writer of a declined change at each slot that takes one: its line in
+ * the statement's place, after the statement at a CREATE TABLE key, as the one line of a column change, and each fill
+ * replaced by the value `MIGRATION_DECLINE_FILLS` names for the slot. A slot the SDK adds does not compile until it has
+ * a writer here.
+ */
+const DECLINE_WRITERS: { readonly [S in MigrationDeclineSlot]: (line: string) => SlotFunction<S> } = {
+  createTablePrimaryKey: (line) => () => ({ after: filled<"createTablePrimaryKey">(line, {}) }),
+  createTableForeignKey: (line) => () => ({ after: filled<"createTableForeignKey">(line, {}) }),
+  createTableRefusal: (line) => (table) => filled<"createTableRefusal">(line, { table }),
+  createIndex: (line) => () => filled<"createIndex">(line, {}),
+  dropIndex: (line) => () => filled<"dropIndex">(line, {}),
+  addForeignKey: (line) => (fk) => filled<"addForeignKey">(line, { column: fk.column }),
+  dropForeignKey: (line) => () => filled<"dropForeignKey">(line, {}),
+  addColumn: (line) => () => filled<"addColumn">(line, {}),
+  dropColumn: (line) => (col) => filled<"dropColumn">(line, { name: col.columnName }),
+  modifyColumn: (line) => (col) => [filled<"modifyColumn">(line, { name: col.columnName })],
+  dropTable: (line) => () => filled<"dropTable">(line, {}),
+};
+
+/** Whether `slot` is one a package's engine may name a function of its own at. */
+function isPackageSlot(slot: MigrationDdlSlot): slot is PackageMigrationDdlSlot {
+  const slots: readonly string[] = PACKAGE_MIGRATION_DDL_SLOTS;
+  return slots.includes(slot);
+}
+
+/**
+ * Engine `id`'s binding of what its declaration states at `slot`: a declined change to its writer; a shared function by
+ * its vocabulary name, for any engine; else, at a slot of `PACKAGE_MIGRATION_DDL_SLOTS`, the package's own function
+ * `own` holds there; and otherwise the name refused naming the engine and the name. A shared table and `own` are read
+ * as own properties, so a name `Object.prototype` holds, such as `toString`, binds nothing.
+ */
+function bound<S extends MigrationDdlSlot>(
+  id: string,
+  own: PackageMigrationDdlFunctions,
+  slot: S,
+  value: S extends MigrationDeclineSlot ? SlotValue : string,
+): SlotFunction<S> {
+  if (typeof value !== "string") {
+    return (DECLINE_WRITERS[slot as MigrationDeclineSlot] as (line: string) => SlotFunction<S>)(value.decline);
+  }
+  const shared = MIGRATION_DDL_FUNCTIONS[slot] as Readonly<Record<string, SlotFunction<S>>>;
+  if (Object.hasOwn(shared, value)) return shared[value];
+  const held = isPackageSlot(slot) && Object.hasOwn(own, slot) ? (own[slot] as SlotFunction<S> | undefined) : undefined;
+  if (held !== undefined) return held;
+  throw new Error(`${id} names the function ${JSON.stringify(value)}, which Studio holds no function for.`);
+}
+
+/** The CREATE TABLE form `createTable` declares: its key writers bound, or its refusal line's writer bound. */
+function createTableOf(
+  id: string,
+  createTable: WrittenEntry["createTable"],
+  own: PackageMigrationDdlFunctions,
+): CreateTableDdl {
+  if (createTable.kind === "refused") {
+    return Object.freeze({
+      kind: "refused",
+      createTableRefusal: bound(id, own, "createTableRefusal", createTable.createTableRefusal),
+    });
+  }
+  return Object.freeze({
+    kind: "written",
+    primaryKey: bound(id, own, "createTablePrimaryKey", createTable.primaryKey),
+    foreignKey: bound(id, own, "createTableForeignKey", createTable.foreignKey),
+  });
+}
+
+/** The column definition `entry` states: its named function bound by `bound`, or the writer of its own-clause kinds. */
+function columnDefOf(id: string, entry: WrittenEntry, own: PackageMigrationDdlFunctions): TableDdlWritten["columnDef"] {
+  const value = entry.columnDef;
+  return typeof value === "string" ? bound(id, own, "columnDef", value) : declaredColumnDef(value);
+}
+
+/**
+ * The column change `entry` states: a column restatement's writer, reading the own-clause kinds its `columnDef` states
+ * or none where that slot names a function, or its named function or declined change bound by `bound`.
+ */
+function modifyColumnOf(
+  id: string,
+  entry: WrittenEntry,
+  own: PackageMigrationDdlFunctions,
+): TableDdlWritten["modifyColumn"] {
+  const value = entry.modifyColumn;
+  if (typeof value !== "object" || !("restate" in value)) return bound(id, own, "modifyColumn", value);
+  const { columnDef } = entry;
+  return restatedModifyColumn(value, typeof columnDef === "string" ? [] : columnDef.ownClauseDefaultKinds);
+}
+
+/**
+ * The written row `entry` declares: its wrapper a frozen `{ begin, commit }` or null, its CREATE TABLE by
+ * `createTableOf`, its nine writers bound by `bound`, `columnDef` and `modifyColumn` by `columnDefOf` and
+ * `modifyColumnOf` where a slot states the data Studio writes it from.
+ */
+function writtenOf(id: string, entry: WrittenEntry, own: PackageMigrationDdlFunctions): TableDdlWritten {
+  const wrapper = entry.transactionWrapper;
+  return Object.freeze({
+    tableDdl: "written",
+    transactionWrapper: wrapper === null ? null : Object.freeze({ begin: wrapper.begin, commit: wrapper.commit }),
+    createTable: createTableOf(id, entry.createTable, own),
+    columnDef: columnDefOf(id, entry, own),
+    createIndex: bound(id, own, "createIndex", entry.createIndex),
+    dropIndex: bound(id, own, "dropIndex", entry.dropIndex),
+    addForeignKey: bound(id, own, "addForeignKey", entry.addForeignKey),
+    dropForeignKey: bound(id, own, "dropForeignKey", entry.dropForeignKey),
+    addColumn: bound(id, own, "addColumn", entry.addColumn),
+    dropColumn: bound(id, own, "dropColumn", entry.dropColumn),
+    modifyColumn: modifyColumnOf(id, entry, own),
+    dropTable: bound(id, own, "dropTable", entry.dropTable),
+  });
+}
+
+/**
+ * Engine `id`'s migration DDL row, composed from `entry`, its declared migration DDL, and `own`, its package's own
+ * functions where Studio's server composes it (empty in the browser): a refused form as its refusal line and no
+ * wrapper, naming no function; a written form by `writtenOf`, each slot a shared function by
+ * its vocabulary name for any engine, a package's own function from `own`, or a declined change's writer. The row and
+ * every record in it are frozen.
+ *
+ * @throws {Error} Naming the engine and the name, for a function name that is no shared function at its slot and that
+ * `own` holds none for there, a name shared only at another slot included.
+ */
+export function composeMigrationDdl(
+  id: string,
+  entry: MigrationDdlEntry,
+  own: PackageMigrationDdlFunctions,
+): MigrationDdlSpec {
+  if (entry.tableDdl === "refused") {
+    return Object.freeze({ tableDdl: "refused", refusal: entry.refusal });
+  }
+  return writtenOf(id, entry, own);
+}
+
+/**
+ * What `migrationDdlOf` reads of an engine: its id and its catalog entry's migration DDL, each function as its name,
+ * each declined change as its line and each column statement as its data, null where it states none. A served engine of the browser's catalog
+ * (`ClientEngine`, src/lib/catalog/client-catalog.ts) is one.
+ */
+export interface MigrationDdlEngine {
+  readonly id: string;
+  readonly client: { readonly migrationDdl: MigrationDdlEntry | null };
+}
+
+/**
+ * Each entry's composed migration DDL row, keyed by the frozen migration DDL object its catalog entry holds and then by
+ * the engine's id, so an engine's row is composed once per entry, and a later catalog holding another entry for the
+ * same id never reads a row composed from earlier names.
+ */
+const COMPOSED_MIGRATION_DDL = new WeakMap<object, Map<string, MigrationDdlSpec>>();
+
+/**
+ * `engine`'s migration DDL row: null where its catalog entry states none, and otherwise its row composed by
+ * `composeMigrationDdl` from its entry under its id and Studio's shared migration DDL functions, once per entry. A
+ * package's entry names Studio's shared functions, states
+ * declined changes or states the data its column statements are written from,
+ * so it composes with no package code, but where it names a function of its own (`migrationWrittenOnServer`), whose
+ * migration Studio's server writes and which this refuses by name, as any name it holds no function for.
+ *
+ * @throws {Error} `composeMigrationDdl`'s sentence naming the engine and the name, for a name Studio holds no function
+ * for: a host defect, since the manifest validator refuses it first.
+ */
+export function migrationDdlOf(engine: MigrationDdlEngine): MigrationDdlSpec | null {
+  const entry = engine.client.migrationDdl;
+  if (entry === null) return null;
+  const composed = COMPOSED_MIGRATION_DDL.get(entry) ?? new Map<string, MigrationDdlSpec>();
+  const known = composed.get(engine.id);
+  if (known !== undefined) return known;
+  const row = composeMigrationDdl(engine.id, entry, {});
+  composed.set(engine.id, row);
+  COMPOSED_MIGRATION_DDL.set(entry, composed);
+  return row;
+}
+
+/**
+ * Whether Studio's server writes `engine`'s migration: its catalog entry states a written migration DDL that names, at
+ * a slot of the SDK's `PACKAGE_MIGRATION_DDL_SLOTS`, a function that is no shared one, its provider package's own
+ * function, which Studio calls on its server only. The
+ * schema diff then asks the server for the migration, since `migrationDdlOf` refuses that name in the browser.
+ */
+export function migrationWrittenOnServer(engine: MigrationDdlEngine | undefined): boolean {
+  const entry = engine?.client.migrationDdl ?? null;
+  if (engine === undefined || entry === null || entry.tableDdl === "refused") return false;
+  return PACKAGE_MIGRATION_DDL_SLOTS.some((slot) => {
+    const value: unknown = entry[slot];
+    if (typeof value !== "string") return false;
+    const shared: readonly string[] = SHARED_MIGRATION_DDL_FUNCTIONS[slot];
+    return !shared.includes(value);
+  });
+}
+
+/**
+ * The migration view's line for an engine whose catalog entry states no migration DDL (`migrationDdlOf` answers null):
+ * one SQL comment line, shown after the header where the migration would stand, so a copy of it runs as nothing. It
+ * names no engine, since a package's display name is declared text.
+ */
+export const MIGRATION_DDL_NOT_STATED_REFUSAL =
+  "-- Studio writes no migration for this engine: its provider states no migration DDL.";

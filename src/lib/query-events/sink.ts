@@ -10,11 +10,11 @@
  *
  * The queue holds at most 10000 events. One more is dropped and counted, the newest, so the events already queued keep
  * their order, and the first drop of each spell of a full queue is logged. The queue is flushed every second, or at
- * once when it holds 500 events, by `writeQueryEventBatch()` in `postgres-sink.ts`: one insert of at most 500 rows
- * from the head of the queue through the governance pool, which may take 10 s. An event leaves the queue once the
- * governance source holds it or refused it for good. After any other failure the rest of the batch stays at the head
- * with its event ids, so the retry is idempotent, and the sink backs off: the next insert waits 1 s, doubling to 30 s,
- * until one settles its whole batch.
+ * once when it holds 500 events, by `writeQueryEventBatch()`, the governance store's batch insert: one insert of at
+ * most 500 rows from the head of the queue through the governance pool, which may take 10 s. An event leaves the
+ * queue once the governance source holds it or refused it for good. After any other failure the rest of the batch
+ * stays at the head with its event ids, so the retry is idempotent, and the sink backs off: the next insert waits
+ * 1 s, doubling to 30 s, until one settles its whole batch.
  *
  * At shutdown the hook `query-events` (src/lib/shutdown.ts) inserts what is queued at once, batch after batch and
  * without waiting out the backoff, for at most 4 s, under the 5 s the shutdown gives every hook, and logs how many
@@ -23,7 +23,8 @@
  * `queryEventSinkState()` is the state the heartbeat reports in its `sink` column and the admin status shows, in the
  * manifest's `sink` shape. The queue, its counters and its timer live in a global under a registered symbol, one per
  * process, because the routes that record events and the heartbeat that reports them run in different bundles
- * (src/lib/governance/keyring.ts does the same).
+ * (src/lib/governance/keyring.ts does the same). The symbol is declared in `queued.ts`, which also counts the queue for
+ * the uncaught-exception exit without loading this module.
  */
 import { governanceEnabled } from "@/lib/governance/config";
 import { governanceInstanceId } from "@/lib/governance/instance";
@@ -32,6 +33,7 @@ import { onShutdown } from "@/lib/shutdown";
 import { storagebaseQueryTap } from "@/storagebase/core/seams";
 import { buildQueryEvent, queryEventPolicy } from "./build";
 import { type QueryEventBatchWrite, queryEventBackoffMs, writeQueryEventBatch } from "./postgres-sink";
+import { QUERY_EVENT_SINK_KEY as SINK_KEY } from "./queued";
 import type { QueryEventInput, QueryEventRow } from "./types";
 
 /** The most events the queue holds (docs/GOVERNANCE.md#query-events). */
@@ -83,8 +85,6 @@ interface Sink {
   /** Set by the shutdown flush, after which no flush is armed. */
   closing: boolean;
 }
-
-const SINK_KEY = Symbol.for("libredb-studio.query-event-sink");
 
 type SinkHolder = { [SINK_KEY]?: Sink };
 
@@ -241,6 +241,15 @@ export function queryEventSinkState(): QueryEventSinkState {
     backingOff: state.failures > 0,
     lastSqlstate: state.lastSqlstate,
   };
+}
+
+/**
+ * Whether the shutdown flush has closed the sink of this process, after which an event it records is queued and never
+ * sent. The flush runs only when the process recorded an event before the shutdown hooks ran, so this stays false
+ * otherwise.
+ */
+export function queryEventSinkClosed(): boolean {
+  return (globalThis as SinkHolder)[SINK_KEY]?.closing ?? false;
 }
 
 /** Test seam: forgets the queue, its counters and its timer, as a new process would. */

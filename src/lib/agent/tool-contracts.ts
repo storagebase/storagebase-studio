@@ -6,16 +6,17 @@
  * citation or read a run's own ledger. `tools.ts` imports them, and so does every language pack, so a pack never has
  * to reach into `tools.ts` for a sentence or a schema.
  *
- * The refusal tables are the core's rows merged with the language packs' rows (`languages/refusals.ts`): the codes
- * stay in the core's unions, because the ledger persists them, and only a sentence one language alone says lives in
- * that language's pack. `mergeDisjoint` makes a code said by both sides a load-time error.
+ * The unavailable sentences are the core's alone. The reading refusal table is the core's rows merged with the language
+ * packs' rows (`languages/refusals.ts`): the codes stay in the core's union, because the ledger persists them, and only
+ * a sentence one language alone says lives in that language's pack. `mergeDisjoint` makes a code said by both sides a
+ * load-time error.
  *
  * Below `tools.ts`: every import from it is `import type`, so loading this module never evaluates the tool layer.
  */
 
 import { z } from "zod";
 import { mergeDisjoint } from "./disjoint-merge";
-import { LANGUAGE_READING_REFUSAL_TEXT, LANGUAGE_UNAVAILABLE_TEXT } from "./languages/refusals";
+import { LANGUAGE_READING_REFUSAL_TEXT } from "./languages/refusals";
 import type { AgentProfileFinding } from "./table-profile";
 import type { AgentComposedAnswer, AgentOperationId, AgentToolOutcome, AgentToolUnavailableCode } from "./tools";
 import type {
@@ -195,10 +196,8 @@ export const AGENT_ANSWER_CONTRACT = [
   "When the objective asks for a chart and the result can carry one, chart it: the user named the shape of the answer they wanted.",
 ].join(" ");
 
-/** The codes whose sentence the core says; a language pack says the rest (`languages/refusals.ts`). */
-type CoreUnavailableCode = Exclude<AgentToolUnavailableCode, keyof typeof LANGUAGE_UNAVAILABLE_TEXT>;
-
-const CORE_UNAVAILABLE_TEXT: Readonly<Record<CoreUnavailableCode, string>> = Object.freeze({
+/** Every unavailable code's sentence, each the core's own: no language pack says one. */
+export const UNAVAILABLE_TEXT: Readonly<Record<AgentToolUnavailableCode, string>> = Object.freeze({
   // "Produce a plan in prose" until 2026-08-15, when the plan-mode design made the
   // deliverable ONE runnable statement (or an explicit `NO STATEMENT:` refusal) for
   // every workflow but `operations`. This sentence is said to a model that has just
@@ -214,6 +213,10 @@ const CORE_UNAVAILABLE_TEXT: Readonly<Record<CoreUnavailableCode, string>> = Obj
   // evidence object wrong was answered with a sentence about statements.
   INVALID_TOOL_INPUT:
     "The arguments did not match the shape this tool declares, so nothing was done. Correct them and call the tool again.",
+  // Said only by `inspect_operations`, whose definition lists the readings this run's engine offers; the detail names
+  // the kind asked for and those readings, so the sentence itself names neither.
+  READING_NOT_OFFERED:
+    "This engine does not offer that reading to agent mode, so nothing was read and nothing was spent. Take one of the readings this tool offers here, named in the parentheses after this sentence, or report with what you have already read.",
   /*
     The true sentence for an inventory that exists and is empty.
 
@@ -253,6 +256,9 @@ const CORE_UNAVAILABLE_TEXT: Readonly<Record<CoreUnavailableCode, string>> = Obj
   // narrowed out of `inspect_schema`, and this one does not need it anyway, since the objects
   // are already inventoried. What it needs is the spellings, and they arrive as the `detail`
   // because they are this inventory's own addresses and this sentence may not invent them.
+  // One that is not a plain name arrives quoted (`nameForPrompt`), and `resolveProfileTarget`
+  // takes it back quoted as well, so "spelled in full" holds for the copy as the model reads it,
+  // except where one candidate's raw name is another's quoted form (see `resolveProfileTarget`).
   TABLE_SPELLING_AMBIGUOUS:
     "More than one object in this run's inventory is spelled that way, so nothing was profiled: this run cannot say which one you meant. Call profile_table again with one of the addresses below, spelled in full.",
   // Says what to change, which is the whole of it: the call this replaces was repeated
@@ -305,6 +311,8 @@ const CORE_UNAVAILABLE_TEXT: Readonly<Record<CoreUnavailableCode, string>> = Obj
     "That chart type does not fit the columns named: a pie takes exactly one y column, and a scatter needs a numeric x as well as a numeric y. Choose a type that fits the columns, or present the answer as a table.",
   STATEMENT_NOT_ADMITTED:
     "This statement was refused before anything was sent, for the reason in parentheses; write a read inside the read-only subset.",
+  INVENTORY_CHECK_REFUSED:
+    "This request was refused before anything was sent: the engine's check of it against the inventory this run read found the mistake its provider describes below. Correct the request and send it again.",
   /*
     Both of these name `compose_report`, and that is the whole correction.
 
@@ -327,11 +335,6 @@ const CORE_UNAVAILABLE_TEXT: Readonly<Record<CoreUnavailableCode, string>> = Obj
   REPAIR_BUDGET_EXHAUSTED:
     "This run has used all of its repair attempts. Stop drafting statements and report what has been established.",
 });
-
-export const UNAVAILABLE_TEXT: Readonly<Record<AgentToolUnavailableCode, string>> = mergeDisjoint(
-  [CORE_UNAVAILABLE_TEXT, LANGUAGE_UNAVAILABLE_TEXT],
-  "UNAVAILABLE_TEXT",
-);
 
 /** The reading codes whose sentence the core says; a language pack says the rest. */
 type CoreReadingDenyCode = Exclude<AgentReadingDenyCode, keyof typeof LANGUAGE_READING_REFUSAL_TEXT>;
@@ -371,6 +374,20 @@ export function unavailable(
   };
 }
 
+/**
+ * The refusal of a request a provider package's inventory check found a mistake in, before anything was sent: the model
+ * is told Studio's sentence, a newline and `fenced`, the package's sentence its caller scrubbed and fenced as the
+ * provider's text (`fenceProviderText`); `detail` is that sentence, scrubbed and unfenced, for the ledger.
+ */
+export function inventoryCheckRefusal(detail: string, fenced: string): AgentToolOutcome & { kind: "unavailable" } {
+  return {
+    kind: "unavailable",
+    reasonCode: "INVENTORY_CHECK_REFUSED",
+    modelText: `${UNAVAILABLE_TEXT.INVENTORY_CHECK_REFUSED}\n${fenced}`,
+    detail,
+  };
+}
+
 /** What a completed reach says about the artifact it just produced. */
 export const handoverText = (correlationId: string): string =>
   `Stored as artifact ${correlationId}. To use it in a claim, cite it as ${citeArtifact(correlationId)}.`;
@@ -379,14 +396,18 @@ export const handoverText = (correlationId: string): string =>
  * The findings, in the server's own words.
  *
  * A column NAME is untrusted database content, so it is fenced rather than spliced
- * into a sentence the model would read as the server speaking. The finding codes
- * and the counts are this repository's own.
+ * into a sentence the model would read as the server speaking, naming `relayedBy`, the
+ * provider that relayed it. The finding codes and the counts are this repository's own.
  */
-export function describeFindings(findings: readonly AgentProfileFinding[], operationId: AgentOperationId): string {
+export function describeFindings(
+  findings: readonly AgentProfileFinding[],
+  operationId: AgentOperationId,
+  relayedBy: string,
+): string {
   if (findings.length === 0) return "Nothing crossed a finding threshold.";
   return fenceUntrustedContent(
     findings.map((finding) => `${finding.column}: ${finding.code} — ${finding.detail}`).join("\n"),
-    { label: `${findings.length} profile finding(s)`, operationId, reference: "server-derived" },
+    { label: `${findings.length} profile finding(s)`, operationId, reference: "server-derived", relayedBy },
   );
 }
 

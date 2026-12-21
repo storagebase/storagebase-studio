@@ -9,9 +9,8 @@
  *
  * Types only: nothing here runs.
  */
-import type { ExplainMode } from "@/lib/explain";
+import type { PlanMode } from "@libredb/provider-sdk/plan";
 import type { RuntimeSettingValues } from "@/lib/governance/settings";
-import type { DatabaseType } from "@/lib/types";
 
 /**
  * Which surface ran the unit (docs/GOVERNANCE.md, "Query events"). The column is an open vocabulary checked by format
@@ -37,9 +36,10 @@ export type StatementCapture = RuntimeSettingValues["queryLog.statementCapture"]
 
 /**
  * Where an interactive transaction stood after the unit: `open` for a statement run inside it, and the outcome that
- * ended it for the one terminal event. An open vocabulary in the contract, like `source`.
+ * ended it for the one terminal event, `unknown` when Studio saw the end after a session state it could not tell
+ * (docs/GOVERNANCE.md#query-events). An open vocabulary in the contract, like `source`.
  */
-export type TransactionOutcome = "open" | "committed" | "rolled-back" | "timed-out";
+export type TransactionOutcome = "open" | "committed" | "rolled-back" | "timed-out" | "unknown";
 
 /** The level of the credential the unit ran with: the caller's grant level, or `read` where a path always reads. */
 export type AccessLevel = "read" | "write";
@@ -72,8 +72,11 @@ export interface QueryEventConnection {
   /** Studio's id of the connection, `seed:<connection id>`, as resolved or as requested. */
   readonly id: string;
   readonly name: string | null;
-  /** The engine that runs the statement; null only when the connection did not resolve. */
-  readonly engine: DatabaseType | null;
+  /**
+   * The engine that runs the statement, a type id Studio ships or the id of an engine a provider package serves; null
+   * only when the connection did not resolve.
+   */
+  readonly engine: string | null;
   /** The level of the credential the connection opened with; null only when the connection did not resolve. */
   readonly accessLevel: AccessLevel | null;
 }
@@ -94,7 +97,7 @@ export interface QueryEventInput {
   /** `queryEventStart()` before the unit ran. */
   readonly started: QueryEventStart;
   /** The plan mode the request asked for, for a plan request only. */
-  readonly explain?: ExplainMode;
+  readonly explain?: PlanMode;
   /** The rows the unit returned or changed, when the engine reported a count. */
   readonly rowCount?: number;
   /** The unit's position among the units of one request, from 0. */
@@ -140,7 +143,7 @@ export interface QueryEventRow {
   readonly session_role: QueryEventPrincipal["role"];
   readonly connection_id: string;
   readonly connection_name: string | null;
-  readonly engine: DatabaseType | null;
+  readonly engine: string | null;
   readonly access_level: AccessLevel | null;
   readonly source: QueryEventSource;
   readonly statement_type: StatementType;

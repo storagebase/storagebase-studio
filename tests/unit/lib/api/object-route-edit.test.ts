@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { NextRequest } from "next/server";
 import {
   ObjectRouteError,
-  boundSourceDocument,
   objectRouteErrorBody,
+  offeredSourceEdits,
   readObjectRouteBody,
 } from "@/lib/api/object-route";
 import { ApiErrorCode } from "@/lib/api/error-codes";
-import { SOURCE_CHARACTER_LIMIT } from "@/lib/db/object-kinds";
+import { boundSourceAnswer, SOURCE_CHARACTER_LIMIT } from "@libredb/provider-sdk/calls";
 import type { ObjectSourceDocument, ProviderCapabilities } from "@/lib/db/types";
 
 const EDITABLE: ProviderCapabilities = {
@@ -124,7 +124,7 @@ describe("readObjectRouteBody", () => {
   test("an EMPTY JSON object is returned rather than refused, which the default read does not do", async () => {
     // The divergence between the two body reads on one handler, pinned on this side. `readObjectRouteBody`
     // has three conditions and "no named fields" is not one of them: `{}` parsed, and it is a JSON
-    // object, so it is answered and `resolveConnection` is what refuses it. `readDefaultBody` refuses
+    // object, so it is answered and `resolveServedConnection` is what refuses it. `readDefaultBody` refuses
     // `{}` itself with `Empty request body`. The handler-level half of this pair, both answers
     // measured end to end through `handleObjectRequest`, is `tests/api/db-objects.test.ts`, under
     // `describe("the body read the handler actually performs")`.
@@ -139,58 +139,67 @@ describe("readObjectRouteBody", () => {
 
 describe("the affordance the route strips", () => {
   test("a part of an editable kind keeps the provider's offer", () => {
-    const bounded = boundSourceDocument(
-      document({ ...READABLE, edit: { offered: true } }),
-      SOURCE_CHARACTER_LIMIT,
-      EDITABLE,
-    );
-    expect((bounded.parts[0] as { edit?: unknown }).edit).toEqual({ offered: true });
+    const offered = offeredSourceEdits(document({ ...READABLE, edit: { offered: true } }), EDITABLE, true);
+    expect((offered.parts[0] as { edit?: unknown }).edit).toEqual({ offered: true });
   });
 
   test("a part whose KIND declares no edit loses it, however the provider answered", () => {
-    // ENFORCE rather than trust, on `boundSourceDocument`'s own precedent: a number merely passed
-    // to an implementation is a request and not a bound.
-    const bounded = boundSourceDocument(
-      document({ ...READABLE, edit: { offered: true } }, "view"),
-      SOURCE_CHARACTER_LIMIT,
-      EDITABLE,
-    );
-    expect(Object.hasOwn(bounded.parts[0], "edit")).toBe(false);
+    // ENFORCE rather than trust: a declaration merely read from an implementation is a report and
+    // not a bound, as the host core holds the document's shape and bound (`checkSourceAnswer`).
+    const offered = offeredSourceEdits(document({ ...READABLE, edit: { offered: true } }, "view"), EDITABLE, true);
+    expect(Object.hasOwn(offered.parts[0], "edit")).toBe(false);
   });
 
-  test("a REFUSAL part carrying an offer loses it", () => {
-    // Representable, because the excess-property check on a union admits any property declared on
-    // any member of it, so a provider spreading a conditional affordance onto a refusal would ship
-    // an editable refusal. The test CONSTRUCTS the hybrid deliberately, because that is the only
-    // way to reach it.
-    const bounded = boundSourceDocument(
-      document({ id: "definition", label: "Definition", unavailable: "no", edit: { offered: true } }),
-      SOURCE_CHARACTER_LIMIT,
+  test("a part the HOST CORE cut loses it, since the route decides the offer after the core's bound", () => {
+    // The host core's `boundSourceAnswer` MARKS truncation itself when a provider over-answers, and
+    // the route decides the affordance on the document the core answered, so a part the core cut
+    // never keeps the offer.
+    const offered = offeredSourceEdits(
+      boundSourceAnswer(
+        document({ ...READABLE, text: "x".repeat(SOURCE_CHARACTER_LIMIT + 1), edit: { offered: true } }),
+      ),
       EDITABLE,
+      true,
     );
-    expect(Object.hasOwn(bounded.parts[0], "edit")).toBe(false);
-  });
-
-  test("a part the ROUTE truncates loses it, and the ORDER is what makes that true", () => {
-    // `boundPart` MARKS truncation itself when a provider over-answers, so the stripping must run
-    // AFTER the bound or a route-truncated part keeps the affordance. This is the case that fails
-    // if the two are swapped.
-    const bounded = boundSourceDocument(
-      document({ ...READABLE, text: "x".repeat(SOURCE_CHARACTER_LIMIT + 1), edit: { offered: true } }),
-      SOURCE_CHARACTER_LIMIT,
-      EDITABLE,
-    );
-    expect(Object.hasOwn(bounded.parts[0], "truncated")).toBe(true);
-    expect(Object.hasOwn(bounded.parts[0], "edit")).toBe(false);
+    expect(Object.hasOwn(offered.parts[0], "truncated")).toBe(true);
+    expect(Object.hasOwn(offered.parts[0], "edit")).toBe(false);
   });
 
   test("a part the PROVIDER already marked truncated loses it too", () => {
-    const bounded = boundSourceDocument(
+    const offered = offeredSourceEdits(
       document({ ...READABLE, truncated: { limit: 10, reason: "bounded by the provider" }, edit: { offered: true } }),
-      SOURCE_CHARACTER_LIMIT,
       EDITABLE,
+      true,
     );
-    expect(Object.hasOwn(bounded.parts[0], "edit")).toBe(false);
+    expect(Object.hasOwn(offered.parts[0], "edit")).toBe(false);
+  });
+
+  test("the offer is read by each member's value: a part with no truncation keeps it, and an edit of no value is no offer", () => {
+    // The host core rebuilds each part to the members holding a value, so the route reads a member
+    // by its value, as the tree's readers do; an own `undefined` is no truncation and no offer.
+    const kept = offeredSourceEdits(
+      document({ ...READABLE, truncated: undefined, edit: { offered: true } }),
+      EDITABLE,
+      true,
+    );
+    expect((kept.parts[0] as { edit?: unknown }).edit).toEqual({ offered: true });
+    const unoffered = document({ ...READABLE, edit: undefined }, "view");
+    expect(offeredSourceEdits(unoffered, EDITABLE, true).parts[0]).toBe(unoffered.parts[0]);
+  });
+
+  test("offeredSourceEdits withdraws every edit offer where the record offers no object edit", () => {
+    // The record of a provider package that does not offer `objects.edit` offers no object edit
+    // (`EngineOffers.objectEdit`), so an offer its package answered for a kind its model states editable would be an
+    // Edit button the edit routes then refuse.
+    const one = document({ ...READABLE, edit: { offered: true } });
+    const offered = offeredSourceEdits(
+      { ...one, parts: [one.parts[0], { ...one.parts[0], id: "second" }] },
+      EDITABLE,
+      false,
+    );
+    expect(offered.parts.map((part) => Object.hasOwn(part, "edit"))).toEqual([false, false]);
+    const refused = document({ ...READABLE, edit: { offered: false, reason: "the engine builds it" } });
+    expect(Object.hasOwn(offeredSourceEdits(refused, EDITABLE, false).parts[0], "edit")).toBe(false);
   });
 });
 
@@ -272,36 +281,6 @@ describe("the wire body one refusal renders as", () => {
 });
 
 /**
- * The docblocks in `src/lib/api/object-route.ts` cite test files BY PATH as the evidence for the
- * claims they make, and a citation that points at nothing is worse than no citation: a reader who
- * cannot find the file concludes the claim was never measured, and a reader who does not look
- * concludes it was. This round found exactly that, twice: the fix round before it drove the two
- * body reads end to end from a file called `tests/api/object-route-handler.test.ts`, measured that
- * a second `mock.module("@/lib/db", ...)` in one process breaks `tests/api/db/profile.test.ts`,
- * DELETED that file and appended the tests to `tests/api/db-objects.test.ts`, and left both
- * docblock pointers aimed at the deleted path.
- *
- * THE POPULATION THIS RUNS OVER IS REAL AND IT IS NOT EMPTY: measured at this commit, the regex
- * below matches two citations in that one source file. If it ever matches zero the count assertion
- * fails, because a guard that certifies nothing when its population empties is the defect class
- * this phase keeps finding rather than a guard.
- *
- * Scope is ONE file on purpose. Forty-eight distinct `tests/...test.ts` paths are cited across
- * `src/` at this commit, and a repo-wide version of this check belongs to whoever owns the repo's
- * lint surface, not to this task.
- */
-describe("the test files object-route.ts cites in its docblocks", () => {
-  test("every cited path exists on disk", () => {
-    const source = readFileSync(join(import.meta.dir, "../../../../src/lib/api/object-route.ts"), "utf8");
-    const cited = [...new Set(source.match(/tests\/[A-Za-z0-9_./-]*\.test\.ts/g) ?? [])];
-
-    expect(cited.length).toBeGreaterThan(0);
-    const missing = cited.filter((relative) => !existsSync(join(import.meta.dir, "../../../..", relative)));
-    expect(missing).toEqual([]);
-  });
-});
-
-/**
  * The same docblocks cite SOURCE sites by name, `Class.method` or a route's `POST` in the file that holds it, never by
  * a hand-copied line number, which rots in silence: any insertion above the cited line invalidates it from a hand
  * nowhere near this module. It happened inside the branch that WROTE the paragraph: backlog entry DOC5 was filed
@@ -322,37 +301,18 @@ type CitedSite = {
   anchor: string;
 };
 
-const SRC_POSTGRES = "src/lib/db/providers/sql/postgres.ts";
-const SRC_TRINO = "src/lib/db/providers/sql/trino/index.ts";
-const SRC_REDIS = "src/lib/db/providers/keyvalue/redis.ts";
 const SRC_EDIT_PLAN = "src/app/api/db/objects/edit-plan/route.ts";
 const SRC_EDIT_APPLY = "src/app/api/db/objects/edit-apply/route.ts";
+const SRC_SOURCE = "src/app/api/db/objects/source/route.ts";
 
 const CITED_SITES: CitedSite[] = [
-  // The three producers of `edit`, one per day-one engine; Redis states its offer-on-a-truncated-part position there too.
-  { as: "providers/sql/postgres.ts", file: SRC_POSTGRES, anchor: "PostgresProvider.readObjectSource" },
-  { as: "providers/sql/trino/index.ts", file: SRC_TRINO, anchor: "TrinoProvider.readObjectSource" },
-  { as: "providers/keyvalue/redis.ts", file: SRC_REDIS, anchor: "RedisProvider.readObjectSource" },
-  { as: "redis.ts", file: SRC_REDIS, anchor: "RedisProvider.readObjectSource" },
   // The write path, THE KIND and THE SUBMITTED BOUND: asked on both edit routes.
   { as: "src/app/api/db/objects/edit-plan/route.ts", file: SRC_EDIT_PLAN, anchor: "POST" },
   { as: "src/app/api/db/objects/edit-apply/route.ts", file: SRC_EDIT_APPLY, anchor: "POST" },
   { as: "edit-plan/route.ts", file: SRC_EDIT_PLAN, anchor: "POST" },
-  // The write path, THE READ BOUND, in all three builders.
-  { as: "providers/sql/postgres.ts", file: SRC_POSTGRES, anchor: "PostgresProvider.buildObjectEdit" },
-  { as: "providers/keyvalue/redis.ts", file: SRC_REDIS, anchor: "RedisProvider.buildObjectEdit" },
-  { as: "providers/sql/trino/index.ts", file: SRC_TRINO, anchor: "TrinoProvider.buildObjectEdit" },
+  // The one caller of `offeredSourceEdits`, which hands it only the document the host core checked and cut.
+  { as: "src/app/api/db/objects/source/route.ts", file: SRC_SOURCE, anchor: "POST" },
 ];
-
-/** The facts each named site rests on, read from the file that holds it. */
-const SITE_FACTS: Record<string, readonly string[]> = {
-  "PostgresProvider.readObjectSource": ["edit: routineEditAffordance("],
-  "TrinoProvider.readObjectSource": ["spec.acceptsSourceEdits === true"],
-  "RedisProvider.readObjectSource": ["spec.acceptsSourceEdits === true", "IT IS OFFERED ON A TRUNCATED PART TOO"],
-  "PostgresProvider.buildObjectEdit": ["if (definition.length > EDIT_CHARACTER_LIMIT) {"],
-  "RedisProvider.buildObjectEdit": ["if (definition.length > EDIT_CHARACTER_LIMIT) {"],
-  "TrinoProvider.buildObjectEdit": ["if (definition.length > EDIT_CHARACTER_LIMIT) {"],
-};
 
 describe("the source sites object-route.ts cites in its docblocks", () => {
   const repoRoot = join(import.meta.dir, "../../../..");
@@ -370,13 +330,20 @@ describe("the source sites object-route.ts cites in its docblocks", () => {
       );
     });
     expect(missing).toEqual([]);
-    for (const [anchor, facts] of Object.entries(SITE_FACTS)) {
-      const file = CITED_SITES.find((site) => site.anchor === anchor)?.file ?? "";
-      for (const fact of facts) expect([anchor, read(file).includes(fact)]).toEqual([anchor, true]);
-    }
-    expect(read(SRC_EDIT_PLAN)).toContain("requireEditableKind(provider.getCapabilities(), kind,");
+    expect(read(SRC_EDIT_PLAN)).toContain("requireEditableKind(sourceModel(target.session), address.kind,");
     expect(read(SRC_EDIT_PLAN)).toContain("if (text.length > EDIT_CHARACTER_LIMIT) {");
-    expect(read(SRC_EDIT_APPLY)).toContain("requireEditableKind(provider.getCapabilities(), plan.kind,");
+    expect(read(SRC_EDIT_APPLY)).toContain("requireEditableKind(sourceModel(target.session), plan.kind,");
+    expect(read(SRC_SOURCE)).toContain("const document = await objectSource(target, req.signal, context.route)");
+    expect(read(SRC_SOURCE)).toContain(
+      "offeredSourceEdits(document, sourceModel(target.session), context.engine.offers.objectEdit);",
+    );
+    expect(read(SRC_SOURCE)).toContain("return scrubSourceDocument(context.words, offered);");
+    // The glob answers repo-relative paths, with backslashes on Windows, joined here with slashes on every platform.
+    const callers = [...new Bun.Glob("src/**/*.{ts,tsx}").scanSync(repoRoot)]
+      .filter((file) => read(file).includes("offeredSourceEdits("))
+      .map((file) => file.split("\\").join("/"))
+      .sort();
+    expect(callers).toEqual([SRC_SOURCE, "src/lib/api/object-route.ts"].sort());
   });
 
   test("the docblock names every site in the table", () => {

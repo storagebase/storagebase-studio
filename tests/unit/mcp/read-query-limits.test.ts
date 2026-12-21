@@ -1,32 +1,55 @@
 /**
- * The pure rules of run_read_query (#246): the offset rule's answers, the mapping of this
- * repository's own provider refusals, the timeout classification, the deadline race and the texts
- * a caller reads. The provider files are read, never edited, so a reworded message breaks this
- * build instead of falling through to an engine error, and a provider that types out the row or
- * byte refusal again instead of calling the shared constructor breaks it too (D367).
+ * The pure rules of run_read_query (#246): the offset rule's answers, the mapping of a failure to
+ * its answer by its error kind, whatever its words, the timeout classification, the deadline race
+ * and the texts a caller reads.
  */
-import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { ReadAllowanceExceededError, RefusedBeforeSendError } from "@/lib/db/errors";
-import { rowBudgetRefusal } from "@/lib/db/providers/document/mongodb/agent-read";
-import { READ_QUERY_FORMS, readQueryFormsOf } from "@/lib/db/providers/sql/read-query-forms";
+import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { ERROR_KINDS } from "@libredb/provider-sdk/errors";
 import {
-  MSSQL_CUT_VALUE_PREFIX,
-  MSSQL_SERIALISED_PREFIX,
-  MSSQL_TIME_BUDGET_PREFIX,
-} from "@/lib/db/providers/sql/mssql-read-only-refusals";
+  ByteBudgetRefusal,
+  ConnectionError,
+  CutValueRefusal,
+  QueryCancelledError,
+  QueryError,
+  ReadAllowanceExceededError,
+  RefusedBeforeSendError,
+  RowBudgetRefusal,
+  SerialisedResultRefusal,
+  StudioByteBudgetRefusal,
+  StudioRowBudgetRefusal,
+  StudioTimeBudgetRefusal,
+  StudioTimeoutRefusal,
+  TimeBudgetRefusal,
+  TimeoutError,
+} from "@/lib/db/errors";
+import { readQueryFormsOf } from "@/lib/sql/read-query-forms";
+import {
+  servedEngineRecord,
+  forgetServerCatalog,
+  installServerCatalog,
+  type ServerCatalog,
+} from "@/lib/db/server-catalog";
+import { analyzeQuery } from "@/lib/db/utils/query-limiter";
+import { mcpStatementToolFor } from "@/lib/mcp/tools/statement-arms";
+import type { EngineId } from "@/lib/db/server-catalog";
 import {
   BYTE_BUDGET_PREFIX,
   byteBudgetSentence,
   ROW_BUDGET_PREFIX,
   rowBudgetSentence,
   TIME_BUDGET_PREFIX,
-} from "@/lib/db/providers/sql/read-only-budget";
+} from "@/lib/db/read-only-budget";
+import type { ReadOnlyStatementTarget } from "@/lib/api/session-target";
+import { logger } from "@/lib/logger";
+import type { McpConnectionContext, McpToolCall } from "@/lib/mcp/context";
+import type { OpenWait } from "@/lib/provider-host/core/open-once";
+import type { ManagedConnection } from "@/lib/seed";
 import {
   classifyReadQueryFailure,
   fenceRefusalText,
   inSqlPaging,
+  MCP_FAILURE_OF_KIND,
   MCP_TIMEOUT_BOUNDS_MS,
   moreRowsThanPageableHint,
   nextPageHint,
@@ -34,64 +57,50 @@ import {
   pagesWithOffset,
   profileRefusalText,
   raceDeadline,
-  READ_ONLY_REFUSALS,
+  statementTargetWithinCall,
   ROW_OVER_CAP_TEXT,
   timeoutText,
   tooLargeTextsOf,
+  treeReadWithinCall,
 } from "@/lib/mcp/tools/read-query-limits";
-import { RUN_READ_QUERY_ENGINES, RUN_READ_QUERY_TYPES } from "../../helpers/run-read-query";
+import { RUN_READ_QUERY_ENGINES } from "../../helpers/run-read-query";
+import { mcpPackageSqlCatalog } from "../../helpers/agent-package-catalog";
+import { plantedEngineId } from "../../helpers/generator-engine";
+import { OUTSIDE_THE_UNION, refusalOf, refusalThrownBy } from "../../helpers/outside-the-union";
+import { type EditableEngine, withHostPaging } from "../../helpers/package-catalog";
+import { servingCommittedPackages, withCatalogInPlaceOf } from "../../helpers/committed-package-catalog";
 
-const REPO = join(import.meta.dir, "../../..");
-const read = (file: string): string => readFileSync(join(REPO, file), "utf8");
+// PostgreSQL is served from its provider package (#3177), as boot admits it: each case reads its engine from the
+// package's committed manifest.
+beforeAll(() => installServerCatalog(servingCommittedPackages("provider-postgres")));
+afterAll(forgetServerCatalog);
+
+/** Runs `read` with `catalog` installed in place of this file's PostgreSQL catalog, which is installed again after. */
+const inPlaceOfFileCatalog = <T>(catalog: ServerCatalog, read: () => T | Promise<T>): Promise<T> =>
+  withCatalogInPlaceOf(() => servingCommittedPackages("provider-postgres"), catalog, read);
+
 const ROWS =
   "The result has more than 1000 rows, the most this server reads for one call. Add a LIMIT of 1000 or less, or remove your own LIMIT and page with offset.";
 const BYTES =
   "The result is larger than 1 MiB, the most this server reads for one call. Select fewer or narrower columns, or add a smaller LIMIT.";
 const CUT_VALUE =
-  "One value in this result is 1 MiB or larger, and SQL Server cut it at the most this server reads for one call. Select fewer or narrower columns, for example a substring of a long text column.";
+  "One value in this result is 1 MiB or larger, and the server cut it at the most this server reads for one call. Select fewer or narrower columns, for example a substring of a long text column.";
 const SERIALISED =
-  "SQL Server returns a FOR JSON or FOR XML result as one serialised value, which this server cannot bound. Select the rows themselves, without the FOR JSON or FOR XML clause.";
+  "The server returned this result as one serialised value, which this server cannot bound. Select the rows themselves rather than one serialised value.";
 const OWN_LIMIT =
   "This query has its own LIMIT or TOP, so it cannot be paged with offset. Remove it and page with offset, or page it in SQL: LIMIT n OFFSET m.";
-/** Elasticsearch SQL has no OFFSET, so the next page is asked for by key, as measured on 9.1.4. */
+/**
+ * The paging words of an engine whose SQL has no OFFSET, which Studio writes for a package engine whose pages it writes
+ * with LIMIT alone: the next page is asked for by key, as measured on Elasticsearch 9.1.4.
+ */
 const KEYSET = "ORDER BY a unique field, and for the next page add WHERE that field > the last value read";
 const NO_OFFSET = `This engine's SQL has no OFFSET, so this query cannot be paged with offset. Page it in SQL: ${KEYSET}.`;
-/** CQL has no OFFSET either (a syntax error on 5.0.9): the next partitions by token, rows of one partition by key. */
-const BY_TOKEN =
-  "LIMIT n, and for the next page add WHERE token(the partition key) > token(the last one read), or, within one partition, WHERE the clustering column > the last value read";
-const NO_CQL_OFFSET = `This engine's SQL has no OFFSET, so this query cannot be paged with offset. Page it in SQL: ${BY_TOKEN}.`;
-/** Oracle has no LIMIT (ORA-03047 on 23ai); its own row limiting clauses are named instead. */
-const OWN_LIMIT_ORACLE =
-  "This query has its own FETCH FIRST, OFFSET ... FETCH or ROWNUM, so it cannot be paged with offset. Remove it and page with offset, or page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.";
-/** Db2's own row limiting clauses, LIMIT among them, are named rather than SQL Server's TOP (measured on 12.1.0.0). */
-const OWN_LIMIT_DB2 =
-  "This query has its own FETCH FIRST, OFFSET ... FETCH or LIMIT, so it cannot be paged with offset. Remove it and page with offset, or page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.";
-const OWN_LIMIT_MSSQL =
-  "This query has its own LIMIT or TOP, so it cannot be paged with offset. Remove it and page with offset, or page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.";
 
 describe("the texts", () => {
   test("are the design's words", () => {
     expect(inSqlPaging("postgres")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("clickhouse")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("libsql")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("influxdb3")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("opensearch")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("couchbase")).toBe("Page it in SQL: LIMIT n OFFSET m.");
-    expect(inSqlPaging("elasticsearch")).toBe(
-      "Page it in SQL: ORDER BY a unique field, and for the next page add WHERE that field > the last value read.",
-    );
-    expect(inSqlPaging("cassandra")).toBe(`Page it in SQL: ${BY_TOKEN}.`);
-    expect(inSqlPaging("mssql")).toBe("Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.");
-    expect(inSqlPaging("oracle")).toBe("Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.");
-    expect(inSqlPaging("db2")).toBe("Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.");
-    expect(moreRowsThanPageableHint("sqlite")).toBe(
+    expect(moreRowsThanPageableHint("postgres")).toBe(
       "More rows exist than this result holds, and this query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m.",
-    );
-    expect(moreRowsThanPageableHint("elasticsearch")).toBe(
-      "More rows exist than this result holds, and this query cannot be paged with offset. Page it in SQL: ORDER BY a unique field, and for the next page add WHERE that field > the last value read.",
-    );
-    expect(moreRowsThanPageableHint("cassandra")).toBe(
-      `More rows exist than this result holds, and this query cannot be paged with offset. Page it in SQL: ${BY_TOKEN}.`,
     );
     expect(nextPageHint(100)).toBe("Call again with offset 100 for the next page.");
     expect(timeoutText(500)).toBe(
@@ -104,9 +113,9 @@ describe("the texts", () => {
       "The statement was refused before it reached the database (NON_READ_STATEMENT). On this engine run_read_query runs one read-only statement: a SELECT (a WITH is fine), VALUES, TABLE, or EXPLAIN without ANALYZE.",
     );
     expect(
-      profileRefusalText("the engine has no read-only statement path", "PostgreSQL and SQLite", "run_read_query"),
+      profileRefusalText("the engine has no read-only statement path", "PostgreSQL and DuckDB", "run_read_query"),
     ).toBe(
-      "run_read_query cannot run on this connection: the engine has no read-only statement path. It runs on PostgreSQL and SQLite.",
+      "run_read_query cannot run on this connection: the engine has no read-only statement path. It runs on PostgreSQL and DuckDB.",
     );
   });
 
@@ -122,7 +131,7 @@ describe("the texts", () => {
   });
 
   // #1462: an ExecutionProfileError message (postgres.ts's assertAgentRoleIsUnprivileged,
-  // mssql.ts's assertAgentPrincipalIsUnprivileged) already ends in a period, and
+  // and SQL Server's assertAgentPrincipalIsUnprivileged, now its package's) already ends in a period, and
   // inspect_schema is refused by the same profile, so neither a double period nor the
   // "inspect_schema works on every engine" claim should appear.
   test("profileRefusalText strips a message's own trailing period rather than doubling it, and no longer claims inspect_schema works on every engine", () => {
@@ -139,178 +148,188 @@ describe("the texts", () => {
 });
 
 /**
- * The statements each served engine takes, among those the fence admits, as measured on 2026-10-27: SQLite 3.53.4 and
- * SQL Server 2022 refuse `TABLE`, SQL Server also refuses a bare `VALUES` and has no `EXPLAIN`, and MariaDB 11.8
- * refuses `TABLE` where MySQL runs it, so a refusal names only what the connection's engine runs. ClickHouse
- * 26.7.1.1315, measured on 2026-11-01, answers a bare `VALUES` and `TABLE` with a syntax error (code 62) and runs
- * `EXPLAIN`. libSQL (sqld 0.24.33), measured on 2026-11-01 with a read-only token, runs a bare `VALUES` and `EXPLAIN`
- * (`EXPLAIN QUERY PLAN` too) and answers `TABLE` and `EXPLAIN ANALYZE` with a syntax error, as SQLite does. InfluxDB 3
- * Core 3.12.0, measured on 2026-11-01 through the agent read-only path, runs a bare `VALUES` and `EXPLAIN` (`VERBOSE`
- * too), answers `TABLE` with a parser error, and runs `EXPLAIN ANALYZE`, which the fence refuses. Elasticsearch
- * 9.1.4, measured on 2026-11-01 through the agent read-only path, runs a `SELECT` and `EXPLAIN`, parses a `WITH` but
- * reads a name it defines as an index ("Unknown index"), and refuses `VALUES`, `TABLE` and `EXPLAIN ANALYZE` in its
- * grammar. OpenSearch 3.8.0, measured on 2026-11-02 through the agent read-only path, runs a `SELECT` and pages it
- * with `LIMIT n OFFSET m`; the path's statement check refuses a comment, a subquery, a `WITH`, a `JOIN` and a
- * double-quoted name, and the plugin refuses `WITH`, `VALUES`, `TABLE` and `EXPLAIN`. Oracle AI Database 26ai Free
- * 23.26.3, measured on 2026-11-02 through the agent read-only path, runs a `SELECT` and a `WITH`, answers a bare
- * `VALUES` and `TABLE` with ORA-00900 and `EXPLAIN` with ORA-02000, and refuses `EXPLAIN PLAN`, which writes its rows
- * into PLAN_TABLE, inside the read-only transaction (ORA-01456).
- * Apache Cassandra 5.0.9, measured on 2026-11-02 as a role holding only SELECT on its keyspace, runs a `SELECT`
- * (`JSON` and `DISTINCT` too) and answers `WITH`, `VALUES`, `TABLE`, `EXPLAIN` and `OFFSET` with a syntax error, and the
- * agent path reads one table of the connection's keyspace or of `system_schema`.
- * Couchbase Server 8.0.2 Enterprise, measured on 2026-11-02 through the agent read-only path, runs a `SELECT` (a
- * `WITH` before it too), while the path's statement check refuses `EXPLAIN` and every other statement before it is
- * sent, and SQL++ has no bare `VALUES` or `TABLE` statement.
- * Db2 12.1.0.0, measured on 2026-11-02 through the agent read-only path, which sends the statement inside a derived
- * table, runs a `SELECT`, a `WITH` and a bare `VALUES`, and answers `TABLE` and `EXPLAIN` with SQL0104N.
+ * The statements each served engine takes, among those the fence admits, so a refusal names only what the connection's
+ * engine runs (MySQL's row is its provider package's, packages/provider-mysql). Oracle's row, measured on Oracle AI
+ * Database 26ai Free 23.26.3, left with its move into its provider package, which serves no run_read_query, and
+ * DuckDB's row is its provider package's (packages/provider-duckdb). Db2's row and its measurement left with its
+ * provider package.
  */
 describe("the accepted forms each engine's refusal names", () => {
-  test.each([
-    ["postgres", "a SELECT (a WITH is fine), VALUES, TABLE, or EXPLAIN without ANALYZE"],
-    ["sqlite", "a SELECT (a WITH is fine), VALUES, or EXPLAIN"],
-    ["duckdb", "a SELECT (a WITH is fine), VALUES, TABLE, or EXPLAIN without ANALYZE"],
-    ["mssql", "a SELECT (a WITH is fine)"],
-    ["mysql", "a SELECT (a WITH is fine), VALUES, TABLE (MySQL, not MariaDB), or EXPLAIN without ANALYZE"],
-    ["clickhouse", "a SELECT (a WITH is fine), or EXPLAIN without ANALYZE"],
-    ["libsql", "a SELECT (a WITH is fine), VALUES, or EXPLAIN"],
-    ["influxdb3", "a SELECT (a WITH is fine), VALUES, or EXPLAIN without ANALYZE"],
-    [
-      "elasticsearch",
-      "a SELECT that reads at most one index expression, with no comment, subquery, WITH or JOIN, or an EXPLAIN of such a SELECT",
-    ],
-    [
-      "opensearch",
-      "a SELECT that reads at most one index expression, with no comment, subquery, WITH, JOIN or double quote (quote a name in backticks)",
-    ],
-    ["oracle", "a SELECT (a WITH is fine)"],
-    ["db2", "a SELECT (a WITH is fine), or VALUES"],
-    ["cassandra", "a SELECT of one table of the connection's keyspace or of system_schema"],
-    ["couchbase", "a SELECT (a WITH is fine)"],
-  ] as const)("%s: %s", (type, statements) => {
-    expect(fenceRefusalText("NON_READ_STATEMENT", type)).toBe(
-      `The statement was refused before it reached the database (NON_READ_STATEMENT). On this engine run_read_query runs one read-only statement: ${statements}.`,
-    );
-  });
-
-  test("a SQLite refusal no longer offers TABLE", () => {
-    expect(fenceRefusalText("NON_READ_STATEMENT", "sqlite")).not.toContain("TABLE");
-  });
-
-  test("every engine run_read_query serves has a row", () => {
-    for (const type of RUN_READ_QUERY_TYPES) expect(READ_QUERY_FORMS[type]).not.toBeNull();
-  });
-
-  test("every engine pages with OFFSET but Elasticsearch and Cassandra, whose SQL has none", () => {
-    expect(RUN_READ_QUERY_TYPES.filter((type) => !pagesWithOffset(type))).toEqual(["elasticsearch", "cassandra"]);
-    expect(READ_QUERY_FORMS.elasticsearch?.paging).toBe(KEYSET);
-    expect(READ_QUERY_FORMS.cassandra?.paging).toBe(BY_TOKEN);
-  });
+  test.each([["postgres", "a SELECT (a WITH is fine), VALUES, TABLE, or EXPLAIN without ANALYZE"]] as const)(
+    "%s: %s",
+    (type, statements) => {
+      expect(fenceRefusalText("NON_READ_STATEMENT", type)).toBe(
+        `The statement was refused before it reached the database (NON_READ_STATEMENT). On this engine run_read_query runs one read-only statement: ${statements}.`,
+      );
+    },
+  );
 
   test("an engine with no row is refused by name, never answered with another engine's forms", () => {
-    expect(READ_QUERY_FORMS.mongodb).toBeNull();
-    expect(() => readQueryFormsOf("mongodb")).toThrow("run_read_query has no accepted-forms row for mongodb");
+    // A record holding no forms, as a planted one does: no legacy row is null since LibreDB's, the last, moved into
+    // its provider package (#3182).
+    const record = { id: "acmenoforms" as EngineId, readQueryForms: null };
+    expect(() => readQueryFormsOf(record)).toThrow("run_read_query has no read query forms for acmenoforms");
+  });
+});
+
+/**
+ * A package engine's words, read from its record: a planted engine whose declaration states host paging, an unpaged
+ * ending of made-up words (`KEEP <word>`), a trailing limit clause of made-up words (`HOLD FAST`) and its read query
+ * forms, whose statements are a marker generated at run time, so no bundled row can answer them.
+ */
+/** The message `read` throws, or a sentence saying it threw none. */
+function messageThrownBy(read: () => unknown): string {
+  try {
+    read();
+  } catch (error) {
+    return (error as Error).message;
+  }
+  return "threw nothing";
+}
+
+describe("a package engine's read query forms", () => {
+  const FORMED = plantedEngineId();
+  const UNFORMED = plantedEngineId();
+  const STATEMENTS = `a SELECT, or a planted ${randomUUID()}`;
+  const declare = (engine: EditableEngine) => {
+    withHostPaging([{ source: "\\bKEEP\\s+[A-Z]+\\s*$", flags: "i" }])(engine);
+    (engine.sqlText.grammar as { trailingLimitClauses: unknown[] }).trailingLimitClauses = [
+      { source: "\\s+HOLD\\s+FAST\\s*$", flags: "i" },
+    ];
+  };
+  const formed = () => mcpPackageSqlCatalog({ id: FORMED, statements: STATEMENTS, declare });
+  const unformed = () => mcpPackageSqlCatalog({ id: UNFORMED, statements: null, declare });
+  const NOT_PAGEABLE = "This statement's result cannot be paged. Call again without offset.";
+  const TEXTS: readonly (readonly [string, (type: string) => unknown])[] = [
+    ["pagesWithOffset", (type) => pagesWithOffset(type)],
+    ["tooLargeTextsOf", (type) => tooLargeTextsOf(type)],
+    ["inSqlPaging", (type) => inSqlPaging(type)],
+    ["moreRowsThanPageableHint", (type) => moreRowsThanPageableHint(type)],
+    ["offsetRefusalText", (type) => offsetRefusalText("SELECT n FROM t", type)],
+    ["fenceRefusalText", (type) => fenceRefusalText("NON_READ_STATEMENT", type)],
+  ];
+
+  test("a package engine's refusals and paging words are its declared row's, and an engine that declares none is not served the tool", async () => {
+    await inPlaceOfFileCatalog(formed(), () => {
+      const type = FORMED;
+      expect(fenceRefusalText("NON_READ_STATEMENT", type)).toBe(
+        `The statement was refused before it reached the database (NON_READ_STATEMENT). On this engine run_read_query runs one read-only statement: ${STATEMENTS}.`,
+      );
+      expect(pagesWithOffset(type)).toBe(true);
+      expect(inSqlPaging(type)).toBe("Page it in SQL: LIMIT n OFFSET m.");
+      expect(moreRowsThanPageableHint(type).endsWith("Page it in SQL: LIMIT n OFFSET m.")).toBe(true);
+      expect(tooLargeTextsOf(type)).toEqual({});
+      expect(offsetRefusalText("VALUES (1)", type)).toBe(NOT_PAGEABLE);
+      expect(offsetRefusalText("EXPLAIN SELECT 1", type)).toBe(NOT_PAGEABLE);
+      expect(offsetRefusalText("SELECT n FROM t LIMIT 4", type)).toBe(OWN_LIMIT);
+      expect(offsetRefusalText("SELECT n FROM t KEEP alive", type)).toBe(
+        "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m.",
+      );
+    });
+    await inPlaceOfFileCatalog(unformed(), () => {
+      const type = UNFORMED;
+      // The premise: Studio writes its pages, and its record holds no forms.
+      expect(servedEngineRecord(type).paging).not.toBeNull();
+      expect(servedEngineRecord(type).readQueryForms).toBeNull();
+      for (const [label, text] of TEXTS) {
+        expect([label, messageThrownBy(() => text(type))]).toEqual([
+          label,
+          `run_read_query has no read query forms for ${UNFORMED}`,
+        ]);
+      }
+      expect(mcpStatementToolFor(type)).toBeNull();
+    });
+  });
+
+  test("a package engine's offset refusal reads its statement under the grammar its record holds", async () => {
+    const sql = "SELECT n FROM t LIMIT 5 HOLD FAST";
+    // The no-connection grammar reads no bound at the end of this statement.
+    expect(analyzeQuery(sql).hasLimit).toBe(false);
+    await inPlaceOfFileCatalog(formed(), () => {
+      expect(offsetRefusalText(sql, FORMED)).toBe(OWN_LIMIT);
+    });
+  });
+
+  test("a package engine whose pages Studio writes with LIMIT alone is refused offset paging in Studio's key words", async () => {
+    const LIMITED = plantedEngineId();
+    const limited = () =>
+      mcpPackageSqlCatalog({
+        id: LIMITED,
+        statements: STATEMENTS,
+        declare: (engine) => {
+          declare(engine);
+          (engine.sqlText.paging as { clause: string }).clause = "limit";
+        },
+      });
+    await inPlaceOfFileCatalog(limited(), () => {
+      const type = LIMITED;
+      expect(pagesWithOffset(type)).toBe(false);
+      expect(inSqlPaging(type)).toBe(`Page it in SQL: ${KEYSET}.`);
+      expect(moreRowsThanPageableHint(type)).toBe(
+        `More rows exist than this result holds, and this query cannot be paged with offset. Page it in SQL: ${KEYSET}.`,
+      );
+      expect(offsetRefusalText("SELECT k FROM probe_buckets", type)).toBe(NO_OFFSET);
+      expect(offsetRefusalText("SELECT k FROM probe_buckets ORDER BY k LIMIT 5", type)).toBe(NO_OFFSET);
+      expect(offsetRefusalText("EXPLAIN SELECT k FROM probe_buckets", type)).toBe(NOT_PAGEABLE);
+    });
+  });
+
+  test("a session-paged engine's row refusal names its own row limiting clause", async () => {
+    const SESSION_PAGED = plantedEngineId();
+    // Neutral words no engine of Studio's writes: an engine whose session writes its own page, whose SQL has no LIMIT.
+    const paging = "ORDER BY ... SKIP m ROWS TAKE n ROWS";
+    const rowLimit = { own: "TAKE FIRST or SKIP ... TAKE", add: "TAKE FIRST n ROWS" };
+    const sessionPaged = () =>
+      mcpPackageSqlCatalog({
+        id: SESSION_PAGED,
+        statements: null,
+        declare: (engine) => {
+          declare(engine);
+          delete (engine.sqlText as { paging?: unknown }).paging;
+          engine.sqlText.readQueryForms = {
+            statements: STATEMENTS,
+            sessionPaging: { paging, pagesWithOffset: true, rowLimit },
+          };
+        },
+      });
+    await inPlaceOfFileCatalog(sessionPaged(), () => {
+      const type = SESSION_PAGED;
+      // The premise: Studio writes none of its pages.
+      expect(servedEngineRecord(type).paging).toBeNull();
+      expect(pagesWithOffset(type)).toBe(true);
+      expect(tooLargeTextsOf(type)).toEqual({
+        rows: `The result has more than 1000 rows, the most this server reads for one call. Add ${rowLimit.add} with n of 1000 or less, or remove your own ${rowLimit.own} and page with offset.`,
+        bytes: `The result is larger than 1 MiB, the most this server reads for one call. Select fewer or narrower columns, or add ${rowLimit.add} with a smaller n.`,
+      });
+      expect(inSqlPaging(type)).toBe(`Page it in SQL: ${paging}.`);
+      expect(offsetRefusalText("SELECT n FROM t LIMIT 4", type)).toBe(
+        `This query has its own ${rowLimit.own}, so it cannot be paged with offset. Remove it and page with offset, or page it in SQL: ${paging}.`,
+      );
+      expect(fenceRefusalText("NON_READ_STATEMENT", type)).toBe(
+        `The statement was refused before it reached the database (NON_READ_STATEMENT). On this engine run_read_query runs one read-only statement: ${STATEMENTS}.`,
+      );
+    });
+  });
+
+  // A characterization: each text refuses such a value by name before this change, and keeps doing so when it reads
+  // the engine's record.
+  test("every text refuses a value that names no engine by name", () => {
+    for (const [label, value] of OUTSIDE_THE_UNION) {
+      for (const [name, text] of TEXTS) {
+        expect([label, name, refusalThrownBy(() => text(value as string))]).toEqual([label, name, refusalOf(value)]);
+      }
+    }
   });
 });
 
 describe("the offset rule", () => {
   test.each([
-    ["SELECT id FROM numbers LIMIT 10", "sqlite", OWN_LIMIT],
-    ["SELECT TOP 5 id FROM numbers", "mssql", OWN_LIMIT_MSSQL],
-    ["SELECT id FROM numbers", "sqlite", "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m."],
-    [
-      "SELECT id FROM numbers",
-      "mssql",
-      "This query cannot be paged with offset. Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.",
-    ],
-    ["SELECT id FROM numbers LIMIT 5", "clickhouse", OWN_LIMIT],
-    [
-      "SELECT id FROM numbers SETTINGS max_threads = 1",
-      "clickhouse",
-      "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m.",
-    ],
-    ["SELECT id FROM numbers ORDER BY id LIMIT 2 OFFSET 1", "libsql", OWN_LIMIT],
-    ["SELECT id FROM numbers", "libsql", "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m."],
-    ["VALUES (1), (2), (3)", "libsql", "This statement's result cannot be paged. Call again without offset."],
-    [
-      "EXPLAIN QUERY PLAN SELECT id FROM numbers",
-      "libsql",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    ["SELECT room FROM home ORDER BY time LIMIT 2 OFFSET 1", "influxdb3", OWN_LIMIT],
-    ["SELECT room FROM home", "influxdb3", "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m."],
-    ["VALUES (1), (2), (3)", "influxdb3", "This statement's result cannot be paged. Call again without offset."],
-    [
-      "EXPLAIN SELECT count(*) FROM home",
-      "influxdb3",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    ["SELECT k FROM probe_buckets", "elasticsearch", NO_OFFSET],
-    ["SELECT k FROM probe_buckets ORDER BY k LIMIT 5", "elasticsearch", NO_OFFSET],
-    [
-      "EXPLAIN SELECT k FROM probe_buckets",
-      "elasticsearch",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    // OpenSearch's SQL has an OFFSET, so its offset refusals are the shared ones.
-    ["SELECT k FROM probe_buckets ORDER BY k LIMIT 5", "opensearch", OWN_LIMIT],
-    [
-      "SELECT k FROM probe_buckets",
-      "opensearch",
-      "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m.",
-    ],
-    [
-      "EXPLAIN SELECT k FROM probe_buckets",
-      "opensearch",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    // Oracle's own row limiting clause, its OFFSET form, and ROWNUM each count as the query's own limit.
-    ["SELECT id FROM t ORDER BY id FETCH FIRST 3 ROWS ONLY", "oracle", OWN_LIMIT_ORACLE],
-    ["SELECT id FROM t ORDER BY id OFFSET 1 ROWS FETCH NEXT 3 ROWS ONLY", "oracle", OWN_LIMIT_ORACLE],
-    ["SELECT id FROM t WHERE ROWNUM <= 3", "oracle", OWN_LIMIT_ORACLE],
-    [
-      "SELECT id FROM t",
-      "oracle",
-      "This query cannot be paged with offset. Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.",
-    ],
-    ["VALUES (1)", "oracle", "This statement's result cannot be paged. Call again without offset."],
-    [
-      "EXPLAIN PLAN FOR SELECT 1 FROM DUAL",
-      "oracle",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    // Db2's FETCH FIRST, its OFFSET form and LIMIT each count as the query's own limit.
-    ["SELECT ID FROM APP.ORDERS ORDER BY ID FETCH FIRST 2 ROWS ONLY", "db2", OWN_LIMIT_DB2],
-    ["SELECT ID FROM APP.ORDERS ORDER BY ID OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", "db2", OWN_LIMIT_DB2],
-    ["SELECT ID FROM APP.ORDERS ORDER BY ID LIMIT 2 OFFSET 1", "db2", OWN_LIMIT_DB2],
-    ["SELECT ID FROM APP.ORDERS ORDER BY ID LIMIT 2", "db2", OWN_LIMIT_DB2],
-    [
-      "SELECT ID FROM APP.ORDERS ORDER BY ID",
-      "db2",
-      "This query cannot be paged with offset. Page it in SQL: ORDER BY ... OFFSET m ROWS FETCH NEXT n ROWS ONLY.",
-    ],
-    ["VALUES (1), (2), (3)", "db2", "This statement's result cannot be paged. Call again without offset."],
-    [
-      "EXPLAIN PLAN FOR SELECT ID FROM APP.ORDERS",
-      "db2",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    ["SELECT id FROM probe.customers", "cassandra", NO_CQL_OFFSET],
-    ["SELECT id FROM probe.customers LIMIT 5", "cassandra", NO_CQL_OFFSET],
-    ["SELECT id FROM probe.customers WHERE id = 1 LIMIT 5 ALLOW FILTERING", "cassandra", NO_CQL_OFFSET],
-    ["SELECT d.n FROM `_default` AS d ORDER BY d.n LIMIT 2 OFFSET 1", "couchbase", OWN_LIMIT],
-    [
-      "SELECT d.n FROM `_default` AS d ORDER BY d.n",
-      "couchbase",
-      "This query cannot be paged with offset. Page it in SQL: LIMIT n OFFSET m.",
-    ],
-    [
-      "EXPLAIN SELECT d.n FROM `_default` AS d",
-      "couchbase",
-      "This statement's result cannot be paged. Call again without offset.",
-    ],
-    ["VALUES (1), (2), (3)", "sqlite", "This statement's result cannot be paged. Call again without offset."],
     ["TABLE numbers", "postgres", "This statement's result cannot be paged. Call again without offset."],
-    ["EXPLAIN SELECT id FROM numbers", "duckdb", "This statement's result cannot be paged. Call again without offset."],
+    [
+      "EXPLAIN SELECT id FROM numbers",
+      "postgres",
+      "This statement's result cannot be paged. Call again without offset.",
+    ],
   ] as const)("answers %p on %s with the case that applies", (sql, type, expected) => {
     expect(offsetRefusalText(sql, type)).toBe(expected);
   });
@@ -319,47 +338,46 @@ describe("the offset rule", () => {
 describe("the provider refusal mapper", () => {
   const deadline = 10_000;
 
-  test.each([
-    ["Read-only execution exceeded the row budget: 1001 rows > 1000 allowed", { kind: "too-large", text: ROWS }],
-    [
-      "Read-only execution exceeded the byte budget: 2000000 bytes > 1048576 allowed",
-      { kind: "too-large", text: BYTES },
-    ],
-    [
-      "Read-only execution refused a value the server cut at the byte budget: payload came back at the ceiling",
-      { kind: "too-large", text: CUT_VALUE },
-    ],
-    [
-      "Read-only execution cannot bound a serialised result: SQL Server compiled this as FOR JSON",
-      { kind: "too-large", text: SERIALISED },
-    ],
-    ["Read-only execution exceeded the time budget: 900ms > 500ms allowed", { kind: "timeout" }],
-    ["Read-only execution exceeded its time budget: the statement was cancelled after 500 ms", { kind: "timeout" }],
-  ] as const)("maps %p", (message, expected) => {
-    expect(classifyReadQueryFailure(new Error(message), 1_000, deadline)).toEqual(expected);
+  test("answers any failure that settles at or after the deadline as the deadline", () => {
+    expect(classifyReadQueryFailure(new Error("Query was cancelled"), deadline, deadline)).toEqual({
+      kind: "deadline",
+    });
+    expect(
+      classifyReadQueryFailure(new RowBudgetRefusal(rowBudgetSentence(1001, 1000)), deadline + 1, deadline),
+    ).toEqual({
+      kind: "deadline",
+    });
   });
 
-  test("answers any failure that settles at or after the deadline as the timeout", () => {
-    expect(classifyReadQueryFailure(new Error("Query was cancelled"), deadline, deadline)).toEqual({ kind: "timeout" });
-    expect(
-      classifyReadQueryFailure(new Error("Read-only execution exceeded the row budget: late"), deadline + 1, deadline),
-    ).toEqual({
+  test("a failure settling at or after the deadline is the deadline, whatever its class", () => {
+    for (const error of [
+      new TimeBudgetRefusal(rowBudgetSentence(1001, 1000), "postgres"),
+      new QueryError("relation does not exist", "postgres"),
+      new RefusedBeforeSendError("the statement writes", "postgres"),
+      "a thrown string",
+    ]) {
+      expect(classifyReadQueryFailure(error, deadline, deadline)).toEqual({ kind: "deadline" });
+      expect(classifyReadQueryFailure(error, deadline + 1, deadline)).toEqual({ kind: "deadline" });
+    }
+  });
+
+  test("a time budget refusal before the deadline is the timeout", () => {
+    expect(classifyReadQueryFailure(new TimeBudgetRefusal("over time", "postgres"), deadline - 1, deadline)).toEqual({
       kind: "timeout",
     });
   });
 
-  test("answers a refusal the provider raised before sending in this server's words", () => {
+  test("answers a pre-send refusal with the error itself, for the caller to render", () => {
     const error = new RefusedBeforeSendError(
       "Read-only execution refused the statement before sending it: not-a-real-fence",
     );
-    expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({
-      kind: "not-sent",
-      text: "The statement was refused before it reached the database: Read-only execution refused the statement before sending it: not-a-real-fence.",
-    });
-    expect(classifyReadQueryFailure(new RefusedBeforeSendError("Refused already."), 1_000, deadline)).toEqual({
-      kind: "not-sent",
-      text: "The statement was refused before it reached the database: Refused already.",
-    });
+    expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({ kind: "not-sent", error });
+  });
+
+  test("answers a provider's own subclass of a pre-send refusal with the error itself", () => {
+    class FenceRefusal extends RefusedBeforeSendError {}
+    const error = new FenceRefusal(`${crypto.randomUUID()} ${crypto.randomUUID()}`, "postgres");
+    expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({ kind: "not-sent", error });
   });
 
   test("keeps the read allowance's refusal as too large, though it too is refused before sending", () => {
@@ -371,160 +389,114 @@ describe("the provider refusal mapper", () => {
     const error = new Error("no such table: missing");
     expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({ kind: "engine", error });
   });
-
-  test("reads a thrown value that is not an Error", () => {
-    expect(classifyReadQueryFailure("Read-only execution exceeded the byte budget: 2 > 1", 1, 2)).toEqual({
-      kind: "too-large",
-      text: BYTES,
-    });
-  });
 });
 
-describe("the budget sentences every provider shares (D367)", () => {
-  test("read the way the mapper and rowBudgetIn read them", () => {
-    expect(rowBudgetSentence(1001, 1000)).toBe("Read-only execution exceeded the row budget: 1001 rows > 1000 allowed");
-    expect(byteBudgetSentence(2000000, 1048576)).toBe(
-      "Read-only execution exceeded the byte budget: 2000000 bytes > 1048576 allowed",
+describe("a failure is answered by its class", () => {
+  const deadline = 10_000;
+  const words = () => `${crypto.randomUUID()} ${crypto.randomUUID()}`;
+  const TIMEOUT = { kind: "timeout" } as const;
+  const tooLarge = (text: string) => ({ kind: "too-large", text }) as const;
+
+  test.each([
+    ["RowBudgetRefusal", "too-large", (text: string) => new RowBudgetRefusal(text, "postgres"), tooLarge(ROWS)],
+    [
+      "StudioRowBudgetRefusal",
+      "too-large",
+      (text: string) => new StudioRowBudgetRefusal(text, "postgres"),
+      tooLarge(ROWS),
+    ],
+    ["ByteBudgetRefusal", "too-large", (text: string) => new ByteBudgetRefusal(text, "postgres"), tooLarge(BYTES)],
+    [
+      "StudioByteBudgetRefusal",
+      "too-large",
+      (text: string) => new StudioByteBudgetRefusal(text, "postgres"),
+      tooLarge(BYTES),
+    ],
+    ["CutValueRefusal", "too-large", (text: string) => new CutValueRefusal(text, "postgres"), tooLarge(CUT_VALUE)],
+    [
+      "SerialisedResultRefusal",
+      "too-large",
+      (text: string) => new SerialisedResultRefusal(text, "postgres"),
+      tooLarge(SERIALISED),
+    ],
+    ["TimeBudgetRefusal", "the timeout", (text: string) => new TimeBudgetRefusal(text, "postgres"), TIMEOUT],
+    [
+      "StudioTimeBudgetRefusal",
+      "the timeout",
+      (text: string) => new StudioTimeBudgetRefusal(text, "postgres"),
+      TIMEOUT,
+    ],
+  ] as const)("a %s answers %s, whatever its words", (_label, _answer, make, expected) => {
+    expect(classifyReadQueryFailure(make(words()), 1_000, deadline)).toEqual(expected);
+  });
+
+  test("an arm's own texts answer each too-large class in its statement language's words", () => {
+    const texts = { rows: words(), bytes: words(), "cut-value": words(), serialised: words() };
+    expect(classifyReadQueryFailure(new RowBudgetRefusal(words()), 1_000, deadline, texts)).toEqual(
+      tooLarge(texts.rows),
+    );
+    expect(classifyReadQueryFailure(new ByteBudgetRefusal(words()), 1_000, deadline, texts)).toEqual(
+      tooLarge(texts.bytes),
+    );
+    expect(classifyReadQueryFailure(new CutValueRefusal(words()), 1_000, deadline, texts)).toEqual(
+      tooLarge(texts["cut-value"]),
+    );
+    expect(classifyReadQueryFailure(new SerialisedResultRefusal(words()), 1_000, deadline, texts)).toEqual(
+      tooLarge(texts.serialised),
     );
   });
 
-  // The mapper matches the very openings the constructors write, so neither can be reworded alone.
-  test("the mapper's row and byte entries are the shared module's prefixes", () => {
-    expect(READ_ONLY_REFUSALS.filter(({ kind }) => kind === "rows" || kind === "bytes")).toEqual([
-      { prefix: ROW_BUDGET_PREFIX, kind: "rows" },
-      { prefix: BYTE_BUDGET_PREFIX, kind: "bytes" },
-    ]);
-    expect(rowBudgetSentence(1, 0).startsWith(`${ROW_BUDGET_PREFIX}: `)).toBe(true);
-    expect(byteBudgetSentence(1, 0).startsWith(`${BYTE_BUDGET_PREFIX}: `)).toBe(true);
-  });
-
-  // Oracle has no LIMIT, so its budget refusals name its own row limiting clause.
-  test("answers Oracle's budget refusals in Oracle's clause", () => {
-    expect(tooLargeTextsOf("oracle")).toEqual({
-      rows: "The result has more than 1000 rows, the most this server reads for one call. Add FETCH FIRST n ROWS ONLY with n of 1000 or less, or remove your own FETCH FIRST, OFFSET ... FETCH or ROWNUM and page with offset.",
-      bytes:
-        "The result is larger than 1 MiB, the most this server reads for one call. Select fewer or narrower columns, or add FETCH FIRST n ROWS ONLY with a smaller n.",
-    });
-    for (const type of ["postgres", "mssql", "clickhouse", "opensearch"] as const) {
-      expect(tooLargeTextsOf(type)).toEqual({});
+  // A `TimeoutError` says some timeout fired, not that it was the call's: Cassandra's coordinator, a connection's own
+  // query timeout or a client socket timeout may be shorter than timeout_ms. Before the deadline the provider's own
+  // text names which one, so the timeout answer, which says timeout_ms was reached, would be false.
+  test("a timeout of any author before the deadline is the engine's, whose text names which timeout fired", () => {
+    for (const error of [
+      new TimeoutError(words(), "cassandra", 1_000),
+      new StudioTimeoutRefusal(words(), "postgres", 1_000),
+    ]) {
+      expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({ kind: "engine", error });
     }
   });
 
-  // Db2 names its own row limiting clauses too, LIMIT among them, never SQL Server's TOP.
-  test("answers Db2's budget refusals in Db2's clause", () => {
-    expect(tooLargeTextsOf("db2")).toEqual({
-      rows: "The result has more than 1000 rows, the most this server reads for one call. Add FETCH FIRST n ROWS ONLY with n of 1000 or less, or remove your own FETCH FIRST, OFFSET ... FETCH or LIMIT and page with offset.",
-      bytes:
-        "The result is larger than 1 MiB, the most this server reads for one call. Select fewer or narrower columns, or add FETCH FIRST n ROWS ONLY with a smaller n.",
-    });
+  test("a timeout of any author at or after the deadline answers the deadline", () => {
+    for (const error of [
+      new TimeoutError(words(), "cassandra", 1_000),
+      new StudioTimeoutRefusal(words(), "postgres", 1_000),
+    ]) {
+      expect(classifyReadQueryFailure(error, deadline, deadline)).toEqual({ kind: "deadline" });
+    }
   });
 
-  // MongoDB's row refusal adds a cursor-bound tail after the shared sentence; the mapper still reads it.
-  // kubectl's own refusals are fed to the mapper in tests/unit/db/kubernetes/machine-read.test.ts.
-  test("maps MongoDB's row refusal at the cursor bound to too-large", () => {
-    const message = rowBudgetRefusal(
-      201,
-      { statementTimeoutMs: 1, maxResultRows: 200, maxResultBytes: 1 },
-      "{}",
-      true,
-    ).message;
-    expect(classifyReadQueryFailure(new Error(message), 1_000, 10_000)).toEqual({ kind: "too-large", text: ROWS });
+  test("a failure whose class is no budget's is the engine's, whatever its words", () => {
+    const sentences = [
+      ROW_BUDGET_PREFIX,
+      BYTE_BUDGET_PREFIX,
+      TIME_BUDGET_PREFIX,
+      rowBudgetSentence(1001, 1000),
+      byteBudgetSentence(2000000, 1048576),
+    ];
+    for (const sentence of sentences) {
+      for (const error of [
+        new QueryError(sentence, "postgres"),
+        new Error(sentence),
+        sentence,
+        new ConnectionError(sentence, "postgres"),
+      ]) {
+        expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual({ kind: "engine", error });
+      }
+    }
   });
-});
 
-describe("the prefixes the mapper matches still start a message in each provider that raises it", () => {
-  const SHARED = "src/lib/db/providers/sql/read-only-budget.ts";
-  // The row and byte openings are constants of the shared module, so they are checked as declared there.
-  const SHARED_PREFIXES = [ROW_BUDGET_PREFIX, BYTE_BUDGET_PREFIX];
-  // Each opening an engine raises on its own, by the constant that declares it beside the provider and the files
-  // that open a message with it.
-  const RAISED_IN: Record<string, { readonly prefix: string; readonly files: readonly string[] }> = {
-    MSSQL_CUT_VALUE_PREFIX: { prefix: MSSQL_CUT_VALUE_PREFIX, files: ["src/lib/db/providers/sql/mssql.ts"] },
-    MSSQL_SERIALISED_PREFIX: { prefix: MSSQL_SERIALISED_PREFIX, files: ["src/lib/db/providers/sql/mssql.ts"] },
-    TIME_BUDGET_PREFIX: {
-      prefix: TIME_BUDGET_PREFIX,
-      files: [
-        "src/lib/db/providers/sql/sqlite.ts",
-        "src/lib/db/providers/sql/duckdb/index.ts",
-        "src/lib/db/providers/sql/libsql/index.ts",
-        "src/lib/db/providers/timeseries/influxdb/sql-agent-read.ts",
-        "src/lib/db/providers/sql/search/index.ts",
-        "src/lib/db/providers/sql/oracle/agent-read.ts",
-        "src/lib/db/providers/sql/db2/index.ts",
-        "src/lib/db/providers/sql/cassandra/index.ts",
-        "src/lib/db/providers/document/couchbase/index.ts",
-      ],
-    },
-    MSSQL_TIME_BUDGET_PREFIX: { prefix: MSSQL_TIME_BUDGET_PREFIX, files: ["src/lib/db/providers/sql/mssql.ts"] },
-  };
-  // Each provider with a queryReadOnly, by the files that raise its row or byte refusal.
-  const SHARED_USERS: Record<string, readonly string[]> = {
-    postgres: ["src/lib/db/providers/sql/postgres.ts"],
-    mysql: ["src/lib/db/providers/sql/mysql.ts"],
-    mssql: ["src/lib/db/providers/sql/mssql.ts"],
-    sqlite: ["src/lib/db/providers/sql/sqlite.ts"],
-    duckdb: ["src/lib/db/providers/sql/duckdb/index.ts"],
-    clickhouse: ["src/lib/db/providers/sql/clickhouse/agent-read.ts", "src/lib/db/providers/sql/clickhouse/index.ts"],
-    libsql: ["src/lib/db/providers/sql/libsql/agent-read.ts", "src/lib/db/providers/sql/libsql/index.ts"],
-    influxdb3: ["src/lib/db/providers/timeseries/influxdb/sql-agent-read.ts"],
-    elasticsearch: ["src/lib/db/providers/sql/search/index.ts"],
-    oracle: ["src/lib/db/providers/sql/oracle/agent-read.ts"],
-    db2: ["src/lib/db/providers/sql/db2/agent-read.ts"],
-    cassandra: ["src/lib/db/providers/sql/cassandra/index.ts"],
-    couchbase: ["src/lib/db/providers/document/couchbase/index.ts"],
-    mongodb: ["src/lib/db/providers/document/mongodb/agent-read.ts"],
-    kubernetes: [
-      "src/lib/db/providers/platform/kubernetes/machine-read.ts",
-      "src/lib/db/providers/platform/kubernetes/console/describe.ts",
-      "src/lib/db/providers/platform/kubernetes/console/events.ts",
-      "src/lib/db/providers/platform/kubernetes/console/get-documents.ts",
-      "src/lib/db/providers/platform/kubernetes/console/logs.ts",
-    ],
-  };
-
-  test("every prefix the mapper matches is listed here", () => {
-    expect(READ_ONLY_REFUSALS.map((refusal) => refusal.prefix).sort()).toEqual(
-      [...SHARED_PREFIXES, ...Object.values(RAISED_IN).map(({ prefix }) => prefix)].sort(),
+  test("MySQL's deadline refusal is the timeout before the deadline", () => {
+    const error = new TimeBudgetRefusal(
+      "Read-only execution exceeded the statement deadline of 500ms and was killed server-side",
+      "mysql",
     );
+    expect(classifyReadQueryFailure(error, 1_000, deadline)).toEqual(TIMEOUT);
   });
 
-  test.each(Object.entries(RAISED_IN).flatMap(([name, { files }]) => files.map((file) => [name, file] as const)))(
-    "%s opens a message in %s",
-    (name, file) => {
-      expect(read(file)).toContain("`${" + name + "}");
-    },
-  );
-
-  // The MCP mapper answers a refusal by its opening and names no engine: every opening, and every engine's own
-  // answer text, is declared beside the provider that raises it.
-  test("the MCP module spells no refusal opening and no engine's answer of its own", () => {
-    const source = read("src/lib/mcp/tools/read-query-limits.ts");
-    expect(source.match(/["'`]Read-only execution[^"'`]*/g) ?? []).toEqual([]);
-    expect(source.match(/SQL Server|SQLite|DuckDB/g) ?? []).toEqual([]);
-  });
-
-  test.each(SHARED_PREFIXES)("%p is written once, in the shared module", (prefix) => {
-    expect(read(SHARED).split(prefix)).toHaveLength(2);
-  });
-
-  // The whole source tree, the MCP mapper included: it imports the prefixes rather than typing its own copy.
-  test.each(SHARED_PREFIXES)("%p is written in no source file but the shared module", (prefix) => {
-    const writers = readdirSync(join(REPO, "src"), { recursive: true, encoding: "utf8" })
-      .filter((file) => /\.tsx?$/.test(file))
-      // readdirSync answers with the platform separator; the census names files with "/".
-      .map((file) => `src/${file.replaceAll("\\", "/")}`)
-      .filter((file) => read(file).includes(prefix));
-    expect(writers).toEqual([SHARED]);
-  });
-
-  test.each(
-    Object.entries(SHARED_USERS).flatMap(([provider, files]) => files.map((file) => [provider, file] as const)),
-  )("%s builds its budget refusal with the shared constructor in %s", (_provider, file) => {
-    const source = read(file);
-    expect(source).toMatch(
-      /import \{[^}]*\b(rowBudgetSentence|byteBudgetSentence)\b[^}]*\} from "[^"]*read-only-budget";/,
-    );
-    expect(source).toMatch(/\b(rowBudgetSentence|byteBudgetSentence)\(/);
+  test("every error kind has one answer", () => {
+    expect(Object.keys(MCP_FAILURE_OF_KIND).sort()).toEqual([...ERROR_KINDS].sort());
   });
 });
 
@@ -579,5 +551,92 @@ describe("raceDeadline", () => {
     expect(await raceDeadline(work, aborted.signal, soon())).toEqual({ kind: "cancelled" });
     expect(await raceDeadline(work, new AbortController().signal, Date.now() - 1)).toEqual({ kind: "timeout" });
     expect(started).toBe(0);
+  });
+});
+
+describe("statementTargetWithinCall", () => {
+  const soon = () => Date.now() + 1_000;
+  const listed = { id: "seed:shop", type: "acmeengine" } as unknown as ManagedConnection;
+  const target = {} as unknown as ReadOnlyStatementTarget;
+
+  /** A call whose context's read-only statement session open is `statementTarget`, under the request signal `signal`. */
+  function callWith(
+    statementTarget: (listed: ManagedConnection, wait: OpenWait) => Promise<ReadOnlyStatementTarget>,
+    signal: AbortSignal = new AbortController().signal,
+  ): McpToolCall {
+    return { context: { statementTarget } as unknown as McpConnectionContext, signal };
+  }
+
+  /** Resolves once `signal` has aborted, with its reason. */
+  function abortOf(signal: AbortSignal): Promise<unknown> {
+    if (signal.aborted) return Promise.resolve(signal.reason);
+    return new Promise((resolve) => signal.addEventListener("abort", () => resolve(signal.reason), { once: true }));
+  }
+
+  test("hands the open the call's wait, ended by the request leaving or the call's deadline", async () => {
+    const waits: OpenWait[] = [];
+    const open = mock(async (_listed: ManagedConnection, wait: OpenWait) => {
+      waits.push(wait);
+      return target;
+    });
+    const request = new AbortController();
+
+    const answered = await statementTargetWithinCall(callWith(open, request.signal), listed, soon());
+
+    expect(answered).toEqual({ kind: "settled", value: target });
+    expect(answered.kind === "settled" && answered.value).toBe(target);
+    expect(open.mock.calls.map(([opened]) => opened)).toEqual([listed]);
+    expect(waits[0].signal.aborted).toBe(false);
+    const reason = new Error("the client left");
+    request.abort(reason);
+    expect(await abortOf(waits[0].signal)).toBe(reason);
+
+    await statementTargetWithinCall(callWith(open), listed, Date.now() + 30);
+    const ended = (await abortOf(waits[1].signal)) as Error;
+    expect(ended.name).toBe("TimeoutError");
+  });
+
+  test("answers cancelled or timeout without opening when the request has left or the deadline has passed", async () => {
+    const open = mock(async () => target);
+    const left = new AbortController();
+    left.abort();
+
+    expect(await statementTargetWithinCall(callWith(open, left.signal), listed, soon())).toEqual({ kind: "cancelled" });
+    expect(await statementTargetWithinCall(callWith(open), listed, Date.now() - 1)).toEqual({ kind: "timeout" });
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  test("answers the wait's own reason as the request leaving or the deadline, never as a failure", async () => {
+    // The request leaves while the session opens, and the open rejects with the wait's reason at once, before the
+    // race listens to the request's signal, so the answer is read from the failure itself.
+    const request = new AbortController();
+    const leaving = callWith(async (_listed, wait) => {
+      request.abort(new Error("the client left"));
+      throw wait.signal.reason;
+    }, request.signal);
+    expect(await statementTargetWithinCall(leaving, listed, soon())).toEqual({ kind: "cancelled" });
+
+    // The open releases the call at the deadline with the wait's reason, as the host's open table does.
+    const released = callWith(async (_listed, wait) => {
+      throw await abortOf(wait.signal);
+    });
+    expect(await statementTargetWithinCall(released, listed, Date.now() + 30)).toEqual({ kind: "timeout" });
+  });
+
+  test("passes any other failure of the open by reference with its settle time", async () => {
+    const error = new Error("the connection was refused");
+    const before = Date.now();
+
+    const answered = await statementTargetWithinCall(
+      callWith(async () => {
+        throw error;
+      }),
+      listed,
+      soon(),
+    );
+
+    expect(answered).toMatchObject({ kind: "failed", error });
+    expect(answered.kind === "failed" && answered.error).toBe(error);
+    expect(answered.kind === "failed" && answered.settledAt >= before).toBe(true);
   });
 });

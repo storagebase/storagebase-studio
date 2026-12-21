@@ -9,8 +9,7 @@ import type { DetailedObject } from "@/lib/db/detailed-object";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
 import { detectSensitiveColumnsFromConfig, type MaskingConfig } from "@/lib/data-masking";
 import type { AgentArtifactHydration } from "@/components/agent/hydration";
-import type { CellChange } from "@/components/ResultsGrid";
-import { ResultsGrid } from "@/components/ResultsGrid";
+import { type CellChange, ResultsGridView, type ResultsGridViewProps } from "@/components/results-grid/ResultsGridView";
 import { QueryHistory } from "@/components/QueryHistory";
 import { SavedQueries } from "@/components/SavedQueries";
 import { ChunkBoundary, ViewLoading } from "@/components/LazyView";
@@ -19,7 +18,7 @@ import { describeExportScope } from "@/lib/export/scope";
 import { pageOfferFor } from "@/components/results-grid/page-offer";
 import type { ResultExportFormat } from "@/lib/export/result-export";
 
-import { resolveExplainPlan } from "@/lib/explain";
+import { readPlan } from "@/lib/plan/read-plan";
 import { hasGraphValues } from "@/lib/db/graph/result-graph";
 import { cn } from "@/lib/utils";
 import {
@@ -49,6 +48,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { useSavedCharts } from "@/hooks/use-saved-charts";
 import { offersSqlExport } from "@/lib/db/types";
+import { type ClientCatalog, servedEngine } from "@/lib/catalog/client-catalog";
+import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { NO_CONNECTION_SQL_GRAMMAR } from "@/lib/db/sql-grammar/no-connection";
+import { sqlTextOf } from "@/lib/db/sql-grammar";
+import { sqlWritingOf } from "@/lib/db/sql-writing";
 
 /**
  * Every form a result can leave this panel in, in the order the menu offers them.
@@ -75,7 +79,10 @@ export const RESULT_FORMATS: readonly ResultFormatEntry[] = [
   { format: "sql-ddl", label: "DDL (CREATE TABLE)" },
 ];
 
-/** The two formats that write a SQL table, offered only where the dialect says they apply (`offersSqlExport`, BACKLOG U69). */
+/**
+ * The two formats that write a SQL table, offered only where the active engine's dialect row, as its catalog entry
+ * states it, says they apply (`offersSqlExport`, backlog U69).
+ */
 const SQL_TABLE_FORMATS: ReadonlySet<ResultExportFormat> = new Set<ResultExportFormat>(["sql-insert", "sql-ddl"]);
 
 export type BottomPanelMode =
@@ -132,6 +139,21 @@ const SchemaDiff = React.lazy(
 const GraphView = React.lazy(
   lazyRetry(() => import("@/components/results-graph/GraphView").then((m) => ({ default: m.GraphView }))),
 );
+
+/**
+ * The grammar the grid reads its result's statement under: the no-connection grammar with no connection open, and
+ * otherwise the grammar of the row the connection's served engine's catalog entry composes (`sqlTextOf`), none where
+ * the entry serves no SQL text, whose grid then claims no row order (`ResultsGridView`).
+ *
+ * @throws `servedEngine`'s refusal, for a connection whose type the catalog does not serve.
+ */
+function resultGrammarOf(
+  catalog: ClientCatalog,
+  connection: DatabaseConnection | null,
+): ResultsGridViewProps["resultGrammar"] {
+  if (connection === null) return NO_CONNECTION_SQL_GRAMMAR.grammar;
+  return sqlTextOf(servedEngine(catalog, connection.type))?.grammar ?? null;
+}
 
 // The saved-chart dashboard. Its module is split at the import above, along with the
 // `DataCharts` this renders; its data is read when it renders and kept current after.
@@ -301,7 +323,13 @@ export const BottomPanel = React.memo(function BottomPanel({
   agentArtifact = null,
   onDismissAgentArtifact,
 }: BottomPanelProps) {
-  const explainInput = useMemo(() => resolveExplainPlan(explainPlan), [explainPlan]);
+  const engineCatalog = useEngineCatalog();
+  // The active engine's dialect row, as its catalog entry states it: whether the export menus offer the SQL formats.
+  // Every connection a shell makes active is one its catalog serves.
+  const dialect =
+    activeConnection === null ? null : servedEngine(engineCatalog, activeConnection.type).client.editor.dialect;
+  // The tab stores the plan the query route drew as it arrived; a value that is no plan is drawn as none.
+  const explainInput = useMemo(() => readPlan(explainPlan), [explainPlan]);
   /*
     The Graph tab is offered by the result's shape, not by the engine: only a result
     that holds a node, a relationship or a path at any depth has anything to draw.
@@ -327,10 +355,7 @@ export const BottomPanel = React.memo(function BottomPanel({
     rows on screen into a file named after the run.
   */
   const hydratedResult = agentArtifact?.surface === "results" ? agentArtifact.result : null;
-  const hydratedPlan = useMemo(
-    () => (agentArtifact?.surface === "explain" ? resolveExplainPlan(agentArtifact.explainPlan) : null),
-    [agentArtifact],
-  );
+  const hydratedPlan = agentArtifact?.surface === "explain" ? agentArtifact.explainPlan : null;
   /*
     The run's own rows, drawn as the run said to draw them. `DataCharts` validates the
     specification against the result it was actually given and falls back to its own
@@ -355,7 +380,7 @@ export const BottomPanel = React.memo(function BottomPanel({
   /**
    * The next-page offer these rows carry, which is what the grid gates its control on.
    *
-   * Computed here as well as in `ResultsGrid` because two surfaces speak about the same
+   * Computed here as well as in `ResultsGridView` because two surfaces speak about the same
    * offer and must not disagree: the export dialog's "load them first" names an action
    * only this offer makes available. Both call `pageOfferFor`, so there is one definition
    * of the condition and not two (#816).
@@ -381,9 +406,7 @@ export const BottomPanel = React.memo(function BottomPanel({
   // SQL INSERT is withheld while a column is masked: its mask text would be written as the
   // column's VALUE, and replaying the file would store it or be refused by a typed column (#1433).
   const resultFormats = (
-    offersSqlExport(metadata?.capabilities)
-      ? RESULT_FORMATS
-      : RESULT_FORMATS.filter((entry) => !SQL_TABLE_FORMATS.has(entry.format))
+    offersSqlExport(dialect) ? RESULT_FORMATS : RESULT_FORMATS.filter((entry) => !SQL_TABLE_FORMATS.has(entry.format))
   ).filter((entry) => !(maskedColumns.length > 0 && entry.format === "sql-insert"));
 
   /**
@@ -635,7 +658,12 @@ export const BottomPanel = React.memo(function BottomPanel({
                   onLoadQuery(q);
                   onSetMode("results");
                 }}
-                databaseType={activeConnection?.type}
+                // The active engine's SQL writing from its catalog entry, null where it states none.
+                sqlWriting={
+                  activeConnection === null
+                    ? undefined
+                    : sqlWritingOf(servedEngine(engineCatalog, activeConnection.type))
+                }
                 // Only where the engine says it reads SQL: on a JSON engine the generated statement
                 // replaces the reader's own request with something that cannot run.
                 offersGeneratedSql={
@@ -740,7 +768,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                 )}
                 {(runError === undefined || hydratedHere || displayedResult.rows.length > 0) && (
                   <div className="flex-1 min-h-0">
-                    <ResultsGrid
+                    <ResultsGridView
                       result={displayedResult}
                       onLoadMore={hydratedHere ? undefined : onLoadMore}
                       isLoadingMore={isLoadingMore}
@@ -749,7 +777,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                       // for a hydrated result for the same reason `onLoadMore` is: those rows
                       // are an agent run's, and the tab's own statement did not produce them.
                       resultQuery={hydratedHere ? undefined : resultQuery}
-                      databaseType={activeConnection?.type}
+                      resultGrammar={resultGrammarOf(engineCatalog, activeConnection)}
                       maskingEnabled={maskingEnabled}
                       onToggleMasking={onToggleMasking}
                       userRole={userRole}
@@ -785,8 +813,8 @@ export const BottomPanel = React.memo(function BottomPanel({
                   which is the only thing a reader has when a query is refused, was effectively
                   unreadable. `--studio-danger` is the foreground red the rest of the product uses
                   for the same job (#ff6467 in dark, 6.85:1 here; #9f0712 in light). Measured in a
-                  browser on an OPC UA refusal, which is the engine whose request shape is stated
-                  nowhere else.
+                  browser on a refusal from an engine whose request shape is stated nowhere
+                  else.
                 */}
                 <TriangleAlert aria-hidden="true" strokeWidth={1.5} className="mb-2 h-8 w-8 text-danger opacity-50" />
                 <p className="text-xs font-medium text-danger">The query failed.</p>

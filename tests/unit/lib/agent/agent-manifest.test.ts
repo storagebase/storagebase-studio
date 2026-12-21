@@ -1,125 +1,91 @@
 import { describe, expect, test } from "bun:test";
+import { parseGrantRegister } from "@libredb/grant-register";
 import {
-  AGENT_LANGUAGE_COPY,
-  AGENT_PLAN_ESTIMATE_OPERATION,
   AGENT_REQUIREMENT_ENGINES,
-  AGENT_STATEMENT_LANGUAGE,
-  AGENT_WORKFLOW_VARIANTS,
+  type AgentAvailabilityTables,
+  type AgentDeclaredLanguageId,
+  type AgentEngine,
   type AgentStatementArgument,
+  type AgentWorkflowAvailability,
   type AgentStatementLanguageId,
   agentVariant,
-  PLAN_ESTIMATE_OPERATIONS,
+  noStatementSessionSentence,
+  notReviewedSentence,
+  operationsWorkflowOpens,
   persistedRunFacts,
+  PLAN_ESTIMATE_OPERATIONS,
   planDeliverableOf,
   planObjectiveOf,
   requiredVariant,
-  workflowAvailability,
 } from "@/lib/agent/agent-manifest";
-import { composesCatalogFor, composesEstimatingExplainFor } from "@/lib/agent/composed-sql";
+import { CLOSED_ENGINE, closedAgentEngine } from "../../../helpers/closed-agent-engine";
+import { composeDeclaredClientPack } from "@/lib/agent/languages/declared-client";
+import { servedAvailabilityTables, servedClientPacks } from "@/lib/agent/languages/server";
 import { AGENT_WORKFLOW_GOALS } from "@/lib/agent/goal-verifier";
 import { agentToolDefinition } from "@/lib/agent/tools";
 import { AGENT_WORKFLOW_PRESENTS_ANSWER, type AgentRunWorkflowType } from "@/lib/agent/types";
-import { SHIPPED_DATABASE_TYPES } from "@/lib/db/compatibility";
-import { createDatabaseProvider } from "@/lib/db/factory";
-import type { DatabaseType } from "@/lib/types";
-import { CENSUS_CONNECTION } from "../../../helpers/census-connection";
+import { OPERATIONS_VARIANT } from "@/lib/agent/workflow-tool-sets";
+import {
+  forgetServerCatalog,
+  installServerCatalog,
+  serverCatalogInstalled,
+  servedEngineRecord,
+} from "@/lib/db/server-catalog";
+import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
+import { AGENT_PACKAGE_LANGUAGE, agentPackageLanguageCatalog } from "../../../helpers/agent-package-catalog";
+import { servingCommittedPackages } from "../../../helpers/committed-package-catalog";
+import { publishedServerCatalog } from "../../../helpers/planted-client-catalog";
+import { nonEmptySubjects } from "../../../helpers/served-subjects";
+import { acmereadText, composedTextOf } from "../../../helpers/declared-agent-language";
+import { admittedFor, admittedManifest, packageRow, withLoosestClaims } from "../../../helpers/package-catalog";
+import {
+  AGENT_LANGUAGE_COPY,
+  AGENT_PLAN_ESTIMATE_OPERATION,
+  AGENT_WORKFLOW_VARIANTS,
+  BUNDLED_AVAILABILITY_TABLES,
+  BUNDLED_CLIENT_PACKS,
+  openWorkflows,
+  workflowAvailability,
+} from "../../../helpers/bundled-agent-registry";
+
+/** The published server catalog: every engine its listed provider packages serve. */
+const PUBLISHED = publishedServerCatalog();
+
+/** The published engines, by id, in the catalog's order. */
+const PUBLISHED_IDS = nonEmptySubjects("the published catalog's engines", [...PUBLISHED.engines.keys()]);
+
+/** The published engines whose records grant agent execution and no operational reading, in the catalog's order. */
+const WITHOUT_READINGS = nonEmptySubjects(
+  "the published engines granted agent execution and no reading",
+  [...PUBLISHED.engines.values()]
+    .filter(({ grants }) => grants.agentExecution && grants.agentReadings.length === 0)
+    .map(({ id }) => id),
+);
+
+/** Published engine `id` as availability reads it: its id, grants and offers from its record in `PUBLISHED`. */
+function publishedAgentEngine(id: string): AgentEngine {
+  const record = PUBLISHED.engines.get(id);
+  if (record === undefined) throw new Error(`the published catalog holds no record of ${id}`);
+  return Object.freeze({ id: record.id, grants: record.grants, offers: record.offers });
+}
+
+/** The availability tables the server reads with `PUBLISHED` installed. */
+function publishedTables(): AgentAvailabilityTables {
+  installServerCatalog(PUBLISHED);
+  try {
+    return servedAvailabilityTables();
+  } finally {
+    forgetServerCatalog();
+  }
+}
 
 /**
- * The manifest against what each provider declares, as `engine-support.test.ts` holds `AGENT_EXECUTION_ENGINES` to
- * the drivers: the record is the list, so it must answer exactly where a provider has a read-only statement path.
+ * The planted declared language `acmeread` (tests/helpers/declared-agent-language.ts), composed into a client facet
+ * beside the bundled ones: a language other than SQL that no module of Studio's states, for the cases that need one.
  */
-describe("AGENT_STATEMENT_LANGUAGE", () => {
-  test("answers for every shipped type-id and nothing else", () => {
-    expect(Object.keys(AGENT_STATEMENT_LANGUAGE).sort()).toEqual([...SHIPPED_DATABASE_TYPES].sort());
-  });
-
-  test.each([...SHIPPED_DATABASE_TYPES])(
-    "%s has a language exactly when its provider has queryReadOnly",
-    async (type) => {
-      const provider = await createDatabaseProvider(CENSUS_CONNECTION[type]);
-      const hasPath = typeof (provider as { queryReadOnly?: unknown }).queryReadOnly === "function";
-      expect(AGENT_STATEMENT_LANGUAGE[type] !== null).toBe(hasPath);
-    },
-  );
-
-  test.each([...SHIPPED_DATABASE_TYPES])(
-    "%s: an sql language is a provider that declares queryLanguage sql",
-    async (type) => {
-      const provider = await createDatabaseProvider(CENSUS_CONNECTION[type]);
-      if (AGENT_STATEMENT_LANGUAGE[type] === "sql") expect(provider.getCapabilities().queryLanguage).toBe("sql");
-    },
-  );
-
-  test("is frozen", () => {
-    expect(Object.isFrozen(AGENT_STATEMENT_LANGUAGE)).toBe(true);
-  });
-});
-
-describe("the requirement mirrors", () => {
-  test("sql-composers names exactly the engines the composer registries serve", () => {
-    const measured = SHIPPED_DATABASE_TYPES.filter(
-      (type) => composesCatalogFor(type) && composesEstimatingExplainFor(type),
-    );
-    expect([...AGENT_REQUIREMENT_ENGINES["sql-composers"]].sort()).toEqual([...measured].sort());
-  });
-
-  test("sql-composers is frozen, in this order", () => {
-    expect(AGENT_REQUIREMENT_ENGINES["sql-composers"]).toEqual([
-      "postgres",
-      "sqlite",
-      "duckdb",
-      "mssql",
-      "mysql",
-      "clickhouse",
-      "libsql",
-      "influxdb3",
-    ]);
-    expect(Object.isFrozen(AGENT_REQUIREMENT_ENGINES["sql-composers"])).toBe(true);
-  });
-
-  test("sql-catalog names exactly the engines whose catalog read composes", () => {
-    const measured = SHIPPED_DATABASE_TYPES.filter((type) => composesCatalogFor(type));
-    expect([...AGENT_REQUIREMENT_ENGINES["sql-catalog"]].sort()).toEqual([...measured].sort());
-  });
-
-  test("sql-catalog is frozen, in this order, and holds every engine sql-composers does", () => {
-    expect(AGENT_REQUIREMENT_ENGINES["sql-catalog"]).toEqual([
-      "postgres",
-      "sqlite",
-      "duckdb",
-      "mssql",
-      "mysql",
-      "clickhouse",
-      "libsql",
-      "influxdb3",
-      "elasticsearch",
-      "opensearch",
-      "oracle",
-      "db2",
-      "cassandra",
-      "couchbase",
-      "druid",
-      "trino",
-    ]);
-    expect(Object.isFrozen(AGENT_REQUIREMENT_ENGINES["sql-catalog"])).toBe(true);
-    for (const type of AGENT_REQUIREMENT_ENGINES["sql-composers"]) {
-      expect(AGENT_REQUIREMENT_ENGINES["sql-catalog"]).toContain(type);
-    }
-  });
-
-  test.each([
-    ["cluster-usage-reading", "usage"],
-    ["cluster-workload-reading", "workloads"],
-  ] as const)("%s names exactly the engines declaring agentReadings %s", async (requirement, reading) => {
-    const declaring: DatabaseType[] = [];
-    for (const type of SHIPPED_DATABASE_TYPES) {
-      const provider = await createDatabaseProvider(CENSUS_CONNECTION[type]);
-      const readings = (provider.getCapabilities() as { agentReadings?: readonly string[] }).agentReadings ?? [];
-      if (readings.includes(reading)) declaring.push(type);
-    }
-    expect([...AGENT_REQUIREMENT_ENGINES[requirement]].sort()).toEqual(declaring.sort());
-  });
-});
+const ACMEREAD = "acmeread" as AgentDeclaredLanguageId;
+const DECLARED_TEXT = composedTextOf(acmereadText());
+const DECLARED_PACKS = { ...BUNDLED_CLIENT_PACKS, acmeread: composeDeclaredClientPack(DECLARED_TEXT) };
 
 describe("AGENT_LANGUAGE_COPY", () => {
   test("the SQL copy is the words the agent rules have always used", () => {
@@ -133,53 +99,28 @@ describe("AGENT_LANGUAGE_COPY", () => {
     });
   });
 
-  test("kubectl names its own argument and its own boundary", () => {
-    expect(AGENT_LANGUAGE_COPY.kubectl.argument).toBe("statement");
-    expect(AGENT_LANGUAGE_COPY.kubectl.subject).toBe("a Kubernetes cluster");
-    expect(AGENT_LANGUAGE_COPY.kubectl.adviceKeys).toEqual(["get", "top", "logs", "events"]);
-  });
-
   test("AgentStatementArgument is exactly the arguments the languages name", () => {
     // `satisfies` fails to compile when the union gains or loses a member this record does not name.
-    const everyArgument = { sql: true, statement: true, command: true } satisfies Record<AgentStatementArgument, true>;
-    const named = new Set<string>(Object.values(AGENT_LANGUAGE_COPY).map((copy) => copy.argument));
+    const everyArgument = { sql: true, statement: true } satisfies Record<AgentStatementArgument, true>;
+    // The module languages name SQL's alone since LibreDB's libredbkv became its provider package's data (#3182); a
+    // declared language names the other, as the planted one does.
+    const named = new Set<string>(
+      [...Object.values(AGENT_LANGUAGE_COPY), DECLARED_PACKS.acmeread.copy].map((copy) => copy.argument),
+    );
     expect([...named].sort()).toEqual(Object.keys(everyArgument).sort());
   });
 });
 
 describe("the plan-estimate operation of each language", () => {
   test("names each language's plan operation, and null where a language has no plan", () => {
-    expect(AGENT_PLAN_ESTIMATE_OPERATION).toEqual({
+    expect<Readonly<Record<string, unknown>>>(AGENT_PLAN_ESTIMATE_OPERATION).toEqual({
       sql: "sql.explain.estimate",
-      kubectl: null,
-      mongo: "mongo.plan.estimate",
-      libredbkv: null,
-      influxql: null,
-      weaviateapi: null,
-      qdrantapi: null,
-      cypher: null,
-      milvusrpc: null,
-      rediscli: null,
-      etcdctl: null,
-      oxiacli: null,
-      rabbitread: null,
-      kafkaread: null,
-      s3api: null,
-      fsquery: null,
-      snmpget: null,
-      netconfrpc: null,
-      modbusread: null,
-      promql: null,
-      opcuaread: null,
-      mtconnectread: null,
-      mqttread: null,
-      sparkplugread: null,
     });
     expect(Object.isFrozen(AGENT_PLAN_ESTIMATE_OPERATION)).toBe(true);
   });
 
   test("PLAN_ESTIMATE_OPERATIONS is the record's non-null values", () => {
-    expect([...PLAN_ESTIMATE_OPERATIONS].sort()).toEqual(["mongo.plan.estimate", "sql.explain.estimate"]);
+    expect([...PLAN_ESTIMATE_OPERATIONS].sort()).toEqual(["sql.explain.estimate"]);
   });
 
   // The mirror the record is held to: what inspect_plan actually drives on each language, read off the definitions
@@ -232,18 +173,20 @@ describe("the SQL variants", () => {
     ["investigation", ["sql-catalog"]],
     ["query-optimization", ["sql-composers"]],
     ["database-assessment", ["sql-catalog"]],
-    ["operations", []],
+    ["operations", ["agent-readings"]],
     ["data-analysis", ["sql-catalog"]],
   ] as const)("%s requires exactly %p", (workflow, requires) => {
     expect(AGENT_WORKFLOW_VARIANTS.sql[workflow]?.requires).toEqual(requires);
   });
 
   test("an absent language reads as sql", () => {
-    expect(agentVariant(undefined, "investigation")).toBe(AGENT_WORKFLOW_VARIANTS.sql.investigation);
+    expect(agentVariant(undefined, "investigation", BUNDLED_CLIENT_PACKS)).toBe(
+      AGENT_WORKFLOW_VARIANTS.sql.investigation,
+    );
   });
 
   test("an unknown language is a named error, not an absent variant", () => {
-    const read = () => agentVariant("cobol" as AgentStatementLanguageId, "investigation");
+    const read = () => agentVariant("cobol" as AgentStatementLanguageId, "investigation", BUNDLED_CLIENT_PACKS);
     expect(read).toThrow("unknown statement language cobol");
     try {
       read();
@@ -252,114 +195,35 @@ describe("the SQL variants", () => {
     }
   });
 
-  test.each([...WORKFLOWS])("kubectl has a %s variant", (workflow) => {
-    expect(agentVariant("kubectl", workflow)).toBeDefined();
-  });
-
   test("operations is one variant for every language", () => {
-    expect(AGENT_WORKFLOW_VARIANTS.kubectl.operations).toBe(AGENT_WORKFLOW_VARIANTS.sql.operations);
+    expect(DECLARED_PACKS.acmeread.variants.operations).toBe(AGENT_WORKFLOW_VARIANTS.sql.operations);
   });
 
   test("an inherited plan deliverable is the SQL one", () => {
-    expect(planDeliverableOf(undefined, "query-optimization")).toEqual({
+    expect(planDeliverableOf(undefined, "query-optimization", BUNDLED_CLIENT_PACKS)).toEqual({
       kind: "statement",
       noun: "the rewritten statement",
     });
   });
 
   test("an absent language plans with the SQL objective, and a language with a variant plans with its own", () => {
-    expect(planObjectiveOf(undefined, "database-assessment")).toBe(
-      requiredVariant("sql", "database-assessment").objective,
+    expect(planObjectiveOf(undefined, "database-assessment", BUNDLED_CLIENT_PACKS)).toBe(
+      requiredVariant("sql", "database-assessment", BUNDLED_CLIENT_PACKS).objective,
     );
-    expect(planObjectiveOf("kubectl", "operations")).toBe(requiredVariant("kubectl", "operations").objective);
-    expect(planObjectiveOf("kubectl", "investigation")).toBe(
-      "Your objective is a question about this Kubernetes cluster. Answer it from what you establish.",
+    expect(planObjectiveOf(ACMEREAD, "operations", DECLARED_PACKS)).toBe(
+      requiredVariant(ACMEREAD, "operations", DECLARED_PACKS).objective,
     );
-  });
-
-  test("the kubectl investigation reads the cluster with run_read_query and inherits the SQL plan deliverable", () => {
-    expect(requiredVariant("kubectl", "investigation")).toEqual({
-      tools: ["run_read_query", "compose_report"],
-      narrowedExtras: [],
-      classifierDescription: "a question about the cluster that is answered from what the run establishes",
-      objective: "Your objective is a question about this Kubernetes cluster. Answer it from what you establish.",
-      planDeliverable: "inherits",
-      canAutoExecute: false,
-      requires: [],
-      verifier: "agent-investigation.1",
-    });
-    expect(Object.isFrozen(requiredVariant("kubectl", "investigation").tools)).toBe(true);
-    expect(planDeliverableOf("kubectl", "investigation")).toEqual(planDeliverableOf("sql", "investigation"));
-  });
-
-  test("the kubectl query optimization is resource efficiency, judged on usage and never auto-executed", () => {
-    expect(requiredVariant("kubectl", "query-optimization")).toEqual({
-      tools: ["run_read_query", "inspect_usage", "recommend_change", "compose_report"],
-      narrowedExtras: ["inspect_usage", "recommend_change"],
-      classifierDescription:
-        "which workloads are over- or under-provisioned: the CPU and memory their containers use against their requests and limits",
-      objective:
-        "Your objective is resource efficiency: which containers use far less, or far more, CPU and memory than they request, and what requests and limits would fit what they use.",
-      planDeliverable: { kind: "statement", noun: "the kubectl read that measures usage against requests" },
-      canAutoExecute: false,
-      requires: ["cluster-usage-reading"],
-      verifier: "agent-query-optimization-kubectl.1",
-    });
-    expect(Object.isFrozen(requiredVariant("kubectl", "query-optimization").tools)).toBe(true);
-    expect(planDeliverableOf("kubectl", "query-optimization")).toEqual({
-      kind: "statement",
-      noun: "the kubectl read that measures usage against requests",
-    });
-    expect(planObjectiveOf("kubectl", "query-optimization")).toBe(
-      requiredVariant("kubectl", "query-optimization").objective,
+    expect(planObjectiveOf(ACMEREAD, "investigation", DECLARED_PACKS)).toBe(
+      DECLARED_TEXT.investigation.objective as string,
     );
-  });
-
-  test("the kubectl assessment is cluster health, judged on a workload profile and never auto-executed", () => {
-    expect(requiredVariant("kubectl", "database-assessment")).toEqual({
-      tools: ["run_read_query", "profile_workloads", "compose_report"],
-      narrowedExtras: ["profile_workloads"],
-      classifierDescription:
-        "the health of a namespace's workloads: replicas not ready, restarts, missing requests, limits or probes, warning events",
-      objective:
-        "Your objective is the health of this cluster's workloads in a namespace: what is not ready, what restarts, what runs without requests, limits or probes, and what the Warning events say.",
-      planDeliverable: { kind: "statement", noun: "the kubectl read that establishes each workload's state" },
-      canAutoExecute: false,
-      requires: ["cluster-workload-reading"],
-      verifier: "agent-database-assessment-kubectl.1",
-    });
-    expect(Object.isFrozen(requiredVariant("kubectl", "database-assessment").tools)).toBe(true);
-    expect(planDeliverableOf("kubectl", "database-assessment")).toEqual({
-      kind: "statement",
-      noun: "the kubectl read that establishes each workload's state",
-    });
-    expect(planObjectiveOf("kubectl", "database-assessment")).toBe(
-      requiredVariant("kubectl", "database-assessment").objective,
-    );
-  });
-
-  test("the kubectl data analysis presents a read and never auto-executes it", () => {
-    expect(requiredVariant("kubectl", "data-analysis")).toEqual({
-      tools: ["run_read_query", "present_answer", "compose_report"],
-      narrowedExtras: ["present_answer"],
-      classifierDescription: "a question about the cluster whose answer is a result the user wants to see",
-      objective:
-        "Your objective is a question about this cluster's objects. Establish the answer from what you read and produce something to show for it.",
-      planDeliverable: "inherits",
-      canAutoExecute: false,
-      requires: [],
-      verifier: "agent-data-analysis.1",
-    });
-    expect(Object.isFrozen(requiredVariant("kubectl", "data-analysis").tools)).toBe(true);
-    expect(planDeliverableOf("kubectl", "data-analysis")).toEqual(planDeliverableOf("sql", "data-analysis"));
   });
 
   test("a workflow naming an inherited property is a missing variant, not a function", () => {
     const workflow = "toString" as AgentRunWorkflowType;
-    expect(agentVariant("sql", workflow)).toBeUndefined();
+    expect(agentVariant("sql", workflow, BUNDLED_CLIENT_PACKS)).toBeUndefined();
     let caught: unknown;
     try {
-      requiredVariant(undefined, workflow);
+      requiredVariant(undefined, workflow, BUNDLED_CLIENT_PACKS);
     } catch (error) {
       caught = error;
     }
@@ -368,7 +232,7 @@ describe("the SQL variants", () => {
   });
 
   test("operations plans in prose", () => {
-    expect(planDeliverableOf("kubectl", "operations")).toEqual({ kind: "prose" });
+    expect(planDeliverableOf(ACMEREAD, "operations", DECLARED_PACKS)).toEqual({ kind: "prose" });
   });
 
   test("the variants are frozen", () => {
@@ -380,174 +244,106 @@ describe("the SQL variants", () => {
   });
 });
 
-describe("the MongoDB variants (issue #1614)", () => {
-  /*
-    The auto-execute gate weighs the answer's plan by a reading of the engine's explain format, and no reading of a
-    MongoDB plan exists, so a ticked MongoDB run could only ever be declined. The setting is not offered instead, as on
-    a cluster: the route refuses it and the rail shows no consent step.
-  */
-  test.each(Object.keys(AGENT_WORKFLOW_VARIANTS.mongo))("the %s variant never auto-executes", (workflow) => {
-    expect(requiredVariant("mongo", workflow as AgentRunWorkflowType).canAutoExecute).toBe(false);
-  });
+/** The catalog serving PostgreSQL's provider package (#3177) beside Studio's own engines, as boot admits it. */
+const SERVING_POSTGRES = servingCommittedPackages("provider-postgres");
 
-  test("every statement workflow is offered the read-class four whole, inspect_plan included", () => {
-    expect(requiredVariant("mongo", "investigation").tools).toEqual([
-      "inspect_schema",
-      "run_read_query",
-      "inspect_plan",
-      "compose_report",
-    ]);
-    expect(requiredVariant("mongo", "database-assessment").tools).toEqual([
-      "inspect_schema",
-      "run_read_query",
-      "inspect_plan",
-      "compose_report",
-      "profile_table",
-    ]);
-    expect(requiredVariant("mongo", "data-analysis").tools).toEqual([
-      "inspect_schema",
-      "run_read_query",
-      "inspect_plan",
-      "compose_report",
-      "profile_table",
-      "present_answer",
-    ]);
-    // The optimization keeps its own list: the read-class four and the index card, and no compare_plans.
-    expect(requiredVariant("mongo", "query-optimization").tools).toEqual([
-      "inspect_schema",
-      "run_read_query",
-      "inspect_plan",
-      "recommend_change",
-      "compose_report",
-    ]);
-  });
+/** PostgreSQL's engine as availability reads it: its id, grants and offers from its record in `SERVING_POSTGRES`. */
+function servedPostgres(): AgentEngine {
+  const record = SERVING_POSTGRES.engines.get("postgres");
+  if (record === undefined) throw new Error("the catalog serving PostgreSQL's package holds no record of postgres");
+  return Object.freeze({ id: record.id, grants: record.grants, offers: record.offers });
+}
 
-  test("the operations variant is the one every language shares", () => {
-    expect(AGENT_WORKFLOW_VARIANTS.mongo.operations).toBe(AGENT_WORKFLOW_VARIANTS.sql.operations);
-  });
-});
+/**
+ * The availability tables the server reads with `SERVING_POSTGRES` installed: a package engine's requirements are read
+ * from its record, so the bundled tables list none of them.
+ */
+function servedTables(): AgentAvailabilityTables {
+  installServerCatalog(SERVING_POSTGRES);
+  try {
+    return servedAvailabilityTables();
+  } finally {
+    forgetServerCatalog();
+  }
+}
 
 describe("workflowAvailability", () => {
   const statementWorkflows = ["investigation", "query-optimization", "database-assessment", "data-analysis"] as const;
 
-  test.each(["postgres", "mssql", "duckdb"] as const)("%s opens every workflow in both modes", (type) => {
-    for (const workflow of [...statementWorkflows, "operations"] as const) {
-      expect(workflowAvailability("agent", workflow, type).open).toBe(true);
-      expect(workflowAvailability("planning", workflow, type).open).toBe(true);
+  // The workflow classifier is offered exactly these (F2), so a run is never classified into one Start refuses.
+  test.each([...PUBLISHED_IDS])("openWorkflows lists exactly the workflows %s opens, in each mode", (id) => {
+    const tables = publishedTables();
+    for (const mode of ["agent", "planning"] as const) {
+      const expected = WORKFLOWS.filter(
+        (workflow) => workflowAvailability(mode, workflow, publishedAgentEngine(id), tables).open,
+      );
+      const listed = openWorkflows(mode, publishedAgentEngine(id), tables);
+      expect([...listed]).toEqual(expected);
+      expect(Object.isFrozen(listed)).toBe(true);
     }
   });
 
-  test.each(["spark"] as const)(
-    "%s opens operations and planning, and refuses a statement workflow in agent mode",
-    (type) => {
-      expect(workflowAvailability("agent", "operations", type).open).toBe(true);
-      for (const workflow of statementWorkflows) {
-        expect(workflowAvailability("planning", workflow, type).open).toBe(true);
-        expect(workflowAvailability("agent", workflow, type)).toEqual({ open: false, cause: "no-adapter" });
+  test("agent mode opens no operations workflow on an engine whose grant states no agent reading, and plan mode opens all five there", () => {
+    const tables = publishedTables();
+    for (const id of WITHOUT_READINGS) {
+      expect(openWorkflows("agent", publishedAgentEngine(id), tables)).not.toContain("operations");
+      expect([...openWorkflows("planning", publishedAgentEngine(id), tables)]).toEqual([...WORKFLOWS]);
+    }
+  });
+
+  test("an engine opens no workflow in agent mode only where its grant gives agent mode neither statements nor a reading", () => {
+    const tables = publishedTables();
+    for (const id of PUBLISHED_IDS) {
+      const engine = publishedAgentEngine(id);
+      const grantsNone = !engine.grants.agentExecution && engine.grants.agentReadings.length === 0;
+      expect({ id, opensNone: openWorkflows("agent", engine, tables).length === 0 }).toEqual({
+        id,
+        opensNone: grantsNone,
+      });
+    }
+  });
+
+  test.each([["postgres", servedPostgres(), servedTables()]] as const)(
+    "%s opens every workflow in both modes",
+    (_type, engine, tables) => {
+      for (const workflow of [...statementWorkflows, "operations"] as const) {
+        expect(workflowAvailability("agent", workflow, engine, tables).open).toBe(true);
+        expect(workflowAvailability("planning", workflow, engine, tables).open).toBe(true);
       }
     },
   );
 
-  test("kubernetes speaks kubectl: every workflow opens in both modes", () => {
-    expect(AGENT_STATEMENT_LANGUAGE.kubernetes).toBe("kubectl");
-    expect(workflowAvailability("agent", "operations", "kubernetes").open).toBe(true);
+  test("the closed engine opens operations and planning, and refuses a statement workflow in agent mode", () => {
+    const closed = closedAgentEngine();
+    expect(workflowAvailability("agent", "operations", closed).open).toBe(true);
     for (const workflow of statementWorkflows) {
-      expect(workflowAvailability("planning", workflow, "kubernetes").open).toBe(true);
-      expect(workflowAvailability("agent", workflow, "kubernetes").open).toBe(true);
+      expect(workflowAvailability("planning", workflow, closed).open).toBe(true);
+      expect(workflowAvailability("agent", workflow, closed)).toEqual({ open: false, cause: "no-adapter" });
     }
   });
 
-  test("a kubernetes investigation opens in agent mode under the kubectl variant", () => {
-    const open = workflowAvailability("agent", "investigation", "kubernetes");
-    expect(open).toEqual({
-      open: true,
-      statementLanguage: "kubectl",
-      variant: requiredVariant("kubectl", "investigation"),
-    });
-    if (!open.open) throw new Error("refused");
-    // Its verifier is the SQL investigation's, so only the language is written to the header.
-    expect(persistedRunFacts("agent", "investigation", open)).toEqual({ statementLanguage: "kubectl" });
-  });
-
-  test("a kubernetes resource-efficiency run opens in agent mode and persists its language and its own verifier", () => {
-    const open = workflowAvailability("agent", "query-optimization", "kubernetes");
-    expect(open).toEqual({
-      open: true,
-      statementLanguage: "kubectl",
-      variant: requiredVariant("kubectl", "query-optimization"),
-    });
-    if (!open.open) throw new Error("refused");
-    expect(persistedRunFacts("agent", "query-optimization", open)).toEqual({
-      statementLanguage: "kubectl",
-      verifier: "agent-query-optimization-kubectl.1",
-    });
-    // A plan is judged by the planning rule, so it persists the language and never the verifier.
-    const plan = workflowAvailability("planning", "query-optimization", "kubernetes");
-    if (!plan.open) throw new Error("refused");
-    expect(persistedRunFacts("planning", "query-optimization", plan)).toEqual({ statementLanguage: "kubectl" });
-  });
-
-  test("a kubernetes cluster-health run opens in agent mode and persists its language and its own verifier", () => {
-    const open = workflowAvailability("agent", "database-assessment", "kubernetes");
-    expect(open).toEqual({
-      open: true,
-      statementLanguage: "kubectl",
-      variant: requiredVariant("kubectl", "database-assessment"),
-    });
-    if (!open.open) throw new Error("refused");
-    expect(persistedRunFacts("agent", "database-assessment", open)).toEqual({
-      statementLanguage: "kubectl",
-      verifier: "agent-database-assessment-kubectl.1",
-    });
-  });
-
   test("an SQL run opens under its SQL variant and its language", () => {
-    expect(workflowAvailability("agent", "data-analysis", "postgres")).toEqual({
+    expect(workflowAvailability("agent", "data-analysis", servedPostgres(), servedTables())).toEqual({
       open: true,
       statementLanguage: "sql",
-      variant: requiredVariant("sql", "data-analysis"),
+      variant: requiredVariant("sql", "data-analysis", BUNDLED_CLIENT_PACKS),
     });
   });
 
   test("operations on an engine with no language opens under the one operations variant", () => {
-    expect(workflowAvailability("agent", "operations", "spark")).toEqual({
+    expect(workflowAvailability("agent", "operations", closedAgentEngine())).toEqual({
       open: true,
       statementLanguage: null,
-      variant: requiredVariant("sql", "operations"),
+      variant: requiredVariant("sql", "operations", BUNDLED_CLIENT_PACKS),
     });
   });
 
   test("a plan on an engine with no language opens under no variant", () => {
-    expect(workflowAvailability("planning", "investigation", "spark")).toEqual({
+    expect(workflowAvailability("planning", "investigation", closedAgentEngine())).toEqual({
       open: true,
       statementLanguage: null,
       variant: null,
     });
-  });
-
-  test("a MongoDB run opens under its own language and variants (issue #1614)", () => {
-    expect(workflowAvailability("agent", "data-analysis", "mongodb")).toEqual({
-      open: true,
-      statementLanguage: "mongo",
-      variant: requiredVariant("mongo", "data-analysis"),
-    });
-    expect(workflowAvailability("agent", "operations", "mongodb")).toEqual({
-      open: true,
-      statementLanguage: "mongo",
-      variant: requiredVariant("mongo", "operations"),
-    });
-    expect(workflowAvailability("planning", "investigation", "mongodb")).toEqual({
-      open: true,
-      statementLanguage: "mongo",
-      variant: requiredVariant("mongo", "investigation"),
-    });
-    // Every statement-sending workflow has a mongo variant: none of them may be the SQL
-    // variant wearing a different name, and this is where that would show first.
-    for (const workflow of ["investigation", "query-optimization", "database-assessment"] as const) {
-      const open = workflowAvailability("agent", workflow, "mongodb");
-      if (!open.open) throw new Error(`refused ${workflow}`);
-      expect(open.statementLanguage).toBe("mongo");
-    }
   });
 
   /*
@@ -555,22 +351,120 @@ describe("workflowAvailability", () => {
     requirement. So they are driven through tables naming a language whose variants are partial, which is what a
     language is while its variants are being filled in, and what the manifest may hold again for the next language.
   */
-  const sqlInvestigation = requiredVariant("sql", "investigation");
+  const sqlInvestigation = requiredVariant("sql", "investigation", BUNDLED_CLIENT_PACKS);
+  // The planted declared language, its variants partial, on an engine granted it with agent execution, a read-only
+  // statement session and one reading.
+  const declaredEngine: AgentEngine = {
+    id: AGENT_PACKAGE_LANGUAGE,
+    grants: {
+      statementLanguage: ACMEREAD,
+      requestsStatementLanguage: true,
+      agentExecution: true,
+      agentReadings: ["health"],
+    },
+    offers: { readOnlyStatements: true },
+  };
   const partialLanguage = {
-    languages: { ...AGENT_STATEMENT_LANGUAGE, kubernetes: "kubectl" },
-    variants: {
-      ...AGENT_WORKFLOW_VARIANTS,
-      kubectl: {
-        operations: requiredVariant("kubectl", "operations"),
-        investigation: { ...sqlInvestigation, requires: ["cluster-usage-reading"] },
+    packs: {
+      ...DECLARED_PACKS,
+      acmeread: {
+        ...DECLARED_PACKS.acmeread,
+        variants: {
+          operations: requiredVariant(ACMEREAD, "operations", DECLARED_PACKS),
+          investigation: { ...sqlInvestigation, requires: ["sql-catalog"] },
+        },
       },
     },
     // Held empty here whatever the live mirror says, so the refusal is driven by the table and not by the census.
-    requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "cluster-usage-reading": [] },
+    requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "sql-catalog": [] },
   } as const;
 
+  const AGENT_READINGS_SENTENCE =
+    "Agent mode takes no operational reading on this engine: it offers agent mode none of the session, slow-query, table, index, storage or health readings, so the operations workflow's reading tool could only refuse. Plan mode drafts here.";
+  test.each(WITHOUT_READINGS)(
+    "operations does not open in agent mode on %s, which offers agent mode no reading",
+    (id) => {
+      const tables = publishedTables();
+      expect(workflowAvailability("agent", "operations", publishedAgentEngine(id), tables)).toEqual({
+        open: false,
+        cause: "requirement-unmet",
+        sentence: AGENT_READINGS_SENTENCE,
+      });
+      expect(workflowAvailability("planning", "operations", publishedAgentEngine(id), tables).open).toBe(true);
+    },
+  );
+
+  test("operations still opens in agent mode on the closed engine, which offers a reading", () => {
+    expect(workflowAvailability("agent", "operations", closedAgentEngine())).toMatchObject({
+      open: true,
+      variant: { requires: ["agent-readings"] },
+    });
+  });
+
+  test("the operations arm refuses an engine whose grants hold no agent reading", () => {
+    const closed = closedAgentEngine();
+    const unread = { id: closed.id, grants: { ...closed.grants, agentReadings: [] }, offers: closed.offers };
+    expect(workflowAvailability("agent", "operations", unread)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence: AGENT_READINGS_SENTENCE,
+    });
+    expect(workflowAvailability("planning", "operations", unread).open).toBe(true);
+    expect(workflowAvailability("agent", "operations", closed).open).toBe(true);
+  });
+
+  test("a workflow with no variant on an engine without a reading names only plan mode as the way forward", () => {
+    // The first engine of the published catalog granted agent execution and a read-only statement session, its grants
+    // here holding the planted declared language, which has no query-optimization variant, and no agent reading. A
+    // legacy engine stood here until LibreDB, the last, moved into its provider package (#3182).
+    const engine = [...publishedServerCatalog().engines.values()].find(
+      ({ grants, offers }) => grants.agentExecution && offers.readOnlyStatements,
+    );
+    if (engine === undefined) throw new Error("no published engine runs agent statements");
+    expect(Object.hasOwn(DECLARED_PACKS.acmeread.variants, "query-optimization")).toBe(false);
+    const unread = {
+      id: engine.id,
+      grants: { ...engine.grants, statementLanguage: "acmeread", agentReadings: [] },
+      offers: engine.offers,
+    };
+    const tables = { ...BUNDLED_AVAILABILITY_TABLES, packs: DECLARED_PACKS };
+    expect(workflowAvailability("agent", "query-optimization", unread, tables)).toEqual({
+      open: false,
+      cause: "no-variant",
+      sentence: "Agent mode does not offer this workflow on this engine. Plan mode drafts here.",
+    });
+  });
+
+  test("no availability refusal on an engine without a reading says the operations workflow runs there", () => {
+    const tables = publishedTables();
+    const claims: string[] = [];
+    for (const type of WITHOUT_READINGS) {
+      for (const mode of ["agent", "planning"] as const) {
+        for (const workflow of Object.keys(AGENT_WORKFLOW_PRESENTS_ANSWER) as AgentRunWorkflowType[]) {
+          const availability = workflowAvailability(mode, workflow, publishedAgentEngine(type), tables);
+          if (availability.open) continue;
+          // `not-reviewed` and `no-statement-session` are answered with sentences that name the operations workflow as a
+          // way forward where it opens.
+          if (
+            availability.cause === "not-reviewed" ||
+            availability.cause === "no-adapter" ||
+            availability.cause === "no-statement-session"
+          ) {
+            claims.push(`${type} ${mode} ${workflow}: ${availability.cause}`);
+          } else if (
+            /operations workflow/.test(availability.sentence) &&
+            availability.sentence !== AGENT_READINGS_SENTENCE
+          ) {
+            claims.push(`${type} ${mode} ${workflow}: ${availability.sentence}`);
+          }
+        }
+      }
+    }
+    expect(claims).toEqual([]);
+  });
+
   test("a workflow the language has no variant of is refused with the no-variant sentence", () => {
-    expect(workflowAvailability("agent", "query-optimization", "kubernetes", partialLanguage)).toEqual({
+    expect(workflowAvailability("agent", "query-optimization", declaredEngine, partialLanguage)).toEqual({
       open: false,
       cause: "no-variant",
       sentence:
@@ -579,75 +473,7 @@ describe("workflowAvailability", () => {
   });
 
   test("a variant whose requirement the engine does not hold is refused with that requirement's sentence", () => {
-    expect(workflowAvailability("agent", "investigation", "kubernetes", partialLanguage)).toEqual({
-      open: false,
-      cause: "requirement-unmet",
-      sentence:
-        "This engine serves no usage reading, so this workflow's tools could only refuse. The operations workflow runs here, and plan mode drafts here.",
-    });
-  });
-
-  test("the same variant opens once the engine holds the requirement, and plan mode is never refused", () => {
-    const held = {
-      ...partialLanguage,
-      requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "cluster-usage-reading": ["kubernetes"] },
-    } as const;
-    expect(workflowAvailability("agent", "investigation", "kubernetes", held)).toEqual({
-      open: true,
-      statementLanguage: "kubectl",
-      variant: partialLanguage.variants.kubectl.investigation,
-    });
-    expect(workflowAvailability("planning", "query-optimization", "kubernetes", partialLanguage)).toEqual({
-      open: true,
-      statementLanguage: "kubectl",
-      variant: null,
-    });
-  });
-
-  /*
-    An engine whose dialect composes a catalog read and no estimating plan: driven through tables that hold DuckDB in
-    `sql-catalog` and out of `sql-composers`, so the case holds whichever shipped engines are in it.
-  */
-  const catalogOnly = {
-    languages: AGENT_STATEMENT_LANGUAGE,
-    variants: AGENT_WORKFLOW_VARIANTS,
-    requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "sql-catalog": ["duckdb"], "sql-composers": [] },
-  } as const;
-
-  test.each(["investigation", "database-assessment", "data-analysis"] as const)(
-    "%s opens on an engine that composes a catalog read and no estimating plan",
-    (workflow) => {
-      expect(workflowAvailability("agent", workflow, "duckdb", catalogOnly)).toEqual({
-        open: true,
-        statementLanguage: "sql",
-        variant: requiredVariant("sql", workflow),
-      });
-    },
-  );
-
-  test("query-optimization stays refused there, with the sentence that says it needs an estimating plan", () => {
-    expect(workflowAvailability("agent", "query-optimization", "duckdb", catalogOnly)).toEqual({
-      open: false,
-      cause: "requirement-unmet",
-      sentence:
-        "This workflow needs both a catalog read and an estimating plan, and agent mode has no verified composition of both for this engine, so this workflow's tools could only refuse. Workflows that need less still run here, the operations workflow among them, and plan mode drafts here.",
-    });
-  });
-
-  test("on a shipped engine with a catalog read and no estimating plan, the refusal claims no missing catalog", () => {
-    const refused = workflowAvailability("agent", "query-optimization", "elasticsearch");
-    expect(refused).toEqual({
-      open: false,
-      cause: "requirement-unmet",
-      sentence:
-        "This workflow needs both a catalog read and an estimating plan, and agent mode has no verified composition of both for this engine, so this workflow's tools could only refuse. Workflows that need less still run here, the operations workflow among them, and plan mode drafts here.",
-    });
-    expect(workflowAvailability("agent", "investigation", "elasticsearch")).toMatchObject({ open: true });
-  });
-
-  test("a statement workflow on an engine that composes no catalog read names what it lacks", () => {
-    const neither = { ...catalogOnly, requirementEngines: { ...catalogOnly.requirementEngines, "sql-catalog": [] } };
-    expect(workflowAvailability("agent", "investigation", "duckdb", neither)).toEqual({
+    expect(workflowAvailability("agent", "investigation", declaredEngine, partialLanguage)).toEqual({
       open: false,
       cause: "requirement-unmet",
       sentence:
@@ -655,32 +481,394 @@ describe("workflowAvailability", () => {
     });
   });
 
-  test("an SQL run persists nothing, so its ledger header is the bytes it always was", () => {
-    const open = workflowAvailability("agent", "query-optimization", "postgres");
-    if (!open.open) throw new Error("refused");
-    expect(persistedRunFacts("agent", "query-optimization", open)).toEqual({});
+  test("a variant that requires a curated reading holds it on the engine's own grants", () => {
+    const readingInvestigation = {
+      ...partialLanguage,
+      packs: {
+        ...partialLanguage.packs,
+        acmeread: {
+          ...partialLanguage.packs.acmeread,
+          variants: {
+            ...partialLanguage.packs.acmeread.variants,
+            investigation: { ...sqlInvestigation, requires: ["agent-readings"] },
+          },
+        },
+      },
+    } as const;
+    const unread = {
+      id: declaredEngine.id,
+      grants: { ...declaredEngine.grants, agentReadings: [] },
+      offers: declaredEngine.offers,
+    };
+    expect(workflowAvailability("agent", "investigation", declaredEngine, readingInvestigation)).toEqual({
+      open: true,
+      statementLanguage: ACMEREAD,
+      variant: readingInvestigation.packs.acmeread.variants.investigation,
+    });
+    expect(workflowAvailability("agent", "investigation", unread, readingInvestigation)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence: AGENT_READINGS_SENTENCE,
+    });
   });
 
-  test("a run on an engine with no language persists nothing either", () => {
+  test("the same variant opens once the engine holds the requirement, and plan mode is never refused", () => {
+    const held = {
+      ...partialLanguage,
+      requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "sql-catalog": [declaredEngine.id] },
+    } as const;
+    expect(workflowAvailability("agent", "investigation", declaredEngine, held)).toEqual({
+      open: true,
+      statementLanguage: ACMEREAD,
+      variant: partialLanguage.packs.acmeread.variants.investigation,
+    });
+    expect(workflowAvailability("planning", "query-optimization", declaredEngine, partialLanguage)).toEqual({
+      open: true,
+      statementLanguage: ACMEREAD,
+      variant: null,
+    });
+  });
+
+  /*
+    An engine whose dialect composes a catalog read and no estimating plan: driven through tables that hold PostgreSQL in
+    `sql-catalog` and out of `sql-composers`, so the case holds whichever shipped engines are in it.
+  */
+  const catalogOnly = {
+    packs: BUNDLED_CLIENT_PACKS,
+    requirementEngines: { ...AGENT_REQUIREMENT_ENGINES, "sql-catalog": ["postgres"], "sql-composers": [] },
+  } as const;
+
+  test.each(["investigation", "database-assessment", "data-analysis"] as const)(
+    "%s opens on an engine that composes a catalog read and no estimating plan",
+    (workflow) => {
+      expect(workflowAvailability("agent", workflow, servedPostgres(), catalogOnly)).toEqual({
+        open: true,
+        statementLanguage: "sql",
+        variant: requiredVariant("sql", workflow, BUNDLED_CLIENT_PACKS),
+      });
+    },
+  );
+
+  test("query-optimization stays refused there, with the sentence that says it needs an estimating plan", () => {
+    expect(workflowAvailability("agent", "query-optimization", servedPostgres(), catalogOnly)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence:
+        "This workflow needs both a catalog read and an estimating plan, and agent mode has no verified composition of both for this engine, so this workflow's tools could only refuse. Workflows that need less still run here, the operations workflow among them, and plan mode drafts here.",
+    });
+  });
+
+  // The same refusal on a shipped engine with a catalog read and no estimating plan was Db2's; its move into its
+  // provider package took the last such legacy engine, so the tables above plant one.
+
+  test("a statement workflow on an engine that composes no catalog read names what it lacks", () => {
+    const neither = { ...catalogOnly, requirementEngines: { ...catalogOnly.requirementEngines, "sql-catalog": [] } };
+    expect(workflowAvailability("agent", "investigation", servedPostgres(), neither)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence:
+        "Agent mode has no verified catalog composition for this engine, so this workflow's tools could only refuse. The operations workflow runs here, and plan mode drafts here.",
+    });
+  });
+
+  test("on an engine that offers agent mode no reading, an unmet requirement names only plan mode as the way forward", () => {
+    // PostgreSQL's served grants with its readings taken away, so the operations workflow does not open on it.
+    const postgres = servedPostgres();
+    const unread = { id: postgres.id, grants: { ...postgres.grants, agentReadings: [] }, offers: postgres.offers };
+    expect(workflowAvailability("agent", "query-optimization", unread, catalogOnly)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence:
+        "This workflow needs both a catalog read and an estimating plan, and agent mode has no verified composition of both for this engine, so this workflow's tools could only refuse. Plan mode drafts here.",
+    });
+    const neither = { ...catalogOnly, requirementEngines: { ...catalogOnly.requirementEngines, "sql-catalog": [] } };
+    expect(workflowAvailability("agent", "investigation", unread, neither)).toEqual({
+      open: false,
+      cause: "requirement-unmet",
+      sentence:
+        "Agent mode has no verified catalog composition for this engine, so this workflow's tools could only refuse. Plan mode drafts here.",
+    });
+  });
+
+  /*
+    An engine whose language would open a statement workflow but whose grants hold no agent execution: driven through
+    PostgreSQL's served grants with agent execution taken away, since no shipped engine has a language and no review.
+  */
+  const postgres = servedPostgres();
+  const unreviewedPostgres = {
+    id: postgres.id,
+    grants: { ...postgres.grants, agentExecution: false },
+    offers: postgres.offers,
+  };
+
+  test("a statement workflow in agent mode on an engine the review record does not list is refused as not reviewed, though its language would open it", () => {
+    for (const workflow of statementWorkflows) {
+      expect(workflowAvailability("agent", workflow, unreviewedPostgres)).toEqual({
+        open: false,
+        cause: "not-reviewed",
+      });
+    }
+  });
+
+  test("plan mode and the operations workflow still open on such an engine", () => {
+    expect(workflowAvailability("agent", "operations", unreviewedPostgres).open).toBe(true);
+    for (const workflow of [...statementWorkflows, "operations"] as const) {
+      expect(workflowAvailability("planning", workflow, unreviewedPostgres).open).toBe(true);
+    }
+  });
+
+  test("notReviewedSentence names the engine and the ways forward that remain", () => {
+    expect(notReviewedSentence("PostgreSQL", true)).toBe(
+      "Agent mode runs statements only on the engines whose read-only statement path Studio has reviewed, and PostgreSQL is not one of them, so a run whose workflow sends a statement is not opened on it. The operations workflow runs here, and plan mode drafts here.",
+    );
+  });
+
+  test("an SQL run persists only its engine, since sql and the SQL verifier are what absence reads as", () => {
+    const open = workflowAvailability("agent", "query-optimization", servedPostgres(), servedTables());
+    if (!open.open) throw new Error("refused");
+    expect(persistedRunFacts("agent", "query-optimization", "postgres", open)).toEqual({ engine: "postgres" });
+  });
+
+  test("a run on an engine with no language persists only its engine", () => {
     for (const mode of ["agent", "planning"] as const) {
-      const open = workflowAvailability(mode, "operations", "spark");
+      const open = workflowAvailability(mode, "operations", closedAgentEngine());
       if (!open.open) throw new Error("refused");
-      expect(persistedRunFacts(mode, "operations", open), mode).toEqual({});
+      expect(persistedRunFacts(mode, "operations", CLOSED_ENGINE, open), mode).toEqual({ engine: CLOSED_ENGINE });
     }
   });
 
   test("another language persists itself, and an agent run its own verifier where it is not the SQL one", () => {
     const variant = { ...sqlInvestigation, verifier: "agent-database-assessment.1" } as const;
-    const open = { open: true, statementLanguage: "kubectl", variant } as const;
-    expect(persistedRunFacts("agent", "investigation", open)).toEqual({
-      statementLanguage: "kubectl",
+    const open = { open: true, statementLanguage: ACMEREAD, variant } as const;
+    const engine = AGENT_PACKAGE_LANGUAGE;
+    expect(persistedRunFacts("agent", "investigation", engine, open)).toEqual({
+      engine,
+      statementLanguage: ACMEREAD,
       verifier: "agent-database-assessment.1",
     });
     // A plan is judged by the planning rule whatever the variant says, so no verifier is written for it.
-    expect(persistedRunFacts("planning", "investigation", open)).toEqual({ statementLanguage: "kubectl" });
-    // The SQL verifier is what an absent field reads as, so it is not written either.
-    expect(persistedRunFacts("agent", "investigation", { ...open, variant: sqlInvestigation })).toEqual({
-      statementLanguage: "kubectl",
+    expect(persistedRunFacts("planning", "investigation", engine, open)).toEqual({
+      engine,
+      statementLanguage: ACMEREAD,
     });
+    // The SQL verifier is what an absent field reads as, so it is not written either.
+    expect(persistedRunFacts("agent", "investigation", engine, { ...open, variant: sqlInvestigation })).toEqual({
+      engine,
+      statementLanguage: ACMEREAD,
+    });
+  });
+});
+
+describe("workflow availability on a package engine's record", () => {
+  /**
+   * The records of four admitted package engines: two with no register row, one requesting a statement language and
+   * one requesting none, one whose row grants one reading and no language, and one whose row grants a language and no
+   * agent execution.
+   */
+  function packageRecords() {
+    const requesting = admittedFor("acme-requesting", admittedManifest("acmerequesting", withLoosestClaims));
+    const silent = admittedFor("acme-silent", admittedManifest("acmesilent"));
+    const reading = admittedFor("acme-reading", admittedManifest("acmereading", withLoosestClaims));
+    const language = admittedFor("acme-language", admittedManifest("acmelanguage", withLoosestClaims));
+    const register = parseGrantRegister(
+      [
+        packageRow(reading, "acmereading", { agentReadings: Object.freeze(["sessions"] as const) }),
+        packageRow(language, "acmelanguage", { statementLanguage: "sql", agentExecution: false }),
+      ],
+      [],
+    );
+    const { engines } = composeServerCatalog([requesting, silent, reading, language], [], register);
+    const record = (id: string) => {
+      const engine = engines.get(id);
+      if (engine === undefined) throw new Error(`the catalog holds no record of ${id}`);
+      return engine;
+    };
+    return {
+      requesting: record("acmerequesting"),
+      silent: record("acmesilent"),
+      reading: record("acmereading"),
+      language: record("acmelanguage"),
+    };
+  }
+
+  const AGENT_READINGS_REFUSAL: AgentWorkflowAvailability = {
+    open: false,
+    cause: "requirement-unmet",
+    sentence:
+      "Agent mode takes no operational reading on this engine: it offers agent mode none of the session, slow-query, table, index, storage or health readings, so the operations workflow's reading tool could only refuse. Plan mode drafts here.",
+  };
+
+  test("a package record's availability reads its grants: a language it requests and no row grants is not reviewed, one it requests none of has no adapter, and the operations workflow opens only on a granted reading", () => {
+    const { requesting, silent, reading, language } = packageRecords();
+    const statementWorkflows = ["investigation", "query-optimization", "database-assessment", "data-analysis"] as const;
+
+    // Plan mode opens every workflow on every engine, under no variant where no language is granted.
+    for (const engine of [requesting, silent, reading]) {
+      for (const workflow of WORKFLOWS) {
+        expect(workflowAvailability("planning", workflow, engine)).toEqual({
+          open: true,
+          statementLanguage: null,
+          variant: null,
+        });
+      }
+    }
+    expect(workflowAvailability("planning", "investigation", language)).toEqual({
+      open: true,
+      statementLanguage: "sql",
+      variant: requiredVariant("sql", "investigation", BUNDLED_CLIENT_PACKS),
+    });
+
+    for (const workflow of statementWorkflows) {
+      expect(workflowAvailability("agent", workflow, requesting)).toEqual({ open: false, cause: "not-reviewed" });
+      expect(workflowAvailability("agent", workflow, silent)).toEqual({ open: false, cause: "no-adapter" });
+      expect(workflowAvailability("agent", workflow, reading)).toEqual({ open: false, cause: "not-reviewed" });
+      expect(workflowAvailability("agent", workflow, language)).toEqual({ open: false, cause: "not-reviewed" });
+    }
+    for (const engine of [requesting, silent]) {
+      expect(workflowAvailability("agent", "operations", engine)).toEqual(AGENT_READINGS_REFUSAL);
+      expect(openWorkflows("agent", engine)).toEqual([]);
+      expect(operationsWorkflowOpens(engine)).toBe(false);
+    }
+    expect(workflowAvailability("agent", "operations", reading)).toEqual({
+      open: true,
+      statementLanguage: null,
+      variant: OPERATIONS_VARIANT,
+    });
+    expect(openWorkflows("agent", reading)).toEqual(["operations"]);
+    expect(operationsWorkflowOpens(reading)).toBe(true);
+    expect([...openWorkflows("planning", silent)]).toEqual([...WORKFLOWS]);
+  });
+
+  test("a package record granted agent execution opens no statement workflow in agent mode where its package takes no read-only execute, and its declared language's investigation where it does", () => {
+    const executing = admittedFor("acme-executing", admittedManifest("acmeexecuting", withLoosestClaims));
+    const unread = admittedFor("acme-executing-unread", admittedManifest("acmeexecutingunread", withLoosestClaims));
+    // Granted sql and agent execution, its package honouring readOnly.
+    const sqlRead = admittedFor(
+      "acme-executing-read",
+      admittedManifest("acmeexecutingread", withLoosestClaims, ["readOnly"]),
+    );
+    const register = parseGrantRegister(
+      [
+        packageRow(executing, "acmeexecuting", {
+          statementLanguage: "sql",
+          agentExecution: true,
+          agentReadings: Object.freeze(["health"] as const),
+        }),
+        packageRow(unread, "acmeexecutingunread", { statementLanguage: "sql", agentExecution: true }),
+        packageRow(sqlRead, "acmeexecutingread", {
+          statementLanguage: "sql",
+          agentExecution: true,
+          readRootsRequired: false,
+        }),
+      ],
+      [],
+    );
+    const { engines } = composeServerCatalog([executing, unread, sqlRead], [], register);
+    const reading = engines.get("acmeexecuting");
+    const silent = engines.get("acmeexecutingunread");
+    if (reading === undefined || silent === undefined) throw new Error("the catalog holds no record of the packages");
+    const statementWorkflows = ["investigation", "query-optimization", "database-assessment", "data-analysis"] as const;
+    for (const engine of [reading, silent]) {
+      // Vacuity: the row grants the language and agent execution, and the record offers no read-only statement session.
+      expect(engine.grants).toMatchObject({ statementLanguage: "sql", agentExecution: true });
+      expect(engine.offers.readOnlyStatements).toBe(false);
+      for (const workflow of WORKFLOWS) {
+        expect(workflowAvailability("planning", workflow, engine)).toEqual({
+          open: true,
+          statementLanguage: "sql",
+          variant: requiredVariant("sql", workflow, BUNDLED_CLIENT_PACKS),
+        });
+      }
+      for (const workflow of statementWorkflows) {
+        expect(workflowAvailability("agent", workflow, engine)).toEqual({ open: false, cause: "no-statement-session" });
+      }
+    }
+    expect(workflowAvailability("agent", "operations", reading)).toEqual({
+      open: true,
+      statementLanguage: "sql",
+      variant: OPERATIONS_VARIANT,
+    });
+    expect(openWorkflows("agent", reading)).toEqual(["operations"]);
+    expect(workflowAvailability("agent", "operations", silent)).toEqual(AGENT_READINGS_REFUSAL);
+    expect(openWorkflows("agent", silent)).toEqual([]);
+
+    // A package granted sql that takes a read-only execute meets the SQL variants' requirements, which hold on legacy
+    // engines alone: every statement workflow is refused by the requirement it lacks. The package offers agent mode no
+    // reading, so the operations workflow does not open on it, and each refusal names plan mode alone.
+    const read = engines.get("acmeexecutingread");
+    if (read === undefined) throw new Error("the catalog holds no record of the package");
+    expect(read.offers.readOnlyStatements).toBe(true);
+    expect(workflowAvailability("agent", "operations", read)).toEqual(AGENT_READINGS_REFUSAL);
+    const unmet = new Set([
+      "Agent mode has no verified catalog composition for this engine, so this workflow's tools could only refuse. Plan mode drafts here.",
+      "This workflow needs both a catalog read and an estimating plan, and agent mode has no verified composition of both for this engine, so this workflow's tools could only refuse. Plan mode drafts here.",
+    ]);
+    for (const workflow of statementWorkflows) {
+      const answer = workflowAvailability("agent", workflow, read);
+      expect([workflow, answer.open, "cause" in answer && answer.cause]).toEqual([
+        workflow,
+        false,
+        "requirement-unmet",
+      ]);
+      expect(unmet.has("sentence" in answer ? answer.sentence : ""), workflow).toBe(true);
+    }
+
+    // A package granted its own declared language: its investigation opens where its package takes a read-only
+    // execute, under the declared variant of the language the installed catalog composes, and no other statement
+    // workflow, which its language has no variant of; where its package takes none, none opens.
+    expect(serverCatalogInstalled()).toBe(false);
+    for (const honours of [["readOnly"], []]) {
+      installServerCatalog(agentPackageLanguageCatalog({ honours }));
+      try {
+        const spoken = servedEngineRecord(AGENT_PACKAGE_LANGUAGE);
+        const tables = servedAvailabilityTables();
+        expect(spoken.offers.readOnlyStatements).toBe(honours.length > 0);
+        if (honours.length === 0) {
+          for (const workflow of statementWorkflows) {
+            expect(workflowAvailability("agent", workflow, spoken, tables)).toEqual({
+              open: false,
+              cause: "no-statement-session",
+            });
+          }
+          continue;
+        }
+        const acmeread = "acmeread" as AgentDeclaredLanguageId;
+        expect(workflowAvailability("agent", "investigation", spoken, tables)).toEqual({
+          open: true,
+          statementLanguage: acmeread,
+          variant: servedClientPacks()[acmeread].variants.investigation ?? null,
+        });
+        for (const workflow of ["query-optimization", "database-assessment", "data-analysis"] as const) {
+          expect(workflowAvailability("agent", workflow, spoken, tables)).toMatchObject({
+            open: false,
+            cause: "no-variant",
+          });
+        }
+      } finally {
+        forgetServerCatalog();
+      }
+    }
+  });
+
+  test("the no-statement-session refusal names the engine and the operations workflow only where it opens", () => {
+    const refusal =
+      "Agent mode sends statements only through a read-only statement session, and the provider package of Acme takes no read-only execute, so Studio opens none on it.";
+    expect(noStatementSessionSentence("Acme", true)).toBe(
+      `${refusal} So a run whose workflow sends a statement is not opened on it. The operations workflow runs here, and plan mode drafts here.`,
+    );
+    expect(noStatementSessionSentence("Acme", false)).toBe(
+      `${refusal} So a run whose workflow sends a statement is not opened on it. Plan mode drafts here.`,
+    );
+  });
+
+  test("the not-reviewed refusal names the operations workflow only where it opens", () => {
+    const { requesting, reading } = packageRecords();
+
+    expect(notReviewedSentence("Acme", operationsWorkflowOpens(reading))).toBe(
+      "Agent mode runs statements only on the engines whose read-only statement path Studio has reviewed, and Acme is not one of them, so a run whose workflow sends a statement is not opened on it. The operations workflow runs here, and plan mode drafts here.",
+    );
+    expect(notReviewedSentence("Acme", operationsWorkflowOpens(requesting))).toBe(
+      "Agent mode runs statements only on the engines whose read-only statement path Studio has reviewed, and Acme is not one of them, so a run whose workflow sends a statement is not opened on it. Plan mode drafts here.",
+    );
   });
 });

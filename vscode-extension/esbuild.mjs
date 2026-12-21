@@ -1,6 +1,9 @@
-// The extension's single build entry (part 5, "Builds"): the engine logos, the Marketplace icon, the LICENSE copy, the host, child and webview bundles,
+// The extension's single build entry (part 5, "Builds"): the engine logos, the Marketplace icon, the LICENSE copy, the bundled providers directory
+// dist/providers (scripts/bundled-providers.mjs, once per build, in watch mode too), the host, child and webview bundles,
 // their metafile checks, the webview stylesheet through the Tailwind CLI, and THIRD_PARTY_NOTICES.txt. Production is the default; --watch builds unminified.
-// --e2e-tests bundles the e2e leg's test files into out/ and builds nothing else: the leg runs against the dist/ that ships.
+// --e2e-tests bundles the e2e leg's test files and the upgrade leg's driver and stub (test/upgrade/driver.ts, which
+// scripts/upgrade-check.mjs copies into an installed extension's folder, and test/upgrade/stub.ts, the development
+// extension that runs it) into out/ and builds nothing else: both legs run against the dist/ that ships.
 
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -10,7 +13,6 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import {
   assertNoViolations,
-  CHILD_ALIASES,
   CHILD_EXTERNALS,
   CHILD_IMPORT_META,
   childViolations,
@@ -18,6 +20,7 @@ import {
   webviewOutputViolations,
   webviewViolations,
 } from "./scripts/bundle-checks.mjs";
+import { writeBundledProviders } from "./scripts/bundled-providers.mjs";
 import { ICON_OUTPUT, ICON_SOURCE, writeMarketplaceIcon } from "./scripts/marketplace-icon.mjs";
 import { renderNotices } from "./scripts/notices.mjs";
 import {
@@ -67,7 +70,6 @@ const bundles = [
       entryPoints: ["src/backend/main.ts"],
       outfile: "dist/backend.js",
       external: CHILD_EXTERNALS,
-      alias: CHILD_ALIASES,
       inject: CHILD_IMPORT_META.inject,
       define: CHILD_IMPORT_META.define,
       logOverride: CHILD_IMPORT_META.logOverride,
@@ -121,7 +123,8 @@ const tailwindCommand = (options) => [tailwindCli(root), ...tailwindArgs(options
 
 /**
  * Writes media/engines/** from scripts/engine-icons.tsx, bundled into out/ so the build needs no TypeScript loader at run
- * time; the script's bundle never reaches dist/.
+ * time; the script's bundle never reaches dist/. It reads the bundled providers directory, dist/providers, for the icons
+ * the bundled packages declare, so it runs after `writeBundledProviders`.
  */
 async function writeEngineIcons() {
   const outfile = join(root, "out", "scripts", "engine-icons.cjs");
@@ -141,12 +144,18 @@ async function writeEngineIcons() {
 }
 
 if (e2eTests) {
-  for (const leg of ["e2e", "e2e-workspace", "e2e-coexistence"]) {
+  for (const leg of ["e2e", "e2e-workspace", "e2e-coexistence", "upgrade"]) {
     rmSync(join(root, "out", "test", leg), { recursive: true, force: true });
   }
   await esbuild.build({
     absWorkingDir: root,
-    entryPoints: ["test/e2e/**/*.test.ts", "test/e2e-workspace/**/*.test.ts", "test/e2e-coexistence/**/*.test.ts"],
+    entryPoints: [
+      "test/e2e/**/*.test.ts",
+      "test/e2e-workspace/**/*.test.ts",
+      "test/e2e-coexistence/**/*.test.ts",
+      "test/upgrade/driver.ts",
+      "test/upgrade/stub.ts",
+    ],
     outbase: ".",
     outdir: "out",
     bundle: true,
@@ -158,6 +167,7 @@ if (e2eTests) {
     logLevel: "info",
   });
 } else {
+  writeBundledProviders(root);
   await writeEngineIcons();
   await writeMarketplaceIcon(join(root, ICON_SOURCE), join(root, ICON_OUTPUT));
   copyFileSync(join(root, "..", "LICENSE"), join(root, "LICENSE"));

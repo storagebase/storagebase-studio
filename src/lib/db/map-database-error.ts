@@ -4,9 +4,13 @@
  * pulls the driver rows, and through them the providers, into its bundle.
  */
 
-import type { DatabaseType } from "./types";
 import { DRIVER_ERROR_CLASSIFIERS } from "@/lib/db/driver-errors";
-import type { AccessRefusal, DriverErrorClassifier, DriverErrorFields } from "@/lib/db/driver-errors/types";
+import {
+  type AccessRefusal,
+  type DriverErrorClassifier,
+  type DriverErrorFields,
+  SQLSTATE_PATTERN,
+} from "@libredb/provider-sdk/errors";
 import {
   AuthenticationError,
   ConnectionError,
@@ -44,7 +48,7 @@ function firstAnswer<Answer>(ask: (row: DriverErrorClassifier) => Answer | undef
  * Whether the driver's own code fields say the STATEMENT is at fault (#1427).
  *
  * Read from codes and never from the message, so a table named `pool_items` or `timeouts`
- * cannot decide the class (BACKLOG B4). Each driver publishes its own field, measured on the
+ * cannot decide the class (backlog B4). Each driver publishes its own field, measured on the
  * installed drivers on 2026-10-04: the SQLSTATE in `code`, `sqlState` or `sqlstate`, read here,
  * and every other field by the driver's row in `DRIVER_ERROR_CLASSIFIERS`, which may also say a
  * code is not the statement's fault before any SQLSTATE is read.
@@ -60,21 +64,18 @@ function isStatementFault(error: Error): boolean {
   return firstAnswer((row) => row.statementFault?.(fields)) ?? false;
 }
 
-/** A SQLSTATE: five digits or uppercase letters, with a digit, so a system code such as `EPIPE` is not read as one. */
-const SQLSTATE = /^(?=[A-Z]*\d)[0-9A-Z]{5}$/;
-
 /** The SQLSTATE in a driver error's own code fields, read the way `isStatementFault` reads them, or undefined. */
 function driverSqlstate(error: Error): string | undefined {
   const fields = error as Error & { code?: unknown; sqlState?: unknown; sqlstate?: unknown };
   return [fields.code, fields.sqlState, fields.sqlstate].find(
-    (state): state is string => typeof state === "string" && SQLSTATE.test(state),
+    (state): state is string => typeof state === "string" && SQLSTATE_PATTERN.test(state),
   );
 }
 
 /**
- * SQLSTATEs of a refused privilege: `42501` insufficient_privilege (PostgreSQL's Appendix A, also Db2's SQL0551N) and
- * `42502` (Db2's SQL0552N). Class `28`, invalid authorization specification, is a refused credential: PostgreSQL's
- * `28000` and `28P01`, and the `28000` MySQL gives its 1045 and 1698.
+ * SQLSTATEs of a refused privilege: `42501` insufficient_privilege and `42502`, as servers that report SQLSTATEs
+ * answer them. Class `28`, invalid authorization specification, is a refused credential: `28000` and `28P01`, and the
+ * `28000` a server gives its own access-denied error numbers.
  */
 const PRIVILEGE_SQLSTATES = new Set(["42501", "42502"]);
 const CREDENTIAL_SQLSTATE_CLASS = "28";
@@ -112,7 +113,7 @@ const CANCELLED_WORDS = ["query was cancelled", "kill query"];
 /**
  * Map native database errors to our error types, keeping the driver's SQLSTATE on the mapped error.
  */
-export function mapDatabaseError(error: unknown, provider: DatabaseType, query?: string): DatabaseError {
+export function mapDatabaseError(error: unknown, provider: string, query?: string): DatabaseError {
   if (isDatabaseError(error)) {
     return error;
   }
@@ -127,7 +128,7 @@ export function mapDatabaseError(error: unknown, provider: DatabaseType, query?:
   return mapped;
 }
 
-function mapNativeError(error: Error, provider: DatabaseType, query?: string): DatabaseError {
+function mapNativeError(error: Error, provider: string, query?: string): DatabaseError {
   const message = error.message.toLowerCase();
   const fields = error as DriverErrorFields;
 

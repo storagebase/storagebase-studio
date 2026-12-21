@@ -139,21 +139,27 @@ describe("the knip ignore list stays bounded", () => {
    * `@ai-sdk/anthropic` is still here because T5
    * deferred the Anthropic provider KIND rather than shipping it half-built: the
    * settings surface's `LLMProviderType` has no `anthropic` member, so adding one
-   * would also owe `src/lib/llm/factory.ts` a chat provider (`docs/BACKLOG.md` B2).
+   * would also owe `src/lib/llm/factory.ts` a chat provider (backlog B2).
    * `@workflow/world-postgres` is expected to stay, because the runtime
    * resolves it by module specifier from `WORKFLOW_TARGET_WORLD` and no static
-   * import of it will ever exist. `ajv` is outside the agent runtime and is
-   * expected to stay too: nothing imports it, and it is declared only so that
-   * bun hoists ajv 8 for `@platformatic/kafka`'s `ajv-draft-04` (the reason is
-   * in package.json's `//dependencies` note, and
-   * `tests/unit/db/kafka/dependency-resolution.test.ts` holds the layout).
+   * import of it will ever exist. `ajv`, outside the agent runtime, left it
+   * when `scripts/isolation-ratchet.ts` began importing it (#2946).
    * Naming the survivors rather than the whole
    * ratified set is what stops a wired-in package from quietly returning to the
    * list, which would hide it from the unused-dependency check for good.
    */
-  const ALLOWED_IGNORED_DEPENDENCIES = new Set(["tailwindcss", "@workflow/world-postgres", "@ai-sdk/anthropic", "ajv"]);
+  // StorageBase fork (SEAMS.md S34): the fork's own redis-sentinel options and write-capable
+  // kafka client import `ioredis` and `@platformatic/kafka` directly; 2.0.0 moved both out of the
+  // root manifest into the provider packages, so the fork's ignores name them here.
+  const ALLOWED_IGNORED_DEPENDENCIES = new Set([
+    "tailwindcss",
+    "@workflow/world-postgres",
+    "@ai-sdk/anthropic",
+    "ioredis",
+    "@platformatic/kafka",
+  ]);
 
-  test("ignores no dependency beyond tailwindcss, the ratified runtime and ajv", () => {
+  test("ignores no dependency beyond tailwindcss and the ratified runtime", () => {
     const knip: { ignoreDependencies?: string[] } = JSON.parse(
       fs.readFileSync(path.join(ROOT, "knip.json"), "utf8"),
     ) as { ignoreDependencies?: string[] };
