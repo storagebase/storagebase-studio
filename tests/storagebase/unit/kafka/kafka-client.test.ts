@@ -112,6 +112,14 @@ describe("loadForkKafka", () => {
     expect(typeof real.Producer).toBe("function");
     expect(typeof real.Consumer).toBe("function");
   });
+
+  test("refuses a library whose protocol log it cannot mute, since that log can carry the SASL password", async () => {
+    const { loggers: _removed, ...unmutable } = fakeLibrary(fakeWireState()) as ReturnType<typeof fakeLibrary> & {
+      loggers?: unknown;
+    };
+
+    await expect(loadForkKafka(async () => unmutable as never)).rejects.toThrow("no longer exports loggers");
+  });
 });
 
 describe("createKafkaWire", () => {
