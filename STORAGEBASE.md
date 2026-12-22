@@ -86,9 +86,8 @@ social/star links are stubbed out at the leaf (S8); branding depth is fork-owned
 
 ## Gates
 
-- Every PR runs the upstream gate unchanged (`bun run format && bun run lint && bun run typecheck && bun run knip && … && bun run test && bun run build`)
-  **plus** `node scripts/storagebase/seam-check.mjs`; the fork's own gate and the upstream workflows that
-  also run are documented in [docs/storagebase/CI.md](docs/storagebase/CI.md).
+- Every PR runs one workflow, `.github/workflows/storagebase-ci.yml`: seam check, format, lint, typecheck, knip,
+  the test suite with coverage, and a build and start of the image. See [docs/storagebase/CI.md](docs/storagebase/CI.md).
 - **100% line coverage is a hard gate on `src/storagebase/**`** the same way it is upstream-wide: every
   change that adds or alters executable fork lines lands with its tests in the same PR, TDD.
 - Upstream census tests (route-auth census, `no-engine-branches`, engine counts) must pass
@@ -97,7 +96,7 @@ social/star links are stubbed out at the leaf (S8); branding depth is fork-owned
 
 ## Syncing from upstream
 
-The runbook is [`docs/storagebase/UPSTREAM_SYNC.md`](docs/storagebase/UPSTREAM_SYNC.md); the weekly
-workflow is `.github/workflows/storagebase-upstream-sync.yml`. Short version: merge the newest upstream
+The runbook is [`docs/storagebase/UPSTREAM_SYNC.md`](docs/storagebase/UPSTREAM_SYNC.md); the
+workflow is `.github/workflows/storagebase-upstream-sync.yml`, started by hand. Short version: merge the newest upstream
 bare-semver tag, never rebase, take upstream's `bun.lock` and run `bun install`, run seam-check and the
 full gate, and expect conflicts only inside ledger seams.

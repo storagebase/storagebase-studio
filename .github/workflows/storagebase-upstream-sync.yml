@@ -1,6 +1,6 @@
 name: StorageBase upstream sync
 
-# The weekly upstream merge (docs/storagebase/UPSTREAM_SYNC.md). Upstream ships about one minor
+# The upstream merge, started by hand (docs/storagebase/UPSTREAM_SYNC.md). Upstream ships about one minor
 # release per week as bare-semver tags; the fork's design goal is that merging one is mechanical.
 #
 # What the job does:
@@ -17,9 +17,6 @@ name: StorageBase upstream sync
 # requests" (the workflow uses the default GITHUB_TOKEN to open the PR).
 
 on:
-  schedule:
-    # Mondays 06:20 UTC, before the European workday and after upstream's weekend releases.
-    - cron: "20 6 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +35,11 @@ jobs:
         with:
           fetch-depth: 0
           ref: main
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
 
       - name: Fetch upstream tags and pick the newest bare-semver release
         id: tag
@@ -97,8 +99,6 @@ jobs:
 
       - name: Report the gate result in the PR
         if: steps.tag.outputs.already == 'false'
-        env:
-          NODE_OPTIONS: --max-old-space-size=8192
         run: |
           set +e
           (bun run format && bun run lint && bun run typecheck && bun run knip \
@@ -130,7 +130,7 @@ jobs:
           TAG="${{ steps.tag.outputs.tag }}"
           BODY_FILE=$(mktemp)
           {
-            echo "Weekly upstream merge (docs/storagebase/UPSTREAM_SYNC.md)."
+            echo "Upstream merge (docs/storagebase/UPSTREAM_SYNC.md)."
             echo ""
             if [ -n "$CONFLICTS" ]; then
               echo "## ⚠️ Conflicted files (must all be SEAMS.md ledger seams)"
