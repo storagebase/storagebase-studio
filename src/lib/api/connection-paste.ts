@@ -72,11 +72,8 @@ function withheldSentences(engine: EngineRecord, reading: PasteReading): PasteRe
  *    kind.
  */
 export function readServedPaste(engine: EngineRecord, input: string): ServedPasteRead {
-  const declaration = engine.source.package.manifest.engines.find((candidate) => candidate.id === engine.id);
-  const paste = declaration === undefined ? null : composeStringEntry(declaration.connection.connectionString).paste;
-  if (paste === null || paste.reader === null || paste.claims === undefined) {
-    return refused(400, NO_SERVER_PASTE);
-  }
+  const { paste } = composeStringEntry(engine.declaration.connection.connectionString);
+  if (paste === null || "urlForm" in paste) return refused(400, NO_SERVER_PASTE);
   if (utf8Bytes(input, CONNECTION_PASTE_TEXT_MAX_BYTES) > CONNECTION_PASTE_TEXT_MAX_BYTES) {
     return refused(413, CONNECTION_PASTE_TEXT_TOO_LARGE);
   }

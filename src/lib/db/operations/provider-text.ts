@@ -4,8 +4,7 @@
  * routes record, the provider factory's log lines about a provider's or a tunnel's failure and the VS Code extension's
  * backend child.
  *
- * A provider scrubs the server's text at its own entry with `serverText` (src/lib/db/utils/server-text.ts); this is
- * the pass core runs after it, over every error, warning and notice text a provider hands core on those paths, and over
+ * This is the pass core runs over every error, warning and notice text a provider hands core on those paths, and over
  * the sentences an object read answers in a provider's words (`scrubKindCounts`, `scrubObjectDetail` and `scrubSourceDocument`, which read
  * them under the record's grant of a package's own words, `providerSentence`) and a success answer writes in them (`scrubMonitoringData`, `scrubMaintenanceResult`,
  * `scrubMaintenancePreview`, `scrubKeyScanPage`, and a provider package's object edit `readObjectEditRefusal`,
@@ -13,7 +12,7 @@
  * A code a record keeps goes through `recordedProviderCode`. It reads the secret-class values
  * of the calling connection that its providers receive (`ScrubbedProviders`) through the central walk
  * (`secretFieldValues`) and expands them with `secretForms`. A text holding any form is replaced whole by
- * `PROVIDER_TEXT_WITHHELD`, matched exactly as `serverText` matches (`holdsSecretForm`).
+ * `PROVIDER_TEXT_WITHHELD`, matched by `holdsSecretForm`.
  *
  * What it does not catch, stated in docs/AGENT_DATA_FLOW.md: a secret that is part of a field's value rather than
  * the whole of it, an echo in a different case, and database content, which is never scrubbed.
@@ -69,9 +68,21 @@ import type {
 } from "@/lib/db/types";
 import type { QueryResult, QueryWarning } from "@/lib/types";
 
-/** Replaces a provider's text whole when it holds a credential of the calling connection; it echoes none of it. */
-export const PROVIDER_TEXT_WITHHELD =
-  "(Studio withheld this text because it contained a credential of this connection)";
+/**
+ * The fixed hint each withheld sentence ends with. A credential that is also a word the text holds anyway, as a
+ * password equal to the user name, withholds the whole text like any other, never masked in place: masking a copy
+ * keeps the rest of the text, which shows the secret where it is a word the server writes anyway, and keeps beside
+ * the mark any copy no list finds. So the sentence tells the person what to change instead. It is kept short enough
+ * that `PROVIDER_TEXT_WITHHELD` fits the 200 code points an agent's reason is cut at, so the hint is never cut.
+ */
+const WITHHELD_HINT =
+  "A password that is also a word of the text, such as the user name, causes this too: choose one used nowhere else";
+
+/**
+ * Replaces a provider's text whole when it holds a credential of the calling connection; it echoes none of it and
+ * ends with `WITHHELD_HINT`.
+ */
+export const PROVIDER_TEXT_WITHHELD = `(Studio withheld this text because it contained a credential of this connection. ${WITHHELD_HINT})`;
 
 /**
  * The forms of one connection's secret-class values, computed once per call site, and the type the withheld error
@@ -211,7 +222,7 @@ export function scrubObjectDetail(words: ProviderWords, detail: ObjectDetail): O
 
 /**
  * Studio's own sentence on a source text the host core cut at `SOURCE_CHARACTER_LIMIT` (`boundSourceAnswer` in
- * packages/provider-sdk/src/calls/source.ts): no provider's words, so a source document keeps it on every grant.
+ * libredb-studio-plugins/sdk/src/calls/source.ts): no provider's words, so a source document keeps it on every grant.
  */
 const STUDIO_SOURCE_BOUND_REASON = sourceBoundTruncationReason(SOURCE_CHARACTER_LIMIT);
 
@@ -500,9 +511,30 @@ function renderedTexts(error: unknown): string[] {
   return texts;
 }
 
-/** The message of the error `withholdProviderError` answers in place of one of class `replaced`. */
+/**
+ * The message of the error `withholdProviderError` answers in place of one of class `replaced`, ending with
+ * `WITHHELD_HINT`.
+ */
 export function withheldErrorMessage(replaced: string): string {
-  return `(Studio withheld the text of this ${replaced} because it contained a credential of this connection)`;
+  return `(Studio withheld the text of this ${replaced} because it contained a credential of this connection. ${WITHHELD_HINT})`;
+}
+
+/**
+ * Whether a thrown value is a withheld error exactly as `withheldProviderError` built it: core's
+ * `ProviderTextWithheldError` with the class it replaced recorded, its message the sentence naming that class, no
+ * SQLSTATE or engine code, and a recorded class holding no form of this scrub's credential. The hint holds ordinary
+ * words, so a password such as `password` occurs in that sentence; reading the recorded class instead of the sentence
+ * keeps a second pass from withholding the withheld error again and losing the class it names.
+ */
+function isWithheldError(scrub: ProviderTextScrub, error: unknown): boolean {
+  return (
+    error instanceof ProviderTextWithheldError &&
+    error.replaced !== undefined &&
+    error.message === withheldErrorMessage(error.replaced) &&
+    error.sqlstate === undefined &&
+    error.engineCode === undefined &&
+    !holdsSecretForm(error.replaced, scrub.forms)
+  );
 }
 
 /**
@@ -515,14 +547,17 @@ function replacedClass(scrub: ProviderTextScrub, error: unknown): string {
 }
 
 /**
- * The one detection over a thrown value leaving core: `null` when none of the texts a renderer reads holds a form,
- * otherwise a `ProviderTextWithheldError` naming the connection's type, whose message names the class it replaced and
+ * The one detection over a thrown value leaving core: `null` when none of the texts a renderer reads holds a form, or
+ * when the value is already a withheld error (`isWithheldError`), so a second pass keeps the class it names; otherwise
+ * a `ProviderTextWithheldError` naming the connection's type, whose message names the class it replaced and
  * says its text was withheld, and which keeps the replaced error's `outcome`: whether a statement reached the database
  * is no text of the error. The value given is never changed, because providers throw shared instances.
  */
 export function withheldProviderError(scrub: ProviderTextScrub, error: unknown): ProviderTextWithheldError | null {
+  if (isWithheldError(scrub, error)) return null;
   if (!renderedTexts(error).some((text) => holdsSecretForm(text, scrub.forms))) return null;
-  const withheld = new ProviderTextWithheldError(withheldErrorMessage(replacedClass(scrub, error)), scrub.type);
+  const replaced = replacedClass(scrub, error);
+  const withheld = new ProviderTextWithheldError(withheldErrorMessage(replaced), scrub.type, replaced);
   if (errorOutcome(error) === "not-sent") withheld.outcome = "not-sent";
   return withheld;
 }

@@ -18,7 +18,7 @@ import type {
  * route narrows a provider's answer with, and a predicate that lived beside the plan token would
  * drag `jose` and `node:crypto` into the client bundle. The two VALUE imports above are within
  * that rule and are checked rather than assumed: `object-edit.ts` and the provider SDK's calls
- * entry reach the SDK's own source in packages/provider-sdk and nothing else, and both are already
+ * entry reach the SDK's own source in libredb-studio-plugins/sdk and nothing else, and both are already
  * imported by the client components in `src/components/object-source/`. The rule used to hold BY CONSTRUCTION,
  * when every import here was type-only, and now holds by a property of files that grow, so
  * `tests/unit/lib/api/object-edit-wire.test.ts` walks the closure and fails on the first bare
@@ -230,7 +230,7 @@ function isSegment(value: unknown): boolean {
  * The map is checked AGAINST the bytes, which is ruling 1a at the only boundary this seam has.
  *
  * `ObjectEditStep.text` is authoritative: it is what the engine receives. `segments` is what the
- * dialog renders and what `userPositionOf` converts a coordinate through. A step whose map does
+ * dialog renders. A step whose map does
  * not correspond to its own text is a preview that shows one thing while the engine gets another,
  * and it is checkable FROM THE STEP ALONE, with no input this predicate does not already hold:
  *
@@ -244,10 +244,9 @@ function isSegment(value: unknown): boolean {
  *
  * MEASURED against the first draft, which checked neither: a step
  * `{ text: "DROP DATABASE prod", segments: [{ from: "provider", text: "SELECT 1" }] }` was accepted,
- * and `renderSegments("", segments)` answered "SELECT 1" while the engine would have received
- * "DROP DATABASE prod". A second, `{ text: <34 chars>, segments: [{ from: "user", start: 0,
- * end: 999999 }] }`, was accepted, and `userPositionOf(step, 5)` then answered a line and column
- * computed off a map overrunning its own text by 999,965 units.
+ * and its map rendered "SELECT 1" while the engine would have received "DROP DATABASE prod". A
+ * second, `{ text: <34 chars>, segments: [{ from: "user", start: 0, end: 999999 }] }`, was
+ * accepted with a map overrunning its own text by 999,965 units.
  */
 function spansTheText(text: string, segments: readonly unknown[]): boolean {
   let cursor = 0;

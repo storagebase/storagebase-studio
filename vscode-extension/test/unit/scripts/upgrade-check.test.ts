@@ -9,6 +9,7 @@ import {
   candidateVerdicts,
   candidateVersion,
   controlVerdicts,
+  globalStorageDataDirectory,
   ignoredEntries,
   inheritedVariableVerdicts,
   lastTrailLine,
@@ -25,10 +26,12 @@ import {
   refuseUnlessPublished,
   screenshotNote,
   startToReadyMs,
+  stateIdentityVerdict,
   stubManifest,
   unchangedFilesVerdict,
   upgradeFromRefusal,
 } from "../../../scripts/upgrade-check.mjs";
+import { STATE_DIRECTORY_IDENTITY } from "../../upgrade/seeds.mjs";
 import upgradeFrom from "../../upgrade-from.json";
 
 const READY =
@@ -579,6 +582,54 @@ describe("upgrade-check", () => {
       const verdict = unchangedFilesVerdict(before, { "settings.json": "cc", "keybindings.json": "bb" });
       assert.equal(verdict.pass, false);
       assert.equal(verdict.detail, "settings.json changed: aa before the update, cc now");
+    });
+
+    describe("the state directory's identity files (S1)", () => {
+      const [certificate, key] = STATE_DIRECTORY_IDENTITY;
+      const before = { [certificate]: "c1", [key]: "k1", [join("opcua-pki", "mutex")]: "m" };
+
+      it("reads both versions' identity in data under the extension's global storage, named by the lower-case id", () => {
+        assert.equal(
+          globalStorageDataDirectory(
+            { userData: "/run/user-data", extensions: "/run/extensions" },
+            "LibreDB.libredb-studio",
+          ),
+          join("/run/user-data", "User", "globalStorage", "libredb.libredb-studio", "data"),
+        );
+      });
+
+      it("names the client certificate and key the OPC UA library generates under the state directory", () => {
+        assert.deepEqual(STATE_DIRECTORY_IDENTITY, [
+          join("opcua-pki", "own", "certs", "client_certificate.pem"),
+          join("opcua-pki", "own", "private", "private_key.pem"),
+        ]);
+      });
+
+      it("passes when the candidate's data directory holds the same certificate and key, by SHA-256", () => {
+        const verdict = stateIdentityVerdict(STATE_DIRECTORY_IDENTITY, before, { [certificate]: "c1", [key]: "k1" });
+        assert.equal(verdict.pass, true);
+        assert.equal(verdict.check, "the state directory's identity files are kept");
+        assert.equal(verdict.detail, `${certificate} c1; ${key} k1`);
+      });
+
+      it("fails naming each file whose SHA-256 changed or that is gone", () => {
+        const verdict = stateIdentityVerdict(STATE_DIRECTORY_IDENTITY, before, { [certificate]: "c2" });
+        assert.equal(verdict.pass, false);
+        assert.equal(
+          verdict.detail,
+          `${certificate}: c1 before the update, c2 now; ${key}: k1 before the update, absent now`,
+        );
+      });
+
+      it("fails when the published version wrote no identity, which leaves nothing to compare", () => {
+        const verdict = stateIdentityVerdict(
+          STATE_DIRECTORY_IDENTITY,
+          { [certificate]: "c1" },
+          { [certificate]: "c1" },
+        );
+        assert.equal(verdict.pass, false);
+        assert.equal(verdict.detail, `the published version wrote no ${key}`);
+      });
     });
   });
 });

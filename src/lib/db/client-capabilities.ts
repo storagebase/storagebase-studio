@@ -24,9 +24,11 @@ import type {
   SqlStatements,
   WritingForms,
 } from "@libredb/provider-sdk/manifest";
+import { admitted } from "@/lib/db/admitted";
 import { servesSqlText } from "@/lib/catalog/client-catalog-of";
 import { studioMaintenance } from "@/lib/db/engine-facets/maintenance";
 import { QUERY_LANGUAGE_TAB_TYPES } from "@/lib/db/engine-catalog/projection";
+import { readHostName } from "@/lib/db/connection-field-rules";
 import { openedHostOf } from "@/lib/db/http/endpoint";
 import { quoteTypeId } from "@/lib/db/type-id";
 import type { EngineConnection, EngineRecord } from "./server-catalog";
@@ -104,7 +106,9 @@ const NOT_OFFERED = Object.freeze({
  *   form in Studio's form, the identifier byte bound that form states, and the two offers as booleans
  *   (`writingFormMembers`); absent where the record states no forms, no SQL writing or the standard word, which their readers read as no
  *   Create action, no identifier limit, no inline edit and no test data, and the bound absent too where the form
- *   leaves it out.
+ *   leaves it out. `supportsTestDataGeneration` is true too where the record's dialect row names a Generate Test Data
+ *   function (`requestFunctions.insert`), whose package writes the request the generated documents are added to,
+ *   whatever its SQL writing states.
  * - `identifierQuoting`, `statementTerminator`, `previewTimeWindow`, `selectRowBound`, `supportsConstantPredicate`,
  *   `supportsMultiRowInsert` and `countExpression`: the SQL statement facts the record states
  *   (`EngineRecord.sqlStatements`, `sqlStatementMembers`), the quoting where it states one, `"none"` where its
@@ -163,6 +167,7 @@ export function recordCapabilities(
     schemaRefreshPattern: engine.schemaRefreshPattern ?? NO_SCHEMA_REFRESH_PATTERN,
     ...implicitCommitMembers(engine.implicitCommit),
     ...writingFormMembers(engine, writingFormsOf(engine.client.sqlWriting)),
+    ...(editor.dialect?.requestFunctions?.insert === undefined ? {} : { supportsTestDataGeneration: true as const }),
     ...sqlStatementMembers(engine.sqlStatements),
     ...(queryLanguage === "sql" && !servesSqlText(engine) ? { supportsSqlFormat: false } : {}),
     ...maintenanceMembers(session),
@@ -177,7 +182,8 @@ export function recordCapabilities(
  * Whether a request on `connection` resumes compute `engine`'s service bills for, from the record's
  * `connection.billedCompute` alone, so it is answered without a provider, a session or a socket: true where the record
  * states `always`; in the named form, true where one of its fields holds a non-empty text on the connection, or where
- * the host the open connects to (`openedHostOf`, so a bare host with one `/` at its end is read without it),
+ * the host the open connects to (`openedHostOf`, so a bare host with one `/` at its end is read without it; where the
+ * record states a host reading, the host that reading names, `readHostName`, and none for a text no form reads),
  * lower-cased and with one trailing dot dropped, ends in one of its host domains (each written with its leading dot, so
  * a match falls on a label boundary); false where the record states none. The host read is the connection's own, the
  * server's address before any tunnel opens. `POST /api/db/provider-meta` spreads `{ resumesBilledCompute: true }` over
@@ -194,7 +200,11 @@ export function recordResumesBilledCompute(engine: EngineRecord, connection: Eng
     return typeof value === "string" && value !== "";
   });
   if (named) return true;
-  const host = openedHostOf(engine.connection, record.host);
+  const reading = engine.connection.hostReading;
+  const host =
+    reading !== null && typeof record.host === "string"
+      ? readHostName(reading, record.host)
+      : openedHostOf(engine.connection, record.host);
   if (typeof host !== "string") return false;
   const name = host.toLowerCase().replace(/\.$/, "");
   return billed.hostDomains.some((domain) => name.endsWith(domain));
@@ -373,12 +383,8 @@ function createTableSpec(
   engine: EngineRecord,
   form: NonNullable<WritingForms["createTable"]>,
 ): NonNullable<ProviderCapabilities["createTable"]> {
-  const [first, ...rest] = form.types;
-  if (first === undefined) {
-    throw new Error(
-      `The engine ${quoteTypeId(engine.id)} declares a Create Table form listing no column type, which admission refuses: a host defect.`,
-    );
-  }
+  const [listed, ...rest] = form.types;
+  const first = admitted(listed, "too-few", `The engine ${quoteTypeId(engine.id)}'s Create Table form's column types`);
   const autoIncrement = form.autoIncrement ?? absentReading("engines[].sqlWriting.forms.createTable.autoIncrement");
   return Object.freeze({
     ...(autoIncrement === null

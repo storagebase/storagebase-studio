@@ -16,7 +16,7 @@ import {
   type RegisterPackageRow,
   type RegisterRow,
   registerRefusals,
-} from "@libredb/grant-register";
+} from "@/lib/grant-register";
 import { type AbsentReadingMember, absentReading } from "@libredb/provider-sdk/absent-readings";
 import { engineDigests } from "@libredb/provider-sdk/digests";
 import type { StatementRedaction } from "@libredb/provider-sdk/manifest";
@@ -27,6 +27,7 @@ import {
   grantEngineClaims,
   type LanguageDataRequest,
   HOST_PATH_FIELD_NAME_FORM,
+  type RequestedGrammar,
   type SqlTextRequest,
   STATEMENT_LANGUAGE_NAME_FORM,
   STUDIO_GRANT_REGISTER,
@@ -68,6 +69,7 @@ import { shippedEngineIds } from "../../helpers/shipped-engines";
 import { publishedPackagesAdmitted } from "../../helpers/planted-client-catalog";
 import { nonEmptySubjects } from "../../helpers/served-subjects";
 import { PLANTED_MASKING_EXEMPTION } from "../../helpers/package-engine-capabilities";
+import { sdkSchemaFile } from "../../helpers/sdk-files";
 
 /** An id no shipped engine uses, for a request no register row covers. */
 const UNRECORDED = "acmefoo";
@@ -143,8 +145,20 @@ const UNRECORDED_SQL_TEXT: SqlTextRequest = {
   readsSqlText: true,
   confirmExemptForms: [],
   redaction: { kind: "none" },
-  grammarSha256: null,
+  grammar: null,
 };
+
+/** The grammar a planted SQL text request carries beside its digest: LibreDB's, compiled as the composer compiles it. */
+const PLANTED_GRAMMAR = (() => {
+  const { grammar } = declaredSqlTextRequest(LIBREDB_ENGINE);
+  if (grammar === null) throw new Error("LibreDB's package engine states no grammar");
+  return grammar.compiled;
+})();
+
+/** The grammar a planted SQL text request carries for the digest `sha256`: the planted grammar, and none for null. */
+function requestedGrammar(sha256: string | null): RequestedGrammar | null {
+  return sha256 === null ? null : { sha256, compiled: PLANTED_GRAMMAR };
+}
 
 /**
  * The statement language data request `grantOf` hands for `engine`, as the grant reader makes a legacy engine's: its
@@ -613,7 +627,16 @@ describe("Studio's grant of each policy and MCP claim", () => {
       typeof value !== "object" || value === null || (Object.isFrozen(value) && Object.values(value).every(frozen));
 
     for (const { record } of PUBLISHED) {
-      expect([record.id, frozen(record.grants)]).toEqual([record.id, true]);
+      // The reviewed grammar is the record's own compiled statement grammar, by reference, whose patterns are not
+      // frozen; every other member is frozen to its leaves.
+      const { reviewedStatementGrammar, ...granted } = record.grants;
+      expect([record.id, Object.isFrozen(record.grants), Object.values(granted).every(frozen)]).toEqual([
+        record.id,
+        true,
+        true,
+      ]);
+      const reviewed = record.grants.reviewedGrammar ? record.statementGrammar : null;
+      expect([record.id, reviewedStatementGrammar === reviewed]).toEqual([record.id, true]);
     }
     // A hand-made row's value is copied and frozen, never handed out.
     const row = { column: "^a$", reason: "Holds no protected value." };
@@ -635,12 +658,9 @@ describe("Studio's grant of each policy and MCP claim", () => {
 
 /** The schema's `declaredFieldName` pattern, the form of a host path field a declaration may name. */
 function schemaDeclaredFieldNameForm(): string {
-  const schema = JSON.parse(
-    readFileSync(
-      path.resolve(import.meta.dir, "../../../packages/provider-sdk/src/manifest/manifest.schema.json"),
-      "utf8",
-    ),
-  ) as { $defs: { declaredFieldName: { pattern: string } } };
+  const schema = JSON.parse(readFileSync(sdkSchemaFile(), "utf8")) as {
+    $defs: { declaredFieldName: { pattern: string } };
+  };
   return schema.$defs.declaredFieldName.pattern;
 }
 
@@ -1012,20 +1032,6 @@ describe("Studio's grant of each connection claim", () => {
     }
   });
 
-  test("a declaration that states a seed credential beside the form claim none is refused by name", () => {
-    // The validator refuses such a manifest (agent-credential-without-form), so a declaration that reaches the
-    // projection with one is a host defect, refused by name rather than read as no credential.
-    const [declared] = admittedManifest("acmeseednone", (engine) => {
-      engine.connection.agentCredential = { supersededBy: [] };
-    }).engines;
-    if (declared === undefined) throw new Error("the planted manifest of acmeseednone has no engine");
-    const beside = { ...declared, policy: { ...declared.policy, agentCredentialForm: "none" as const } };
-
-    expect(() => projectClaimRequests([beside])).toThrow(
-      "acmeseednone states a seed agent credential beside the agent credential form claim none, which takes no agent credential",
-    );
-  });
-
   test("a declaration that leaves its agent readings out requests none", () => {
     // The engine leaves the list out, an engine's only spelling of none (#3252), so a row granting a reading grants none.
     const [leftOut] = admittedManifest("acmenoreadings", (engine) => {
@@ -1137,12 +1143,9 @@ describe("Studio's grant of each connection claim", () => {
 
 /** The schema's form and enum the agent mode claims are read in. */
 function schemaAgentModeVocabularies(): { readonly statementLanguageForm: string; readonly agentReadings: string[] } {
-  const schema = JSON.parse(
-    readFileSync(
-      path.resolve(import.meta.dir, "../../../packages/provider-sdk/src/manifest/manifest.schema.json"),
-      "utf8",
-    ),
-  ) as { $defs: { statementLanguage: { pattern: string }; agentReading: { enum: string[] } } };
+  const schema = JSON.parse(readFileSync(sdkSchemaFile(), "utf8")) as {
+    $defs: { statementLanguage: { pattern: string }; agentReading: { enum: string[] } };
+  };
   return {
     statementLanguageForm: schema.$defs.statementLanguage.pattern,
     agentReadings: schema.$defs.agentReading.enum,
@@ -1341,7 +1344,7 @@ describe("Studio's grant of each SQL text claim", () => {
   });
   /** The SQL text grants of libredb requesting `requested` against `row`, its other requests its bundled ones. */
   const sqlTextGrants = (requested: SqlTextRequest, row: RegisterRow | null) => {
-    const { redaction, readsSqlText, confirmExemptForms, decidesAlone, reviewedGrammar } = grantEngineClaims(
+    const granted = grantEngineClaims(
       "libredb",
       BASE,
       requested,
@@ -1351,7 +1354,15 @@ describe("Studio's grant of each SQL text claim", () => {
       { stated: false, shipped: true },
       false,
     );
-    return { redaction, readsSqlText, confirmExemptForms, decidesAlone, reviewedGrammar };
+    const { redaction, readsSqlText, confirmExemptForms, decidesAlone, reviewedGrammar } = granted;
+    return {
+      redaction,
+      readsSqlText,
+      confirmExemptForms,
+      decidesAlone,
+      reviewedGrammar,
+      reviewedStatementGrammar: granted.reviewedStatementGrammar,
+    };
   };
   const NAMES: StatementRedaction = { kind: "sql", nameQuote: '"' };
   const RESTRICTIVE = {
@@ -1360,11 +1371,12 @@ describe("Studio's grant of each SQL text claim", () => {
     confirmExemptForms: [],
     decidesAlone: false,
     reviewedGrammar: false,
+    reviewedStatementGrammar: null,
   } as const;
 
   test("a SQL text claim is granted from the engine's register row only for the grammar that row reviewed, and at its restrictive value otherwise", () => {
     const reviewed = digest();
-    const loose = { readsSqlText: false, redaction: NAMES, grammarSha256: reviewed };
+    const loose = { readsSqlText: false, redaction: NAMES, grammar: requestedGrammar(reviewed) };
     const row = rowWith("libredb", {
       redaction: { kind: "sql", nameQuote: '"' },
       readsSqlText: false,
@@ -1377,8 +1389,10 @@ describe("Studio's grant of each SQL text claim", () => {
     });
     const forms = [["drop", "planted"], ["ALTER", "SESSION", "UNSET"], ["ALTER", "SESSION", "SET"], ["DROP"]];
 
-    // The grammar the row reviewed: each claim is the more restrictive of the request and the row.
+    // The grammar the row reviewed: each claim is the more restrictive of the request and the row, and the grammar the
+    // request carries is granted as the one reviewed, the same object.
     const granted = sqlTextGrants(sqlText({ ...loose, confirmExemptForms: forms }), row);
+    expect(granted.reviewedStatementGrammar).toBe(PLANTED_GRAMMAR);
     expect(granted).toEqual({
       redaction: NAMES,
       readsSqlText: false,
@@ -1389,6 +1403,7 @@ describe("Studio's grant of each SQL text claim", () => {
       ],
       decidesAlone: true,
       reviewedGrammar: true,
+      reviewedStatementGrammar: PLANTED_GRAMMAR,
     });
     expect(Object.isFrozen(granted.redaction)).toBe(true);
     expect(Object.isFrozen(granted.confirmExemptForms)).toBe(true);
@@ -1420,15 +1435,16 @@ describe("Studio's grant of each SQL text claim", () => {
       confirmExemptForms: [],
       decidesAlone: false,
       reviewedGrammar: true,
+      reviewedStatementGrammar: PLANTED_GRAMMAR,
     });
     // Another grammar, a row that reviews none, and no row: every claim at its restrictive value.
     const all = sqlText({ ...loose, confirmExemptForms: forms });
-    expect(sqlTextGrants(sqlText({ ...all, grammarSha256: digest() }), row)).toEqual(RESTRICTIVE);
-    expect(sqlTextGrants(sqlText({ ...all, grammarSha256: null }), row)).toEqual(RESTRICTIVE);
+    expect(sqlTextGrants(sqlText({ ...all, grammar: requestedGrammar(digest()) }), row)).toEqual(RESTRICTIVE);
+    expect(sqlTextGrants(sqlText({ ...all, grammar: null }), row)).toEqual(RESTRICTIVE);
     // LibreDB's package states its statement language as data, which a row reviewing it would grant alone, so the row
     // here reviews neither the grammar nor the language.
     const unreviewing = rowWith("libredb", { ...row.grants, grammarSha256: null, languageSha256: null });
-    expect(sqlTextGrants(sqlText({ ...all, grammarSha256: null }), unreviewing)).toEqual(RESTRICTIVE);
+    expect(sqlTextGrants(sqlText({ ...all, grammar: null }), unreviewing)).toEqual(RESTRICTIVE);
     expect(sqlTextGrants(all, unreviewing)).toEqual(RESTRICTIVE);
     expect(sqlTextGrants(all, null)).toEqual(RESTRICTIVE);
   });
@@ -1449,7 +1465,8 @@ describe("Studio's grant of each SQL text claim", () => {
       ["DROP", "PLANTED"],
     ];
     expect(
-      sqlTextGrants(sqlText({ grammarSha256: reviewed, confirmExemptForms: forms }), row).confirmExemptForms,
+      sqlTextGrants(sqlText({ grammar: requestedGrammar(reviewed), confirmExemptForms: forms }), row)
+        .confirmExemptForms,
     ).toEqual([
       ["DROP", "PLANTED"],
       ["ALTER", "SESSION", "SET"],
@@ -1470,7 +1487,7 @@ describe("Studio's grant of each SQL text claim", () => {
       grantEngineClaims(
         UNRECORDED,
         BASE,
-        sqlText({ redaction: requested, grammarSha256: grammar }),
+        sqlText({ redaction: requested, grammar: requestedGrammar(grammar) }),
         languageDataOf(UNRECORDED),
         { declaredFields: [] },
         row,
@@ -1502,8 +1519,8 @@ describe("Studio's grant of each SQL text claim", () => {
       [{ confirmExemptForms: [["ALTER", 1]] }, 'sqlText.grammar.confirmExemptForms [["ALTER",1]]'],
       [{ confirmExemptForms: ["ALTER"] }, 'sqlText.grammar.confirmExemptForms ["ALTER"]'],
       [{ confirmExemptForms: null }, "sqlText.grammar.confirmExemptForms null"],
-      [{ grammarSha256: "ABC" }, 'sqlText.grammarSha256 "ABC"'],
-      [{ grammarSha256: 1 }, "sqlText.grammarSha256 1"],
+      [{ grammar: { sha256: "ABC", compiled: PLANTED_GRAMMAR } }, 'sqlText.grammarSha256 "ABC"'],
+      [{ grammar: { sha256: 1, compiled: PLANTED_GRAMMAR } }, "sqlText.grammarSha256 1"],
     ];
     for (const [changes, refusal] of cases) {
       expect(() =>
@@ -1557,7 +1574,7 @@ describe("Studio's grant of an engine's statement language data", () => {
       grantEngineClaims(
         UNRECORDED,
         REQUESTED,
-        { readsSqlText: false, confirmExemptForms: FORMS, redaction: NAMES, grammarSha256: GRAMMAR },
+        { readsSqlText: false, confirmExemptForms: FORMS, redaction: NAMES, grammar: requestedGrammar(GRAMMAR) },
         { languageSha256: requested as string | null },
         { declaredFields: [] },
         plantedRow({ languageSha256: reviewed }),
@@ -1664,7 +1681,7 @@ describe("Studio's grant of an engine's statement language data", () => {
     const stating = grantEngineClaims(
       UNRECORDED,
       REQUESTED,
-      { ...UNRECORDED_SQL_TEXT, grammarSha256: digest() },
+      { ...UNRECORDED_SQL_TEXT, grammar: requestedGrammar(digest()) },
       { languageSha256: reviewed },
       { declaredFields: [] },
       plantedRow({ grammarSha256: null, languageSha256: reviewed }),
@@ -1680,7 +1697,7 @@ describe("Studio's grant of an engine's statement language data", () => {
       grantEngineClaims(
         UNRECORDED,
         REQUESTED,
-        { readsSqlText: false, confirmExemptForms: FORMS, redaction: NAMES, grammarSha256: GRAMMAR },
+        { readsSqlText: false, confirmExemptForms: FORMS, redaction: NAMES, grammar: requestedGrammar(GRAMMAR) },
         { languageSha256: requested },
         { declaredFields: [] },
         row,
@@ -1722,11 +1739,13 @@ describe("Studio's grant of an engine that leaves its statement language data ou
     if (declared === undefined) throw new Error("the planted manifest of acmenolanguage has no engine");
     expect(Object.hasOwn(declared, "statementLanguageData")).toBe(false);
     const pkg = admittedFor("acme-nolanguage", manifest);
+    const { grammar } = declaredSqlTextRequest(declared);
+    if (grammar === null) throw new Error("the planted manifest of acmenolanguage states no grammar");
     const row = packageRow(pkg, "acmenolanguage", {
       statementLanguage: "sql",
       readsSqlText: true,
       redaction: { kind: "sql", nameQuote: '"' },
-      grammarSha256: declaredSqlTextRequest(declared).grammarSha256,
+      grammarSha256: grammar.sha256,
       languageSha256: null,
     });
     installServerCatalog(composeServerCatalog([pkg], [], STUDIO_GRANT_REGISTER.withPackageRows([row])));
@@ -2289,6 +2308,7 @@ describe("the claims of an admitted provider package's engine", () => {
       confirmExemptForms: [],
       decidesAlone: false,
       reviewedGrammar: false,
+      reviewedStatementGrammar: null,
       reviewedLanguage: false,
     });
     expect(Object.isFrozen(answer.engine.grants)).toBe(true);
@@ -2306,7 +2326,7 @@ describe("the grant reader's inputs", () => {
    * import fails until it is listed here with its role.
    */
   const GRANT_READER_INPUTS: Readonly<Record<string, string>> = {
-    "readGrantRegister from @libredb/grant-register": "the register: its reader",
+    "readGrantRegister from @/lib/grant-register": "the register: its reader",
     "BODY_CONNECTION_FIELDS from ./connection-fields":
       "the field names a row's superseding fields are narrowed to, keyed by no engine",
   };
@@ -2341,7 +2361,7 @@ describe("the grant reader's inputs", () => {
     ]);
     // Vacuity: the real module's parse holds the register's reader.
     expect(valueInputs(GRANT_READER, readerText()).map(({ input }) => input)).toContain(
-      "readGrantRegister from @libredb/grant-register",
+      "readGrantRegister from @/lib/grant-register",
     );
   });
 });

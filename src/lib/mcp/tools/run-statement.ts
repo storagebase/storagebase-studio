@@ -1,5 +1,5 @@
 import type { PageBound } from "@libredb/provider-sdk/calls";
-import { encodeValue, ValueCodecError, type WireValue } from "@libredb/provider-sdk/values";
+import { encodeValue, type WireValue } from "@libredb/provider-sdk/values";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { isPackageFailure, packageFailureAnswer, studioFailureAnswer } from "@/lib/api/package-errors";
@@ -24,7 +24,6 @@ import { RunReadAllowance } from "@/lib/db/read-allowance";
 import { type EngineRecord, servedEngineRecord } from "@/lib/db/server-catalog";
 import { logger } from "@/lib/logger";
 import { hostCore } from "@/lib/provider-host/instance";
-import type { ManagedConnection } from "@/lib/seed";
 import {
   newMcpCorrelationId,
   recordMcpDecision,
@@ -32,20 +31,19 @@ import {
   type McpCallRecord,
   type McpToolAuditReason,
 } from "../audit";
-import { mcpConnectionUnavailable } from "../availability";
 import {
   MCP_CONNECTIONS_UNREADABLE,
   MCP_CONNECTIONS_UNREADABLE_TEXT,
   type McpConnectionContext,
+  type McpListedConnection,
   type McpReach,
   type McpToolCall,
+  mcpConnectionName,
 } from "../context";
 import {
-  engineError,
   MCP_CALL_READ_ALLOWANCE,
   MCP_CANCELLED_TEXT,
   MCP_CELL_FORM,
-  MCP_CELL_REFUSED_PREFIX,
   MCP_NOT_VISIBLE_TEXT,
   MCP_PROVIDER_BYTE_CAP,
   MCP_PROVIDER_ROW_CAP,
@@ -62,7 +60,7 @@ import {
   type ToolResult,
 } from "../output";
 import { redactErrorMessage } from "../serializer";
-import { McpDatabaseChoiceError, packageDatabaseChoice } from "./database-choice";
+import { packageDatabaseRefusal } from "./database-choice";
 import {
   classifyReadQueryFailure,
   nextPageHint,
@@ -74,22 +72,26 @@ import {
   statementTargetWithinCall,
   timeoutText,
 } from "./read-query-limits";
+import type { AgentStatementArgument } from "@/lib/agent/agent-manifest";
 import {
   listedStatementArms,
   mcpStatementSurface,
   mcpStatementToolFor,
   servingStatementArms,
+  type McpStatementArgs,
   type McpStatementArm,
+  type McpStatementArmsByArgument,
+  type McpStatementInput,
 } from "./statement-arms";
 
 /**
  * The one core every MCP statement tool runs (#246): one read-only statement, on an engine that
  * can bound it itself, in the arm's language.
  *
- * The order is run_read_query's: the host core, signal, resolve, availability, the served-engine gate, canonicalize,
- * fence, the decision record, the open's `textScrub`, the target within the call: the provider package's read-only
+ * The order is run_read_query's: the host core, signal, resolve, availability, the served-engine gate, the statement
+ * the arm's input schema parsed as a string under its argument, fence, the decision record, the open's `textScrub`, the target within the call: the provider package's read-only
  * statement session (`statementTargetWithinCall`), which takes no database and refuses one named before it opens
- * (`packageDatabaseChoice`); then the page, the
+ * (`packageDatabaseRefusal`); then the page, the
  * statement through the host core's read-only execute with that page (`runReadOnlyPage`) under the provider budgets,
  * which refuses an answer past either budget again in core, the cut to max_rows and the result cap, the outcome record.
  * An arm that pages asks for one row past max_rows from the
@@ -140,16 +142,6 @@ import {
  * its `notes`, in the order the result holds them, which on a package's engine are its own words through core's scrub
  * only where its row grants them, and otherwise Studio's one sentence naming their count.
  */
-
-/** What the core reads from a call's parsed arguments; the statement itself is under the arm's own key. */
-export interface McpStatementInput {
-  readonly connection_id: string;
-  readonly database?: string;
-  readonly max_rows: number;
-  readonly offset?: number;
-  readonly timeout_ms: number;
-  readonly [argument: string]: unknown;
-}
 
 const StatementOutputSchema = z.object({
   connection_id: z.string(),
@@ -281,18 +273,16 @@ function profileRefusal(
   ];
 }
 
-function resultOf(call: StatementCall, type: string, answer: ReadOnlyPageAnswer, scrub: ProviderTextScrub): Answer {
+function resultOf(call: StatementCall, type: string, answer: ReadOnlyPageAnswer): Answer {
   const { args, arm, offset } = call;
   const { result: raw, pageApplied } = answer;
   // A non-paging arm asked for no page, so it reports none, whatever the provider says it applied.
   const pages = arm.paging === "offset";
   // Only the rows an answer can carry: a value in the row past the page, which proves more exist, never refuses it.
-  let page: { [column: string]: WireValue }[];
-  try {
-    page = encodeValue(raw.rows.slice(0, args.max_rows)) as { [column: string]: WireValue }[];
-  } catch (error) {
-    return [engineError(MCP_CELL_REFUSED_PREFIX, error, scrub, call.author), "mcp_execution_failed"];
-  }
+  // Each row is encoded on its own, as the host's pump measured it, so the list around the rows adds no level to a
+  // cell's nesting: every cell is one the pump admitted to the value codec's domain and Studio's row form kept there
+  // (`packageRows` in src/lib/api/package-rows.ts), so the codec refuses none of them here.
+  const page = raw.rows.slice(0, args.max_rows).map((row) => encodeValue(row)) as { [column: string]: WireValue }[];
   const columns = raw.fields.map((name) => {
     const type = raw.columnTypes?.[name];
     return type === undefined ? { name } : { name, type };
@@ -356,8 +346,7 @@ function pageOf(call: StatementCall, type: string): { readonly page: PageBound }
 }
 
 /**
- * A statement that failed on the host core's read-only execute, answered in this order: a value the host's page cannot
- * carry by the codec's sentence behind the notice; Studio's refusal of an offset the provider did not apply in Studio's
+ * A statement that failed on the host core's read-only execute, answered in this order: Studio's refusal of an offset the provider did not apply in Studio's
  * words, which say which case kept the provider from paging; a provider's refusal of a non-zero offset, from its
  * prepare or its read path, in its own words behind the notice; anything else as a failed acquisition is. Both offset
  * refusals are answered by class before the settle-time rule, as the refusals of a synchronous prepare always were.
@@ -370,9 +359,6 @@ function statementFailure(
   scrub: ProviderTextScrub,
 ): Answer {
   const { error } = failed;
-  if (error instanceof ValueCodecError) {
-    return [engineError(MCP_CELL_REFUSED_PREFIX, error, scrub, call.author), "mcp_execution_failed"];
-  }
   if (error instanceof StudioOffsetRefusal) {
     return [ownWordsError(offsetRefusalText(call.statement, call.type)), "mcp_offset_unsupported"];
   }
@@ -387,7 +373,7 @@ function statementFailure(
 async function execute(
   call: StatementCall,
   tool: McpToolCall,
-  connection: ManagedConnection,
+  connection: McpListedConnection,
   record: McpCallRecord,
   deadline: number,
 ): Promise<Answer> {
@@ -458,7 +444,7 @@ function sessionOpenFailure(
 async function executeOpened(
   call: StatementCall,
   tool: McpToolCall,
-  connection: ManagedConnection,
+  connection: McpListedConnection,
   record: McpCallRecord,
   deadline: number,
   scrub: ProviderTextScrub,
@@ -467,12 +453,8 @@ async function executeOpened(
   // The target: the provider package's read-only statement session, which takes no database (a declared arm's strict
   // schema refuses one, and the SQL arm's call that names one is refused here, before the open, as inspect_schema
   // refuses it).
-  try {
-    packageDatabaseChoice(args.database);
-  } catch (error) {
-    if (error instanceof McpDatabaseChoiceError) return [ownWordsError(error.message), "mcp_execution_failed"];
-    throw error;
-  }
+  const databaseRefusal = packageDatabaseRefusal(args.database);
+  if (databaseRefusal !== null) return [ownWordsError(databaseRefusal), "mcp_execution_failed"];
   const opened = await statementTargetWithinCall(tool, connection, deadline);
   if (opened.kind === "cancelled") return [ownWordsError(MCP_CANCELLED_TEXT), "mcp_cancelled"];
   if (opened.kind === "timeout") return [ownWordsError(timeoutText(args.timeout_ms)), "mcp_timeout"];
@@ -486,12 +468,12 @@ async function executeOpened(
   // A provider whose principal check runs before every statement, rather than at the open, refuses there, in the
   // tool's sentence. That refusal quotes names any user of the database may have chosen (a function, a view, a role),
   // so it goes behind a notice naming the provider, scrubbed, redacted and cut as an engine message is. A value the
-  // host core's page cannot carry, refused by the value codec as the host measures the rows, is refused as the answer's
-  // own cut refuses one, by the codec's sentence behind the notice.
+  // host core's pump refuses by the value codec as it measures the rows is the package's statement failure, answered by
+  // the record's grant (`packageStatementFailure` in src/lib/api/package-errors.ts).
   if (executed.kind === "failed") return statementFailure(call, executed, deadline, record, scrub);
   const { result, pageApplied } = executed.value;
   // The notes an arm answers are the provider's text too, scrubbed before the answer is built.
-  return resultOf(call, connection.type, { result: withScrubbedWarnings(scrub, result), pageApplied }, scrub);
+  return resultOf(call, connection.type, { result: withScrubbedWarnings(scrub, result), pageApplied });
 }
 
 /**
@@ -554,9 +536,9 @@ function notServedText(arm: McpStatementArm, type: string): string {
   );
 }
 
-export async function runStatement(
-  arm: McpStatementArm,
-  args: McpStatementInput,
+export async function runStatement<A extends AgentStatementArgument>(
+  arm: McpStatementArmsByArgument[A],
+  args: McpStatementArgs<A>,
   tool: McpToolCall,
 ): Promise<ToolResult> {
   // First: a call made before the host core is installed throws by name, with no record written and nothing opened, so
@@ -577,20 +559,18 @@ export async function runStatement(
   if (connection === MCP_CONNECTIONS_UNREADABLE)
     return refuse(record, "mcp_connections_unreadable", MCP_CONNECTIONS_UNREADABLE_TEXT);
   if (connection === null) return refuse(record, "mcp_connection_not_visible", MCP_NOT_VISIBLE_TEXT);
-  const resolved: McpCallRecord = { ...record, connectionName: connection.seedId };
+  const resolved: McpCallRecord = { ...record, connectionName: mcpConnectionName(connection) };
   // Ahead of the served-engine gate and of any acquisition: a connection no MCP open can serve for this caller is
   // refused with the sentence list_connections lists it with, whichever tool is called, and no provider is built.
-  const unavailable = mcpConnectionUnavailable(tool.context.caller, connection);
+  const unavailable = tool.context.unavailable(connection);
   if (unavailable !== null) return refuse(resolved, "mcp_execution_failed", unavailable);
   // Ahead of the fence, so the answer names the engine rather than the statement, and of any
   // acquisition, so no provider is built or dialled for an engine this tool does not serve.
   if (!arm.types.some((id) => id === connection.type)) {
     return refuse(resolved, "mcp_execution_failed", notServedText(arm, connection.type));
   }
-  const statement = arm.canonicalize(args[arm.argument]);
-  if (statement === null) {
-    return refuse(resolved, "mcp_statement_refused", `The ${arm.argument} carries no statement, and nothing was sent.`);
-  }
+  // The arm's input schema parsed the statement under the arm's own argument as a string, before this call.
+  const statement = args[arm.argument];
   const fenced = arm.fence(statement, connection.type);
   if (fenced !== null) return refuse(resolved, "mcp_statement_refused", fenced);
   const unrecorded = recordOrRefuse(() => recordMcpDecision(resolved));
@@ -628,16 +608,25 @@ export function registerStatementTools(
   arms: Parameters<typeof servingStatementArms>[0] = mcpStatementSurface().arms,
 ): void {
   for (const arm of reach === undefined ? servingStatementArms(arms) : listedStatementArms(reach, arms)) {
-    server.registerTool(
-      arm.tool,
-      {
-        title: arm.title,
-        description: arm.description,
-        inputSchema: arm.inputSchema,
-        outputSchema: StatementOutputSchema,
-        annotations: MCP_READ_ONLY_ANNOTATIONS,
-      },
-      (args, ctx) => runStatement(arm, args as McpStatementInput, { context, signal: ctx.mcpReq.signal }),
-    );
+    registerStatementTool(server, context, arm);
   }
+}
+
+/** `arm`'s tool, its handler handed the arguments its own input schema parsed, the statement among them a string. */
+function registerStatementTool<A extends AgentStatementArgument>(
+  server: McpServer,
+  context: McpConnectionContext,
+  arm: McpStatementArmsByArgument[A],
+): void {
+  server.registerTool(
+    arm.tool,
+    {
+      title: arm.title,
+      description: arm.description,
+      inputSchema: arm.inputSchema,
+      outputSchema: StatementOutputSchema,
+      annotations: MCP_READ_ONLY_ANNOTATIONS,
+    },
+    (args, ctx) => runStatement(arm, args, { context, signal: ctx.mcpReq.signal }),
+  );
 }

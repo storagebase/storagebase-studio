@@ -1,6 +1,4 @@
-import { storage } from "@/lib/storage";
 import { storagebaseAuditTap } from "@/storagebase/core/seams";
-
 export type AuditEventType =
   | "maintenance"
   | "kill_session"
@@ -65,7 +63,20 @@ export type AuditEventType =
   | "permission_denied"
   | "rate_limit_exceeded"
   /** A change to a stored local account: create, role, disable, delete, password, TOTP. */
-  | "account";
+  | "account"
+  /**
+   * The deployment's provider set, from the admin install screen (src/lib/provider-install/screen.ts): `plan` for a
+   * plan made, its trial run, and `apply` for a plan applied as a new set version or removed by DELETE. `target` is the
+   * plan's subject, a package name and version or `version <n>`; `details` is server text, the set action, base or
+   * version and digest. Never a request body, a report, a path, a grant or a connection name.
+   */
+  | "provider_set"
+  /**
+   * What became of the storage rows an earlier release filed under an OIDC user's email, username or bare subject
+   * (src/lib/storage/owner-audit.ts): moved at sign-in, or approved, rejected or deleted by the administrator in `user`.
+   * `target` is the earlier key and `owner` the subject's key whose claim was decided.
+   */
+  | "storage_owner_claim";
 
 /**
  * Why a reason is a closed union and never free text: it is the mechanism that makes redaction
@@ -73,6 +84,26 @@ export type AuditEventType =
  * a request header into an audit record, because there is no field that would accept one.
  */
 export type AuditReason =
+  // What became of an earlier storage key (`storage_owner_claim` events).
+  /** Its rows were filed under the subject's key. */
+  | "owner_rows_moved"
+  /** Nothing moved: a credential does not open, or a connection cannot be bound. The claim holds which. */
+  | "owner_rows_blocked"
+  /** An administrator rejected the subject's claim on it. */
+  | "owner_claim_rejected"
+  /** An administrator deleted its rows. */
+  | "owner_rows_deleted"
+  /** An administrator's decision the store refused, because the claims or rows no longer allow it. */
+  | "owner_claim_conflict"
+  // The provider install screen's refusals (`provider_set` events).
+  /** The screen may not write the set here: the switch is off, governance holds it or no server store keeps it. */
+  | "provider_install_unavailable"
+  /** A plan's trial refused the set, or a plan whose trial refused it was applied. */
+  | "provider_trial_refused"
+  /** A plan applied after its expiry. */
+  | "provider_plan_expired"
+  /** A plan applied over a set version that moved since, or one that is gone. */
+  | "provider_set_conflict"
   | "bad_credentials"
   /**
    * A correct password on a TOTP-protected local account, with no code presented yet. Recorded
@@ -274,16 +305,11 @@ export type AuditReason =
   // `Record<AgentDeadlineDenyCode, AuditReason>`.
   | "agent_run_deadline_exceeded"
   | "agent_insufficient_time_remaining"
-  // The agent drive callback (#329 T9) refusing a caller that presented no valid
-  // single-purpose credential. Distinct from `no_session` on purpose: this path
-  // never wanted a session, so recording one vocabulary for both would make a
-  // forged drive token indistinguishable in the trail from an expired login.
-  | "no_agent_drive_token"
   // The MCP endpoint (#246). The first three are its identity refusals, written by src/proxy.ts
   // or by the route when the proxy was bypassed: a bearer that is missing, malformed, forged,
-  // expired, revoked or foreign (one code covers missing and invalid, as no_agent_drive_token
-  // does); any bearer while LIBREDB_MCP_TOKEN_LABEL is unset, or a token that verifies while
-  // LIBREDB_MCP_URL is unset or invalid; and a Host the loopback-bind check refused.
+  // expired, revoked or foreign (one code covers missing and invalid); any bearer while
+  // LIBREDB_MCP_TOKEN_LABEL is unset, or a token that verifies while LIBREDB_MCP_URL is unset
+  // or invalid; and a Host the loopback-bind check refused.
   | "mcp_token_invalid"
   | "mcp_channel_unconfigured"
   | "mcp_host_not_allowed"
@@ -321,9 +347,9 @@ export type AuditReason =
   | "mcp_connections_unreadable"
   // The object edit path (#789 Phase 3). Eight codes for one apply's decidable outcomes, mapped
   // from `ObjectEditOutcome` by a total record in src/lib/db/object-edit.ts, so a new outcome
-  // with no reading here fails to compile. `object_edit_plan_invalid` is the analogue of
-  // `no_agent_drive_token` and exists for the same recorded reason: without it a forged or
-  // tampered plan is indistinguishable in the trail from an ordinary failure.
+  // with no reading here fails to compile. `object_edit_plan_invalid` exists
+  // because without it a forged or tampered plan is indistinguishable in the trail from an
+  // ordinary failure.
   | "object_edit_collateral_loss"
   | "object_edit_applied_elsewhere"
   | "object_edit_conflict"
@@ -399,6 +425,13 @@ export interface AuditEvent {
   correlationId?: string;
   /** The internal id of the passkey the event concerns, never the WebAuthn credential ID. */
   passkey?: string;
+  /** The subject's storage key a `storage_owner_claim` event decided a claim of, `sub:` and the subject. */
+  owner?: string;
+  /**
+   * The credentials a `storage_owner_claim` move left out because they do not open, each as its connection id, field
+   * path and reason, never a value. Set only where an administrator approved leaving them out.
+   */
+  omitted?: string;
 }
 
 const MAX_EVENTS = 1000;
@@ -719,6 +752,8 @@ interface AuditLogLine {
   bucket?: string;
   correlation_id?: string;
   passkey?: string;
+  owner?: string;
+  omitted?: string;
 }
 
 function toAuditLine(event: AuditEvent): AuditLogLine {
@@ -741,6 +776,9 @@ function toAuditLine(event: AuditEvent): AuditLogLine {
     ...(event.engineUser ? { engine_user: event.engineUser } : {}),
     // Omitted when unset, like container: most events concern no passkey.
     ...(event.passkey ? { passkey: event.passkey } : {}),
+    // Omitted when unset too: only a storage owner decision sets them.
+    ...(event.owner ? { owner: event.owner } : {}),
+    ...(event.omitted ? { omitted: event.omitted } : {}),
     ...(event.bucket ? { bucket: event.bucket } : {}),
     ...(event.correlationId ? { correlation_id: event.correlationId } : {}),
     // Number.isFinite excludes NaN and +/-Infinity: JSON.stringify(NaN) silently produces `null`,
@@ -778,13 +816,4 @@ export function emitAuditEvent(event: Omit<AuditEvent, "id" | "timestamp">): Aud
   console.log(JSON.stringify(toAuditLine(stored)));
   storagebaseAuditTap(stored);
   return stored;
-}
-
-// Client-side localStorage persistence — delegates to storage module
-export function loadAuditFromStorage(): AuditEvent[] {
-  return storage.getAuditLog();
-}
-
-export function saveAuditToStorage(events: AuditEvent[]) {
-  storage.saveAuditLog(events);
 }

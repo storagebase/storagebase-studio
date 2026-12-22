@@ -2,12 +2,11 @@
  * Every input a provider is built with today, and every member of today's console request and answer, of today's
  * transaction surface, of today's object tree surface, of today's maintenance surface and of today's monitoring, pool
  * statistics and health surface, has a place in the provider contract's calls, or a stated reason it stays with the
- * host. So a provider moves onto the contract without a behaviour change. A session's maintenance, narrowed by what its
- * server accepts, is what Studio's `narrowMaintenance` answers for every shipped spec, and so is the maintenance the
- * legacy bridge answers for a connected provider.
+ * host. So a provider moves onto the contract without a behaviour change.
  *
  * A provider is built from the connection's fields and from the marks core sets beside them under symbol keys: the
- * tunnel's far end and the literal seed-file mark (`WithTunnelFarEnd` and `WithLiteralSeedFile` in src/lib/types.ts).
+ * tunnel's far end, the literal seed-file mark and the operator's seed mark (`WithTunnelFarEnd`, `WithLiteralSeedFile`
+ * and `WithOperatorSeed` in src/lib/types.ts).
  * The connection census covers the fields and the mark census covers the marks. The files core admitted reach a
  * package's open as members of its context (`admittedFile` and `admittedHostPaths` in src/lib/db/provider-files.ts),
  * never as marks.
@@ -19,14 +18,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import {
   type ActiveSessionDetails as SdkActiveSessionDetails,
   type ActiveSession as SdkActiveSession,
   type DatabaseOverview as SdkDatabaseOverview,
   type HealthInfo as SdkHealthInfo,
   type IndexStats as SdkIndexStats,
-  type MaintenanceAccepted,
   type MaintenanceFacet,
   type MaintenancePreview as SdkMaintenancePreview,
   type MaintenancePreviewRequest,
@@ -43,7 +40,6 @@ import {
   type SlowQuery as SdkSlowQuery,
   type SlowQueryStats as SdkSlowQueryStats,
   type StorageStats as SdkStorageStats,
-  sessionMaintenance,
   type TableStats as SdkTableStats,
 } from "@libredb/provider-sdk/calls";
 import type {
@@ -108,10 +104,6 @@ import type {
   Warning,
 } from "@libredb/provider-sdk/calls";
 import {
-  type ComposedMaintenance,
-  type ComposedMaintenanceSpec,
-  composeMaintenance,
-  type EngineDeclaration,
   type FieldName,
   type MaintenanceOperation as SdkMaintenanceOperation,
   type TlsMode,
@@ -132,12 +124,9 @@ import type {
   HealthInfo,
   IndexStats,
   KindCount,
-  MaintenanceDeclaration,
   MaintenanceOperation,
-  MaintenanceOperationSpec,
   MaintenancePreview,
   MaintenanceResult,
-  MeasuredMaintenancePlacements,
   MonitoringData,
   MonitoringOptions,
   ObjectDetail,
@@ -169,7 +158,7 @@ import type {
   PerformanceMetrics,
   PoolConfig,
   PreparedQuery,
-  ProviderBuildContext,
+  ProviderExecutionContext,
   ProviderOptions,
   QueryPrepareOptions,
   ReadOnlyStatementBudget,
@@ -182,7 +171,6 @@ import type {
   TransactionProvider,
   TrustMaterial,
 } from "@/lib/db/types";
-import { narrowMaintenance } from "@/lib/db/types";
 import type { VectorColumn } from "@/lib/db/vector/types";
 import type {
   ColumnSchema,
@@ -197,17 +185,16 @@ import type {
   SSLMode,
   TunnelFarEnd,
   WithLiteralSeedFile,
+  WithOperatorSeed,
   WithTunnelFarEnd,
 } from "@/lib/types";
 import type { getAppVersion } from "@/lib/app-version";
-import { LITERAL_SEED_FILE, TUNNEL_FAR_END } from "@/lib/types";
-import { nonEmptySubjects } from "../../helpers/served-subjects";
-import { shippedEngines } from "../../helpers/shipped-engines";
+import { LITERAL_SEED_FILE, OPERATOR_SEED, TUNNEL_FAR_END } from "@/lib/types";
+import { sdkSchemaFile } from "../../helpers/sdk-files";
 
-const ROOT = path.resolve(import.meta.dir, "../../..");
-const SCHEMA = JSON.parse(
-  readFileSync(path.join(ROOT, "packages/provider-sdk/src/manifest/manifest.schema.json"), "utf8"),
-) as { $defs: { fieldName: { enum: string[] }; tlsMode?: { enum: string[] } } };
+const SCHEMA = JSON.parse(readFileSync(sdkSchemaFile(), "utf8")) as {
+  $defs: { fieldName: { enum: string[] }; tlsMode?: { enum: string[] } };
+};
 
 /** An input or answer member that stays with the host, and why. */
 interface HostOnly {
@@ -379,17 +366,22 @@ const CONNECTION_CENSUS = {
     member: "agentReadRoots",
     note: "only on a read-only session of an engine whose grant holds agent and MCP reads to them, as core checked their form",
   },
+  mcp: {
+    where: "host",
+    reason: "Whether MCP clients may list the connection is core's listing decision; no provider reads it.",
+  },
 } as const satisfies ConnectionCensus;
 
 /** The marks core sets on the connection a provider is built from, beside its fields: its symbol keys. */
 type ConnectionMark = Exclude<
-  keyof (DatabaseConnection & WithTunnelFarEnd & WithLiteralSeedFile),
+  keyof (DatabaseConnection & WithTunnelFarEnd & WithLiteralSeedFile & WithOperatorSeed),
   keyof DatabaseConnection
 >;
 
 const MARK_CENSUS = {
   [TUNNEL_FAR_END]: { where: "open-context", member: "tunnelFarEnd" },
   [LITERAL_SEED_FILE]: { where: "policy", member: "literalSeedFile" },
+  [OPERATOR_SEED]: { where: "open-context", member: "egress", note: "private hosts are reachable under the mark" },
 } as const satisfies { readonly [K in ConnectionMark]: InputPlacement };
 
 const OPTIONS_CENSUS = {
@@ -406,6 +398,9 @@ const OPTIONS_CENSUS = {
   timezone: { where: "open-context", member: "timezone" },
 } as const satisfies { readonly [K in keyof Required<ProviderOptions>]: InputPlacement };
 
+/** What a provider package's open is built from beside its connection: the execution context, egress and trust. */
+type BuildContext = ProviderExecutionContext & { readonly egress?: EgressDecision; readonly trust?: TrustMaterial };
+
 const BUILD_CONTEXT_CENSUS = {
   readOnly: { where: "policy", member: "readOnly" },
   sendsStatements: { where: "policy", member: "sendsStatements" },
@@ -417,7 +412,7 @@ const BUILD_CONTEXT_CENSUS = {
   ownerPoolMax: { where: "open-context", member: "pool", note: "as the pool's max" },
   egress: { where: "open-context", member: "egress" },
   trust: { where: "open-context", member: "trust" },
-} as const satisfies { readonly [K in keyof Required<ProviderBuildContext>]: InputPlacement };
+} as const satisfies { readonly [K in keyof Required<BuildContext>]: InputPlacement };
 
 const RESULT_CENSUS = {
   rows: { where: "result-source", member: "next", note: "rows are positional under the columns, read in batches" },
@@ -441,6 +436,11 @@ const RESULT_CENSUS = {
   warnings: { where: "execute-answer", member: "warnings" },
   columnTypes: { where: "column", member: "type" },
   vectorColumns: { where: "column", member: "vector" },
+  jsonTexts: {
+    where: "result-source",
+    member: "jsonTexts",
+    note: "the first result's only; the host core drops an entry that is no text of a cell",
+  },
   resultSets: { where: "execute-answer", member: "results", note: "one result source per result set, in order" },
 } as const satisfies { readonly [K in keyof Required<QueryResult>]: ConsolePlacement };
 
@@ -834,74 +834,6 @@ const MONITORING_DATA_CENSUS = {
   },
 } as const satisfies { readonly [K in keyof Required<MonitoringData>]: MonitoringPlacement };
 
-/**
- * The declarations whose maintenance specs the census walks: every shipped provider package engine's, as its manifest
- * states it (tests/helpers/shipped-engines.ts).
- */
-const SPEC_DECLARATIONS: readonly EngineDeclaration[] = nonEmptySubjects(
-  "the shipped package engines' declarations",
-  shippedEngines().map(({ declaration }) => declaration),
-);
-
-/** A declaration's composed spec in Studio's form, each member composed as null or false left out. */
-function studioSpec(spec: ComposedMaintenanceSpec): MaintenanceOperationSpec {
-  return {
-    label: spec.label,
-    perEntity: spec.perEntity,
-    global: spec.global,
-    ...(spec.title === null ? {} : { title: spec.title }),
-    ...(spec.description === null ? {} : { description: spec.description }),
-    ...(spec.confirmation === null ? {} : { confirmation: spec.confirmation }),
-    ...(spec.preview ? { preview: true as const } : {}),
-    ...(spec.kinds === null ? {} : { kinds: [...spec.kinds] }),
-  };
-}
-
-/** An engine's composed maintenance in Studio's form, as a connected provider declares it. */
-function studioMaintenance(declared: ComposedMaintenance): Required<MaintenanceDeclaration> {
-  return {
-    maintenanceOperations: [...declared.maintenance],
-    maintenanceOperationSpecs: Object.fromEntries(
-      declared.maintenanceSpecs.map((spec) => [spec.operation, studioSpec(spec)]),
-    ),
-  };
-}
-
-/** Studio's maintenance in the declaration's composed form, each member Studio leaves out written as null or false. */
-function declarationMaintenance(studio: Required<MaintenanceDeclaration>): {
-  readonly maintenance: readonly MaintenanceOperation[];
-  readonly maintenanceSpecs: readonly ComposedMaintenanceSpec[];
-} {
-  return {
-    maintenance: [...studio.maintenanceOperations],
-    maintenanceSpecs: studio.maintenanceOperations.flatMap((operation) => {
-      const spec = studio.maintenanceOperationSpecs[operation];
-      if (spec === undefined) return [];
-      return [
-        {
-          operation,
-          label: spec.label,
-          perEntity: spec.perEntity,
-          global: spec.global,
-          title: spec.title ?? null,
-          description: spec.description ?? null,
-          confirmation: spec.confirmation ?? null,
-          preview: spec.preview === true,
-          kinds: spec.kinds === undefined ? null : [...spec.kinds],
-        },
-      ];
-    }),
-  };
-}
-
-/** Each placement answer a server may give for one operation. */
-const PLACEMENT_ANSWERS: readonly MeasuredMaintenancePlacements[] = [
-  { perEntity: true, global: true },
-  { perEntity: true, global: false },
-  { perEntity: false, global: true },
-  { perEntity: false, global: false },
-];
-
 type Mutual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
 /** Whether two record types have the same keys, optional ones included, which `Mutual` alone does not hold. */
@@ -925,7 +857,7 @@ function placements(): [string, string, Placement][] {
     DatabaseConnection: CONNECTION_CENSUS,
     "connection marks": MARK_CENSUS,
     ProviderOptions: OPTIONS_CENSUS,
-    ProviderBuildContext: BUILD_CONTEXT_CENSUS,
+    "build context": BUILD_CONTEXT_CENSUS,
     QueryResult: RESULT_CENSUS,
     QueryResultSet: RESULT_SET_CENSUS,
     PreparedQuery: PREPARED_CENSUS,
@@ -981,8 +913,8 @@ describe("the call surface census", () => {
     expect([...fieldNames].filter((name) => !connectionFields.includes(name))).toEqual([]);
     expect(Object.keys(BUILD_CONTEXT_CENSUS)).toContain("egress");
     expect(Object.keys(OPTIONS_CENSUS)).toEqual(["pool", "queryTimeout", "ssl", "timezone"]);
-    expect(Reflect.ownKeys(MARK_CENSUS)).toEqual([TUNNEL_FAR_END, LITERAL_SEED_FILE]);
-    expect(placements().filter(([census]) => census === "connection marks")).toHaveLength(2);
+    expect(Reflect.ownKeys(MARK_CENSUS)).toEqual([TUNNEL_FAR_END, LITERAL_SEED_FILE, OPERATOR_SEED]);
+    expect(placements().filter(([census]) => census === "connection marks")).toHaveLength(3);
   });
 
   test("every member of today's console answer and request has a place in the console calls", () => {
@@ -1317,11 +1249,7 @@ describe("the call surface census", () => {
         NonNullable<OpenAnswer<unknown>["engineUser"]>,
         NonNullable<ReturnType<NonNullable<MaintenanceProvider["engineUser"]>>>
       >,
-      Mutual<
-        MaintenanceAccepted["perEntity"] | MaintenanceAccepted["global"],
-        MeasuredMaintenancePlacements[keyof MeasuredMaintenancePlacements]
-      >,
-    ] = [true, true, true, true, true, true, true, true, true];
+    ] = [true, true, true, true, true, true, true, true];
     const keys: [
       SameKeys<MaintenanceRunAnswer, MaintenanceResult>,
       SameKeys<SdkMaintenancePreview, MaintenancePreview>,
@@ -1352,7 +1280,7 @@ describe("the call surface census", () => {
       sdkPreview,
     ];
 
-    expect(parity).toEqual([true, true, true, true, true, true, true, true, true]);
+    expect(parity).toEqual([true, true, true, true, true, true, true, true]);
     expect(keys).toEqual([true, true]);
     expect(back).toEqual([result, preview]);
   });
@@ -1647,61 +1575,6 @@ describe("the call surface census", () => {
     expect(requests).toEqual([true, true, true, true]);
     expect(back).toEqual([overview, performance, slowQueries, activeSessions, tables, indexes, storage, health, pool]);
     expect(back[0].startTime).toBe(overview.startTime);
-  });
-
-  test("a session's maintenance is narrowMaintenance's answer for every shipped spec and every placement a server accepts", () => {
-    const differing: string[] = [];
-    const vacuity = { runs: 0, withdrawsOperation: 0, withdrawsPlacement: 0, namesKill: 0 };
-    const compare = (declaration: EngineDeclaration, items: readonly MaintenanceAccepted[], label: string): void => {
-      vacuity.runs += 1;
-      const declared = composeMaintenance(declaration.facets);
-      const measured = Object.fromEntries(
-        items.map((item) => [item.operation, { perEntity: item.perEntity, global: item.global }]),
-      );
-      const studio = declarationMaintenance(narrowMaintenance(studioMaintenance(declared), measured));
-      const session = sessionMaintenance(declared, { maintenance: items });
-      if (JSON.stringify(session) !== JSON.stringify(studio)) differing.push(`${declaration.id} ${label}`);
-      if (session.maintenance.length < declared.maintenance.length) vacuity.withdrawsOperation += 1;
-      const placementWithdrawn = session.maintenanceSpecs.some((spec) => {
-        const before = declared.maintenanceSpecs.find((item) => item.operation === spec.operation);
-        return before !== undefined && (before.perEntity !== spec.perEntity || before.global !== spec.global);
-      });
-      if (placementWithdrawn) vacuity.withdrawsPlacement += 1;
-      if (items.some((item) => item.operation === "kill")) vacuity.namesKill += 1;
-    };
-
-    for (const declaration of SPEC_DECLARATIONS) {
-      for (const answer of PLACEMENT_ANSWERS) {
-        const placed = `${answer.perEntity ? "row" : "no row"} and ${answer.global ? "whole database" : "no whole database"}`;
-        const { maintenance, maintenanceSpecs } = composeMaintenance(declaration.facets);
-        for (const spec of maintenanceSpecs) {
-          compare(declaration, [{ operation: spec.operation, ...answer }], `${spec.operation} ${placed}`);
-        }
-        compare(
-          declaration,
-          maintenance.map((operation) => ({
-            operation,
-            perEntity: answer.perEntity,
-            global: answer.global,
-          })),
-          `every operation ${placed}`,
-        );
-      }
-    }
-
-    expect(differing).toEqual([]);
-    // Every placement of every spec, and every operation at once per placement, of every declaration: counted from the
-    // declarations, so the floor moves with the fleet, and at least one spec is walked.
-    const specs = SPEC_DECLARATIONS.reduce(
-      (sum, declaration) => sum + composeMaintenance(declaration.facets).maintenanceSpecs.length,
-      0,
-    );
-    expect(specs).toBeGreaterThan(0);
-    expect(vacuity.runs).toBe((specs + SPEC_DECLARATIONS.length) * PLACEMENT_ANSWERS.length);
-    expect(vacuity.withdrawsOperation).toBeGreaterThan(0);
-    expect(vacuity.withdrawsPlacement).toBeGreaterThan(0);
-    // Some shipped package's maintenance names the kill operation, so the walk reads it too.
-    expect(vacuity.namesKill).toBeGreaterThan(0);
   });
 
   test("the context's shared shapes are Studio's own", () => {

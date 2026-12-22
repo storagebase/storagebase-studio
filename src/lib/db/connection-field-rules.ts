@@ -10,7 +10,8 @@
  * (`agentCredentialStandIn`): the load alone is handed that stand-in, since the dialog, the test-connection path and
  * the open check of the editor's session read the connection's own login.
  * The rules themselves are data, the projection of each engine's declaration; this module only reads them, so every
- * reader answers the same refusal with the same sentence.
+ * reader answers the same refusal with the same sentence. It is also the one reader of a host an engine states as a
+ * name of its own (`connection.hostReading`, `readHostName`), which the dialog and the open check's host step read.
  *
  * UI-free and provider-free: nothing here imports `react`, a component, a provider module or a Node built-in, so the
  * dialog's bundle and the server load the same functions. tests/unit/lib/db/connection-field-rules.test.ts holds its
@@ -19,6 +20,7 @@
 import type { ConnectionFieldRule, DialogField, FieldRuleSpec } from "@/lib/db/connection-form";
 import type { ConnectionField, SeedAgentCredential } from "@/lib/db/connection-fields";
 import type { AgentCredentialForm } from "@/lib/db/types";
+import type { HostReadingForm } from "@libredb/provider-sdk/manifest";
 // The storage classification, aliased because ./connection-form's own `CONNECTION_FIELDS` is the field lists: whether
 // a core field is a credential is answered there once, for storage, the VS Code prompts and a required secret's blank
 // rule; whether a field an engine declares for itself is one is the class Studio grants it, which its form carries
@@ -230,4 +232,54 @@ export function requiredSecretOf(config: FieldRuleSpec, values: DialogFieldValue
     if (blankForRequired(config, field, valueOf(values, field))) return required;
   }
   return undefined;
+}
+
+/** A declared host reading (`connection.hostReading`) with each form's pattern compiled once. */
+export interface HostReading {
+  readonly forms: readonly { readonly pattern: RegExp; readonly host: string }[];
+  /** The sentence a text no form reads is refused with. */
+  readonly refusal: string;
+}
+
+/** `stated` with each pattern compiled, frozen; null where the declaration states none. */
+export function compileHostReading(stated: HostReadingForm | null): HostReading | null {
+  if (stated === null) return null;
+  return Object.freeze({
+    forms: Object.freeze(
+      stated.forms.map(({ pattern, host }) =>
+        Object.freeze({ pattern: new RegExp(pattern.source, pattern.flags), host }),
+      ),
+    ),
+    refusal: stated.refusal,
+  });
+}
+
+/**
+ * The host `text` names under `reading`, an engine's declared reading of a host stated as a name of its own, such as an
+ * account identifier or its URL: the text trimmed and lower-cased, read by the first form whose pattern matches it into
+ * the form's template with the pattern's groups put in as `String.prototype.replace` writes them; null where no form
+ * reads it. The host is the template written for the match alone, so a pattern that does not anchor both ends never
+ * keeps the text around its match. The connection dialog reads it to refuse a text no form reads before anything is
+ * sent, to draw the host under the Host field and to tell whether a paste names the host the box names
+ * (src/hooks/use-connection-form.ts); the open check reads it to hold the host a form reads to the host rule, and
+ * leaves a text no form reads to the package, whose own open refuses it (./open-check); the billed compute reading
+ * reads the host it names (`recordResumesBilledCompute` in ./client-capabilities).
+ */
+export function readHostName(reading: HostReading, text: string): string | null {
+  const lower = text.trim().toLowerCase();
+  for (const { pattern, host } of reading.forms) {
+    const match = pattern.exec(lower);
+    if (match === null) continue;
+    // The replace writes the template in place of the match; what it keeps before and after the match is cut off.
+    const written = lower.replace(pattern, host);
+    const after = lower.length - match.index - match[0].length;
+    return written.slice(match.index, written.length - after);
+  }
+  return null;
+}
+
+/** The hint the dialog draws under the Host field for a text `reading` reads, or undefined where it reads none. */
+export function hostReadingHint(reading: HostReading, text: string): string | undefined {
+  const host = readHostName(reading, text);
+  return host === null ? undefined : `Studio connects to ${host}.`;
 }

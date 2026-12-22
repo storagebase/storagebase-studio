@@ -16,8 +16,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
-import { parseGrantRegister, type RegisterGrants, type RegisterRow } from "@libredb/grant-register";
+import ts from "@typescript/typescript6";
+import { parseGrantRegister, type RegisterGrants, type RegisterRow } from "@/lib/grant-register";
 import { composeStatementLanguageData, type StatementLanguageData } from "@libredb/provider-sdk/manifest";
 import { type AgentDeclaredLanguageId } from "@/lib/agent/agent-manifest";
 import { composeDeclaredLanguages } from "@/lib/agent/languages/declared-registry";
@@ -26,7 +26,7 @@ import { agentLanguageMcpFacets } from "@/lib/agent/languages/mcp";
 import { OPERATIONS_TOOL_RULE } from "@/lib/agent/languages/shared";
 import { languageServer, languageServerPack, runServerPack, workflowToolRules } from "@/lib/agent/languages/server";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { createCanonicalOperationRegistry, isStatementReadOperation } from "@/lib/db/operations/descriptors";
 import {
   AgentLanguageCatalogBootUnfinishedError,

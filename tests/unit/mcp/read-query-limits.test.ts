@@ -149,9 +149,9 @@ describe("the texts", () => {
 
 /**
  * The statements each served engine takes, among those the fence admits, so a refusal names only what the connection's
- * engine runs (MySQL's row is its provider package's, packages/provider-mysql). Oracle's row, measured on Oracle AI
+ * engine runs (MySQL's row is its provider package's, @libredb/provider-mysql). Oracle's row, measured on Oracle AI
  * Database 26ai Free 23.26.3, left with its move into its provider package, which serves no run_read_query, and
- * DuckDB's row is its provider package's (packages/provider-duckdb). Db2's row and its measurement left with its
+ * DuckDB's row is its provider package's (@libredb/provider-duckdb). Db2's row and its measurement left with its
  * provider package.
  */
 describe("the accepted forms each engine's refusal names", () => {
@@ -271,6 +271,28 @@ describe("a package engine's read query forms", () => {
       expect(offsetRefusalText("SELECT k FROM probe_buckets", type)).toBe(NO_OFFSET);
       expect(offsetRefusalText("SELECT k FROM probe_buckets ORDER BY k LIMIT 5", type)).toBe(NO_OFFSET);
       expect(offsetRefusalText("EXPLAIN SELECT k FROM probe_buckets", type)).toBe(NOT_PAGEABLE);
+    });
+  });
+
+  test("a package engine that pages with no offset and states no row limiting clause is told, past the row cap, to page in SQL", async () => {
+    const LIMITED = plantedEngineId();
+    const limited = () =>
+      mcpPackageSqlCatalog({
+        id: LIMITED,
+        statements: STATEMENTS,
+        declare: (engine) => {
+          declare(engine);
+          (engine.sqlText.paging as { clause: string }).clause = "limit";
+        },
+      });
+    await inPlaceOfFileCatalog(limited(), () => {
+      // The premise: no row limiting clause of its own, and no offset.
+      expect(readQueryFormsOf(servedEngineRecord(LIMITED)).rowLimit).toBeUndefined();
+      expect(pagesWithOffset(LIMITED)).toBe(false);
+      // Only the row refusal changes: an offset is never named, and the byte refusal stays the shared one.
+      expect(tooLargeTextsOf(LIMITED)).toEqual({
+        rows: `The result has more than 1000 rows, the most this server reads for one call. Add a LIMIT of 1000 or less, and page it in SQL: ${KEYSET}.`,
+      });
     });
   });
 
@@ -573,7 +595,25 @@ describe("statementTargetWithinCall", () => {
     return new Promise((resolve) => signal.addEventListener("abort", () => resolve(signal.reason), { once: true }));
   }
 
-  test("hands the open the call's wait, ended by the request leaving or the call's deadline", async () => {
+  test("hands the open the call's wait, ended by the request leaving or the call's deadline while the open runs", async () => {
+    const reasons: Promise<unknown>[] = [];
+    const pending = mock((_listed: ManagedConnection, wait: OpenWait) => {
+      const reason = abortOf(wait.signal);
+      reasons.push(reason);
+      return reason.then((stopped) => Promise.reject(stopped));
+    });
+    const request = new AbortController();
+    const leaving = statementTargetWithinCall(callWith(pending, request.signal), listed, soon());
+    const reason = new Error("the client left");
+    request.abort(reason);
+    expect(await leaving).toEqual({ kind: "cancelled" });
+    expect(await reasons[0]).toBe(reason);
+
+    expect(await statementTargetWithinCall(callWith(pending), listed, Date.now() + 30)).toEqual({ kind: "timeout" });
+    expect(((await reasons[1]) as Error).name).toBe("TimeoutError");
+  });
+
+  test("releases the open's wait once the open settled, so a request that leaves afterwards ends nothing (#3531)", async () => {
     const waits: OpenWait[] = [];
     const open = mock(async (_listed: ManagedConnection, wait: OpenWait) => {
       waits.push(wait);
@@ -586,14 +626,8 @@ describe("statementTargetWithinCall", () => {
     expect(answered).toEqual({ kind: "settled", value: target });
     expect(answered.kind === "settled" && answered.value).toBe(target);
     expect(open.mock.calls.map(([opened]) => opened)).toEqual([listed]);
+    request.abort(new Error("the client left"));
     expect(waits[0].signal.aborted).toBe(false);
-    const reason = new Error("the client left");
-    request.abort(reason);
-    expect(await abortOf(waits[0].signal)).toBe(reason);
-
-    await statementTargetWithinCall(callWith(open), listed, Date.now() + 30);
-    const ended = (await abortOf(waits[1].signal)) as Error;
-    expect(ended.name).toBe("TimeoutError");
   });
 
   test("answers cancelled or timeout without opening when the request has left or the deadline has passed", async () => {

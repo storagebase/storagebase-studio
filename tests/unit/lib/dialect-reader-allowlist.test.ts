@@ -12,8 +12,8 @@
  * line that matches and is not listed fails by file, line and text; a listed line that no longer exists fails
  * too, so the list cannot outlive the code it describes.
  *
- * It reads the repository's files through git's own lists (tracked, and untracked but not ignored), as
- * `tests/unit/db/auth/seam-guard.test.ts` does, so a new file is read the day it is written.
+ * It reads the repository's files through git's own lists (tracked, and untracked but not ignored), so a new file is
+ * read the day it is written.
  */
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
@@ -47,11 +47,6 @@ interface Reader {
  * The closed list. A text that occurs on several lines of one file is listed once per line.
  */
 const ALLOWED: readonly Reader[] = [
-  {
-    path: "src/app/api/db/profile/route.ts",
-    text: 'const dialect = capabilities.queryDialect === undefined ? "" : ` in the ${capabilities.queryDialect} dialect`;',
-    owner: "the profile route's refusal sentence, which names the declared dialect after offersColumnProfiling refused",
-  },
   {
     path: "src/components/TestDataGenerator.tsx",
     text: 'if (capabilities?.queryLanguage === "json") {',

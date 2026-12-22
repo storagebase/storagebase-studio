@@ -59,7 +59,10 @@ afterAll(forgetServerCatalog);
 // ─── Session ────────────────────────────────────────────────────────────────
 
 const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "user", username: "ada" }),
+  async (): Promise<{ role: string; username: string; idpSubject?: string; idpIssuer?: string } | null> => ({
+    role: "user",
+    username: "ada",
+  }),
 );
 
 // ─── The connection the run is opened against ───────────────────────────────
@@ -160,10 +163,11 @@ const mockStart = mock(
   },
 );
 
-const mockStatus = mock(async (runId: string) => {
+const realStatus = async (runId: string) => {
   const record = runs.get(runId);
   return record === undefined ? null : { record, cancellationRequested: false };
-});
+};
+const mockStatus = mock(realStatus);
 
 const mockCancel = mock(async (runId: string) => {
   const record = runs.get(runId);
@@ -203,8 +207,8 @@ const mockWorkflowAvailability = mock(realWorkflowAvailability);
 
 /**
  * Re-applied in `beforeEach` as well as at import time: `mock.module` replaces a
- * module process-wide, and `tests/api/agent/drive.test.ts` mocks the same runtime
- * module in the same process under `bun run test`. Re-registering makes the file
+ * module process-wide, and another agent route test may mock the same runtime
+ * module in the same process. Re-registering makes the file
  * that is currently running own the module, whatever order the runner loaded them in.
  */
 function installMocks(): void {
@@ -494,6 +498,41 @@ describe("POST /api/agent/runs", () => {
     });
   });
 
+  // A user's own stored connection (#3632) resolves under its own: id, as the stored resolve answers it, and the run
+  // records that id and the identity of what it reads, which each drive and hand-over hold it to.
+  const OWN_BODY = { ...VALID_BODY, connectionId: "own:c1" };
+
+  test("a start on an own: connection records the own: id and its identity", async () => {
+    const res = await POST(startRequest(OWN_BODY));
+
+    expect(res.status).toBe(202);
+    expect(mockResolveConnection).toHaveBeenCalledWith({ connectionId: "own:c1" }, expect.anything());
+    expect(mockStart.mock.calls.at(-1)?.[0]).toMatchObject({
+      connectionId: "own:c1",
+      connectionIdentity: expect.any(String),
+    });
+  });
+
+  test("a follow-up on the same own: connection is accepted, and one on another connection refused as today", async () => {
+    await POST(startRequest(OWN_BODY));
+    const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
+    runs.set(
+      "arun_1",
+      fakeRun({ status: "succeeded", connectionId: "own:c1", connectionIdentity: establishedIdentity }),
+    );
+
+    await POST(startRequest({ ...OWN_BODY, previousRunId: "arun_1" }));
+    const carried = mockStart.mock.calls.at(-1)?.[0].thread;
+    await POST(startRequest({ ...OWN_BODY, connectionId: "own:c2", previousRunId: "arun_1" }));
+    const elsewhere = mockStart.mock.calls.at(-1)?.[0].thread;
+
+    expect(carried).toMatchObject({
+      threadId: "arun_1",
+      steps: [{ runId: "arun_1", objective: "why is checkout slow" }],
+    });
+    expect(elsewhere).toMatchObject({ steps: [], text: "", declined: "unavailable" });
+  });
+
   test("a run that starts its own conversation writes no thread, so its ledger is the bytes it always was", async () => {
     const res = await POST(startRequest(VALID_BODY));
 
@@ -555,6 +594,20 @@ describe("POST /api/agent/runs", () => {
 
     expect(res.status).toBe(400);
   });
+
+  test.each([[""], ["   "], [7], [null]])(
+    "a catalog of %p is refused before the connection is resolved: one named must be a non-empty string",
+    async (catalog) => {
+      const res = await POST(startRequest({ ...VALID_BODY, catalog }));
+
+      expect(res.status).toBe(400);
+      expect((await parseResponseJSON<{ error: string }>(res)).error).toBe(
+        "catalog must be a non-empty string when provided",
+      );
+      expect(mockResolveConnection).not.toHaveBeenCalled();
+      expect(mockStart).not.toHaveBeenCalled();
+    },
+  );
 
   test("a previousRunId the ledger cannot name opens the run anyway", async () => {
     // The store refuses an id outside AGENT_RUN_ID_PATTERN before touching anything.
@@ -873,6 +926,38 @@ describe("POST /api/agent/runs", () => {
 
     expect(res.status).toBe(202);
     expect(mockStart).toHaveBeenCalledTimes(1);
+  });
+
+  test("auto-execute is refused on a data-analysis run whose engine's variant cannot auto-execute, before a run is opened", async () => {
+    // MongoDB's package states its own statement language with a data-analysis variant, whose answer is never run in
+    // the editor, so the engine's variant refuses the hand-over the workflow itself would allow.
+    const mongodb = () => servingCommittedPackages("provider-mongodb");
+    mockResolveConnection.mockResolvedValueOnce({ id: "seed:docs", name: "Docs", type: "mongodb", database: "docs" });
+
+    const { status, body, variant } = await withCatalogInPlaceOf(fileCatalog, mongodb(), async () => {
+      const res = await POST(
+        startRequest({ ...VALID_BODY, connectionId: "seed:docs", workflowType: "data-analysis", autoExecute: true }),
+      );
+      const availability = realManifest.workflowAvailability(
+        "agent",
+        "data-analysis",
+        servedEngineRecord("mongodb"),
+        servedAvailabilityTables(),
+      );
+      return {
+        status: res.status,
+        body: await parseResponseJSON<{ error: string }>(res),
+        variant: availability.open ? availability.variant : undefined,
+      };
+    });
+
+    // Vacuity: the workflow opens on the engine, and only its variant refuses the setting.
+    expect(variant?.canAutoExecute).toBe(false);
+    expect(status).toBe(400);
+    expect(body.error).toBe(
+      "autoExecute is not offered for this workflow on this engine: its answer is never run in the editor.",
+    );
+    expect(mockStart).not.toHaveBeenCalled();
   });
 
   test.each(["no-variant", "requirement-unmet"] as const)(
@@ -1350,6 +1435,74 @@ describe("POST /api/agent/runs", () => {
     );
 
     expect(res.status).toBe(400);
+  });
+});
+
+describe("agent runs of two subjects that share one display name", () => {
+  const FIRST = { role: "user", username: "chef", idpSubject: "s-1", idpIssuer: "https://idp.example.test" };
+  const SECOND = { ...FIRST, idpSubject: "s-2" };
+
+  /** Starts a run as `FIRST` and keeps it, ended, under the actor the route recorded. */
+  async function startedByFirst(): Promise<void> {
+    mockGetSession.mockResolvedValue(FIRST);
+    expect((await POST(startRequest(VALID_BODY))).status).toBe(202);
+    const [{ actor }] = mockStart.mock.calls.at(-1) as unknown as [Pick<FakeRun, "actor">];
+    runs.set("arun_first", fakeRun({ runId: "arun_first", status: "succeeded", actor }));
+  }
+
+  test("a run is its subject's alone, also after the display name changes", async () => {
+    await startedByFirst();
+    const read = () => GET(createMockRequest("/api/agent/runs/arun_first"), params("arun_first"));
+
+    expect((await read()).status).toBe(200);
+    mockGetSession.mockResolvedValue({ ...FIRST, username: "chef.renamed" });
+    expect((await read()).status).toBe(200);
+    mockGetSession.mockResolvedValue(SECOND);
+    expect((await read()).status).toBe(404);
+  });
+
+  test("the run keeps the display name beside the subject, for the log lines of its drive", async () => {
+    await startedByFirst();
+
+    expect(mockStart.mock.calls.at(-1)?.[0]).toMatchObject({ actor: { role: "user", username: "chef" } });
+  });
+
+  test("the other subject's run is no conversation to continue", async () => {
+    await startedByFirst();
+    mockGetSession.mockResolvedValue(SECOND);
+
+    expect((await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_first" }))).status).toBe(202);
+    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
+  });
+
+  test("the other subject is not told of a run this build cannot read", async () => {
+    await startedByFirst();
+    const { actor } = runs.get("arun_first") as FakeRun;
+    const refusal = { field: "workflowType", reason: "unknown", sentence: "unreadable" } as never;
+    mockStatus.mockImplementation(async () => {
+      throw new AgentRunUnavailableError("arun_first", actor as never, refusal);
+    });
+    try {
+      mockGetSession.mockResolvedValue(SECOND);
+      expect((await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_first" }))).status).toBe(202);
+      expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
+      expect((await GET(createMockRequest("/api/agent/runs/arun_first"), params("arun_first"))).status).toBe(404);
+
+      mockGetSession.mockResolvedValue(FIRST);
+      expect((await GET(createMockRequest("/api/agent/runs/arun_first"), params("arun_first"))).status).toBe(409);
+    } finally {
+      mockStatus.mockImplementation(realStatus);
+    }
+  });
+
+  test("a run an earlier release recorded under the display name is served to neither", async () => {
+    runs.set("arun_old", fakeRun({ runId: "arun_old", actor: { sessionId: "chef", role: "user" } }));
+
+    for (const session of [FIRST, SECOND]) {
+      mockGetSession.mockResolvedValue(session);
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time, as the mock holds one.
+      expect((await GET(createMockRequest("/api/agent/runs/arun_old"), params("arun_old"))).status).toBe(404);
+    }
   });
 });
 

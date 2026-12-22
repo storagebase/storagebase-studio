@@ -11,7 +11,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 const TYPES_FILE = path.resolve(import.meta.dir, "..", "..", "..", "..", "src", "lib", "db", "types.ts");
 
@@ -27,7 +27,6 @@ const DATABASE_PROVIDER_MEMBERS: readonly string[] = [
   "isConnected",
   "query",
   "queryReadOnly",
-  "readCatalogReadOnly",
   "endOpenQueryTransaction",
   "listContainers",
   "inventoryNeedsConfiguration",

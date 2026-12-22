@@ -170,8 +170,6 @@ mock.module("@/lib/audit", () => ({
   // needs to change target.
   emitAuditEvent: (event: Record<string, unknown>) => mockAuditPush(event as never),
   AuditRingBuffer: class {},
-  loadAuditFromStorage: () => [],
-  saveAuditToStorage: () => {},
 }));
 
 // ─── The factory's opens, recorded around the real ones ─────────────────────
@@ -1100,7 +1098,11 @@ describe("POST /api/db/maintenance", () => {
 
     beforeEach(() => {
       mockGetSession.mockImplementation(
-        async () => ({ role: "admin", username: "ada", idpSubject: SUBJECT }) as { role: string; username: string },
+        async () =>
+          ({ role: "admin", username: "ada", idpSubject: SUBJECT, idpIssuer: "https://idp.example.test" }) as {
+            role: string;
+            username: string;
+          },
       );
     });
 

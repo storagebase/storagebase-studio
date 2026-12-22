@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..");
 const SRC_DIR = join(REPO_ROOT, "src");
@@ -21,7 +21,7 @@ function repoRelative(file: string): string {
 /**
  * The declaration TypeScript reads for a JavaScript specifier whose file the source tree does not hold: `x.cjs` is
  * answered by `x.d.cts`, as TypeScript's own resolution answers it. A package whose build places a file beside its
- * bundle declares it so (packages/provider-db2/src/db2-node/index.d.cts and packages/provider-duckdb/src/duckdb/api.d.cts,
+ * bundle declares it so (libredb-studio-plugins/providers/db2/src/db2-node/index.d.cts and libredb-studio-plugins/providers/duckdb/src/duckdb/api.d.cts,
  * for the drivers their builds copy); the walk enters the declaration and reads no import from it, since it holds none.
  */
 const DECLARATION_OF: readonly (readonly [string, string])[] = [
@@ -79,7 +79,9 @@ export function bareValueImportsOf(module: string): string[] {
 }
 
 /**
- * Walks the VALUE imports of `entry` (a repository-relative path) through this repository's own source.
+ * Walks the VALUE imports of `entry` through this repository's own source. `entry` is a repository-relative path, or
+ * an absolute path read as that file: a test plants its entry in the system's temporary directory, which on Windows
+ * can be on another drive than the repository, where no relative path reaches it.
  *
  * Bun's transpiler reads each module, so a type-only import, which is erased and pulls nothing into a
  * bundle or a process, is left out, while a re-export, a side-effect import, a dynamic `import()` and a
@@ -88,7 +90,7 @@ export function bareValueImportsOf(module: string): string[] {
  */
 export function valueImportClosure(entry: string): ValueImportClosure {
   const walked = new Set<string>();
-  const pending = [join(REPO_ROOT, entry)];
+  const pending = [isAbsolute(entry) ? entry : join(REPO_ROOT, entry)];
   const packages = new Set<string>();
   const unresolved: string[] = [];
   while (pending.length > 0) {

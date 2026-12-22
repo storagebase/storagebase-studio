@@ -108,9 +108,9 @@ describe("stageResourceSdks", () => {
 
 describe("fork SDK packaging wiring", () => {
   test("every staged SDK is a dependency of the fork's deps workspace", () => {
-    const { dependencies } = JSON.parse(
-      readFileSync(join(ROOT, "packages", "storagebase-deps", "package.json"), "utf8"),
-    ) as { dependencies: Record<string, string> };
+    const { dependencies } = JSON.parse(readFileSync(join(ROOT, "packages/storagebase-deps/package.json"), "utf8")) as {
+      dependencies: Record<string, string>;
+    };
 
     for (const sdk of RESOURCE_SDK_PACKAGES) {
       expect(dependencies).toHaveProperty([sdk]);

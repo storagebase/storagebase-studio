@@ -4,7 +4,8 @@ import "../helpers/mock-navigation";
 
 import React from "react";
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { cleanup, fireEvent, render as renderBare, waitFor } from "@testing-library/react";
+import { randomUUID } from "node:crypto";
+import { act, cleanup, fireEvent, render as renderBare, waitFor } from "@testing-library/react";
 import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 import {
   PLANTED_REFUSAL_CODE,
@@ -16,7 +17,7 @@ import { plantedSqlEngine, withBacktickSqlWriting, withPlantedSqlWriting } from 
 import { TestDataGenerator } from "@/components/TestDataGenerator";
 import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
 import type { DetailedObject } from "@/lib/db/detailed-object";
-import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id";
+import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id-sentences";
 import type { ProviderCapabilities } from "@/lib/db/types";
 import { OUTSIDE_THE_UNION, refusalOf } from "../helpers/outside-the-union";
 
@@ -332,12 +333,12 @@ describe("TestDataGenerator", () => {
     expect(text).toContain("INSERT INTO employees");
   });
 
-  test("execute button fires onExecuteQuery and onClose", () => {
+  test("execute button fires onExecuteQuery and closes once the host answers", async () => {
     const onExecuteQuery = mock((q: string) => {
       void q;
     });
     const onClose = mock(() => {});
-    const { queryByText } = render(
+    const { getByText } = render(
       <TestDataGenerator
         isOpen
         onClose={onClose}
@@ -346,7 +347,9 @@ describe("TestDataGenerator", () => {
         onExecuteQuery={onExecuteQuery}
       />,
     );
-    fireEvent.click(queryByText("Execute")!);
+    await act(async () => {
+      fireEvent.click(getByText("Execute"));
+    });
     expect(onExecuteQuery).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -1498,5 +1501,884 @@ describe("TestDataGenerator and a databaseType outside the union (FND-1)", () =>
     );
     expect(container.textContent).not.toContain("INSERT");
     expect(queryByTestId("test-data-copy")).toBeNull();
+  });
+});
+
+/**
+ * Generate Test Data on an engine whose provider package writes the request (its dialect row names
+ * `requestFunctions.insert`): the dialog asks the shell's writer for the whole request with the object's path, its
+ * columns as names and types, and the scope `{ rows, unique }`, asks again on a row count change and on Regenerate, and
+ * shows the answer as written. MongoDB is such an engine; the planted SQL engine below shows the path is keyed on the
+ * function the row names and never on the query language.
+ */
+describe("TestDataGenerator on an engine whose package writes the request", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const column = (name: string, type: string, extra: Partial<DetailedObject["columns"][number]> = {}) => ({
+    name,
+    type,
+    nullable: true,
+    isPrimary: false,
+    ...extra,
+  });
+
+  const users: DetailedObject = {
+    name: "users",
+    kind: "collection",
+    path: ["shop", "users"],
+    indexes: [{ name: "email_1", columns: ["email"], unique: true }],
+    columns: [
+      column("_id", "objectId", { isPrimary: true }),
+      column("address.city", "string"),
+      column("email", "string"),
+    ],
+  };
+
+  type Asked = [
+    readonly string[],
+    readonly { name: string; type: string }[],
+    { readonly rows: number; readonly unique: readonly string[] },
+  ];
+
+  /** A writer that records each ask and answers a request naming the ask's row count and a marker. */
+  function recordingWriter(marker: string) {
+    const asked: Asked[] = [];
+    const writer = (...args: Asked) => {
+      asked.push(args);
+      return Promise.resolve(`request ${marker} for ${args[2].rows} rows, ask ${asked.length}`);
+    };
+    return { asked, writer };
+  }
+
+  test("asks the writer for the whole request with the path, the columns and the scope, and shows the answer as written", async () => {
+    const marker = randomUUID();
+    const { asked, writer } = recordingWriter(marker);
+    const onExecuteQuery = mock((query: string) => {
+      void query;
+    });
+    const { findByText, container } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+    expect(asked).toEqual([
+      [
+        ["shop", "users"],
+        [
+          { name: "_id", type: "objectId" },
+          { name: "address.city", type: "string" },
+          { name: "email", type: "string" },
+        ],
+        { rows: 10, unique: ["_id", "email"] },
+      ],
+    ]);
+    // The columns panel names each column and its type: the package picks each value, so no generator is drawn.
+    expect(container.textContent).toContain("address.city: string");
+    expect(container.textContent).not.toContain("INSERT");
+    fireEvent.click(await findByText("Execute"));
+    expect(onExecuteQuery.mock.calls[0]?.[0]).toBe(`request ${marker} for 10 rows, ask 1`);
+  });
+
+  test("where the engine could not read the object's indexes, asks with the primary key alone as unique", async () => {
+    const marker = randomUUID();
+    const { asked, writer } = recordingWriter(marker);
+    const unread: DetailedObject = { ...users, indexes: { unavailable: "The user lacks the grant to read indexes." } };
+    const { findByText } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={unread.path}
+        tableSchema={unread}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+    expect(asked.map(([, , scope]) => scope)).toEqual([{ rows: 10, unique: ["_id"] }]);
+  });
+
+  test("asks again on a row count change and on Regenerate", async () => {
+    const marker = randomUUID();
+    const { asked, writer } = recordingWriter(marker);
+    const { findByText, getByText, getByTitle } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+    fireEvent.click(getByText("25"));
+    await findByText(`request ${marker} for 25 rows, ask 2`);
+    fireEvent.click(getByTitle("Regenerate random data"));
+    await findByText(`request ${marker} for 25 rows, ask 3`);
+    expect(asked.map(([, , scope]) => scope.rows)).toEqual([10, 25, 25]);
+  });
+
+  test("offers neither Copy nor Execute while the request is asked for", () => {
+    const { queryByText, queryByTestId } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={() => new Promise<string>(() => {})}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect(queryByText("Execute")).toBeNull();
+    expect(queryByTestId("test-data-copy")).toBeNull();
+  });
+
+  test("an answer for an earlier ask is never shown: Copy and Execute wait for the answer to the current ask", async () => {
+    const marker = randomUUID();
+    const pending: { rows: number; resolve: (text: string) => void }[] = [];
+    const writer = (...[, , scope]: Asked) =>
+      new Promise<string>((resolve) => {
+        pending.push({ rows: scope.rows, resolve });
+      });
+    const { getByText, queryByText, queryByTestId, findByText, container } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    await waitFor(() => expect(pending).toHaveLength(1));
+    fireEvent.click(getByText("25"));
+    fireEvent.click(getByText("50"));
+    await waitFor(() => expect(pending.map(({ rows }) => rows)).toEqual([10, 25, 50]));
+
+    // The first ask answers after the row count changed: its text is not the current request.
+    pending[0]?.resolve(`request ${marker} for 10 rows`);
+    await new Promise((settle) => setTimeout(settle, 0));
+    expect(container.textContent).not.toContain(`request ${marker} for 10 rows`);
+    expect(queryByText("Execute")).toBeNull();
+    expect(queryByTestId("test-data-copy")).toBeNull();
+
+    // The current ask answers, then the one before it: the later arrival does not replace the current answer.
+    pending[2]?.resolve(`request ${marker} for 50 rows`);
+    await findByText(`request ${marker} for 50 rows`);
+    pending[1]?.resolve(`request ${marker} for 25 rows`);
+    await new Promise((settle) => setTimeout(settle, 0));
+    expect(container.textContent).toContain(`request ${marker} for 50 rows`);
+    expect(container.textContent).not.toContain(`request ${marker} for 25 rows`);
+    expect(queryByText("Execute")).not.toBeNull();
+
+    // An answered ask is not the request once the row count changes: nothing is offered until the new ask answers.
+    fireEvent.click(getByText("100"));
+    await waitFor(() => expect(pending).toHaveLength(4));
+    expect(container.textContent).not.toContain(`request ${marker} for 50 rows`);
+    expect(queryByText("Execute")).toBeNull();
+    expect(queryByTestId("test-data-copy")).toBeNull();
+  });
+
+  test("a unique index naming a column that is not among the asked columns is not handed to the writer", async () => {
+    const marker = randomUUID();
+    const { asked, writer } = recordingWriter(marker);
+    const sampled: DetailedObject = {
+      ...users,
+      indexes: [
+        { name: "email_1", columns: ["email"], unique: true },
+        { name: "sku_1", columns: ["sku"], unique: true },
+      ],
+    };
+    const { findByText } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={sampled.path}
+        tableSchema={sampled}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+    expect(asked[0]?.[2].unique).toEqual(["_id", "email"]);
+  });
+
+  test("a refused request draws the writer's sentence in place of the request, and offers neither Copy nor Execute", async () => {
+    const { findByTestId, queryByText, queryByTestId } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={() => Promise.reject(new Error("The server refused the request."))}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect((await findByTestId("test-data-refusal")).textContent).toBe("The server refused the request.");
+    expect(queryByText("Execute")).toBeNull();
+    expect(queryByTestId("test-data-copy")).toBeNull();
+  });
+
+  test("a rejection that carries no sentence is drawn as the request being unavailable", async () => {
+    const { findByTestId } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={() => Promise.reject("no error")}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect((await findByTestId("test-data-refusal")).textContent).toContain(
+      "Studio cannot ask for this engine's test data request here",
+    );
+  });
+
+  test("a shell that cannot ask for the request draws why, and offers neither Copy nor Execute", () => {
+    const { getByTestId, queryByText } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect(getByTestId("test-data-refusal").textContent).toContain(
+      "Studio cannot ask for this engine's test data request here",
+    );
+    expect(queryByText("Execute")).toBeNull();
+  });
+
+  test("the published dialog without a writer refuses explicitly too", () => {
+    const { getByTestId, queryByText } = renderBare(
+      <PublishedTestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect(getByTestId("test-data-refusal").textContent).toContain(
+      "Studio cannot ask for this engine's test data request here",
+    );
+    expect(queryByText("Execute")).toBeNull();
+  });
+
+  test("an engine of the sql query language whose row names the function is asked the same way, never written an INSERT", async () => {
+    const marker = randomUUID();
+    const unused = () => {
+      throw new Error("the dialog never calls a package function in the browser");
+    };
+    const planted = plantedSqlEngine({
+      edit: (engine) => {
+        (engine as unknown as Record<string, unknown>).editor = {
+          ...(engine as unknown as { editor: Record<string, unknown> }).editor,
+          dialect: {
+            name: `acmex${marker.replaceAll("-", "").slice(0, 8)}`,
+            requestFunctions: { table: "treeClick", select: "generateQuery", insert: "testData" },
+          },
+        };
+      },
+      functions: { treeClick: unused, generateQuery: unused, testData: unused },
+    });
+    const { asked, writer } = recordingWriter(marker);
+    const table: DetailedObject = {
+      name: "events",
+      kind: "table",
+      path: ["events"],
+      indexes: [],
+      columns: [column("id", "INTEGER", { isPrimary: true }), column("title", "VARCHAR(10)")],
+    };
+    const { findByText, container } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={table.path}
+        tableSchema={table}
+        databaseType={planted.engine.id}
+        capabilities={planted.capabilities}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+      { catalog: planted.catalog },
+    );
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+    expect(asked[0]?.[2]).toEqual({ rows: 10, unique: ["id"] });
+    expect(container.textContent).not.toContain("INSERT");
+  });
+});
+
+/**
+ * The Execute contract the Import dialog keeps (#1396), applied to this dialog (#3316): Execute hands the host the
+ * statement and a failure channel, waits for the answer, shows a running state while it is in flight, and keeps the
+ * dialog open with the statement, the row count and the message when the host refuses with a message or rejects.
+ * Anything else closes the dialog, as before, a host that takes the statement alone and reports no outcome included. A
+ * host whose promise rejects is a failure (the owner's decision on #3316), and a statement there is none of sends
+ * nothing, since the shells' `executeQuery` falls back to the editor's own query on an empty string.
+ */
+describe("TestDataGenerator waits for the run and stays open on a refusal (#3316)", () => {
+  afterEach(() => cleanup());
+
+  /** The sentence a rejection without a message of its own is drawn with. */
+  const RUN_FAILED_SENTENCE = "The test data statement failed and the host gave no message.";
+
+  /** A promise a test settles when it chooses, so a run in flight can be inspected while it is pending. */
+  function deferred<T>() {
+    let settle!: (value: T) => void;
+    let fail!: (reason: unknown) => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      settle = resolve;
+      fail = reject;
+    });
+    return { promise, resolve: settle, reject: fail };
+  }
+
+  /**
+   * Renders the dialog with its own open state, the way both shells mount it (`isOpen` toggles and the component stays
+   * mounted), so a test can close it and open it again while a run is in flight.
+   */
+  function DialogHost({
+    onClose,
+    onExecuteQuery,
+    tableSchema = schema,
+  }: {
+    onClose: () => void;
+    onExecuteQuery: React.ComponentProps<typeof TestDataGenerator>["onExecuteQuery"];
+    tableSchema?: DetailedObject | null;
+  }) {
+    const [open, setOpen] = React.useState(true);
+    return (
+      <>
+        <button onClick={() => setOpen(true)}>reopen the harness</button>
+        <TestDataGenerator
+          isOpen={open}
+          onClose={() => {
+            onClose();
+            setOpen(false);
+          }}
+          tablePath={["employees"]}
+          tableSchema={tableSchema}
+          onExecuteQuery={onExecuteQuery}
+        />
+      </>
+    );
+  }
+
+  async function clickExecute(queries: { getByText: (text: string) => HTMLElement }): Promise<void> {
+    await act(async () => {
+      fireEvent.click(queries.getByText("Execute"));
+    });
+  }
+
+  function statementOf(container: HTMLElement): string {
+    return container.querySelector("pre")?.textContent ?? "";
+  }
+
+  test("Execute hands the host the statement and a failure channel, and closes only once the run lands", async () => {
+    const pending = deferred<boolean>();
+    const order: string[] = [];
+    const onExecuteQuery = mock((sql: string, onFailure?: (message: string) => void) => {
+      void onFailure;
+      order.push(`run:${sql.slice(0, 16)}`);
+      return pending.promise.then((landed) => {
+        order.push("settled");
+        return landed;
+      });
+    });
+    const onClose = mock(() => {
+      order.push("closed");
+    });
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    const statement = statementOf(view.container);
+
+    await clickExecute(view);
+    expect(onExecuteQuery).toHaveBeenCalledTimes(1);
+    expect(onExecuteQuery.mock.calls[0]?.[0]).toBe(statement);
+    expect(typeof onExecuteQuery.mock.calls[0]?.[1]).toBe("function");
+    // While the run is in flight the dialog stays and says it is running; it has not closed.
+    expect(view.queryByText("Test Data Generator")).not.toBeNull();
+    expect(view.getByText("Running...")).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      pending.resolve(true);
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(view.queryByText("Running...")).toBeNull();
+    expect(view.getByText("Execute")).not.toBeNull();
+    expect(order.at(-1)).toBe("closed");
+  });
+
+  test("a host that reports no outcome still closes the dialog, as the old one-argument host does", async () => {
+    const oneArgument: (sql: string) => void = mock((sql: string) => {
+      void sql;
+    });
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={oneArgument}
+      />,
+    );
+    await clickExecute(view);
+    expect(oneArgument).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.getByText("Execute")).not.toBeNull();
+  });
+
+  test("false with no message closes the dialog", async () => {
+    const onExecuteQuery = mock(async () => false);
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByText("Execute")).not.toBeNull();
+  });
+
+  test("a message beside an outcome that is not false does not keep the dialog open", async () => {
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.("The engine refused the rows.");
+      return true;
+    });
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByText("Execute")).not.toBeNull();
+  });
+
+  test("a refusal with a message keeps the dialog open with the message, the statement and the row count", async () => {
+    const message = `The engine refused the rows (${randomUUID()}).`;
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.(message);
+      return false;
+    });
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    fireEvent.click(view.getByText("25"));
+    const statement = statementOf(view.container);
+    expect(statement).toContain("VALUES");
+
+    await clickExecute(view);
+    expect(view.getByRole("dialog")).not.toBeNull();
+    expect(view.getByRole("alert").textContent).toContain(message);
+    expect(statementOf(view.container)).toBe(statement);
+    expect(view.container.textContent).toContain("25 rows");
+    // The button leaves the running state, so a second run can be asked for after the first was refused.
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("a second refusal replaces the first message", async () => {
+    const messages = ["first refusal", "second refusal"];
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.(messages.shift() ?? "no refusal left");
+      return false;
+    });
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toContain("first refusal");
+    await clickExecute(view);
+    const alert = view.getByRole("alert");
+    expect(alert.textContent).toContain("second refusal");
+    expect(alert.textContent).not.toContain("first refusal");
+  });
+
+  test("a rejection is treated as a failure and keeps the dialog open with the error's message", async () => {
+    const message = `The host rejected the run (${randomUUID()}).`;
+    const onExecuteQuery = mock(() => Promise.reject(new Error(message)));
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByText("Test Data Generator")).not.toBeNull();
+    expect(view.getByRole("alert").textContent).toContain(message);
+    expect(onClose).not.toHaveBeenCalled();
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+  });
+
+  test("a rejection with no message draws the sentence that says so", async () => {
+    const onExecuteQuery = mock(() => Promise.reject(new Error("")));
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toBe(RUN_FAILED_SENTENCE);
+  });
+
+  test("a rejection that is not an Error draws the sentence that says so", async () => {
+    const onExecuteQuery = mock(() => Promise.reject("no error"));
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toBe(RUN_FAILED_SENTENCE);
+  });
+
+  test("a synchronous throw from the host is treated as a failure with its message", async () => {
+    const message = `The host threw before answering (${randomUUID()}).`;
+    const onExecuteQuery = mock((_sql: string): Promise<boolean | void> | void => {
+      throw new Error(message);
+    });
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toContain(message);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("while a run is in flight Execute is disabled, says it is running, and a second click sends nothing", async () => {
+    const pending = deferred<boolean>();
+    const onExecuteQuery = mock(() => pending.promise);
+    const onClose = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    const button = view.getByText("Running...").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    expect(onExecuteQuery).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve(true);
+    });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
+  test("a refusal clears from the dialog once it is closed and opened again", async () => {
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.("The engine refused the rows.");
+      return false;
+    });
+    const onClose = mock(() => {});
+    const view = render(<DialogHost onClose={onClose} onExecuteQuery={onExecuteQuery} />);
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toContain("The engine refused the rows.");
+
+    fireEvent.click(view.getByLabelText("Close"));
+    expect(view.queryByText("Test Data Generator")).toBeNull();
+    fireEvent.click(view.getByText("reopen the harness"));
+    expect(view.queryByRole("alert")).toBeNull();
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+  });
+
+  test("a run that settles after the dialog was closed changes nothing", async () => {
+    const pending = deferred<boolean>();
+    let said: ((message: string) => void) | undefined;
+    const onExecuteQuery = mock((_sql: string, onFailure?: (message: string) => void) => {
+      said = onFailure;
+      return pending.promise;
+    });
+    const onClose = mock(() => {});
+    const view = render(<DialogHost onClose={onClose} onExecuteQuery={onExecuteQuery} />);
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    fireEvent.click(view.getByLabelText("Close"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      said?.("A late refusal.");
+      pending.resolve(false);
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.queryByText("Test Data Generator")).toBeNull();
+
+    fireEvent.click(view.getByText("reopen the harness"));
+    expect(view.queryByRole("alert")).toBeNull();
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+  });
+
+  test("a run that settles after the dialog was closed and reopened leaves the new opening alone", async () => {
+    const pending = deferred<boolean>();
+    let said: ((message: string) => void) | undefined;
+    const onExecuteQuery = mock((_sql: string, onFailure?: (message: string) => void) => {
+      said = onFailure;
+      return pending.promise;
+    });
+    const onClose = mock(() => {});
+    const view = render(<DialogHost onClose={onClose} onExecuteQuery={onExecuteQuery} />);
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    fireEvent.click(view.getByLabelText("Close"));
+    fireEvent.click(view.getByText("reopen the harness"));
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByText("Execute")).not.toBeNull();
+
+    await act(async () => {
+      said?.("A late refusal.");
+      pending.resolve(false);
+    });
+    // Still open and still clean: the dropped run neither closed this opening nor drew its message.
+    expect(view.getByText("Test Data Generator")).not.toBeNull();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByText("Execute")).not.toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // The new opening runs on its own outcome.
+    onExecuteQuery.mockImplementationOnce(async () => true);
+    await clickExecute(view);
+    expect(onClose).toHaveBeenCalledTimes(2);
+    expect(view.queryByText("Test Data Generator")).toBeNull();
+  });
+
+  test("a rejection that arrives after the dialog was closed changes nothing", async () => {
+    const pending = deferred<boolean>();
+    const onExecuteQuery = mock(() => pending.promise);
+    const onClose = mock(() => {});
+    const view = render(<DialogHost onClose={onClose} onExecuteQuery={onExecuteQuery} />);
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    fireEvent.click(view.getByLabelText("Close"));
+    await act(async () => {
+      pending.reject(new Error("A late rejection."));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.queryByText("Test Data Generator")).toBeNull();
+    fireEvent.click(view.getByText("reopen the harness"));
+    expect(view.queryByRole("alert")).toBeNull();
+  });
+
+  test("closing while a run is in flight leaves Execute enabled the next time the dialog opens", async () => {
+    const pending = deferred<boolean>();
+    const onExecuteQuery = mock(() => pending.promise);
+    const onClose = mock(() => {});
+    const view = render(<DialogHost onClose={onClose} onExecuteQuery={onExecuteQuery} />);
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    fireEvent.click(view.getByLabelText("Close"));
+    fireEvent.click(view.getByText("reopen the harness"));
+    expect(view.queryByText("Running...")).toBeNull();
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+
+    // The dropped run settling later does not close this opening either.
+    await act(async () => {
+      pending.resolve(true);
+    });
+    expect(view.queryByText("Test Data Generator")).not.toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("Execute is disabled, and sends nothing, when there is no statement to run", async () => {
+    const onExecuteQuery = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={{ ...schema, columns: [] }}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    expect(statementOf(view.container)).toBe("");
+    const button = view.getByText("Execute").closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    await act(async () => {});
+    expect(onExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("an engine whose package answers with a blank request offers no run", async () => {
+    const onExecuteQuery = mock(() => {});
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={() => Promise.resolve("  \n ")}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    const button = (await view.findByText("Execute")).closest("button") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    fireEvent.click(button);
+    await act(async () => {});
+    expect(onExecuteQuery).not.toHaveBeenCalled();
+  });
+
+  test("the published TestDataGenerator keeps the one-argument host's behaviour", async () => {
+    const oneArgument = mock((sql: string) => {
+      void sql;
+    });
+    const onClose = mock(() => {});
+    const view = renderBare(
+      <PublishedTestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        databaseType="postgres"
+        capabilities={postgresCaps}
+        onExecuteQuery={oneArgument}
+      />,
+    );
+    await act(async () => {
+      fireEvent.click(view.getByText("Execute"));
+    });
+    expect(oneArgument).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("a refusal is drawn as text, never as markup", async () => {
+    const message = `<img src=x onerror="window.__testDataRefusal = true"> refused (${randomUUID()})`;
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.(message);
+      return false;
+    });
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    const alert = view.getByRole("alert");
+    expect(alert.textContent).toContain(message);
+    expect(view.container.querySelector("img")).toBeNull();
+  });
+
+  test("a long refusal is drawn whole", async () => {
+    const message = Array.from({ length: 200 }, (_, i) => `row ${i} refused at the engine`).join("\n");
+    const onExecuteQuery = mock(async (_sql: string, onFailure?: (message: string) => void) => {
+      onFailure?.(message);
+      return false;
+    });
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={onExecuteQuery}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.getByRole("alert").textContent).toContain(message);
   });
 });

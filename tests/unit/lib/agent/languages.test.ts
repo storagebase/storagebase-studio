@@ -6,9 +6,7 @@ import { namingPattern } from "../../../../scripts/isolation-ratchet";
 import { mergeDisjoint } from "@/lib/agent/disjoint-merge";
 import { verifyRunGoal } from "@/lib/agent/goal-verifier";
 import {
-  AGENT_EVIDENCE_EVENTS,
   AGENT_PACK_READING_REFUSAL_HEADLINES,
-  AGENT_PACK_REQUIREMENTS,
   AGENT_PACK_SHORTFALL_SENTENCES,
   agentLanguageOfGrant,
   languageClientPack as moduleClientPack,
@@ -19,7 +17,7 @@ import { agentLanguageMcpFacets, MODULE_MCP_TOOLS } from "@/lib/agent/languages/
 import {
   LANGUAGE_BASE_DEFINITIONS,
   LANGUAGE_SHORTFALL_NOTICES,
-  REFERENCE_RECOMMENDATION_CARD,
+  REFERENCE_RECOMMEND_CHANGE,
   workflowToolRules,
   languageServer,
   languageServerPack,
@@ -195,12 +193,11 @@ describe("the definitions the packs register", () => {
   });
 
   test("a language's recommendation card is the schema its recommend_change offer parses with", () => {
-    const statement = languageServerPack("sql").recommendationCard;
+    const offered = agentToolDefinition("sql", "query-optimization", "recommend_change");
+    expect(offered).toBe(REFERENCE_RECOMMEND_CHANGE);
+    const statement = REFERENCE_RECOMMEND_CHANGE.card;
     expect(Object.isFrozen(statement)).toBe(true);
-    expect(statement?.inputSchema as unknown).toBe(
-      agentToolDefinition("sql", "query-optimization", "recommend_change").inputSchema,
-    );
-    expect(REFERENCE_RECOMMENDATION_CARD as unknown).toBe(statement);
+    expect(statement.inputSchema as unknown).toBe(offered.inputSchema);
   });
 });
 
@@ -393,10 +390,8 @@ describe("the module languages' registries, against their own modules", () => {
 
     // The merged tables, captured from the hand-written registries: the same keys in the same order.
     expect({
-      events: Object.keys(AGENT_EVIDENCE_EVENTS),
       shortfalls: Object.keys(AGENT_PACK_SHORTFALL_SENTENCES),
       headlines: Object.keys(AGENT_PACK_READING_REFUSAL_HEADLINES),
-      requirements: Object.keys(AGENT_PACK_REQUIREMENTS),
       definitions: Object.keys(LANGUAGE_BASE_DEFINITIONS),
       notices: Object.keys(LANGUAGE_SHORTFALL_NOTICES),
       arms: Object.values(languageToolArms())
@@ -442,10 +437,8 @@ describe("the module languages' registries, against their own modules", () => {
  * package.
  */
 const MERGED_TABLES_ON_THE_HAND_WRITTEN_REGISTRIES = {
-  events: [],
   shortfalls: [],
   headlines: [],
-  requirements: [],
   definitions: [],
   notices: [],
   arms: ["inspect_schema,inspect_plan,profile_table"],

@@ -108,7 +108,7 @@ On the first API request, the SQLite provider:
 2. **Creates the database file**: `libredb-storage.db` is created by `better-sqlite3`
 3. **Enables WAL mode**: Write-Ahead Logging for better concurrent read performance
 4. **Turns foreign keys on**: `PRAGMA foreign_keys = ON`, read back, so passkeys follow their account; the start fails if the engine does not enable it
-5. **Creates the tables**: `storage_meta`, `user_storage`, `accounts` and the three passkey tables, with the schema below
+5. **Creates the tables**: `storage_meta`, `user_storage`, `accounts`, the three passkey tables, the three provider set tables and `storage_owner_claims`, with the schema below
 
 No manual setup, no migrations, no SQL scripts needed.
 
@@ -220,6 +220,55 @@ CREATE TABLE IF NOT EXISTS passkey_spent_challenges (
   expires_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at);
+
+-- The provider set (#3539): see "The provider set tables" below.
+CREATE TABLE IF NOT EXISTS provider_set_versions (
+  version    INTEGER PRIMARY KEY,
+  document   TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  author     TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_set_plans (
+  id           TEXT PRIMARY KEY,
+  base_version INTEGER NOT NULL,
+  document     TEXT NOT NULL,
+  digest       TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  subject      TEXT NOT NULL,
+  report       TEXT NOT NULL,
+  author       TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_replicas (
+  replica         TEXT PRIMARY KEY,
+  running_version INTEGER,
+  running_digest  TEXT,
+  state           TEXT NOT NULL,
+  detail          TEXT,
+  booted_at       TEXT NOT NULL,
+  seen_at         TEXT NOT NULL
+);
+
+-- Owner claims: see "The owner claims table" below.
+CREATE TABLE IF NOT EXISTS storage_owner_claims (
+  legacy_key     TEXT NOT NULL,
+  issuer         TEXT NOT NULL,
+  subject        TEXT NOT NULL,
+  display_name   TEXT NOT NULL,
+  evidence       TEXT NOT NULL,
+  state          TEXT NOT NULL,
+  blocked_reason TEXT,
+  offered_at     TEXT NOT NULL,
+  decided_at     TEXT,
+  decided_by     TEXT,
+  PRIMARY KEY (legacy_key, subject)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON storage_owner_claims (legacy_key) WHERE state = 'moved';
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON storage_owner_claims (subject) WHERE state = 'moved';
 ```
 
 ---
@@ -261,7 +310,7 @@ On the first API request, the PostgreSQL provider:
 
 1. **Creates a connection pool**: max 5 connections, 30s idle timeout
 2. **Handles idle-client failures**: the pool gets an `error` listener immediately (see below)
-3. **Creates the tables**: `storage_meta`, `user_storage`, `accounts` and the three passkey tables, with the schema below, via `CREATE TABLE IF NOT EXISTS` on every start
+3. **Creates the tables**: `storage_meta`, `user_storage`, `accounts`, the three passkey tables, the three provider set tables and `storage_owner_claims`, with the schema below, via `CREATE TABLE IF NOT EXISTS` on every start
 
 The database itself must already exist. The **tables** are auto-created, but the **database** is not.
 
@@ -280,11 +329,11 @@ The PostgreSQL user specified in `STORAGE_POSTGRES_URL` needs:
 |-----------|-----|
 | `CREATE` on the schema | Every start runs `CREATE TABLE IF NOT EXISTS`, and PostgreSQL checks this privilege even when the table already exists |
 | `REFERENCES` on `accounts` | The passkey tables' foreign keys, only while the app creates those tables itself |
-| `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Read and write the six tables; deleting an account or a passkey, and purging spent passkey challenges, delete rows. The credential re-seal also takes `LOCK TABLE ... IN EXCLUSIVE MODE` on `storage_meta`, `accounts` and `user_storage`, which `UPDATE` covers, and creates its backup tables with the `CREATE` above ([Re-sealing the store](#re-sealing-the-store)) |
+| `SELECT`, `INSERT`, `UPDATE`, `DELETE` | Read and write the ten tables; deleting an account or a passkey, deleting the rows of an earlier owner key, purging spent passkey challenges, applying or purging a provider set plan and pruning a replica row delete rows. Applying a plan takes `LOCK TABLE provider_set_versions IN EXCLUSIVE MODE`, which `UPDATE` covers, and every write of an owner claim takes the same lock on `storage_owner_claims`. The credential re-seal also takes `LOCK TABLE ... IN EXCLUSIVE MODE` on `storage_meta`, `accounts` and `user_storage`, which `UPDATE` covers, and creates its backup tables with the `CREATE` above ([Re-sealing the store](#re-sealing-the-store)) |
 
 The app user owns the tables it creates, which covers the data privileges on them.
 A default PostgreSQL 17 `public` schema grants other roles no `CREATE`, so grant it explicitly (`GRANT CREATE ON SCHEMA public TO libredb_app;`) when the app user does not own the schema.
-A missing privilege stops the start with an error that names the passkey tables, the privileges and the manual DDL below.
+A missing privilege stops the start with an error that names the passkey tables and `storage_owner_claims`, the privileges and the manual DDL below.
 Measured on PostgreSQL 17.11; which earlier versions check `CREATE` the same way was not measured.
 
 ### A Named Schema (`STORAGE_POSTGRES_SCHEMA`)
@@ -452,11 +501,60 @@ CREATE TABLE IF NOT EXISTS passkey_spent_challenges (
   expires_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at);
+
+-- The provider set (#3539): see "The provider set tables" below.
+CREATE TABLE IF NOT EXISTS provider_set_versions (
+  version    INTEGER PRIMARY KEY,
+  document   TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  author     TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_set_plans (
+  id           TEXT PRIMARY KEY,
+  base_version INTEGER NOT NULL,
+  document     TEXT NOT NULL,
+  digest       TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  subject      TEXT NOT NULL,
+  report       TEXT NOT NULL,
+  author       TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_replicas (
+  replica         TEXT PRIMARY KEY,
+  running_version INTEGER,
+  running_digest  TEXT,
+  state           TEXT NOT NULL,
+  detail          TEXT,
+  booted_at       TEXT NOT NULL,
+  seen_at         TEXT NOT NULL
+);
+
+-- Owner claims: see "The owner claims table" below.
+CREATE TABLE IF NOT EXISTS storage_owner_claims (
+  legacy_key     TEXT NOT NULL,
+  issuer         TEXT NOT NULL,
+  subject        TEXT NOT NULL,
+  display_name   TEXT NOT NULL,
+  evidence       TEXT NOT NULL,
+  state          TEXT NOT NULL,
+  blocked_reason TEXT,
+  offered_at     TEXT NOT NULL,
+  decided_at     TEXT,
+  decided_by     TEXT,
+  PRIMARY KEY (legacy_key, subject)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON storage_owner_claims (legacy_key) WHERE state = 'moved';
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON storage_owner_claims (subject) WHERE state = 'moved';
 ```
 
 #### Minimal Privileges (When Table Already Exists)
 
-If a DBA creates all six tables, the app user needs no `REFERENCES`, but it still needs `CREATE` on the schema, because every start runs `CREATE TABLE IF NOT EXISTS` and PostgreSQL checks that privilege even for a table that exists:
+If a DBA creates all ten tables, the app user needs no `REFERENCES`, but it still needs `CREATE` on the schema, because every start runs `CREATE TABLE IF NOT EXISTS` and PostgreSQL checks that privilege even for a table that exists:
 
 ```sql
 GRANT CREATE ON SCHEMA public TO libredb_app;
@@ -468,10 +566,14 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON accounts TO libredb_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON passkey_users TO libredb_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON passkey_credentials TO libredb_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON passkey_spent_challenges TO libredb_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON provider_set_versions TO libredb_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON provider_set_plans TO libredb_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON provider_replicas TO libredb_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON storage_owner_claims TO libredb_app;
 ```
 
 The earlier claim that data grants alone suffice does not hold where the schema gives the app user no `CREATE`, as on a default PostgreSQL 17.
-The app user need not own the tables: Studio creates a passkey index only when it is missing, because PostgreSQL checks ownership before it honours `IF NOT EXISTS` on `CREATE INDEX`, so the DBA creates both passkey indexes with the tables.
+The app user need not own the tables: Studio creates an index only when it is missing, because PostgreSQL checks ownership before it honours `IF NOT EXISTS` on `CREATE INDEX`, so the DBA creates the two passkey indexes and the two owner claim indexes with the tables.
 A start that needs no `CREATE` at all is backlog PK9.
 
 ---
@@ -535,14 +637,15 @@ A statement confirmed in the safety dialog runs only on the connection it was co
 A Save Query dialog saves the text it was opened on, under the type of the connection it was opened for.
 An import run while no connection is open imports nothing, and the import dialog stays open and says why.
 A statement the Test Data dialog sends while no connection is open is not run, and the tab says why.
-A statement an Import or Test Data dialog sends runs only while the connection the dialog was opened on is the open one: otherwise nothing is run, the tab says why, and the Import dialog stays open and says why too, while the Test Data dialog closes on Execute as it always does.
+A statement an Import or Test Data dialog sends runs only while the connection the dialog was opened on is the open one: otherwise nothing is run, the tab says why, and both dialogs stay open and say why too.
 An Import the host fails keeps its dialog open with the host's words, so the file and its mapping are kept.
+A Test Data run waits for the host's answer: a run the host refuses with a sentence or fails keeps the dialog open with the message, the statement and the row count, and a host that reports no outcome closes it as before.
 The published `ConnectionModal`, handed such a connection to edit, shows the same notice in place of its form when it opens and offers only Close, so nothing is tested or saved under another type.
 Handed such a connection while closed, it draws nothing and does not fail.
 The published `QuerySafetyDialog` and `TestDataGenerator` take the connection's type as a plain `databaseType` string.
 Handed one that names no provider in that version of the package, an empty string, `null`, or a value that is not text, they draw the same **Connection unavailable** notice in place of the safety analysis or the generated statement: the safety dialog sends nothing to be analysed and keeps Execute disabled, and the test data dialog offers neither Copy nor Execute.
 Without a `databaseType` the safety dialog reads the statement as it does with no connection open, and so does the test data dialog when it is handed no `capabilities` either.
-The published `QueryEditor` and `ResultsGrid` type `databaseType` as one of the package's type ids, and handed any other value they throw an error named `UnknownProviderError`, with the same sentence, while they render, before they read anything with it, so the host's error boundary receives it.
+The published `QueryEditor` takes `databaseType` as text, and handed a value the library's engine catalog does not serve it throws an error named `UnknownProviderError`, with the same sentence, or `ProviderUnavailableError` for an engine only refused packages name, while it renders, before it reads anything with it, so the host's error boundary receives it.
 An SQL engine's identifier quoting and the forms the test data dialog and editor completion write follow the connection's type, never the port its declaration names, so a declaration alone cannot say how to write for its engine.
 So `TestDataGenerator` and `QueryEditor` handed a connection's `capabilities` without its `databaseType` refuse it the same way, the dialog with the notice and the editor with `UnknownProviderError`, with a sentence that says the call needs the connection's type.
 With neither, the editor reads as it does with no connection open.
@@ -593,7 +696,7 @@ Nine fields on a saved connection, and an account's two second-factor fields (`s
 
 A connection may also hold a field its engine declares for itself, in its declaration or its provider package's manifest (`connection.declaredFields`).
 Such a field is sealed unless Studio's grant of the engine lists it as readable (`public` or `identity`), and any other field of a stored connection that holds text and that neither core nor the engine names is sealed too.
-The classes are read from the server's record of the connection's engine (`src/lib/db/stored-field-classes.ts`); a stored connection whose engine the server does not serve, holding any field core does not name (an editable seed copy's `roles` and `mcp` aside), whatever its value's type, is kept exactly as stored and named `engine-unserved` in the server log until its engine is served again.
+The classes are read from the server's record of the connection's engine (`src/lib/db/stored-field-classes.ts`); a stored connection whose engine the server does not serve, holding any field core does not name (an editable seed copy's `roles` aside), whatever its value's type, is kept exactly as stored and named `engine-unserved` in the server log until its engine is served again.
 
 Everything else stays readable, deliberately: `host`, `port`, `user`, `agentUser`, `database`,
 `name` and the TLS certificates (`ssl.caCert`, `ssl.clientCert`, certificates are public by
@@ -753,7 +856,7 @@ The backup:
 | Provider | Backup | Where |
 |----------|--------|-------|
 | `sqlite` | `VACUUM INTO` a standalone database file, taken on a second connection under the re-seal's write lock, and created first with the store file's own permission bits, so it is no more readable than the store | `<STORAGE_SQLITE_PATH>.pre-reseal-<UTC yyyymmddThhmmssZ>`, beside the store file |
-| `postgres` | `CREATE TABLE <table>_pre_reseal_<stamp> AS TABLE <table>` for all six store tables, inside the re-seal transaction | In the store's own schema (`STORAGE_POSTGRES_SCHEMA` when set), for example `user_storage_pre_reseal_20261122t053000z` |
+| `postgres` | `CREATE TABLE <table>_pre_reseal_<stamp> AS TABLE <table>` for all nine store tables, inside the re-seal transaction | In the store's own schema (`STORAGE_POSTGRES_SCHEMA` when set), for example `user_storage_pre_reseal_20261122t053000z` |
 
 The start refuses, with a banner and exit status 1, when:
 
@@ -854,7 +957,9 @@ In this order:
    Once a downgrade is ruled out, drop the PostgreSQL backup tables (`DROP TABLE` each `*_pre_reseal_*` table), or move the SQLite backup file off the server's volume.
 
 The chart's SQLite deployment runs one replica and stops the old pod before the new one starts, so the two versions never serve one store together.
-PostgreSQL deployments with several replicas roll pods one by one, so for a while both versions serve the same store:
+With `config.storageProvider=postgres` and no volume claim, the chart uses the default rolling update, which starts the new pod before it stops the old one, with one replica too.
+Several replicas roll one by one.
+So for a while both versions serve the same store:
 
 - A new server reads version 1 and unsealed values, and writes `v2`.
 - An old server omits a `v2` value as undecryptable, with its key-rotation warning.
@@ -862,6 +967,7 @@ PostgreSQL deployments with several replicas roll pods one by one, so for a whil
 - An account that a new server wrote cannot finish a TOTP sign-in on an old server, and an account change an old server makes in that window writes an unusable factor back, which an admin clears.
 
 So stop the old servers before new ones start, for example `kubectl scale deployment <name> --replicas=0`, upgrade, then scale back.
+`helm rollback` to a chart of an older version after the first save has the same effect, so roll back only as [Downgrading](#downgrading) says.
 
 A process reads the store's envelope state once, at its first use of the store.
 A server that started before another one re-sealed keeps accepting version 1 until it restarts, which is why steps 3 and 4 restart every server.
@@ -897,6 +1003,10 @@ With `<stamp>` the backup's suffix and every name schema-qualified when `STORAGE
 
 ```sql
 BEGIN;
+DELETE FROM storage_owner_claims;
+DELETE FROM provider_replicas;
+DELETE FROM provider_set_plans;
+DELETE FROM provider_set_versions;
 DELETE FROM passkey_spent_challenges;
 DELETE FROM passkey_credentials;
 DELETE FROM passkey_users;
@@ -909,10 +1019,15 @@ INSERT INTO accounts SELECT * FROM accounts_pre_reseal_<stamp>;
 INSERT INTO passkey_users SELECT * FROM passkey_users_pre_reseal_<stamp>;
 INSERT INTO passkey_credentials SELECT * FROM passkey_credentials_pre_reseal_<stamp>;
 INSERT INTO passkey_spent_challenges SELECT * FROM passkey_spent_challenges_pre_reseal_<stamp>;
+INSERT INTO provider_set_versions SELECT * FROM provider_set_versions_pre_reseal_<stamp>;
+INSERT INTO provider_set_plans SELECT * FROM provider_set_plans_pre_reseal_<stamp>;
+INSERT INTO provider_replicas SELECT * FROM provider_replicas_pre_reseal_<stamp>;
+INSERT INTO storage_owner_claims SELECT * FROM storage_owner_claims_pre_reseal_<stamp>;
 COMMIT;
 ```
 
 Every table then holds exactly what the backup holds: an account deleted since the re-seal comes back with its rows, and one created since is gone with its passkeys.
+The desired provider set goes back to the version the backup holds too, so a set applied since the re-seal is applied again from the admin screen.
 The backup's `storage_meta` has no `credential_envelope` row, so version 1 is accepted again; under `STORAGE_ENCRYPTION_REQUIRE_V2` a start of this version is refused until the store is re-sealed again: one start with `STORAGE_ENCRYPTION_RESEAL` set and `STORAGE_ENCRYPTION_REQUIRE_V2` not set, then `STORAGE_ENCRYPTION_REQUIRE_V2` again.
 
 Restoring a full snapshot taken before the re-seal also restores "version 1 accepted", so run the re-seal again after upgrading.
@@ -980,6 +1095,7 @@ On PostgreSQL the re-seal blocks writes, not reads, for its duration; a start pr
 | `STORAGE_POSTGRES_URL` | **Yes** (postgres mode) | none | PostgreSQL connection string. **No default: the app will error without it.** |
 | `STORAGE_POSTGRES_SCHEMA` | No | unset | Schema that holds the storage tables, such as `studio`. The schema must exist. Unset keeps the tables unqualified. See [A Named Schema](#a-named-schema-storage_postgres_schema). |
 | `STORAGE_ENCRYPTION_RESEAL` | No | unset | `true`, `1` or `on` re-seals every stored credential at start, after a complete backup, and retires version 1 envelopes, refusing over a version 1 value the key in use does not open and over a version 1 or unsealed value of a connection whose engine the server does not serve; `leave-unopened` retires version 1 over the first kind only. Set it for one start without `STORAGE_ENCRYPTION_REQUIRE_V2`, then remove it. See [Re-sealing the store](#re-sealing-the-store). |
+| `STORAGE_LEGACY_OWNER_PROOF` | No | unset | With OIDC sign-in, which email claim of an ID token proves that rows an earlier release filed under that address are the user's: `verified-email`, or `email` for one with no `email_verified` too. Unset, an administrator confirms each one. See [Rows filed under an earlier key](#rows-filed-under-an-earlier-key). |
 | `STORAGE_ENCRYPTION_REQUIRE_V2` | No | unset | `true`, `1` or `on` reads no version 1 or unsealed value whatever the store records, and refuses the start unless the store records version 1 as retired, checked before any re-seal step, so the re-seal runs only on a store that records it; the re-seal stays the one step that converts such values. Set it for every start after the re-sealing one. See [Requiring version 2](#requiring-version-2-storage_encryption_require_v2). |
 
 > These are **server-side only** variables (no `NEXT_PUBLIC_` prefix). The client discovers the mode at runtime via `GET /api/storage/config`. This means one Docker image works for all modes. See [Why Not `NEXT_PUBLIC_*`?](#why-not-next_public_) for the rationale.
@@ -1014,7 +1130,7 @@ curl -b cookies.txt http://localhost:3000/api/storage
 
 1. Check storage mode: `curl http://localhost:3000/api/storage/config`
 2. Make sure the response shows `"serverMode": true`
-3. Check browser console for sync errors (look for `[StorageSync]` prefixed logs)
+3. Check the browser console for sync warnings (their messages start with `StorageSync`)
 
 ### Store Outage: 503 "ACCOUNT_STORE_UNAVAILABLE"
 
@@ -1082,6 +1198,7 @@ The encryption key changes when `JWT_SECRET` is rotated (and `STORAGE_ENCRYPTION
 
 Restore the previous key and restart **before** using the app: see [Rotating a key invalidates stored credentials](#rotating-a-key-invalidates-stored-credentials).
 If the key is gone, re-enter the affected passwords; everything else about the connection is intact.
+Until then Agent, Plan and MCP refuse such a connection, naming the field to enter again.
 
 ### "Values refused as retired after the re-seal"
 
@@ -1106,7 +1223,7 @@ For the third, stop every older server, then re-enter the affected credentials; 
 
 ## Database Schema Reference
 
-Both SQLite and PostgreSQL use the same six tables. They are auto-created on first request, but the full DDL is provided here for reference. `storage_meta` holds facts about the store itself. `user_storage` holds each person's product data. `accounts` holds local email/password identities when the server store is on. `passkey_users`, `passkey_credentials` and `passkey_spent_challenges` hold passkeys ([PASSKEYS.md](./PASSKEYS.md)).
+Both SQLite and PostgreSQL use the same ten tables. They are auto-created on first request, but the full DDL is provided here for reference. `storage_meta` holds facts about the store itself. `user_storage` holds each person's product data. `accounts` holds local email/password identities when the server store is on. `passkey_users`, `passkey_credentials` and `passkey_spent_challenges` hold passkeys ([PASSKEYS.md](./PASSKEYS.md)). `provider_set_versions`, `provider_set_plans` and `provider_replicas` hold the deployment's provider set ([The provider set tables](#the-provider-set-tables)). `storage_owner_claims` records which provider subject the rows filed under an earlier owner key belong to ([The owner claims table](#the-owner-claims-table)).
 
 ### SQLite
 
@@ -1166,6 +1283,55 @@ CREATE TABLE IF NOT EXISTS passkey_spent_challenges (
   expires_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at);
+
+-- The provider set (#3539): see "The provider set tables" below.
+CREATE TABLE IF NOT EXISTS provider_set_versions (
+  version    INTEGER PRIMARY KEY,
+  document   TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  author     TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_set_plans (
+  id           TEXT PRIMARY KEY,
+  base_version INTEGER NOT NULL,
+  document     TEXT NOT NULL,
+  digest       TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  subject      TEXT NOT NULL,
+  report       TEXT NOT NULL,
+  author       TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_replicas (
+  replica         TEXT PRIMARY KEY,
+  running_version INTEGER,
+  running_digest  TEXT,
+  state           TEXT NOT NULL,
+  detail          TEXT,
+  booted_at       TEXT NOT NULL,
+  seen_at         TEXT NOT NULL
+);
+
+-- Owner claims: see "The owner claims table" below.
+CREATE TABLE IF NOT EXISTS storage_owner_claims (
+  legacy_key     TEXT NOT NULL,
+  issuer         TEXT NOT NULL,
+  subject        TEXT NOT NULL,
+  display_name   TEXT NOT NULL,
+  evidence       TEXT NOT NULL,
+  state          TEXT NOT NULL,
+  blocked_reason TEXT,
+  offered_at     TEXT NOT NULL,
+  decided_at     TEXT,
+  decided_by     TEXT,
+  PRIMARY KEY (legacy_key, subject)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON storage_owner_claims (legacy_key) WHERE state = 'moved';
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON storage_owner_claims (subject) WHERE state = 'moved';
 ```
 
 ### PostgreSQL
@@ -1225,6 +1391,55 @@ CREATE TABLE IF NOT EXISTS passkey_spent_challenges (
   expires_at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS passkey_spent_challenges_expiry ON passkey_spent_challenges (expires_at);
+
+-- The provider set (#3539): see "The provider set tables" below.
+CREATE TABLE IF NOT EXISTS provider_set_versions (
+  version    INTEGER PRIMARY KEY,
+  document   TEXT NOT NULL,
+  digest     TEXT NOT NULL,
+  author     TEXT NOT NULL,
+  action     TEXT NOT NULL,
+  subject    TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_set_plans (
+  id           TEXT PRIMARY KEY,
+  base_version INTEGER NOT NULL,
+  document     TEXT NOT NULL,
+  digest       TEXT NOT NULL,
+  action       TEXT NOT NULL,
+  subject      TEXT NOT NULL,
+  report       TEXT NOT NULL,
+  author       TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  expires_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_replicas (
+  replica         TEXT PRIMARY KEY,
+  running_version INTEGER,
+  running_digest  TEXT,
+  state           TEXT NOT NULL,
+  detail          TEXT,
+  booted_at       TEXT NOT NULL,
+  seen_at         TEXT NOT NULL
+);
+
+-- Owner claims: see "The owner claims table" below.
+CREATE TABLE IF NOT EXISTS storage_owner_claims (
+  legacy_key     TEXT NOT NULL,
+  issuer         TEXT NOT NULL,
+  subject        TEXT NOT NULL,
+  display_name   TEXT NOT NULL,
+  evidence       TEXT NOT NULL,
+  state          TEXT NOT NULL,
+  blocked_reason TEXT,
+  offered_at     TEXT NOT NULL,
+  decided_at     TEXT,
+  decided_by     TEXT,
+  PRIMARY KEY (legacy_key, subject)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_key ON storage_owner_claims (legacy_key) WHERE state = 'moved';
+CREATE UNIQUE INDEX IF NOT EXISTS storage_owner_claims_moved_subject ON storage_owner_claims (subject) WHERE state = 'moved';
 ```
 
 ### Schema Explanation
@@ -1261,6 +1476,75 @@ The passkey tables:
 Timestamps are ISO-8601 `TEXT` on both engines, as on `accounts`, so rows copy between engines unchanged.
 None of these columns is secret, so they are not sealed with the storage encryption key.
 
+### The provider set tables
+
+The provider set is the list of provider packages the whole deployment installs from the npm registry, chosen from the admin screen (#3539).
+It is the deployment's, not a user's, so it has tables of its own rather than a `user_storage` collection.
+Every server store creates them, whether or not the admin screen may install; local mode has no server store, so it cannot hold a set, and Studio refuses to install from the screen there.
+
+| Column | Meaning |
+|--------|---------|
+| `provider_set_versions.version` | 1 for the first set; each apply writes the version above the highest, and no row is ever changed or deleted. The highest version is the desired set; no row means no set |
+| `provider_set_versions.document` | The `libredb.provider-set/1` document, kept as written |
+| `provider_set_versions.digest` | Lowercase hex SHA-256 of the document with its keys sorted at every level and no whitespace, the digest the installer prints |
+| `provider_set_versions.author`, `created_at` | The admin who applied it, and when; the history the audit log, a ring of 1000 events per process, cannot keep |
+| `provider_set_versions.action`, `subject` | `install`, `upgrade`, `remove` or `revert`, and the package name and version it was about |
+| `provider_set_plans.*` | A candidate set the admin has not applied yet: its base version (0 for no set), document, digest, action, subject, the trial's report as JSON, the admin who made it, and its creation and expiry times |
+| `provider_replicas.*` | One row per server process, by host name: the version and digest it runs (both empty while it runs no installed set), `serving`, `install-failed` or `stopped` (written by a graceful shutdown), a failed install as JSON (the digest that failed, each rule and sentence, and `serving: "bundled"`, since a failed install serves the bundled packages alone, [PROVIDER_HOST.md](./PROVIDER_HOST.md#installing-from-the-admin-screen)), and when it booted and last reported |
+
+Applying a plan is one transaction: it holds the plan row, then the versions table, refuses a plan that is gone or has expired, and refuses one whose base version is no longer the highest, then writes the next version and deletes the plan.
+So two admins applying at once cannot both win: the second waits, finds the version the first wrote, and plans again.
+On PostgreSQL the versions table is held with `LOCK TABLE ... IN EXCLUSIVE MODE`, so reads go on during an apply; on SQLite the write lock of an immediate transaction does the same.
+Writing a plan deletes the plans that expired more than the caller's cutoff ago in the same transaction, and a process deletes replica rows not seen for a day, so neither table grows.
+A row holding an action, a state or a version this Studio does not know is refused by name when read, never guessed.
+
+What the boot trusts from these tables: nothing beyond which packages.
+Anyone who can write the store database can write a row, as they can already write `accounts`, so the boot reads the document again with the set reader and recomputes its digest, and refuses a row whose digest is not its document's.
+Every package of the set is then verified exactly as a set from Helm values is: its integrity, its registry signature, its provenance and its catalog row, and it runs only in the installer's child admission.
+The installer also reads the newest catalog and applies its withdrawals as well as those of the pinned one, so a set that pins an older catalog cannot install a withdrawn version.
+Claim grants are never stored here: the grants file stays the operator's.
+
+The removal warning reads the owner, id, name and type of every stored connection straight from the `connections` rows, without opening any sealed value, and names a row it cannot read rather than skipping it.
+
+An older Studio never names these tables: it creates none, reads none, installs no stored set, and its re-seal backs up only the six tables it knows.
+Downgrading therefore leaves the rows in place, and the replicas of the older version stop reporting, so the rollout view shows their rows as not seen since.
+Upgrading again finds the rows and installs the desired set at the next start.
+
+### The owner claims table
+
+`storage_owner_claims` records which provider subject the `user_storage` rows filed under an earlier owner key (an email, a username or a bare subject) belong to, so they can be filed under that subject's key, `sub:` followed by the subject.
+Every server store creates the table, and it is written only with OIDC sign-in and no governance: [Rows filed under an earlier key](#rows-filed-under-an-earlier-key) says by whom and when.
+
+| Column | Meaning |
+|--------|---------|
+| `legacy_key` | The earlier key, the `user_id` the rows are filed under. A key that starts with `sub:` is never one |
+| `issuer`, `subject` | The identity provider and its subject for the user who offered, without the `sub:` prefix |
+| `display_name` | The user's display name when they offered |
+| `evidence` | What in the token names the key: `subject`, `verified-email`, `email` (no marker), `unverified-email` or `username` |
+| `state` | `pending`, `blocked`, `moved` or `refused` |
+| `blocked_reason` | Why the last move moved nothing, naming connection ids and field paths and never a value; empty unless `blocked` |
+| `offered_at`, `decided_at`, `decided_by` | When the user last offered, and when and by which administrator the claim was decided; `decided_by` stays empty for a decision no administrator made |
+
+A claim is recorded only for a key that has rows, and only for a subject that has none under its own key, since a move into rows that exist is refused.
+A later offer by the same subject refreshes the claim while it is `pending` or `blocked`, and changes nothing once it is decided.
+
+A move is one transaction.
+It files every row of the key under the subject, seals each credential again for the new key ([Where a sealed value opens](#where-a-sealed-value-opens)), marks the claim `moved`, and marks every undecided claim of another subject on that key `refused`.
+A plain `UPDATE user_storage SET user_id = ...` is no substitute: a sealed credential does not open under another owner.
+When a credential does not open, or a connection cannot be bound, no row moves and the claim reads `blocked` with the reason.
+That covers a value the store refuses as `retired`, and a connection whose engine this server does not serve.
+A blocked claim can be moved again once the cause is gone.
+An administrator can also move it without the credentials that do not open: each of those is left out of its connection, which keeps every other field, and is named in the answer and the audit trail.
+A connection that cannot be bound, or whose engine this server does not serve, still blocks that move.
+
+One key moves to at most one subject, and one subject receives at most one key; the two partial unique indexes hold this for any writer.
+A move is refused when the subject has rows of its own, since the two would have to be merged.
+Two servers that decide the same key at once cannot both win: the second waits and reads the claim the first one settled.
+On PostgreSQL every claim write holds the table with `LOCK TABLE ... IN EXCLUSIVE MODE`, so reads go on; on SQLite the write lock of an immediate transaction does the same.
+
+A Studio of version 2.3.0 or earlier does not read this table, nor a row filed under `sub:` unless governance or OpenShift sign-in is on, so a user whose rows moved finds an empty workspace there.
+If it writes rows under a moved key again, they stay there: a new offer for the key by another subject is recorded as `refused`, and the rows can only be deleted.
+
 ---
 
 # Part 2: Architecture & Internals
@@ -1274,9 +1558,9 @@ This part describes the internals of the storage abstraction layer: design goals
 | **Zero breaking changes** | All 16+ consumer components keep the same synchronous `storage.*` API |
 | **Zero-config default** | `localStorage` works out of the box, no database, no env vars needed |
 | **Single image, all modes** | Runtime config via env var, not build-time `NEXT_PUBLIC_*` |
-| **Per-user isolation** | Server storage scoped by JWT `username`, no cross-user leaks |
+| **Per-user isolation** | Server storage scoped by the session: its account in local mode, its provider subject in every other |
 | **Graceful degradation** | If server is unreachable, `localStorage` continues to work |
-| **Extensible** | Adding a new backend (e.g., MySQL, DynamoDB) requires one file implementing `ServerStorageProvider` |
+| **Extensible** | Adding a new backend (e.g., MySQL, DynamoDB) requires one provider file and its registration in `provider-type.ts` and `factory.ts` |
 
 ---
 
@@ -1351,7 +1635,7 @@ this product does not rewrite it in place.
 
 ### 3.2 Server Database Schema
 
-Both SQLite and PostgreSQL use the same logical schema: `user_storage` holds collection-based JSON blobs, and `accounts` holds the local identity registry:
+Both SQLite and PostgreSQL use the same logical schema: `user_storage` holds collection-based JSON blobs, `accounts` holds the local identity registry, the provider set tables hold the deployment's provider set, and `storage_owner_claims` holds which subject an earlier owner key belongs to:
 
 ```sql
 CREATE TABLE IF NOT EXISTS storage_meta (
@@ -1398,6 +1682,31 @@ CREATE TABLE IF NOT EXISTS passkey_spent_challenges ( -- challenges of successfu
   challenge_hash TEXT PRIMARY KEY,
   expires_at     TEXT NOT NULL                    -- purged 600 seconds after this
 );
+
+CREATE TABLE IF NOT EXISTS provider_set_versions ( -- the deployment's provider set, append only
+  version  INTEGER PRIMARY KEY,                   -- the highest is the desired set
+  document TEXT NOT NULL,                         -- libredb.provider-set/1, as written
+  ...                                             -- digest, author, action, subject, created_at
+);
+
+CREATE TABLE IF NOT EXISTS provider_set_plans (   -- candidate sets not yet applied
+  id           TEXT PRIMARY KEY,
+  base_version INTEGER NOT NULL,                  -- the apply refuses once the highest version moved
+  ...                                             -- document, digest, action, subject, report, author, times
+);
+
+CREATE TABLE IF NOT EXISTS provider_replicas (    -- what each server process runs
+  replica TEXT PRIMARY KEY,                       -- host name
+  ...                                             -- running version and digest, state, detail, booted_at, seen_at
+);
+
+CREATE TABLE IF NOT EXISTS storage_owner_claims ( -- which subject an earlier owner key's rows belong to
+  legacy_key TEXT NOT NULL,                       -- the user_id the rows are filed under
+  subject    TEXT NOT NULL,                       -- they move to the key sub:<subject>
+  state      TEXT NOT NULL,                       -- pending, blocked, moved or refused
+  ...                                             -- issuer, display name, evidence, blocked reason, times, decider
+  PRIMARY KEY (legacy_key, subject)
+);
 ```
 
 `user_storage` is intentionally simple:
@@ -1434,18 +1743,27 @@ connection_groups → libredb_connection_groups
 ```
 src/lib/storage/
 ├── index.ts              # Barrel export, preserves @/lib/storage import path
-├── types.ts              # StorageData, StorageCollection, ServerStorageProvider, PasskeyStore
+├── types.ts              # StorageData, StorageCollection, ServerStorageProvider, PasskeyStore, ProviderSetStore, OwnerClaimStore
 ├── local-storage.ts      # Pure localStorage CRUD (SSR-safe)
 ├── storage-facade.ts     # Public storage object with domain methods
 ├── provider-type.ts      # getStorageProviderType(), import-free so the proxy can read it
 ├── factory.ts            # Env-based provider instantiation (singleton)
 ├── owner-key.ts          # storageOwnerKey(): the user_id a session's rows are filed under
+├── session-owner.ts      # That key for a storage route, or why the caller gets no server storage yet
+├── owner-refusal.ts      # The two refusals, STORAGE_OWNER_PENDING and STORAGE_OWNER_ISSUER
+├── legacy-owner.ts       # The earlier keys an ID token names, and what a sign-in offers and moves
+├── legacy-owner-preflight.ts # STORAGE_LEGACY_OWNER_PROOF at start
+├── owner-decisions.ts    # What an administrator lists and decides of earlier keys
+├── owner-sentences.ts    # Why the store refused a decision, for the route and the tab
+├── owner-audit.ts        # The storage_owner_claim audit events
+├── owner-claim-row.ts    # storage_owner_claims rows, and the rules both providers decide a claim by
 ├── passkey-row.ts        # passkey_credentials row to StoredPasskey, refusing a malformed row
+├── provider-set-row.ts   # provider set rows, refusing an unknown value, and the connection engine listing
 ├── secret-fields.ts      # Which connection fields are secret or identity, and the one walk over them
 ├── encryption.ts         # The key, and sealSecret / openSecret / readStoredSecret under a binding
 ├── envelope-binding.ts   # Where a v2 envelope opens: owner, record, field and identity digest
 ├── envelope-claim.ts     # isEnvelopeClaim(): the version-tag shape rule, import-free
-├── connection-secrets.ts # Seals, opens and re-seals a connection list for its owner
+├── connection-secrets.ts # Seals, opens and re-seals a connection list for its owner, or for a new one
 ├── encrypting-provider.ts # withCredentialEncryption(): the decorator the factory installs
 ├── envelope-settings.ts  # STORAGE_ENCRYPTION_RESEAL and STORAGE_ENCRYPTION_REQUIRE_V2, parsed
 ├── reseal.ts             # resealStore(): the operator re-seal's rule for each stored value
@@ -1461,6 +1779,7 @@ src/app/api/storage/
 ├── config/route.ts       # GET: storage mode discovery (public)
 ├── route.ts              # GET: fetch all user data (auth required)
 ├── [collection]/route.ts # PUT: update single collection (auth required)
+├── owner/route.ts        # GET: the caller's own earlier keys (auth required)
 └── migrate/route.ts      # POST: localStorage → server migration (auth required)
 ```
 
@@ -1530,7 +1849,7 @@ All read methods are **synchronous**: they read from `localStorage` only. No net
 **File:** `src/lib/storage/types.ts`
 
 ```typescript
-interface ServerStorageProvider extends PasskeyStore {
+interface ServerStorageProvider extends PasskeyStore, ProviderSetStore, OwnerClaimStore {
   initialize(): Promise<void>;
   getAllData(userId: string): Promise<Partial<StorageData>>;
   getCollection<K extends StorageCollection>(
@@ -1568,6 +1887,14 @@ interface SealableStorageProvider extends ServerStorageProvider {
     data: Omit<Partial<StorageData>, "connections">,
     connections: (stored: string | null) => DatabaseConnection[]
   ): Promise<void>;
+  // moveOwnerRows below, with the connections row sealed again by `reseal` inside the transaction, or blocked by it.
+  moveResealedOwnerRows(move: OwnerRowsMove, reseal: OwnerConnectionsReseal): Promise<StoredOwnerClaim>;
+}
+
+// What getStorageProvider() returns: the store behind the credential decorator, which alone can move sealed rows.
+interface SealedStorageProvider extends ServerStorageProvider {
+  // Resolves to the claim, "moved" or "blocked"; any other obstacle is an OwnerClaimConflict and writes nothing.
+  moveOwnerRows(move: OwnerRowsMove): Promise<StoredOwnerClaim>;
 }
 
 interface AccountUpdateOptions {
@@ -1585,6 +1912,33 @@ interface PasskeyStore {
   recordPasskeySignIn(write: PasskeySignInWrite): Promise<void>;     // PasskeySignInConflict
   renamePasskey(email: string, id: string, name: string): Promise<boolean>;
   deletePasskey(write: PasskeyRemovalWrite): Promise<void>;          // PasskeyRemovalConflict
+}
+
+// The provider set tables; the credential decorator forwards every method unchanged.
+interface ProviderSetStore {
+  readDesiredProviderSet(): Promise<ProviderSetVersion | null>;      // the highest version
+  listProviderSetVersions(): Promise<ProviderSetVersionSummary[]>;  // newest first, without documents
+  readProviderSetVersion(version: number): Promise<ProviderSetVersion | null>;
+  // Deletes plans expired before the cutoff, then inserts, in one transaction; a known id fails and writes nothing.
+  writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void>;
+  readProviderPlan(id: string): Promise<StoredProviderPlan | null>;
+  // The compare and set: ProviderSetConflict "plan-missing", "plan-expired" or "base-moved", else the next version.
+  applyProviderPlan(apply: { id: string; author: string; now: string }): Promise<ProviderSetVersion>;
+  reportReplica(row: StoredReplica): Promise<void>;                  // insert, or replace every column
+  listReplicas(): Promise<StoredReplica[]>;
+  pruneReplicas(seenBefore: string): Promise<number>;
+  // Owner, id, name and type of every stored connection, read without opening anything; unreadable rows named.
+  listConnectionEngines(): Promise<StoredConnectionEngines>;
+}
+
+// The owner claims table; the credential decorator forwards every method unchanged.
+interface OwnerClaimStore {
+  listOwnerKeys(): Promise<StoredOwnerKey[]>;                        // every user_id with rows, subjects' keys included
+  recordOwnerClaims(offers: readonly OwnerClaimOffer[]): Promise<void>; // only for keys that have rows
+  listOwnerClaims(): Promise<StoredOwnerClaim[]>;
+  readOwnerClaims(subject: string): Promise<StoredOwnerClaim[]>;
+  refuseOwnerClaim(refusal: OwnerClaimRefusal): Promise<StoredOwnerClaim>; // "claim-missing" or "claim-settled"
+  deleteOwnerRows(legacyKey: string): Promise<number>;               // "claim-open" while a claim on it is undecided
 }
 ```
 
@@ -1649,7 +2003,7 @@ Provider classes are **dynamically imported**: SQLite and PostgreSQL dependencie
 ## 8. API Routes
 
 All routes (except `/config`) require JWT authentication.
-The `user_id` for storage scoping is the authenticated user's `username` (email), or under governance `sub:` followed by the identity provider's subject ([Governance Mode](#governance-mode)).
+The `user_id` for storage scoping comes from the session: the account's email in local mode, and `sub:` followed by the identity provider's subject in every other ([Per-User Isolation](#per-user-isolation)).
 
 | Endpoint | Method | Auth | Purpose |
 |----------|--------|------|---------|
@@ -1657,6 +2011,8 @@ The `user_id` for storage scoping is the authenticated user's `username` (email)
 | `/api/storage` | GET | JWT | Fetch all collections for the authenticated user |
 | `/api/storage/[collection]` | PUT | JWT | Update a single collection |
 | `/api/storage/migrate` | POST | JWT | Merge localStorage dump into server storage |
+| `/api/storage/owner` | GET | JWT | Whether the caller's earlier rows wait for a decision |
+| `/api/admin/storage-owners` | GET, POST | JWT, admin | List and decide whose the rows under earlier keys are |
 
 ### Response Examples
 
@@ -1686,6 +2042,49 @@ The `user_id` for storage scoping is the authenticated user's `username` (email)
 // Response: { "ok": true, "migrated": ["connections", "history"] }
 ```
 
+**GET /api/storage/owner**
+```json
+{
+  "state": "pending",
+  "claims": [{ "legacyKey": "ada@example.com", "state": "pending", "offeredAt": "2026-12-16T09:00:00.000Z", "decidedAt": null }]
+}
+```
+
+`state` is `ready`, `pending` (the storage routes answer 409 `STORAGE_OWNER_PENDING`) or `issuer` (409 `STORAGE_OWNER_ISSUER`).
+A claim's `state` is `pending`, `moved` or `refused`; a blocked one reads as `pending`.
+
+**GET /api/admin/storage-owners**
+```json
+{
+  "keys": [{
+    "legacyKey": "ada@example.com",
+    "state": "pending",
+    "collections": ["connections", "history"],
+    "updatedAt": "2026-12-01T10:00:00.000Z",
+    "claimants": [{
+      "subject": "6f1c2b7e", "issuer": "https://idp.example.com/realms/team", "displayName": "ada@example.com",
+      "evidence": "verified-email", "state": "pending", "blockedReason": null,
+      "offeredAt": "2026-12-16T09:00:00.000Z", "decidedAt": null, "decidedBy": null
+    }]
+  }],
+  "waiting": 1
+}
+```
+Where no earlier key is decided (without OIDC sign-in, without a server store, or under governance) it answers `{ "keys": null }`.
+
+**POST /api/admin/storage-owners**
+```json
+// { "action": "approve", "legacyKey": "...", "subject": "..." }                    -> { "claim": {...}, "omitted": [] }
+// { "action": "approve-without-unreadable", "legacyKey": "...", "subject": "..." } -> { "claim": {...}, "omitted": ["c2 password (unopenable)"] }
+// { "action": "reject", "legacyKey": "...", "subject": "..." }                     -> { "claim": {...} }
+// { "action": "delete", "legacyKey": "..." }                                       -> { "deleted": 2 }
+// { "action": "approve-uncontested" } -> { "results": [{ "legacyKey": "...", "subject": "...", "outcome": "moved" }] }
+```
+
+A decision the store refuses answers 409 with `error` and `reason`: `claim-missing`, `claim-settled`, `claim-open`, `subject-bound`, `contested`, `key-empty`, `subject-has-rows`, or `blocked` with the `claim` whose `blockedReason` names the values.
+`approve-uncontested` answers 200 and gives each key's `outcome`: `moved`, `blocked`, or `conflict` with its `reason`.
+Where no earlier key is decided it answers 404.
+
 When `STORAGE_PROVIDER=local`, all data routes return `404 Not Found` (config route always works).
 
 ---
@@ -1705,6 +2104,9 @@ interface StorageSyncState {
   isReady: boolean;          // Init complete (config fetched + initial pull done)?
   lastSyncedAt: Date | null; // Last successful sync timestamp
   syncError: string | null;  // Last error message (null = healthy)
+  hold: StorageHold | null;  // Why nothing is sent or read: "pending", "issuer", "moved" or "unread", with the earlier keys
+  refusedKeys: string[];     // Earlier keys that went to another account, on the one load that says so
+  checkHold(): Promise<void>; // Asks again, and reloads the page when only a load can end the hold
 }
 ```
 
@@ -1718,16 +2120,28 @@ App Mount
   │   └─ serverMode: true ──┐
   │                          │
   │   ┌──────────────────────▼──────────────────────┐
-  │   │ Owner: GET /api/auth/me → username          │
+  │   │ Owner: GET /api/auth/me → account           │
   │   │  ├─ Unreadable → syncError, isReady stays   │
   │   │  │   false, nothing is pulled or pushed     │
-  │   │  ├─ libredb_workspace_owner = username      │
+  │   │  ├─ libredb_workspace_owner = account       │
   │   │  │   → keep the browser copy                │
   │   │  ├─ No owner, never migrated → keep it,     │
-  │   │  │   owner = username (local-mode data,     │
+  │   │  │   owner = account (local-mode data,      │
   │   │  │   migrated below into this account only) │
   │   │  └─ Otherwise → clear the browser copy,     │
-  │   │      mark it migrated, owner = username     │
+  │   │      mark it migrated, owner = account      │
+  │   └──────────────────────┬──────────────────────┘
+  │                          │
+  │   ┌──────────────────────▼──────────────────────┐
+  │   │ Hold: GET /api/storage/owner                │
+  │   │  ├─ ready, the user's rows moved and the    │
+  │   │  │   copy does not name that move → pull    │
+  │   │  │   only: the answer replaces the copy,    │
+  │   │  │   which then names the move              │
+  │   │  ├─ ready otherwise → go on                 │
+  │   │  └─ pending, issuer or no answer → hold:    │
+  │   │      nothing is migrated, pushed or pulled; │
+  │   │      no answer is asked for again           │
   │   └──────────────────────┬──────────────────────┘
   │                          │
   │   ┌──────────────────────▼──────────────────────┐
@@ -1741,7 +2155,7 @@ App Mount
   │   ┌──────────────────────▼──────────────────────┐
   │   │ Pull: GET /api/storage                      │
   │   │  → Write server data into localStorage,     │
-  │   │    only while the owner is still username   │
+  │   │    only while the owner is still account    │
   │   │  → Components re-render from localStorage   │
   │   └──────────────────────┬──────────────────────┘
   │                          │
@@ -1766,14 +2180,54 @@ When any `storage.*` mutation fires:
    - Reads each pending collection from `localStorage`
    - Sends `PUT /api/storage/[collection]` for each
 
+### While saved work waits for a decision
+
+With OIDC sign-in a user's earlier rows can wait for an administrator ([Rows filed under an earlier key](#rows-filed-under-an-earlier-key)).
+The browser copy must not replace them when they come back, so the hook asks `GET /api/storage/owner` before it sends or reads anything, and holds the copy on any answer but `ready`.
+In every other sign-in mode the answer is always `ready`, and the order is the usual one after this one read.
+
+| Answer | What the editor does | What the notice says |
+|---|---|---|
+| `pending` | Works on the browser copy alone | Which earlier key the saved work is filed under, and that an administrator has to confirm it |
+| `issuer` | Works on the browser copy alone | That the account comes from another issuer than `OIDC_ISSUER` |
+| An error, no answer, or a state this version does not know (`unread`) | Works on the browser copy alone, and asks again by itself | That the server did not say where the saved work is |
+
+The notice also says what happens to the changes made meanwhile, which stay in this browser only.
+
+**Which side wins.** `libredb_pulled_move` names the move the copy was pulled after: the earlier key and the time of the decision.
+It is written only once every row of a pull that followed the move is in the copy.
+
+- **The user's rows moved and the copy does not name that move:** the load only pulls, and what it pulls replaces every collection of the copy, changes not yet pushed included.
+  This covers a copy that was held, a browser the user has not used before, and a tab that was open over the move.
+  Until that pull succeeds nothing is sent.
+  Open editor tabs and object-source drafts stay, since no row replaces them.
+- **No rows moved, or the copy names the move:** the load migrates, pushes and pulls as usual, so changes made while the server did not answer are saved.
+
+**How a hold ends.**
+
+- **`unread`** is temporary: the owner is asked for again after 1 second, then with twice the delay each time up to 30 seconds, as a failed push is, and **Check again** asks at once.
+  Once the answer is `ready`, the hold ends without a reload and the changes are pushed.
+  When the rows that moved have to replace the copy, nothing is written under the open page: the copy stays held (`moved`), and the notice asks for the reload.
+  When the answer is `pending` or `issuer`, that hold takes over.
+- **`pending` and `issuer`** have no timer: the copy stays held until the page is loaded again, and **Check again** asks the server and reloads the page once the answer is `ready`.
+- A push answered 409 `STORAGE_OWNER_PENDING` or `STORAGE_OWNER_ISSUER` holds the copy of an open page the same way and is not retried.
+- **Every offer was refused:** nothing comes back, so what was made meanwhile is saved at the next load.
+  One line, shown once in a browser, says which key belongs to another account.
+- **Sign-out:** with `pending`, `issuer` or `moved` nothing is pushed and the copy is cleared, the changes made meanwhile with it.
+  `libredb_owner_hold` records these three in the copy, for a sign-out on an admin page, which has no sync to ask.
+  With no answer from the server the changes are kept for this account, as after a push that did not land.
+- **A different account** clears the copy and both records.
+
 ### The Browser Copy Belongs to the Signed-In Account
 
-In server mode the browser copy is bound to the account that signed in: `libredb_workspace_owner` holds its username, and it is compared with `GET /api/auth/me` before any page reads the copy.
+In server mode the browser copy is bound to the account that signed in: `libredb_workspace_owner` names it, and it is compared with `GET /api/auth/me` before any page reads the copy.
+The name is the username in local mode, and the identity provider's subject with its issuer wherever the session carries one (OIDC and OpenShift sign-in, and governance), because two people can share a username there.
+A copy an earlier release kept under an OIDC user's username is cleared at the first sign-in after the upgrade, open editor tabs and unsaved drafts included, and the user's rows are pulled from the server again.
 Every page that reads it (the editor, the admin dashboard and the monitoring page) renders inside `WorkspaceOwnerGate`, which runs that check first; the lifecycle above runs it again when it starts, before anything is migrated or pulled, and from then on every request names the owner (see below).
 The settings pages (`/settings/mcp`, `/settings/authenticator`) do not read the copy but render inside the gate too, because a sign-in can land on them, and the gate records the owner there.
 While the check runs, those pages show a loading indicator; when the signed-in account cannot be read, they show a message instead of the copy.
 They show it too when `GET /api/storage/config` cannot be read and the copy carries an owner or the migration flag, both written only in server mode; a copy with neither renders as it is, so local mode does not change.
-The copy is every synced collection, the editor tabs (never stored on the server), the object-source drafts, the agent thread hint, the names of the collections a sign-out could not push, the migration flag and the owner key itself; per-browser preferences such as the theme and line numbers are not part of it.
+The copy is every synced collection, the editor tabs (never stored on the server), the object-source drafts, the agent thread hint, the names of the collections a sign-out could not push, the record that the copy is held, the name of the move it was pulled after, the migration flag and the owner key itself; per-browser preferences such as the theme and line numbers are not part of it.
 `clearAccountWorkspace()` in `src/lib/storage/local-storage.ts` holds that list.
 
 - **Same account:** the copy is kept, the collections a sign-out could not push are pushed, and the pull overwrites each collection the server holds, except one still waiting to be pushed; a collection the server does not hold yet stays local.
@@ -1808,7 +2262,8 @@ In local mode none of this runs: the browser copy is the only copy, it stays on 
 
 - If `/api/storage/config` fails → stays in localStorage-only mode, unless the browser copy carries `libredb_workspace_owner` or `libredb_server_migrated`: then the pages that read the copy show a message instead of it, because the copy may belong to a different account
 - If push fails → logs a warning in the browser console, sets `syncError`, does **not** block the UI.
-  No component renders `syncError`, so the user sees nothing: the change stays in this browser's `localStorage`, and the hook pushes it again after 1 second, doubling up to 30 seconds, while the page is open, a refused write (`400`) included.
+  The editor shows it above its main area as "Changes could not be saved.", and the change stays in this browser's `localStorage`.
+  A 5xx, 401, 408 or 429 is pushed again after 1 second, doubling up to 30 seconds, while the page is open; any other refusal, a `400` included, is not sent again until that collection changes.
   The operator reads the server log: a refused connections write logs `Connection write refused` with the list index and the field, and any other failure logs as its error does.
 - Components always read from `localStorage`, no loading states for storage
 
@@ -1820,13 +2275,15 @@ When a user first enables server mode (or a new user logs in for the first time)
 
 ```
 1. Hook detects serverMode = true
-2. Reads the signed-in username (GET /api/auth/me), clears a browser copy that belongs to another account, and sets 'libredb_workspace_owner' to the username
+2. Reads the signed-in account (GET /api/auth/me), clears a browser copy that belongs to another account, and sets 'libredb_workspace_owner' to the signed-in one
 3. Checks localStorage('libredb_server_migrated') flag
 4. If not migrated:
    a. Reads whichever of the 13 collections exist in localStorage (a fresh browser with none simply sets the flag and skips)
    b. POST /api/storage/migrate with the collected payload
    c. Server calls provider.mergeData(): upserts each collection as a whole blob in one transaction
    d. Sets 'libredb_server_migrated' flag in localStorage
+   Steps 3 and 4 wait until GET /api/storage/owner answers that no saved work of the user waits for a decision,
+   and do not run when saved work that came back replaces the copy
 5. Pull: GET /api/storage → overwrite localStorage with server data, unless a sign-out cleared the copy while the pull was out
 6. Subsequent mutations sync normally via push
 ```
@@ -1848,6 +2305,7 @@ This ensures existing localStorage data is preserved when transitioning to serve
 | `STORAGE_PROVIDER` | `local` | No | Storage backend: `local`, `sqlite`, or `postgres` |
 | `STORAGE_SQLITE_PATH` | `./data/libredb-storage.db` | No | Path to SQLite database file |
 | `STORAGE_POSTGRES_URL` | none | If `postgres` | PostgreSQL connection string (`sslmode=disable` local, `sslmode=require` cloud) |
+| `STORAGE_LEGACY_OWNER_PROOF` | unset | No | With OIDC sign-in, which email claim moves the rows of an earlier release at sign-in: `verified-email` or `email` ([Rows filed under an earlier key](#rows-filed-under-an-earlier-key)) |
 
 ### Why Not `NEXT_PUBLIC_*`?
 
@@ -1871,19 +2329,92 @@ Every row in `user_storage` is scoped by `user_id`:
 (user@libredb.org,  connections) → [{"id":"c2", "name":"Dev DB"...}]
 ```
 
-- `user_id` = JWT session `username` (email address), or under governance `sub:` followed by the identity provider's subject ([Governance Mode](#governance-mode))
+- In local mode `user_id` is the JWT session's `username`, the account's email address.
+- In every other mode it is `sub:` followed by the identity provider's subject: [OIDC Users](#oidc-users), [Governance Mode](#governance-mode) and [OPENSHIFT.md](./OPENSHIFT.md).
 - **Client never sends `user_id`**: server always extracts from JWT cookie
-- Every query includes `WHERE user_id = $username`, no cross-user access possible
+- Every query includes `WHERE user_id = ...` with that key
 
 ### Authentication
 
 - `/api/storage/config` is **public**: returns only `{ provider, serverMode }`, no sensitive data
-- All other `/api/storage/*` routes require a valid JWT session via `getSession()`
+- All other `/api/storage/*` routes require a valid JWT session through `guardRoute()`
 - Unauthorized requests receive `401 Unauthorized`
+
+### Connections the server opens for their owner
+
+While `LIBREDB_AI_ON_USER_CONNECTIONS` is on, the server opens a user's stored connection on that user's behalf on any route that names it by its id `own:<id>` ([AGENT.md](./AGENT.md), [MCP.md](./MCP.md#a-users-own-connections)).
+Agent, Plan and MCP name it that way; the editor does not, and keeps sending the connection record from the browser.
+The server reads the row of the owner key derived from the verified session, MCP token or run, never from the request, so no one, an admin included, opens another user's connection.
+The record is checked as a connection a request supplies is, and opened without the members only the operator's seed file grants.
+A secret the read left out (see [Where a sealed value opens](#where-a-sealed-value-opens)) refuses the connection with a sentence naming the field, so it is never opened with a field missing: the owner enters that field again in the connection dialog and saves.
 
 ### OIDC Users
 
-OIDC users (Auth0, Keycloak, Okta, Azure AD) have their email claim, else their `preferred_username`, mapped to the same `username` field used as `user_id`, under the rule in [OIDC.md](./OIDC.md#session-identity). See [OIDC.md](./OIDC.md) for SSO configuration; it pairs well with server storage for team deployments.
+With `NEXT_PUBLIC_AUTH_PROVIDER=oidc` every row is filed under `sub:` followed by the session's `idpSubject`, the provider's subject for the user ([OIDC.md](./OIDC.md#session-identity)).
+The email and `preferred_username` name the user on screen and in the audit trail, and never their rows, so a changed email keeps the same rows and an email given to someone else opens none.
+
+A subject is unique only within its issuer.
+A session whose `idpIssuer` is not `OIDC_ISSUER`, as a multi-tenant provider endpoint allows, signs in but gets no server storage: the storage routes answer 409 `STORAGE_OWNER_ISSUER`.
+Set `OIDC_ISSUER` to the issuer the users' tokens carry.
+
+The subject must stay the same for a user.
+Before you recreate the provider's client or change how it builds subjects, note that a new subject is a new user here and starts with nothing.
+
+### Rows filed under an earlier key
+
+Studio 2.3.0 and earlier filed an OIDC user's rows under the email, the `preferred_username` or the bare subject, and a deployment that moved from local accounts has rows under their emails.
+Nothing in the store says which subject wrote them, so Studio serves such a row to nobody until it is confirmed whose it is.
+
+At each sign-in Studio looks at the keys the ID token names, and offers for each that has rows, unless the user already has rows of their own:
+
+| The key is the token's | Evidence | Moves at sign-in |
+|---|---|---|
+| `sub` | `subject` | Yes |
+| `email`, marked verified | `verified-email` | With `STORAGE_LEGACY_OWNER_PROOF=verified-email` or `email` |
+| `email`, with no `email_verified` | `email` | With `STORAGE_LEGACY_OWNER_PROOF=email` |
+| `email`, marked unverified | `unverified-email` | No |
+| `preferred_username` | `username` | No |
+
+- A key two claims name is offered once, on the stronger evidence, the first in the table.
+- Nothing moves at sign-in when another user offered for the same key too, or when the user has more than one open offer: an administrator decides those.
+- Set `STORAGE_LEGACY_OWNER_PROOF` only when the provider never gives an address to another person, and use `email` only when every address it sends is one it controls.
+  Any other value stops the start, and so does the variable where no sign-in reads it: without OIDC sign-in, without a server store, or under governance.
+
+While an offer is open and none of the user's has moved, the storage routes answer that user 409 `STORAGE_OWNER_PENDING`, reading and writing nothing, because a move never merges rows.
+`GET /api/storage/owner` tells them which keys they wait for, and the editor shows it and works on the browser copy alone ([While saved work waits for a decision](#while-saved-work-waits-for-a-decision)).
+
+An administrator decides under **Admin, Storage owners**, or with `/api/admin/storage-owners` ([API Routes](#8-api-routes)).
+The tab is shown only where earlier keys are decided, and the Overview shows how many keys wait.
+It lists each key with what is saved under it, who signed in with it and what that proves:
+
+| Evidence | Shown as | Why |
+|---|---|---|
+| `subject` | Strong evidence | The key is the user's own id at the provider |
+| `verified-email` | Some evidence | The provider does not say who had the address before |
+| `email` | Weak evidence | The provider does not say whether the address is verified |
+| `unverified-email` | Proves nothing | Anyone may have entered the address |
+| `username` | Proves nothing | Users can often choose it |
+
+Each decision is confirmed first, since none can be undone:
+
+- **Approve** files the key's rows under one user who offered, and refuses every other offer for it.
+- **Approve all uncontested** does it for each key that one user alone ever offered for, when that user waits for no other key.
+- **Approve without the unreadable values** is for a move that was blocked because a credential does not open, such as after a key change: restore the key and approve again, or approve this way and have the user enter those credentials again.
+- **Reject** ends one user's offer; with no offer left open that user starts with nothing.
+- **Delete** removes the rows of a key no open offer is on, after the key is typed.
+
+Confirm with the person before you approve: the evidence says what the token claimed, not who wrote the rows.
+Each decision, and each move at sign-in, is a `storage_owner_claim` event in the audit trail, with the earlier key, the subject's key and what was left out.
+
+**Upgrading.**
+Stop every server of the earlier release before this one starts, since it keeps writing under the earlier keys.
+Every OIDC user is signed out once, because a session from before carries no sign of the offer (`ownerRule`), and signs in again.
+A server that stops during a sign-in leaves at most an open offer and no session, and the next sign-in settles it.
+Rows an earlier release writes under a key that already moved are offered to nobody; the list shows the key as `reappeared`, and they can only be deleted.
+Going back to 2.3.0 or earlier, a user whose rows moved finds an empty workspace there ([The owner claims table](#the-owner-claims-table)), so take a backup first.
+
+Native clients that sign in with an access token are filed under the same subject.
+Such a request makes no offer, so let a user with earlier rows sign in on the web once before the client writes.
 
 ### Governance Mode
 
@@ -1897,13 +2428,12 @@ Studio files every row under `sub:` followed by the session's `idpSubject`, the 
 
 - The subject is the key a control plane writes the user's grants under, and it stays when the email changes.
   So a later email change does not move a user's storage: the next sign-in reads and writes the same rows.
-- The username keeps its other uses: display, rate limiting and the owner of the browser copy, so the `X-LibreDB-Workspace-Owner` header still names it ([The Browser Copy Belongs to the Signed-In Account](#the-browser-copy-belongs-to-the-signed-in-account)).
-  After an email change the next sign-in finds a copy owned by the old address, clears it, and pulls the same rows from the server again.
+- The username is for display only.
+  The owner of the browser copy and of everything else kept per user is the subject with its issuer ([The Browser Copy Belongs to the Signed-In Account](#the-browser-copy-belongs-to-the-signed-in-account)), so the copy stays after an email change too.
 - The prefix keeps subjects apart from usernames.
   Rows a store filed under a username before governance was switched on stay under that username, and governance mode neither reads nor moves them.
 - Under governance sign-in refuses a session without a subject, and a storage route that meets one answers 500 rather than file rows under the username.
-- `src/lib/storage/owner-key.ts` builds the key.
-  Without governance it is the username exactly as before, also for an OIDC session that carries a subject.
+- `src/lib/storage/owner-key.ts` builds the key, the same one OIDC sign-in uses without governance.
 
 ### Accounts
 
@@ -1997,47 +2527,22 @@ To add a new storage backend (e.g., MySQL, DynamoDB):
 
 ### Step 1: Implement the Interface
 
-Create `src/lib/storage/providers/your-provider.ts`:
-
-```typescript
-import type { SealableStorageProvider, StorageData, StorageCollection } from '../types';
-
-export class YourStorageProvider implements SealableStorageProvider {
-  async initialize(): Promise<void> { /* create table */ }
-  async getAllData(userId: string): Promise<Partial<StorageData>> { /* ... */ }
-  async getCollection<K extends StorageCollection>(
-    userId: string, collection: K
-  ): Promise<StorageData[K] | null> { /* ... */ }
-  async setCollection<K extends StorageCollection>(
-    userId: string, collection: K, data: StorageData[K]
-  ): Promise<void> { /* upsert */ }
-  async mergeData(
-    userId: string, data: Partial<StorageData>
-  ): Promise<void> { /* batch upsert in transaction */ }
-  async mergeOverStoredConnections(
-    userId: string, data: Omit<Partial<StorageData>, 'connections'>,
-    connections: (stored: string | null) => DatabaseConnection[]
-  ): Promise<void> { /* read the connections row under the write lock, then batch upsert, in one transaction */ }
-  async isHealthy(): Promise<boolean> { /* SELECT 1 */ }
-  async close(): Promise<void> { /* cleanup */ }
-}
-```
+Create `src/lib/storage/providers/your-provider.ts` with a class that implements every method of `SealableStorageProvider` listed in [Provider Interface](#71-provider-interface), the account, passkey and re-seal methods included.
+`src/lib/storage/providers/sqlite.ts` is the model.
 
 ### Step 2: Register in Factory
 
-Update `src/lib/storage/factory.ts`:
+Add the type to `StorageProviderType` and to `getStorageProviderType()` in `src/lib/storage/provider-type.ts`, then add its `case` to `getStorageProvider()` in `src/lib/storage/factory.ts`:
 
 ```typescript
-// Add to StorageProviderType
-type StorageProviderType = 'local' | 'sqlite' | 'postgres' | 'your-provider';
-
-// Add dynamic import in getStorageProvider()
-case 'your-provider': {
-  const { YourStorageProvider } = await import('./providers/your-provider');
-  instance = new YourStorageProvider(process.env.STORAGE_YOUR_URL!);
+case "your-provider": {
+  const { YourStorageProvider } = await import("./providers/your-provider");
+  _provider = withCredentialEncryption(new YourStorageProvider());
   break;
 }
 ```
+
+The provider reads its own environment variable, and `withCredentialEncryption` is where stored credentials are sealed, so every registration goes through it.
 
 ### Step 3: Add Tests
 

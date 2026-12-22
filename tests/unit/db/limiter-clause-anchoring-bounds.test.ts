@@ -16,8 +16,7 @@
  *
  * Each case answers whether the limiter gave the statement as written with the bound appended after it, the
  * answer a statement gets where no declared clause matches it, and the answer's tail.
- * tests/unit/db/query-limiter.test.ts and tests/unit/db/bounded-limiter.test.ts hold every shipped clause's answers, in
- * the test process.
+ * tests/unit/db/query-limiter.test.ts holds every shipped clause's answers, in the test process.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import path from "node:path";
@@ -25,6 +24,7 @@ import { readFileSync } from "node:fs";
 import type { grammarFromFacts } from "@/lib/db/sql-grammar";
 import type { applyLimitUnderGrammar } from "@/lib/db/utils/query-limiter";
 import { type BoundedChild, boundedChild } from "../../helpers/bounded-node-child";
+import { sdkFixtureFile } from "../../helpers/sdk-files";
 
 interface ChildDeps {
   readonly applyLimitUnderGrammar: typeof applyLimitUnderGrammar;
@@ -41,15 +41,7 @@ interface ClauseReport {
 const SOURCE = path.join(import.meta.dir, "..", "..", "..", "src");
 
 /** The SDK's minimal manifest, whose engine's grammar facts each child plants its clause in. */
-const MINIMAL_MANIFEST = path.join(
-  SOURCE,
-  "..",
-  "packages",
-  "provider-sdk",
-  "tests",
-  "fixtures",
-  "minimal-manifest.json",
-);
+const MINIMAL_MANIFEST = sdkFixtureFile("minimal-manifest.json");
 
 /** A data module of the minimal manifest's grammar facts with `source` as its one trailing limit clause, flags `i`. */
 function plantedFacts(source: string): string {

@@ -1,14 +1,14 @@
 import {
   BATCH_MAX_BYTES,
   type Column,
-  deadlineSignal,
   type ExecuteAnswer,
   type ExecuteRequest,
   PAGE_MAX_BYTES,
   type PageBound,
   type PumpLimits,
 } from "@libredb/provider-sdk/calls";
-import { contextOn, hostPorts } from "@/lib/api/editor-query";
+import { hostPorts, withCallContext } from "@/lib/api/editor-query";
+import { rowsHeldWithTexts } from "@/lib/api/json-texts";
 import { isPackageFailure, packageStatementFailure, packageWarnings } from "@/lib/api/package-errors";
 import { markedCall, type ReadOnlyStatementTarget, readOnlyPageResult } from "@/lib/api/session-target";
 import { markNotSent, QueryError, StudioTimeBudgetRefusal } from "@/lib/db/errors";
@@ -22,7 +22,7 @@ import { type BudgetView, budgetRefusalError, budgetStopError } from "@/lib/prov
 import type { HostCore } from "@/lib/provider-host/core/host-core";
 import { hostCore } from "@/lib/provider-host/instance";
 import { packageReadAllowance } from "@/lib/provider-host/package-read-allowance";
-import type { QueryResult } from "@/lib/types";
+import type { JsonCellText, QueryResult } from "@/lib/types";
 
 /*
  * THE AGENT'S, THE HAND-OVER'S AND MCP'S STATEMENTS ON THE PROVIDER HOST CORE.
@@ -254,16 +254,18 @@ async function readOnlySessionPage(
   let record: Awaited<ReturnType<HostCore["executeCall"]>>;
   try {
     record = await markedCall(target, () =>
-      core.executeCall(
-        session,
-        request,
-        {
-          ...contextOn(deadline, deadlineSignal(deadline, call.caller), target.env, target.socketEgress),
-          // The run's or the call's ledger, as a host service.
-          ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
-        },
-        pumpLimits,
-        hostPorts(call.route),
+      withCallContext(deadline, call.caller, target, (ctx) =>
+        core.executeCall(
+          session,
+          request,
+          {
+            ...ctx,
+            // The run's or the call's ledger, as a host service.
+            ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
+          },
+          pumpLimits,
+          hostPorts(call.route),
+        ),
       ),
     );
   } catch (error) {
@@ -288,7 +290,22 @@ async function readOnlySessionPage(
         : packageWarnings("execute", record.warnings, scrub, call.route);
     // Studio answers whether it applied a page it wrote, never the package's word for it.
     const pageApplied = sent.pageApplied ?? record.pageApplied;
-    return { result: warnings.length === 0 ? result : { ...result, warnings }, pageApplied };
+    const maxBytes = Math.min(budget.maxResultBytes, PAGE_MAX_BYTES);
+    let jsonTexts: readonly JsonCellText[];
+    try {
+      // The model, MCP and the library's `queryReadOnly` read this answer too and show no text, so it does not say
+      // where its documents go without theirs.
+      ({ jsonTexts } = rowsHeldWithTexts(record, result.rows.length, maxBytes, false));
+    } catch (error) {
+      // The package makes each text as it is walked, so it can fail here as it can in its execute.
+      throw packageAnswer(error);
+    }
+    const answered = {
+      ...result,
+      ...(jsonTexts.length > 0 && { jsonTexts }),
+      ...(warnings.length > 0 && { warnings }),
+    };
+    return { result: answered, pageApplied };
   } finally {
     record.release();
   }

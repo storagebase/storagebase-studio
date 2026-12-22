@@ -4,6 +4,7 @@ import { isStudioFailure, packageFailureAnswer } from "@/lib/api/package-errors"
 import { DatabaseConfigError, FacetNotOfferedError } from "@/lib/db/errors";
 import { errorOutcome } from "@/lib/db/error-record";
 import type { ProviderTextScrub } from "@/lib/db/operations/provider-text";
+import type { ServerLevel } from "@libredb/provider-sdk/manifest";
 import type { CachedSession } from "@/lib/db/factory";
 import type { EngineConnection, EngineRecord } from "@/lib/db/server-catalog";
 import type { MaintenanceDeclaration } from "@/lib/db/types";
@@ -12,6 +13,11 @@ import type { DatabaseConnection } from "@/lib/types";
 /** The editor cache's entries by connection id and frame, as `findCachedEditorEntry` reads them, and each lookup. */
 const cachedEntries = new Map<string, CachedSession>();
 const lookups: string[][] = [];
+/**
+ * The editor cache's catalog sessions by connection id and frame, as `findCachedCatalogEntries` answers them, each
+ * with its catalog and the server level it was opened at; each lookup is recorded in `lookups` with a "catalogs" mark.
+ */
+const cachedCatalogs = new Map<string, { catalog: string; level: ServerLevel; entry: CachedSession }[]>();
 /** Every open of an editor session, as `getOrCreateEditorSession` receives it, and the entry the case sets it to answer. */
 const openedEditor: { connection: EngineConnection; engine: EngineRecord; context: unknown; rest: unknown[] }[] = [];
 let editorEntry: CachedSession;
@@ -23,6 +29,9 @@ const openedMetadataSessions: {
   rest: unknown[];
 }[] = [];
 let metadataEntry: CachedSession;
+/** Every lookup of an open metadata session, as `findCachedMetadataEntry` receives it, and the entry it answers. */
+const metadataLookups: { connection: EngineConnection; engine: EngineRecord; context: unknown }[] = [];
+let foundMetadataEntry: CachedSession | null = null;
 /**
  * Every open of a catalog's session, as `getOrCreateCatalogSession` receives it, answering the entry the case sets. A
  * server-level connection's tree and source targets, rooted on its server session, are read over a planted package
@@ -55,9 +64,13 @@ mock.module("@/lib/db/factory", () => ({
     openedMetadataSessions.push({ connection, engine, context, rest });
     return metadataEntry;
   },
-  findCachedEditorEntry: (connectionId: string, frame: string, catalog?: string) => {
-    lookups.push(catalog === undefined ? [connectionId, frame] : [connectionId, frame, catalog]);
-    return cachedEntries.get([connectionId, frame, ...(catalog === undefined ? [] : [catalog])].join("\u0000")) ?? null;
+  findCachedMetadataEntry: async (connection: EngineConnection, engine: EngineRecord, context: unknown) => {
+    metadataLookups.push({ connection, engine, context });
+    return foundMetadataEntry;
+  },
+  findCachedEditorEntry: (connectionId: string, frame: string) => {
+    lookups.push([connectionId, frame]);
+    return cachedEntries.get(`${connectionId}\u0000${frame}`) ?? null;
   },
   getOrCreateCatalogSession: async (
     connection: EngineConnection,
@@ -72,8 +85,9 @@ mock.module("@/lib/db/factory", () => ({
     throw new Error("getOrCreateServerSession is not read by this suite");
   },
   // The cancel's targets are read over a planted package (tests/api/db/objects/server-level-catalogs.test.ts).
-  findCachedCatalogEntries: () => {
-    throw new Error("findCachedCatalogEntries is not read by this suite");
+  findCachedCatalogEntries: (connectionId: string, frame: string) => {
+    lookups.push(["catalogs", connectionId, frame]);
+    return cachedCatalogs.get(`${connectionId}\u0000${frame}`) ?? [];
   },
   getOrCreateEditorSession: async (
     connection: EngineConnection,
@@ -96,6 +110,7 @@ const {
   metadataMaintenanceOpening,
   metadataMonitoringTarget,
   metadataTreeTarget,
+  openMetadataMonitoringTarget,
   readOnlyStatementSession,
 } = await import("@/lib/api/editor-provider");
 
@@ -199,10 +214,13 @@ describe("editorTarget", () => {
 
 /** The request fields of the editor's routes a record may not offer, refused by name before any open. */
 describe("assertEditorFieldsOffered", () => {
+  /** The plan offer of a record that offers a plan: asked by request. */
+  const PLAN = { asked: "request", background: false, liveEstimate: false } as const;
   const offering = (offers: Partial<EngineRecord["offers"]>) =>
     ({
       id: "acmefields",
       grants: { serverLevelAtCatalogChoice: null },
+      plan: offers.explain === true ? PLAN : null,
       offers: {
         explain: false,
         database: false,
@@ -276,6 +294,12 @@ describe("assertEditorFieldsOffered", () => {
     // A malformed catalog is read first, so its 400 comes before any field's refusal.
     expect(refusalOf(NOTHING, { explain: true, catalog: 7 })).toBeInstanceOf(DatabaseConfigError);
     expect(refusalOf(EVERYTHING, { catalog: 7 })).toBeInstanceOf(DatabaseConfigError);
+  });
+
+  test("hands back the record's plan offer for a request that asks a plan, and none for one that asks none", () => {
+    expect(assertEditorFieldsOffered(EVERYTHING, request({ explain: true }))).toBe(PLAN);
+    expect(assertEditorFieldsOffered(EVERYTHING, request({}))).toBeNull();
+    expect(assertEditorFieldsOffered(NOTHING, request({}))).toBeNull();
   });
 
   test("refuses an editor statement on a record that offers none, before every field, by name and not-sent", () => {
@@ -450,6 +474,39 @@ describe("the monitoring openers", () => {
       [packageConnection, ["shop"]],
     ]);
     expect([openedMetadataSessions, openedEditor]).toEqual([[], []]);
+  });
+});
+
+describe("openMetadataMonitoringTarget (#3534)", () => {
+  const packageEngine = packageRecord("acmemon");
+  const packageConnection = { id: "p", name: "p", type: "acmemon", queryTimeout: 1234 } as unknown as EngineConnection;
+
+  test("answers null where the connection's metadata session is not open, and opens none", async () => {
+    metadataLookups.length = 0;
+    openedMetadataSessions.length = 0;
+    foundMetadataEntry = null;
+    expect(await openMetadataMonitoringTarget(session("admin"), packageConnection, packageEngine)).toBe(null);
+    expect(metadataLookups.map((lookup) => [lookup.connection, lookup.engine])).toEqual([
+      [packageConnection, packageEngine],
+    ]);
+    expect(openedMetadataSessions).toEqual([]);
+  });
+
+  test("reads an open session as the metadata target does, counting its call as running and leaving its idle clock alone", async () => {
+    const packageSession = { calls: { maintenance: { run: "not-offered" } }, marker: randomUUID() };
+    const env = { marker: randomUUID() };
+    const entry = { opened: { session: packageSession, env }, running: 0, lastUsed: 7 } as unknown as CachedSession;
+    foundMetadataEntry = entry;
+    openedMetadataSessions.length = 0;
+    const target = await openMetadataMonitoringTarget(session("admin"), packageConnection, packageEngine);
+    if (target === null) throw new Error("an open session answered no target");
+    expect([target.session as unknown, target.env as unknown, target.timeout()]).toEqual([packageSession, env, 1234]);
+
+    target.started();
+    expect([entry.running, entry.lastUsed]).toEqual([1, 7]);
+    target.ended(undefined);
+    expect([entry.running, entry.lastUsed]).toEqual([0, 7]);
+    expect(openedMetadataSessions).toEqual([]);
   });
 });
 
@@ -643,18 +700,21 @@ describe("cachedEditorConsoleTarget", () => {
 
   test("a catalog names the entry of that catalog's session under the frame", async () => {
     cachedEntries.clear();
+    cachedCatalogs.clear();
     lookups.length = 0;
     const own = sessionEntry();
     const catalog = sessionEntry();
     cachedEntries.set(`${packageConnection.id}\u0000package-frame`, own.entry);
-    cachedEntries.set(`${packageConnection.id}\u0000package-frame\u0000shop`, catalog.entry);
+    cachedCatalogs.set(`${packageConnection.id}\u0000package-frame`, [
+      { catalog: "shop", level: DATABASE_SERVER_LEVEL, entry: catalog.entry },
+    ]);
 
     const target = await cachedEditorConsoleTarget(packageConnection, "package-frame", "shop");
     expect(target?.session as unknown).toBe(catalog.packageSession);
     expect(await cachedEditorConsoleTarget(packageConnection, "package-frame", "crm")).toBeNull();
     expect(lookups).toEqual([
-      [packageConnection.id, "package-frame", "shop"],
-      [packageConnection.id, "package-frame", "crm"],
+      ["catalogs", packageConnection.id, "package-frame"],
+      ["catalogs", packageConnection.id, "package-frame"],
     ]);
   });
 });

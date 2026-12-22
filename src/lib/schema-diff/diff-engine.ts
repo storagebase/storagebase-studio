@@ -2,6 +2,7 @@ import type { ColumnSchema, IndexSchema, ForeignKeySchema } from "@/lib/types";
 import { displayedColumnType, type StoredObject } from "@/lib/db/detailed-object";
 import { resolveObjectAddress } from "@/lib/db/object-address";
 import { objectPathLabel, pathKey } from "@/lib/db/object-path";
+import { normalizedType } from "./normalized-type";
 import type { SchemaDiff, TableDiff, ColumnDiff, IndexDiff, ForeignKeyDiff } from "./types";
 
 /**
@@ -25,10 +26,10 @@ function comparedTypes(
 ): { changed: boolean; source: string; target: string } {
   const written = displayedColumnType(target);
   if (source.declaredType !== undefined && target.declaredType !== undefined) {
-    const changed = source.declaredType.toLowerCase() !== target.declaredType.toLowerCase();
+    const changed = normalizedType(source.declaredType) !== normalizedType(target.declaredType);
     return { changed, source: source.declaredType, target: written };
   }
-  const changed = source.type.toLowerCase() !== target.type.toLowerCase();
+  const changed = normalizedType(source.type) !== normalizedType(target.type);
   return { changed, source: source.type === target.type ? written : displayedColumnType(source), target: written };
 }
 

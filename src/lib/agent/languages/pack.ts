@@ -13,12 +13,15 @@ import type { PlanStatementIdentifiers } from "../plan-statement";
 import type { AgentStatisticsReading } from "../schema-stats";
 import type { AgentProfileComposition, AgentProfileDepth } from "../table-profile";
 import type { AgentPlanSummary } from "@libredb/provider-sdk/agent";
+import type { ComposedAgentCuratedReading } from "@libredb/provider-sdk/manifest";
 import type { z } from "zod";
 import type {
+  AgentCoreToolName,
   AgentOperationId,
   AgentRecommendationOutcome,
   AgentTableProfileOutcome,
   AgentToolContext,
+  AgentRecommendChangeDefinition,
   AgentToolDefinition,
   AgentToolName,
   AgentToolOutcome,
@@ -206,8 +209,8 @@ export interface ShortfallAdvice {
 }
 
 /**
- * What the run holds and calls things, as a shortfall notice needs it: the plans it inspected, oldest first, whether it
- * is offered `compare_plans` at all, and what its language calls one unit it sends.
+ * What the run holds and calls things, as a shortfall notice needs it: the plans it inspected, oldest first, and what its
+ * language calls one unit it sends.
  */
 export interface ShortfallContext {
   readonly plans: readonly string[];
@@ -215,7 +218,6 @@ export interface ShortfallContext {
   /** The curated readings the run's engine offers agent mode, which the `no-reading` notice names. */
   readonly readings: readonly CuratedOperationKind[];
   readonly holdsPresentable: boolean;
-  readonly holdsCompare: boolean;
   readonly noun: string;
 }
 
@@ -225,6 +227,29 @@ export interface ShortfallContext {
  */
 export type ShortfallNotice = (table: string | undefined, context: ShortfallContext) => ShortfallAdvice | null;
 
+/**
+ * The definitions one workflow of a language replaces, by tool name; its `recommend_change`, where it replaces it,
+ * carries the card that reads a call of it.
+ */
+export type AgentToolOverrides = Readonly<
+  Partial<Record<Exclude<AgentCoreToolName, "recommend_change">, AgentToolDefinition>> & {
+    readonly recommend_change?: AgentRecommendChangeDefinition;
+  }
+>;
+
+/** The tool of a curated reading a declared language offers, carried as its definition, with the reading it reads. */
+export interface AgentOfferedReading {
+  readonly reading: ComposedAgentCuratedReading;
+  readonly definition: AgentToolDefinition;
+}
+
+/**
+ * One tool a workflow offers: Studio's own by its name, resolved through the workflow's overrides and Studio's record
+ * (`agentToolDefinition` in `tools.ts`), or a declared reading's, carried as its definition, so no offer looks a
+ * declared name up.
+ */
+export type AgentOfferedTool = AgentCoreToolName | AgentOfferedReading;
+
 /** What a language does on the server, below `tools.ts`. Reached through `languageServerPack` in `server.ts`. */
 export interface AgentLanguageServerPack {
   readonly adapter: AgentLanguageServerAdapter;
@@ -232,11 +257,17 @@ export interface AgentLanguageServerPack {
    * The tool definitions a workflow on this language replaces, keyed by workflow, because a language's tools are not
    * uniform across its workflows: one workflow of a command-line language may be offered a schema another is not.
    * Keyed rather than compared, so a later language or workflow registers its own row and no call site changes. Read
-   * by `agentToolDefinition` in `tools.ts`; a tool no row names is the core's own definition.
+   * by `agentToolDefinition` in `tools.ts`; a tool no row names is the core's own definition. A row's
+   * `recommend_change` carries the card that reads a call of it, the card this language offers in that workflow.
    */
-  readonly toolOverrides: Readonly<
-    Partial<Record<AgentRunWorkflowType, Readonly<Partial<Record<AgentToolName, AgentToolDefinition>>>>>
-  >;
+  readonly toolOverrides: Readonly<Partial<Record<AgentRunWorkflowType, AgentToolOverrides>>>;
+  /**
+   * The tools each workflow this language has a variant of offers, in the order they are sent, and no other workflow:
+   * the names its client variant's `tools` holds, built from the same rule, with a declared reading's tool carried as
+   * its definition. Read by `selectAgentTools` in `tools.ts`, which refuses a workflow the record does not hold; held
+   * equal to the client variants by `tests/unit/lib/agent/offered-tool-lists.test.ts`.
+   */
+  readonly workflowTools: Readonly<Partial<Record<AgentRunWorkflowType, readonly AgentOfferedTool[]>>>;
   /**
    * Tools only this language's workflows offer, which have no core definition to override. Merged into
    * `AGENT_TOOL_DEFINITIONS` through `LANGUAGE_BASE_DEFINITIONS` in `server.ts`, so a tool name is still defined once.
@@ -252,8 +283,6 @@ export interface AgentLanguageServerPack {
    * connection is, or undefined when the message names no foreign catalog. Absent for a language with no such mistake.
    */
   readonly catalogAdvice?: (message: string, engine: string) => string | undefined;
-  /** The card this language's `recommend_change` offers. Absent for a language that offers only the reference card. */
-  readonly recommendationCard?: AgentRecommendationCard;
   /** How an agent-mode run of this language is grounded in words its own tools can act on. */
   readonly grounding: AgentLanguageGrounding;
   /**
@@ -273,6 +302,17 @@ export interface AgentLanguageServerPack {
    * declared one whose text states none.
    */
   readonly writtenIn?: string;
+}
+
+/**
+ * A module language's server facet as its module states it: every member but `workflowTools`, which the registry
+ * (`server.ts`) takes from the module's client variants, whose tools are all Studio's own and named.
+ */
+export type AgentModuleServerPack = Omit<AgentLanguageServerPack, "workflowTools">;
+
+/** A module language's pack as its module states it, its server facet an `AgentModuleServerPack`. */
+export interface AgentModuleLanguagePack extends Omit<AgentLanguagePack, "server"> {
+  readonly server: AgentModuleServerPack;
 }
 
 /** A catalog arm: the selector it parses, and the read. `snapshot` is the inventory this run captured, or null. */
@@ -348,54 +388,6 @@ export type AgentFamilyShortfalls = { readonly sql: never };
 /** Every pack's verdict shortfall: a member of the core's `AgentGoalShortfall`, declared by its pack. */
 export type AgentPackShortfall = AgentFamilyShortfalls[keyof AgentFamilyShortfalls];
 
-/** What one family's workflow variants need of an engine beyond its language, by family. */
-export type AgentFamilyVariantRequirements = { readonly sql: never };
-
-/** Every pack's variant requirement: a member of the core's `AgentVariantRequirement`, declared by its pack. */
-export type AgentPackVariantRequirement = AgentFamilyVariantRequirements[keyof AgentFamilyVariantRequirements];
-
-/** What a pack states of one of its variant requirements: the engines it holds on, and the refusal where it does not. */
-export interface AgentVariantRequirementSpec {
-  readonly engines: readonly string[];
-  /** The refusal, naming what the engine lacks and both ways forward that remain. */
-  readonly sentence: string;
-}
-
-/**
- * The evidence events each family writes on the ledger, by family, each without its timestamp. `AgentRunEvent` in
- * `types.ts` holds every row here beside the core's own kinds, so a family's events are written once, in its pack, and
- * the core names none of them. Every one is narrative: it is written beside a step that settles on its own, so none
- * settles one.
- */
-export type AgentFamilyEvidenceEvents = { readonly sql: never };
-
-/** Every pack's evidence event, as the ledger stores it less its timestamp. */
-export type AgentPackEvidenceEvent = AgentFamilyEvidenceEvents[keyof AgentFamilyEvidenceEvents];
-
-/** What the timeline shows of one pack evidence event, all of it the app's own words. */
-export interface AgentEvidenceTimelineEntry {
-  readonly tone: "neutral" | "progress";
-  readonly headline: string;
-  readonly detail: string;
-  /** The artifact the event carries, so the rail can resolve a citation of it. */
-  readonly artifactId?: string;
-}
-
-/** What a pack declares of one of its evidence events, for the core readers that dispatch on its kind. */
-export interface AgentEvidenceEventSpec<Event> {
-  /** Whether the event carries an artifact this run produced, so a claim may cite it. */
-  readonly citable: boolean;
-  /** What the timeline shows for it. */
-  readonly timeline: (event: Event) => AgentEvidenceTimelineEntry;
-  /** The sentence a resumed run is told of it, so it does not read again what it already holds. */
-  readonly priorProgress: (event: Event) => string;
-}
-
-/** One declaration per kind of `Event`, total, so a kind a family adds does not compile until it is declared. */
-export type AgentEvidenceEventSpecs<Event extends { readonly kind: string }> = {
-  readonly [Kind in Event["kind"]]: AgentEvidenceEventSpec<Extract<Event, { readonly kind: Kind }>>;
-};
-
 /**
  * One verifier id's rule. A language's rules live in `<id>/verifiers.ts` and reach `goal-verifier.ts` only through
  * `LANGUAGE_GOAL_RULES` in `verifiers.ts`, keyed by the persisted id, so a resumed run is judged by its own id whatever
@@ -433,23 +425,18 @@ export type AgentPostureCopy = {
 
 /**
  * What a language contributes to the browser: data a client bundle may hold, with no server code behind it. A module
- * language's is reached in the browser through `languageClientPack` in `client.ts`, and read whole by
- * `agent-manifest.ts` through its projections; a language declared as data reaches the browser only as the agent rail
- * words its engine's catalog entry carries. The server reaches every one in its registry composed from the installed
+ * language's is reached in the browser through `languageClientPack` in `client.ts`, and its plan operation through
+ * `AGENT_PLAN_ESTIMATE_OPERATION` in `agent-manifest.ts`; a language declared as data reaches the browser only as the
+ * agent rail words its engine's catalog entry carries. The server reaches every one in its registry composed from the installed
  * catalog (`servedClientPacks` and `serverLanguageClientPack` in `server.ts`).
  */
 export interface AgentLanguageClientPack {
-  /** The words the run's sentences use: `AGENT_LANGUAGE_COPY` in `agent-manifest.ts` projects it. */
+  /** The words the run's sentences use. */
   readonly copy: AgentLanguageCopy;
-  /** The language's workflow variants: `AGENT_WORKFLOW_VARIANTS` in `agent-manifest.ts` projects it. */
+  /** The language's workflow variants. */
   readonly variants: Readonly<Partial<Record<AgentRunWorkflowType, AgentWorkflowVariant>>>;
   /** The operation the language's `inspect_plan` drives, or null with no plan to read: `AGENT_PLAN_ESTIMATE_OPERATION`. */
   readonly planEstimateOperation: AgentOperationId | null;
-  /**
-   * The evidence events the language writes, keyed by kind: `AGENT_EVIDENCE_EVENTS` in `client.ts` merges every
-   * language's, and holds the merge total over `AgentPackEvidenceEvent`.
-   */
-  readonly evidenceEvents: Readonly<Record<string, AgentEvidenceEventSpec<never>>>;
   /**
    * What the timeline says of each shortfall only this language's verifiers report: `AGENT_PACK_SHORTFALL_SENTENCES` in
    * `client.ts` merges every language's, total over `AgentPackShortfall`.
@@ -467,11 +454,6 @@ export interface AgentLanguageClientPack {
    * refusals, shortfalls and recorded cards in them. A module language states none: its words are the members above.
    */
   readonly readingWords?: ClientAgentReadingWords;
-  /**
-   * The requirements only this language's workflow variants name: `AGENT_PACK_REQUIREMENTS` in `client.ts` merges every
-   * language's, total over `AgentPackVariantRequirement`, and `agent-manifest.ts` reads the merge.
-   */
-  readonly requirements: Readonly<Record<string, AgentVariantRequirementSpec>>;
   /**
    * The words `posture.ts` renders for an agent-mode run in this language, and for plan mode where the shared plan
    * words are not true of it. Each arm answers an `AgentPostureCopy`; the tone and the headline are core's.
@@ -538,6 +520,11 @@ export interface AgentPlanReading {
   summarise(rows: readonly Record<string, unknown>[]): AgentPlanSummary;
 }
 
+/** A profile composition as the server dialect holds it: the declared one, and its engine's identifier writer. */
+export interface AgentServerProfileComposition extends AgentProfileComposition {
+  readonly quoteIdentifier: (name: string) => string;
+}
+
 /**
  * The members of a SQL engine's server facet that are bound to its dialect: each one a verified composition, or
  * `"unsupported"`, which the core refuses in its own words; the plan reading is a reading or `"unverified"`. Every SQL engine's dialect says one or the other for every
@@ -548,8 +535,11 @@ export interface SqlServerDialect {
   readonly catalogRead: AgentCatalogRead | Unsupported;
   /** The estimating plan request (`composeEstimatingExplain` in `composed-sql.ts`). */
   readonly planEstimate: AgentPlanEstimate | Unsupported;
-  /** The `profile_table` composition (`composeTableProfile` in `table-profile.ts`). */
-  readonly profileComposition: AgentProfileComposition | Unsupported;
+  /**
+   * The `profile_table` composition (`composeTableProfile` in `table-profile.ts`), with the identifier writer of the
+   * engine's SQL writing it quotes the table and its columns with.
+   */
+  readonly profileComposition: AgentServerProfileComposition | Unsupported;
   /** The statistics reading (`composeStatisticsAvailabilityProbe` in `composed-sql.ts`, `schema-stats.ts`). */
   readonly statistics: AgentStatisticsReading | Unsupported;
   /** The grounding capture's composed catalog read (`readInventory` in `context-snapshot.ts`). */

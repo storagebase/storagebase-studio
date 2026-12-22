@@ -36,20 +36,20 @@ const ALLOWED: readonly Allowance[] = [
     reason:
       "a free port for the server the script starts next; a collision fails that start with EADDRINUSE by name, never as a wrong answer",
   },
-  {
-    path: "packages/provider-netconf/tests/integration/netconf-node-ports.test.ts",
-    owner: "no text the peer sends reaches the answer > map callback",
-    reason: "the session dialed the peer before the close; the port only names the peer in the asserted message",
-  },
 ];
 
 const allowed = (finding: BindThenCloseFinding): boolean =>
   ALLOWED.some((allowance) => allowance.path === finding.path && allowance.owner === finding.owner);
 
-function findings(): BindThenCloseFinding[] {
-  return trackedFiles(ROOT)
-    .filter(inBindThenCloseScope)
-    .flatMap((path) => bindThenCloseFindings({ path, text: readFileSync(resolve(ROOT, path), "utf8") }));
+/** The findings of the files of `files` the guard's scope holds, by default every tracked file of the repository. */
+function findings(
+  files: readonly { readonly path: string; readonly text?: string }[] = trackedFiles(ROOT).map((path) => ({ path })),
+): BindThenCloseFinding[] {
+  return files
+    .filter(({ path }) => inBindThenCloseScope(path))
+    .flatMap(({ path, text }) =>
+      bindThenCloseFindings({ path, text: text ?? readFileSync(resolve(ROOT, path), "utf8") }),
+    );
 }
 
 describe("no bind-then-close port", () => {

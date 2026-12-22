@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { sessionPrincipal } from "@/lib/session-principal";
 import { persistedRunFacts, workflowAvailability } from "@/lib/agent/agent-manifest";
 import { admitAgentModel } from "@/lib/agent/capability-gate";
 import { isAgentRuntimeEnabled, isThreadContextEnabled } from "@/lib/agent/config";
@@ -13,6 +14,7 @@ import { threadContextMaxCharsFor } from "@/lib/agent/models";
 import { servedAvailabilityTables } from "@/lib/agent/languages/server";
 import { startRefusalSentence } from "@/lib/agent/posture";
 import { servedClientCatalog } from "@/lib/catalog/served-client-catalog";
+import { runActorOf } from "@/lib/agent/run-actor";
 import type { AgentRunStatusReport } from "@/lib/agent/run-service";
 import { AgentRunStoreError, AgentRunUnavailableError } from "@/lib/agent/run-store";
 import { driveAgentRun, getAgentRunService } from "@/lib/agent/runtime";
@@ -32,7 +34,7 @@ import {
 import { createErrorResponse } from "@/lib/api/errors";
 import { openWithinBudget } from "@/lib/api/editor-query";
 import { editorExecutionContext } from "@/lib/api/execution-context";
-import { catalogSessionConnection, servesCatalogSessions } from "@/lib/db/catalog-scope";
+import { catalogServerLevel, catalogSessionConnection } from "@/lib/db/catalog-scope";
 import { READ_ROOTS_REQUIRED_SENTENCE } from "@/lib/db/compatibility";
 import { admitCatalog } from "@/lib/db/factory";
 import { packageConnectBudget } from "@/lib/provider-host/open-context";
@@ -194,7 +196,7 @@ export async function GET(req: Request) {
 
   try {
     const service = await getAgentRunService();
-    const page = await service.listConversations(guard.session.username, { limit, cursor });
+    const page = await service.listConversations(sessionPrincipal(guard.session), { limit, cursor });
     return NextResponse.json({ conversations: page.conversations, nextCursor: page.nextCursor });
   } catch (error) {
     return createErrorResponse(error, { route: "api/agent/runs" });
@@ -424,7 +426,7 @@ export async function POST(req: Request) {
       ON A SERVER-LEVEL CONNECTION A RUN READS ONE DATABASE (#1530), named in `catalog` and
       decided here, once: the connection itself names none, and a run that walked every
       database on the server to ground itself would open a session in each. Required exactly
-      where the connection serves catalog sessions (`servesCatalogSessions`: its record grants
+      where the connection serves catalog sessions (`catalogServerLevel`: its record grants
       the server level, and it leaves the level's field empty and names no connection string), and refused on
       every other connection. The catalog is admitted on the server session's listing
       (`admitCatalog`) before the run exists, so a database the connection cannot open (one
@@ -433,22 +435,25 @@ export async function POST(req: Request) {
       the request's own signal: a client that leaves is answered 499 at once and an open past
       the budget 504, both not-sent, and no run is opened.
     */
-    const serverLevel = servesCatalogSessions(engine, connection);
-    if (serverLevel && catalog === undefined) {
+    const serverLevel = catalogServerLevel(engine, connection);
+    /** The connection the run reads through: the one naming `catalog` on a server-level connection, else its own. */
+    let runConnection = connection;
+    if (serverLevel !== null && catalog === undefined) {
       return badRequest(
         "This connection reaches every database on its server: name the database the run reads in catalog",
       );
     }
-    if (!serverLevel && catalog !== undefined) {
-      return badRequest(
-        "catalog names a database only on a connection that reaches a whole server, and this one names its own",
-      );
-    }
     if (catalog !== undefined) {
+      if (serverLevel === null) {
+        return badRequest(
+          "catalog names a database only on a connection that reaches a whole server, and this one names its own",
+        );
+      }
       const execution = editorExecutionContext(guard.session, connection);
       await openWithinBudget(req.signal, packageConnectBudget(engine), (wait) =>
         admitCatalog(connection, engine, execution, catalog, wait),
       );
+      runConnection = catalogSessionConnection(serverLevel, connection, catalog);
     }
 
     /*
@@ -459,10 +464,7 @@ export async function POST(req: Request) {
       read below for exactly that. The password is excluded by `connectionIdentity`
       itself, which is why this is that function and not a hash of the record.
     */
-    const connectionIdentityOfRun = connectionIdentity(
-      catalog === undefined ? connection : catalogSessionConnection(engine, connection, catalog),
-      engine.connection.agentIdentityFields,
-    );
+    const connectionIdentityOfRun = connectionIdentity(runConnection, engine.connection.agentIdentityFields);
 
     /*
       Before a run exists, not after one has failed. A model that cannot call tools
@@ -534,7 +536,7 @@ export async function POST(req: Request) {
           // run, and anyone else's run that is not theirs: its persisted actor decides,
           // so the 202 body tells no one else that such a run exists.
           if (error instanceof AgentRunUnavailableError) {
-            failed = error.actor.sessionId === guard.session.username ? "error" : "unavailable";
+            failed = error.actor.sessionId === sessionPrincipal(guard.session) ? "error" : "unavailable";
           } else if (error instanceof AgentRunStoreError && error.reasonCode === "INVALID_RUN_ID") {
             failed = "unavailable";
           } else {
@@ -544,7 +546,7 @@ export async function POST(req: Request) {
         if (
           failed === null &&
           (previous === null ||
-            previous.record.actor.sessionId !== guard.session.username ||
+            previous.record.actor.sessionId !== sessionPrincipal(guard.session) ||
             previous.record.connectionId !== connection.id ||
             !AGENT_TERMINAL_STATUSES.has(previous.record.status))
         ) {
@@ -595,7 +597,7 @@ export async function POST(req: Request) {
       // The connection's engine, and the language and the verifier the run was opened under,
       // the last two written only where they differ from what their absence reads as.
       ...persistedRunFacts(mode as AgentRunMode, requestedWorkflow, connection.type, availability),
-      actor: { sessionId: guard.session.username, role: guard.session.role },
+      actor: runActorOf(guard.session),
       connectionId: connection.id,
       // The database this run is ACTUALLY reading, written unconditionally - including
       // on a run whose conversation was just declined as `"repointed"`. That is what
@@ -611,9 +613,8 @@ export async function POST(req: Request) {
     // Driven in this process rather than over a loopback hop back through this
     // same middleware. The run's durability does not depend on this call
     // surviving: everything it does is written to the ledger first, so a drive
-    // that dies leaves a run that CAN be resumed — POST /api/agent/drive does
-    // exactly that, and the local resume sweep (#1000) now asks for one on its
-    // own, so a process that dies mid-run leaves it running only until the
+    // that dies leaves a run that CAN be resumed — the local resume sweep (#1000)
+    // asks for one on its own, so a process that dies mid-run leaves it running only until the
     // sweep's next pass finds it stale (backlog B9 for what that
     // still does not cover).
     void driveAgentRun(record.runId).catch((error: unknown) => {

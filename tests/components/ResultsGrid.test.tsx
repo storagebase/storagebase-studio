@@ -265,12 +265,13 @@ import { ResultsGrid, type CellChange } from "@/components/ResultsGrid";
 import { ResultsGridView } from "@/components/results-grid/ResultsGridView";
 import { type SqlSpanGrammar, spanGrammarOf } from "@/lib/sql/spans";
 import { DEFAULT_SQL_GRAMMAR } from "@libredb/provider-sdk/sql";
-import {
-  getContentFitColumnSize,
-  getHeaderFitColumnSize,
-  RESULT_COLUMN_RESIZE_MAX_SIZE,
-} from "@/components/results-grid/column-sizing";
+import { getContentFitColumnSize, RESULT_COLUMN_RESIZE_MAX_SIZE } from "@/components/results-grid/column-sizing";
+import { keepJsonTexts } from "@/lib/results/json-texts";
 import type { QueryResult } from "@/lib/types";
+
+/** The width a field's header alone needs: the content fit over no values. */
+const headerFit = (field: string, declaredType?: string, hasMarker = false): number =>
+  getContentFitColumnSize(field, declaredType, hasMarker, []);
 
 // ── Test data ───────────────────────────────────────────────────────────────
 
@@ -471,7 +472,7 @@ describe("ResultsGrid", () => {
     expect(findDesktopHeader(container, "id").style.width).toBe(
       `${getContentFitColumnSize("id", undefined, false, [longValue])}px`,
     );
-    expect(findDesktopHeader(container, "name").style.width).toBe(`${getHeaderFitColumnSize("name")}px`);
+    expect(findDesktopHeader(container, "name").style.width).toBe(`${headerFit("name")}px`);
 
     cleanup();
 
@@ -480,10 +481,8 @@ describe("ResultsGrid", () => {
       rows: [{ id: "1", name: "short" }],
     };
     const shortValueRender = render(React.createElement(ResultsGrid, { result: shortValueResult }));
-    expect(findDesktopHeader(shortValueRender.container, "id").style.width).toBe(`${getHeaderFitColumnSize("id")}px`);
-    expect(findDesktopHeader(shortValueRender.container, "name").style.width).toBe(
-      `${getHeaderFitColumnSize("name")}px`,
-    );
+    expect(findDesktopHeader(shortValueRender.container, "id").style.width).toBe(`${headerFit("id")}px`);
+    expect(findDesktopHeader(shortValueRender.container, "name").style.width).toBe(`${headerFit("name")}px`);
 
     const longField = "x".repeat(200);
     const longFieldRender = render(
@@ -1573,6 +1572,32 @@ describe("ResultsGrid", () => {
       expect(count()).toContain("0 filtered");
       fireEvent.change(input(), { target: { value: "zaba" } });
       expect(count()).toContain("0 filtered");
+    });
+
+    test("an array document is found by the number the grid shows and by its elements as before", () => {
+      const result = keepJsonTexts({
+        rows: [{ d: ["a", "b", 0.3333333333333333] }, { d: [0.3333333333333333] }, { d: { avg: 0.3333333333333333 } }],
+        fields: ["d"],
+        rowCount: 3,
+        executionTime: 1,
+        jsonTexts: [
+          { row: 0, column: 0, text: '["a", "b", 0.33333333333333333333]' },
+          { row: 2, column: 0, text: '{"avg": 0.33333333333333333333}' },
+        ],
+      });
+      const { container, getByTestId } = render(React.createElement(ResultsGrid, { result }));
+      fireEvent.click(getByTestId("view-table"));
+      fireEvent.click(container.querySelector('button[title="Filter column"]')!);
+      const found = (value: string) => {
+        fireEvent.change(container.querySelector('input[placeholder="Filter d..."]')!, { target: { value } });
+        return container.querySelector('[data-testid="filtered-count"]')?.textContent;
+      };
+
+      expect(found("0.33333333333333333333")).toContain("1 filtered");
+      expect(found("0.3333333333333333")).toContain("2 filtered");
+      expect(found("A,B")).toContain("1 filtered");
+      // No object document is found by its content, so the one with a text is not found alone.
+      expect(found("avg")).toContain("0 filtered");
     });
 
     describe("filter lifetime (#1409)", () => {
@@ -2704,12 +2729,12 @@ describe("ResultsGrid", () => {
 
       // `name` opens at its header ("Ada" is shorter), `email` at its value.
       const emailFit = getContentFitColumnSize("email", undefined, false, ["ada@example.com"]);
-      expect(nameHeader.style.width).toBe(`${getHeaderFitColumnSize("name") + 50}px`);
+      expect(nameHeader.style.width).toBe(`${headerFit("name") + 50}px`);
       expect(emailHeader.style.width).toBe(`${emailFit + 60}px`);
 
       fireEvent.doubleClick(nameHandle);
 
-      expect(nameHeader.style.width).toBe(`${getHeaderFitColumnSize("name")}px`);
+      expect(nameHeader.style.width).toBe(`${headerFit("name")}px`);
       expect(emailHeader.style.width).toBe(`${emailFit + 60}px`);
     });
 
@@ -2727,7 +2752,7 @@ describe("ResultsGrid", () => {
       const { container } = render(React.createElement(ResultsGrid, { result, maskingEnabled: true }));
       const header = findDesktopHeader(container, "name");
 
-      expect(header.style.width).toBe(`${getHeaderFitColumnSize("name", "VARCHAR(255)", true)}px`);
+      expect(header.style.width).toBe(`${headerFit("name", "VARCHAR(255)", true)}px`);
       expect(header.querySelector("span.truncate")?.getAttribute("title")).toBe("name");
     });
   });
@@ -3322,7 +3347,7 @@ describe("ResultsGrid", () => {
       expect(findDesktopHeader(container, "id").style.width).toBe(
         `${getContentFitColumnSize("id", undefined, false, ["a value far longer than the two-letter header above it"])}px`,
       );
-      expect(findDesktopHeader(container, "n").style.width).toBe(`${getHeaderFitColumnSize("n")}px`);
+      expect(findDesktopHeader(container, "n").style.width).toBe(`${headerFit("n")}px`);
     });
 
     test("a masked column is sized by its mask, so the width does not tell the hidden value's length", () => {

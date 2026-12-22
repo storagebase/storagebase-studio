@@ -18,10 +18,10 @@ import {
   QueryCancelledError,
   connectPhase,
 } from "@/lib/db/errors";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
 import { PROVIDER_TEXT_WITHHELD, withheldErrorMessage } from "@/lib/db/operations/provider-text";
 import type { DatabaseConnection } from "@/lib/types";
 import type { DatabaseProvider } from "@/lib/db/types";
+import { appendedBoundNote } from "@/lib/db/utils/query-limiter";
 import type { CachedSession } from "@/lib/db/factory";
 import type { QueryEventRow } from "@/lib/query-events/types";
 import type { QueryEventBatchWrite, QueryEventWriteFailure } from "@/lib/query-events/postgres-sink";
@@ -621,6 +621,52 @@ describe("POST /api/db/query", () => {
     );
   });
 
+  /**
+   * The answer to `body`, its engine refusing the statement Studio sent it at the first `token` of it: the place a
+   * package states counts from 1 in UTF-16 code units.
+   */
+  const refusedAt = async (
+    token: string,
+    body: { sql: string } & Record<string, unknown>,
+    message = "the engine's words",
+  ) => {
+    (mockProvider.query as ReturnType<typeof mock>).mockImplementationOnce(async (sent: string) => {
+      throw providerError("query", { message, position: sent.indexOf(token) + 1 });
+    });
+    const req = createMockRequest("/api/db/query", { method: "POST", body: { connection: validConnection, ...body } });
+    const res = await POST(req as never);
+    const { error, details } = await parseResponseJSON<{ error: string; details?: unknown }>(res);
+    return [res.status, error, details];
+  };
+
+  test.each([
+    ["a statement Studio wrote its page into", { sql: "SELECT '\u{1F600}', nocol FROM users" }],
+    ["one with blank lines around it, which the page writer drops", { sql: "\n\n  SELECT nocol FROM users -- note\n" }],
+    ["one sent as written", { sql: "\n SELECT nocol FROM users LIMIT 5 \n" }],
+    ["one with bound values", { sql: "\n SELECT nocol FROM users WHERE id = $1", params: [1] }],
+    ["a plan", { sql: "\n SELECT nocol FROM users;\n", explain: { mode: "estimate" } }],
+  ])("%s that fails answers the fault's position in the request's own text", async (_what, body) => {
+    expect(await refusedAt("nocol", body)).toEqual([
+      400,
+      "the engine's words",
+      { position: body.sql.indexOf("nocol") + 1 },
+    ]);
+  });
+
+  test("a fault in text Studio wrote around the request's answers no position, and at its row limit the note", async () => {
+    const atLimit = 'syntax error at or near "LIMIT"';
+    expect(await refusedAt("LIMIT", { sql: "\nSELECT * FROM" }, atLimit)).toEqual([
+      400,
+      `${atLimit} ${appendedBoundNote("LIMIT 501")}`,
+      undefined,
+    ]);
+    expect(await refusedAt("FORMAT", { sql: "SELECT 1", explain: { mode: "estimate" } })).toEqual([
+      400,
+      "the engine's words",
+      undefined,
+    ]);
+  });
+
   test("returns 504 for TimeoutError", async () => {
     (mockProvider.query as ReturnType<typeof mock>).mockRejectedValueOnce(
       new TimeoutError("Query timed out after 30000ms"),
@@ -700,7 +746,7 @@ describe("POST /api/db/query", () => {
     // rather than the 499 QUERY_CANCELLED that kept the previous rows on screen and
     // never told the user the statement timed out.
     (mockProvider.query as ReturnType<typeof mock>).mockRejectedValueOnce(
-      mapDatabaseError(new Error("canceling statement due to statement timeout"), "postgres"),
+      new TimeoutError("Query timeout: canceling statement due to statement timeout", "postgres"),
     );
 
     const req = createMockRequest("/api/db/query", {
@@ -1270,6 +1316,7 @@ describe("POST /api/db/query with an explain request", () => {
       withEngineRecord(fileCatalog(), "postgres", (engine) => ({
         ...engine,
         offers: { ...engine.offers, explain: false },
+        plan: null,
       })),
       body,
     );
@@ -2068,25 +2115,28 @@ describe("POST /api/db/query: the request's abort", () => {
 
   test("the provider opens under the request's own open wait", async () => {
     const provider = createMockProvider();
-    const waits: { signal: AbortSignal }[] = [];
+    const controller = new AbortController();
+    const reason = new Error(`left ${crypto.randomUUID()}`);
+    const seen: { before: boolean; after: boolean; reason: unknown }[] = [];
     mockGetOrCreateEditorSession.mockImplementation((async (...args: unknown[]) => {
-      waits.push(args[3] as { signal: AbortSignal });
+      const wait = args[3] as { signal: AbortSignal };
+      // Read while the open runs, before its wait is released (#3531): the request leaving ends the open's wait.
+      const before = wait.signal.aborted;
+      controller.abort(reason);
+      seen.push({ before, after: wait.signal.aborted, reason: wait.signal.reason });
       return entryOf(provider);
     }) as never);
-    const controller = new AbortController();
     const request = abortableRequest(
       { connection: validConnection, sql: "SELECT 1", queryId: "q-9-wait" },
       controller.signal,
     );
 
     const res = await POST(request as never);
-    const reason = new Error(`left ${crypto.randomUUID()}`);
-    controller.abort(reason);
 
-    expect(res.status).toBe(200);
-    expect(waits).toHaveLength(1);
-    expect(waits[0]?.signal.aborted).toBe(true);
-    expect(waits[0]?.signal.reason).toBe(request.signal.reason);
+    // The open answered despite its wait, so it is answered as it is, and the run of a request gone answers 499.
+    expect(res.status).toBe(499);
+    expect(seen).toEqual([{ before: false, after: true, reason: request.signal.reason }]);
+    expect(provider.query).not.toHaveBeenCalled();
   });
 
   test("a request that leaves while its connection opens answers 499 not-sent and runs nothing", async () => {
@@ -2216,7 +2266,12 @@ const { logger } = await import("@/lib/logger");
  */
 describe("POST /api/db/query: query events under governance", () => {
   const SUBJECT = "8d0f6a4e-2b1c-4f3a-9e7d-5c6b4a3f2e1d";
-  const governedSession = { role: "user", username: "alice@example.com", idpSubject: SUBJECT };
+  const governedSession = {
+    role: "user",
+    username: "alice@example.com",
+    idpSubject: SUBJECT,
+    idpIssuer: "https://idp.example.test",
+  };
   /** A governed record as `resolveServedConnection` hands it out under a write grant. */
   const governedConnection = {
     id: "seed:orders",
@@ -2322,11 +2377,7 @@ describe("POST /api/db/query: query events under governance", () => {
 
   test("governance: a failing statement records status error with its SQLSTATE", async () => {
     (mockProvider.query as ReturnType<typeof mock>).mockImplementation(async (sql: string) => {
-      throw mapDatabaseError(
-        Object.assign(new Error('relation "missing" does not exist'), { code: "42P01" }),
-        "postgres",
-        sql,
-      );
+      throw Object.assign(new QueryError('relation "missing" does not exist', "postgres", sql), { sqlstate: "42P01" });
     });
 
     const res = await run({ connectionId: "seed:orders", sql: "SELECT * FROM missing" });
@@ -2677,6 +2728,51 @@ describe("POST /api/db/query: the server's confirmation of a run", () => {
       expect(res.status).toBe(400);
       expect(await parseResponseJSON<Record<string, unknown>>(res)).toMatchObject({ code: "PLAN_DECLINED" });
       nothingRan();
+    });
+  });
+
+  describe("server confirmation, ask-as-result", () => {
+    test.each(["advisory", "required"])(
+      "a write that asks as a result is answered 200 with the offer in %s mode, and nothing is built or run",
+      async (mode) => {
+        process.env.LIBREDB_RUN_CONFIRMATION = mode;
+        const res = await run({ connection: validConnection, sql: "DELETE FROM t", confirmation: "ask-as-result" });
+        expect(res.status).toBe(200);
+        expect(await parseResponseJSON<Record<string, unknown>>(res)).toEqual({
+          outcome: "confirmation-required",
+          message: CONFIRMATION_REQUIRED_MESSAGE,
+          confirmation: {
+            token: expect.any(String),
+            expiresAt: expect.any(String),
+            unreadable: false,
+            typedConfirmation: null,
+            classificationFailed: false,
+          },
+        });
+        nothingRan();
+      },
+    );
+
+    test("the result's token runs the request once, and a reused or a wrong token is refused", async () => {
+      const asked = await run({ connection: validConnection, sql: "DELETE FROM t", confirmation: "ask-as-result" });
+      const { token } = (await parseResponseJSON<{ confirmation: { token: string } }>(asked)).confirmation;
+      const confirmed = { connection: validConnection, sql: "DELETE FROM t", confirmation: { token } };
+      expect((await run(confirmed)).status).toBe(200);
+      expect(mockProvider.query).toHaveBeenCalledTimes(1);
+      const reused = await run(confirmed);
+      expect(reused.status).toBe(400);
+      expect(await parseResponseJSON(reused)).toMatchObject({ code: "CONFIRMATION_INVALID" });
+      const wrong = await run({ ...confirmed, confirmation: { token: `${token}x` } });
+      expect(wrong.status).toBe(400);
+      expect(await parseResponseJSON(wrong)).toMatchObject({ code: "CONFIRMATION_INVALID" });
+      expect(mockProvider.query).toHaveBeenCalledTimes(1);
+    });
+
+    test("a read that asks as a result runs", async () => {
+      const res = await run({ connection: validConnection, sql: "SELECT 1", confirmation: "ask-as-result" });
+      expect(res.status).toBe(200);
+      expect(await parseResponseJSON<Record<string, unknown>>(res)).not.toHaveProperty("outcome");
+      expect(mockProvider.query).toHaveBeenCalledTimes(1);
     });
   });
 

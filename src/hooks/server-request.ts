@@ -1,8 +1,10 @@
 import { buildConnectionPayload } from "@/hooks/use-connection-payload";
 import type { ServerRequestWriter, ServerRowActionWriter } from "@/hooks/use-tab-manager";
 import { appFetch } from "@/lib/config/base-path";
+import { answerOfForm } from "@/lib/db/sql-writing-answer";
 import type { SqlWritingAnswer, SqlWritingInput } from "@/lib/db/types";
 import { SQL_WRITING_BODY_MAX_BYTES, type ServerSqlWriter } from "@/lib/export/sql-export-chunks";
+import type { TestDataRequestWriter } from "@/lib/test-data/values";
 import type { DatabaseConnection } from "@/lib/types";
 
 /**
@@ -65,6 +67,25 @@ export function httpServerRowActionWriter(connection: DatabaseConnection): Serve
 }
 
 /**
+ * The standalone shell's writer of Generate Test Data's whole request for `connection`, for an engine whose provider
+ * package writes it: posts the connection's payload, the `insert` form, the object's path, each column's name and type
+ * alone, the row count as `rows` and the unique columns as `unique` to `POST /api/db/objects/request`, and answers the
+ * text the route wrote. It posts no read-only mode: the route reads that from the connection it serves. Rejects as
+ * `httpServerRequestWriter` does.
+ */
+export function httpServerTestDataWriter(connection: DatabaseConnection): TestDataRequestWriter {
+  return (path, columns, { rows, unique }) =>
+    requestedText({
+      ...buildConnectionPayload(connection),
+      form: "insert",
+      path,
+      columns: columns.map(({ name, type }) => ({ name, type })),
+      rows,
+      unique,
+    });
+}
+
+/**
  * Posts `body` to `POST /api/db/sql-writing` and answers what the route wrote: a text, or values and binds, each held to
  * its form. Rejects with the route's sentence where it refused, with the status where it answered no sentence, and where
  * its body is of neither form.
@@ -91,13 +112,14 @@ async function writtenSql(body: Record<string, unknown>): Promise<SqlWritingAnsw
 /**
  * The standalone shell's writer of the SQL Studio's server writes with a provider package engine's own functions, for
  * `connection`: posts the connection's payload (`buildConnectionPayload`) and the input to `POST /api/db/sql-writing`,
- * and answers what the route wrote (`writtenSql`). Its byte budget for one input is the route's body bound less the
+ * and answers what the route wrote (`writtenSql`), read as the arm the input's form asks for (`answerOfForm`). Its byte budget for one input is the route's body bound less the
  * payload's share, so an export's row chunks (src/lib/export/sql-export-chunks.ts) fit the body the route reads.
  */
 export function httpSqlWriter(connection: DatabaseConnection): ServerSqlWriter {
   const payload = buildConnectionPayload(connection);
   return {
-    write: (input: SqlWritingInput) => writtenSql({ ...payload, ...input }),
+    write: async <I extends SqlWritingInput>(input: I) =>
+      answerOfForm(input.form as I["form"], await writtenSql({ ...payload, ...input })),
     inputBytes: SQL_WRITING_BODY_MAX_BYTES - new TextEncoder().encode(JSON.stringify(payload)).length,
   };
 }

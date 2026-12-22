@@ -54,13 +54,26 @@ Agent mode requires an engine whose record grants agent execution and whose prov
 The `operations` workflow is the exception: it composes no statement, so it opens in both modes on every engine whose record grants at least one curated reading.
 The rail's posture strip says which mode applies on the connection in front of the user.
 
-Agent mode also needs a model that calls tools.
-Before a run opens, the model is asked once whether it can (`src/lib/agent/capability-gate.ts`), and a model that answers in prose is refused with that reason.
+Agent mode also needs a model that can ask for a tool.
+Before a run opens, the model is asked once to call one (`src/lib/agent/capability-gate.ts`).
+A model that streams but answers in prose still runs: its tools are described to it in prose, and its reply is read back for one action.
+A model the probe shows cannot be driven that way either is refused with that reason.
 Plan mode is never probed, so such a model still serves Plan mode.
 
-A run reads a seed connection only.
-A connection the user typed into the browser cannot be rebuilt on the server, and the rail disables Start on it.
-Where an engine's grant requires it, the seed connection carries a read credential of its own (`agentUser` and `agentPassword`); see [SEED_CONNECTIONS.md](./SEED_CONNECTIONS.md).
+A run reads a connection the server opens itself: a seed connection, or a connection the user keeps in Studio's server storage where the operator allows it.
+A connection kept only in the browser cannot be rebuilt on the server, and the rail disables Start on it.
+Where an engine's grant requires it, the connection carries a read credential of its own (`agentUser` and `agentPassword`); see [SEED_CONNECTIONS.md](./SEED_CONNECTIONS.md#an-agent-credential).
+
+A user's own stored connection is opened by the id `own:<id>`, from the signed-in user's own storage row only.
+It needs `LIBREDB_AI_ON_USER_CONNECTIONS=true`, `STORAGE_PROVIDER` set to `sqlite` or `postgres`, custom connections on and none of the three holds above; the rail names each condition that is not met under Start.
+The switch only adds reach: the agent still needs a model.
+In the standalone app the user sets the connection's agent credential in the connection dialog's AI access panel, where the panel checks it against the engine's form as the server does.
+Before it starts a run on such a connection, the rail pushes the browser's pending changes and starts only once the server took them.
+It starts nothing while the browser copy is on hold or while the page never read the server's storage mode, and says why under Start, as it does for a push that failed.
+Stop pressed while a run that replaces the open one waits for its push drops that replacement.
+Each drive reads the connection from the store again: in `local` sign-in it first checks that the run's account still exists and is not disabled, and it stops the run as `connection-changed` when the connection's address, login or connection string is no longer the one the run started on.
+A new password, name or colour does not stop it, except a new password inside a connection string: Studio compares a connection string whole, so that stops the run too.
+A store that cannot be read at a drive ends the run as `internal`, and the server log names the cause.
 
 ## Workflows
 
@@ -142,16 +155,25 @@ The routes and the rail read the ledger, not process memory, so a run started by
 
 `WORKFLOW_TARGET_WORLD` picks the backend, and only two values are accepted:
 
-- `local` (the default): run state on disk under `WORKFLOW_LOCAL_DATA_DIR`, behind file locks, so one instance only.
+- `local` (the default): run state in one SQLite file, `world.db`, under `WORKFLOW_LOCAL_DATA_DIR`, so one instance only.
 - `@workflow/world-postgres`: run state in a PostgreSQL database of its own, which `WORKFLOW_POSTGRES_URL` names.
   Unset, that backend connects to its own development default rather than refusing, so set it.
   The backend is not in the container image or the npx package, so it runs only from an image that adds it.
 
 `WORKFLOW_LOCAL_DATA_DIR` defaults to `.workflow-data` under the working directory.
 The container image sets it to `/app/data/workflow`, `docker-compose.yml` restates it, and the npx launcher uses `~/.libredb-studio/workflow-data`.
+With OIDC sign-in a run and the history belong to the identity provider's subject, not to the display name ([OIDC.md](./OIDC.md#session-identity)).
 The run history lists each user's 50 newest finished conversations; older ones leave the listing, not the ledger.
 
+Runs stored by the `local` backend of workflow 4 are not read after the upgrade to workflow 5.
+When the 5.x backend creates `world.db` in a directory that still holds them, it logs once that runs recorded by an earlier version are no longer read and that their files can be deleted.
+Those files are the `streams/` directory under `WORKFLOW_LOCAL_DATA_DIR`, which can be removed.
+A `@workflow/world-postgres` deployment runs that package's `bootstrap` command against its database (`npx --package=@workflow/world-postgres@5.8.0 bootstrap`, which reads `WORKFLOW_POSTGRES_URL`) before the upgraded Studio starts.
+Downgrading Studio to a release on workflow 4 is not supported.
+An upgrade can also raise the schema of `world.db`, and an earlier release then refuses the file and names both schema versions, so copy `WORKFLOW_LOCAL_DATA_DIR` before an upgrade you may need to undo.
+
 A run whose process died is resumed by a sweep on the `local` backend.
+The sweep finds runs in the `agent-runs` stream, which holds the id of every run opened and nothing else.
 The sweep looks every `LIBREDB_AGENT_RESUME_SWEEP_INTERVAL_MS` (60 seconds by default) for running runs with no ledger activity for `LIBREDB_AGENT_STALE_RUN_AFTER_MS` (by default longer than the longest run deadline plus its claim grace), and drives each again.
 A drive holds a durable claim, so two drives never run one run.
 Resume is eventual: an orphaned run is picked up only after its claim expires.
@@ -159,6 +181,7 @@ Resume is eventual: an orphaned run is picked up only after its claim expires.
 ## Deployment
 
 The `local` backend is single-instance.
+It keeps SQLite in WAL mode, as Studio's own SQLite storage does, so keep both on a local disk rather than a network filesystem such as NFS.
 Mount a volume on `/app/data` in Docker, or keep `persistence.enabled` in the Helm chart, if run history should outlive the container.
 The chart writes `WORKFLOW_LOCAL_DATA_DIR=/app/data/workflow`, mounts `/app/data` in every render, and refuses to render more than one replica while the agent can run; its README section "Agent Runtime" has the values (`agent.enabled`, `agent.threadContext`, `agent.modelTuning`).
 
@@ -167,7 +190,7 @@ A `data-analysis` run may last 900 seconds, far past a common proxy read timeout
 
 ## HTTP surface
 
-Every route needs a signed-in session except the drive route.
+Every route needs a signed-in session.
 
 | Route | Method | What it does |
 | --- | --- | --- |
@@ -181,7 +204,6 @@ Every route needs a signed-in session except the drive route.
 | `/api/agent/runs/<runId>/stream` | GET | The run's timeline as newline-delimited JSON, until the run ends. |
 | `/api/agent/runs/<runId>/artifacts/<correlationId>` | GET | The rows of one result the run cited. |
 | `/api/agent/runs/<runId>/handover` | POST | Replays the answer's statement, as above. |
-| `/api/agent/drive` | POST | Drives a run again; it takes a credential this server minted for that run, never a session. |
 
 ## Operations and the audit stream
 
@@ -214,7 +236,7 @@ Studio once had an NL2SQL panel and an AI Autopilot panel; the agent replaced bo
 What a user lost:
 
 - An embedded user has no AI at all, because the agent is standalone-only (`tests/unit/agent-package-boundary.test.ts`).
-- A model that cannot call tools drove both panels; Agent mode refuses it (`src/lib/agent/capability-gate.ts`), and Plan mode is what it still serves.
+- A model that cannot call tools drove both panels; Agent mode asks such a model for its tools in prose and refuses one it cannot drive that way (`src/lib/agent/capability-gate.ts`), and Plan mode still serves it.
 - One click ran the model's statement, writes and DDL included; a run reads only, and the editor runs a statement only under the auto-execute conditions above.
 - The Autopilot report carried a score and maintenance advice; a run's report is claims, each citing a result the run produced or the context it captured, and the server checks the citation, not the claim's text.
 
@@ -231,7 +253,8 @@ What a user lost:
 | `VERCEL_DEPLOYMENT_ID` | none | Read only to refuse an implicit hosted backend. |
 | `LIBREDB_AGENT_RESUME_SWEEP_INTERVAL_MS` | 60000 | How often the resume sweep runs. |
 | `LIBREDB_AGENT_STALE_RUN_AFTER_MS` | derived | How old a running run must be before the sweep claims it. |
+| `LIBREDB_AI_ON_USER_CONNECTIONS` | off | Whether a run may read a connection a user keeps in server storage. |
 
-`LIBREDB_AGENT_ENABLED`, `LIBREDB_AGENT_THREAD_CONTEXT`, `AGENT_MODEL_TURN_TIMEOUT_MS`, `VERCEL_DEPLOYMENT_ID` and `LIBREDB_AGENT_STALE_RUN_AFTER_MS` are read on each use.
+`LIBREDB_AGENT_ENABLED`, `LIBREDB_AGENT_THREAD_CONTEXT`, `AGENT_MODEL_TURN_TIMEOUT_MS`, `VERCEL_DEPLOYMENT_ID`, `LIBREDB_AGENT_STALE_RUN_AFTER_MS` and `LIBREDB_AI_ON_USER_CONNECTIONS` are read on each use.
 `WORKFLOW_TARGET_WORLD`, `WORKFLOW_LOCAL_DATA_DIR`, `AGENT_MODEL_TUNING_PATH` and `LIBREDB_AGENT_RESUME_SWEEP_INTERVAL_MS` take effect at the next start: the workflow runtime builds its backend once per process from `WORKFLOW_TARGET_WORLD` and `WORKFLOW_LOCAL_DATA_DIR`, the tuning file is read once, and the sweep's interval is set when the server starts.
 Each variable is described with an example in `.env.example`.

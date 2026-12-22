@@ -53,7 +53,7 @@ import type { ObjectRole } from "@/lib/db/types";
 import type { EditorLanguage } from "@/lib/db/editor-language";
 import type { AgentStatementLanguageId } from "./agent-manifest";
 import type { AgentContextCharge, AgentContextRowBudget, AgentContextUnavailableCode } from "./context-snapshot";
-import type { AgentPackEvidenceEvent, AgentPackReadingDenyCode } from "./languages/pack";
+import type { AgentPackReadingDenyCode } from "./languages/pack";
 import type { AgentGoalShortfall, AgentGoalVerifierId } from "./goal-verifier";
 import type { AgentToolName } from "./tools";
 import type { AgentInventoryNoun } from "./inventory-noun";
@@ -329,6 +329,12 @@ export type AgentStudioRecommendation = Exclude<
   { readonly change: AgentDeclaredCardChange }
 >;
 
+/** A `recommendation` event of a word none of Studio's own cards records: a declared card's, read by its word. */
+export type AgentDeclaredRecommendation = Exclude<
+  Extract<AgentRunEvent, { kind: "recommendation" }>,
+  AgentStudioRecommendation
+>;
+
 /**
  * The change words Studio's own card records, total over the event's arms, so an arm added to the contract does not
  * compile until it is listed: the statement card's two, the words the provider SDK reserves for Studio's card
@@ -512,6 +518,13 @@ export type AgentRunFailureReason =
   /** The run's persisted connection no longer resolves on the server. */
   | "connection-unresolvable"
   /**
+   * The run's connection is a user's own stored connection (#3632), and its address, its login or its connection string
+   * was changed while the run was open, so the run stopped before reading it: the run's evidence and its statements
+   * belong to the database it started on. A new password, name or colour does not reach it, unless the password is
+   * inside the connection string, which is compared whole.
+   */
+  | "connection-changed"
+  /**
    * The run's seed entry is still found and open to its actor, but its type names no provider this Studio has
    * (`UnknownProviderError`, FND-1), so resolving the connection refuses it: a seed entry written for a newer Studio,
    * or a type misspelt in it. Named after the API code it mirrors, `PROVIDER_UNKNOWN`. The run has ended `failed`, so
@@ -565,7 +578,10 @@ export type AgentRunStopReason =
  * request body.
  */
 export interface AgentRunActor {
+  /** The principal of the session that started it (src/lib/session-principal.ts): whose run this is. */
   readonly sessionId: string;
+  /** That session's display name, for log lines, written only where it is not the principal itself. */
+  readonly username?: string;
   readonly role: Role;
 }
 
@@ -720,16 +736,28 @@ export interface AgentUnlistedParent {
  * in tools.ts). A failure that says the connection or the configuration is gone, and Studio's own refusals, end the
  * walk instead.
  */
-export interface AgentUnreadPart {
+export type AgentUnreadPart = AgentUnreadPartRead & AgentUnreadPartAddress;
+
+/**
+ * Where an unread part was: a container with its level's word, or neither, for the one container of an engine with no
+ * container level.
+ */
+export type AgentUnreadPartAddress =
+  | {
+      /**
+       * The address the read was of, dotted as `unreadContainers.read` is: the parent of `containers`, the container
+       * of the others.
+       */
+      readonly container: string;
+      /** That container's level's own word, singular: "Catalog", "Database". */
+      readonly containerLabel: string;
+    }
+  | { readonly container?: undefined; readonly containerLabel?: undefined };
+
+/** What an unread part was, besides its address (`AgentUnreadPart`). */
+export interface AgentUnreadPartRead {
   /** The tree read that failed, by the SDK's name of its action. */
   readonly read: "containers" | "count" | "list" | "describeMany";
-  /**
-   * The address the read was of, dotted as `unreadContainers.read` is: the parent of `containers`, the container of
-   * the others. Absent for the one container of an engine with no container level.
-   */
-  readonly container?: string;
-  /** That container's level's own word, singular: "Catalog", "Database". Absent with `container`. */
-  readonly containerLabel?: string;
   /** The declared kind id the read was of: `list` and `describeMany` only. */
   readonly kind?: string;
   /**
@@ -1723,12 +1751,6 @@ export type AgentRunEvent =
       readonly artifact: AgentArtifactReference;
       readonly profile: AgentTableProfile;
     })
-  /*
-    The evidence events a language pack writes beside a reading its verdict asks for. Each pack declares its own, with
-    what the timeline and a resumed run say of it, in its client facet; the core reads them through
-    `AGENT_EVIDENCE_EVENTS` in `languages/client.ts` and names none of their kinds.
-  */
-  | (AgentRunEventBase & AgentPackEvidenceEvent)
   | (AgentRunEventBase & {
       /**
        * An event a provider package's curated reading wrote, under Studio's own tag: the reading's evidence, written

@@ -3,7 +3,8 @@
  * (src/lib/agent/languages/declared-card.ts, through the server facet of src/lib/agent/languages/declared-server.ts
  * and `recommendChangeTool` in src/lib/agent/tools.ts): the card is offered as `recommend_change` in the workflow of
  * the reading it names and in no other; a call is parsed by the input composed from the card's fields, its evidence is
- * verified against the run's ledger, and only then is the package's check called with the card's values; a refusal of
+ * verified against the run's ledger, its values are read by the SDK's reader of a card's values, a fault refused in the
+ * SDK's sentence, and only then is the package's check called with the card's values; a refusal of
  * the check is told at each field in its declared sentence and records nothing; a recorded card is stored flat under
  * its declared word with its fields as members and read back as written; and a stored card the language no longer
  * declares, by its word or by its members, is told in Studio's own sentence naming the word.
@@ -20,9 +21,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { readAgentCardValues } from "@libredb/provider-sdk/calls";
+import { type AgentCardValueRule, agentCardValueSentence, readAgentCardValues } from "@libredb/provider-sdk/calls";
 import type { AgentRecommendationCard, StatementLanguageData } from "@libredb/provider-sdk/manifest";
-import { createLocalWorld } from "@workflow/world-local";
 import { declaredCardFills, fillAgentText } from "@/lib/agent/languages/declared-words";
 import { servedClientPacks } from "@/lib/agent/languages/server";
 import { AgentRunStore } from "@/lib/agent/run-store";
@@ -32,6 +32,7 @@ import type { AgentRunEvent } from "@/lib/agent/types";
 import { clearProviderCache } from "@/lib/db/factory";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
+import { bundledPackage } from "../../../../scripts/bundled-set.mjs";
 import { acmereadCardData } from "../../../helpers/declared-agent-language";
 import { driveDeclaredReading, toolMessagesOf, userMessagesOf } from "../../../helpers/declared-reading-drive";
 import { admittedManifest, declaredLanguageSha256, withStatementLanguageData } from "../../../helpers/package-catalog";
@@ -39,6 +40,7 @@ import { admitSessionPackages, setHooks } from "../../../helpers/package-session
 import { removeScratch, scratchDirectory } from "../../../helpers/provider-artifacts";
 import { answersProse, callsTool, type ScriptedTurn, type Turn } from "../../../isolated/fixtures/agent-scripted-model";
 import { chatToolCallStream } from "../../../isolated/fixtures/agent-transport";
+import { localWorldAt, releaseLedgerFolders } from "../../../helpers/local-world";
 
 beforeAll(() => installHostCore(createHostCore(), "test"));
 afterAll(forgetHostCore);
@@ -58,7 +60,6 @@ const statesLanguage = (engine: Record<string, Record<string, unknown>>) => {
 };
 
 const providers = scratchDirectory("studio-declared-card-");
-const dataDirs: string[] = [];
 beforeAll(async () => {
   await admitSessionPackages(
     providers,
@@ -89,7 +90,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await clearProviderCache();
   removeScratch(providers);
-  for (const dir of dataDirs) fs.rmSync(dir, { recursive: true, force: true });
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 /** Hooks of the engine's package: each reading answers two rows, and the card check answers `check`. */
@@ -134,7 +135,6 @@ const recommends =
 const driveCard = (turns: readonly ScriptedTurn[], prior: readonly AgentRunEvent[] = []) =>
   driveDeclaredReading(ENGINE, {
     workflowType: "query-optimization",
-    dataDirs,
     prior,
     turns: [callsTool("gauge_widgets", { space: "w1" }, "call_gauge"), ...turns],
   });
@@ -217,8 +217,8 @@ describe("a package engine's declared recommendation card", () => {
       reasonCode: "UNVERIFIABLE_EVIDENCE",
     });
 
-    // A value outside the card's fields is refused by the composed input, before the evidence and the package; so is a
-    // rationale past 2,048 code units or holding a control character, the text rule of a card's leaf.
+    // A label that is no DNS label is refused by the composed input, before the evidence and the package; so is a
+    // rationale past 2,048 code units or holding a control character, the text rule of a curated reading's field.
     for (const members of [
       { ...RESIZE, space: "Not A Label" },
       { ...RESIZE, rationale: "r".repeat(2049) },
@@ -234,6 +234,40 @@ describe("a package engine's declared recommendation card", () => {
     // A rationale of exactly 2,048 code units is recorded.
     const longest = await driveCard([recommends({ ...RESIZE, rationale: "r".repeat(2048) }), answersProse("Done.")]);
     expect(recommendations(longest.events)).toHaveLength(1);
+  });
+
+  test("a card leaf's value fault is refused in the SDK's sentence at its path, and the package is not called", async () => {
+    const checked = hooks(() => ({ accepted: true }));
+    const sentence = (rule: AgentCardValueRule, path: string) => agentCardValueSentence({ rule, path });
+    // A text leaf blank, past its length or holding a control character is read by the SDK's reader of a card's
+    // values once the evidence is verified, and each refusal is one line.
+    const cases: readonly (readonly [Record<string, unknown>, string])[] = [
+      [{ ...RESIZE, ownerKind: "   " }, sentence("card-field-not-value", "ownerKind")],
+      [{ ...RESIZE, ownerKind: "D".repeat(65) }, sentence("card-field-not-value", "ownerKind")],
+      [{ ...RESIZE, ownerKind: "Deploy\u0007ment" }, sentence("card-field-character", "ownerKind")],
+      [
+        { ...RESIZE, ownerKind: "", current: { limits: { low: "2".repeat(33) } } },
+        `${sentence("card-field-not-value", "ownerKind")}\n${sentence("card-field-not-value", "current.limits.low")}`,
+      ],
+    ];
+    for (const [members, detail] of cases) {
+      // oxlint-disable-next-line no-await-in-loop -- one drive at a time: each case reads its own ledger.
+      const refused = await driveCard([recommends(members), answersProse("Done.")]);
+      expect(recommendations(refused.events)).toEqual([]);
+      expect<unknown>(refused.events.find((event) => event.kind === "call-declined")).toMatchObject({
+        tool: "recommend_change",
+        reasonCode: "INVALID_TOOL_INPUT",
+        detail,
+      });
+    }
+    // A label that is no DNS label is refused by the leaf that shows the model the SDK's pattern, in the same sentence.
+    const label = await driveCard([recommends({ ...RESIZE, space: "Not A Label" }), answersProse("Done.")]);
+    expect<unknown>(label.events.find((event) => event.kind === "call-declined")).toMatchObject({
+      tool: "recommend_change",
+      reasonCode: "INVALID_TOOL_INPUT",
+      detail: expect.stringContaining(`space: ${sentence("card-field-not-value", "space")}`),
+    });
+    expect(checked).toEqual([]);
   });
 
   test("a recorded card is stored flat under its declared word and read back from the ledger byte-equal", async () => {
@@ -255,8 +289,7 @@ describe("a package engine's declared recommendation card", () => {
       }),
     );
     // Read back by a second store over the same files, as a later request reads it.
-    const dataDir = dataDirs.at(-1) as string;
-    const store = new AgentRunStore({ world: createLocalWorld({ dataDir, recoverActiveRuns: false }) });
+    const store = new AgentRunStore({ world: localWorldAt(run.dataDir) });
     const view = await store.read(run.record.runId);
     expect(JSON.stringify(recommendations(view?.record.events ?? []))).toBe(JSON.stringify([recorded]));
 
@@ -268,9 +301,9 @@ describe("a package engine's declared recommendation card", () => {
 
     // Kubernetes' card reads a resources line its legacy module stored, member for member, and its quoted line reads
     // as the legacy timeline wrote it.
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(ROOT, "packages/provider-kubernetes/libredb-provider.json"), "utf8"),
-    ) as { engines: { statementLanguageData: { agent: { card: AgentRecommendationCard } } }[] };
+    const manifest = JSON.parse(fs.readFileSync(bundledPackage(ROOT, "provider-kubernetes").manifestFile, "utf8")) as {
+      engines: { statementLanguageData: { agent: { card: AgentRecommendationCard } } }[];
+    };
     const kubernetes = manifest.engines[0]?.statementLanguageData.agent.card as AgentRecommendationCard;
     const legacy = {
       namespace: "shop",

@@ -5,9 +5,10 @@
  * build output) or its `node_modules` (the packages Next.js traced and the payload script copied) equals a file of a
  * provider package's source or of a driver the package declares, or holds the package's name.
  *
- * The packages are every provider package of the repository (`providerPackageDirectories` in
- * scripts/workspace-packages.mjs) and each package directory named on the command line, each once by real path; with
- * none at all the check is refused, since a check that compares nothing asserts nothing. For each package:
+ * The packages are every package of the repository's bundled set, its installed copy under the bundled install
+ * (`bundledSet` in scripts/bundled-set.mjs, whose refusal of a list or an install is the check's), and each package
+ * directory named on the command line, each once by real path; with none at all the check is refused, since a check
+ * that compares nothing asserts nothing. For each package:
  * - its package.json must be a JSON object with a string `name`, refused naming the file;
  * - its source files are every regular file of its directory outside any directory named `node_modules` (its own
  *   install is no part of its source); a symbolic link or junction in it is refused by name wherever it points, since
@@ -16,7 +17,14 @@
  *   it may load at run time, never its `devDependencies`, which are build tools. Each is found as Node.js finds a
  *   package directory from the package's directory: the nearest `node_modules/<name>/package.json` above it, its real
  *   path taken, so a workspace link reaches the package itself. A declared driver that is not installed is refused by
- *   name. A driver's files are every regular file of its directory outside its own nested `node_modules` (its
+ *   name, except a driver the package declares only under `optionalDependencies` that the bundled install's lockfile
+ *   (`BUNDLED_LOCKFILE`) locks only for another platform: every entry locking that name states an `os`, a `cpu` or a
+ *   `libc` that excludes the host's (`Host`, read as npm reads the three, a `!` value excluding that value), such as
+ *   another target's native binding. A package on no disk here is in no build made here, so such a driver is named on
+ *   the package's pass line as not installed and not compared. An optional driver the lockfile locks for this host, or
+ *   does not lock, is a failed install and is refused by name, and so is any when the lockfile is not a JSONC object
+ *   with a `packages` object, which is read only once an optional driver is missing. A driver's files are every
+ *   regular file of its directory outside its own nested `node_modules` (its
  *   dependencies are not the package's declaration); a link in it is judged by the rule below, its tree being that
  *   directory without its nested `node_modules`;
  * - an empty file is left out of the compared files: it equals every other empty file and identifies nothing; so is an
@@ -45,11 +53,11 @@
  *   server chunk as plain JSON text (both measured in Next.js 16.4.6, neither documented), and most reasons hold an
  *   apostrophe. A `grants` member with no such run of `SENTENCE_RUN_MIN_BYTES` is refused naming its engine: its row
  *   could reach a client chunk unseen. A manifest stating no grant (an operator's package) adds none. The committed
- *   grant register, packages/grant-register/src/register.json, adds none either: it must stay empty, since a row of an
+ *   grant register, src/lib/grant-register/register.json, adds none either: it must stay empty, since a row of an
  *   engine Studio does not serve is refused (src/lib/db/claim-grants.ts reads it), and today's grants are the
  *   manifests' own;
- * - the `$id` of the grant register schema and of the provider manifest schema, imported through their packages'
- *   exports: both are admission schemas, which only the server and the lock command read;
+ * - the `$id` of the grant register schema and of the provider manifest schema, the one imported from Studio's source
+ *   and the other through its package's exports: both are admission schemas, which only the server and the lock command read;
  * - the sentences of the members of an engine's `statementLanguageData.agent` that only a server facet reads, the
  *   closed list `SERVER_ONLY_AGENT_MEMBERS` naming the reader of each. Its other members (`text.copy`,
  *   `text.investigation`, `text.posture`, `text.dataAnalysis`, `readings`, `card`) and the language's `confirmation`
@@ -108,12 +116,12 @@ import {
   realpathSync,
 } from "node:fs";
 import path from "node:path";
-import grantRegisterSchema from "@libredb/grant-register/register.schema.json";
+import grantRegisterSchema from "@/lib/grant-register/register.schema.json";
 import manifestSchema from "@libredb/provider-sdk/manifest.schema.json";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { MANIFEST_FILE_NAME } from "../src/lib/provider-host/provider-artifact";
 import { packageNameOf } from "./check-lib-load.mjs";
-import { providerPackageDirectories } from "./workspace-packages.mjs";
+import { BUNDLED_LOCKFILE, bundledSet } from "./bundled-set.mjs";
 
 const USAGE =
   "Usage: bun scripts/check-build-output.ts --standalone <absolute directory> [<absolute package directory> ...]";
@@ -154,12 +162,7 @@ export interface CoreImportedDriver {
 }
 
 /** The closed exception list: empty while no core module imports a provider package's driver. */
-export const CORE_IMPORTED_DRIVERS: readonly CoreImportedDriver[] = Object.freeze([
-  // StorageBase fork (SEAMS.md S35): the fork's own redis-sentinel options and write-capable
-  // kafka client import these two drivers directly; 2.0.0 moved them into the provider packages.
-  { driver: "ioredis", importer: "src/storagebase/redis-sentinel/options.ts" },
-  { driver: "@platformatic/kafka", importer: "src/storagebase/resources/providers/messaging/kafka-client.ts" },
-]);
+export const CORE_IMPORTED_DRIVERS: readonly CoreImportedDriver[] = Object.freeze([]);
 
 /** A text no client chunk may hold, and the label a failure names it by. */
 export interface Marker {
@@ -207,6 +210,70 @@ export interface CheckOptions {
   readonly exceptions: readonly CoreImportedDriver[];
   /** The size of each read of the scan. */
   readonly chunkSize?: number;
+  /** The platform an optional driver's lock entry is read against; `hostOf()` when the command runs. */
+  readonly host: Host;
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** A platform as npm and bun read a package's `os`, `cpu` and `libc`: `process.platform`, `process.arch` and libc. */
+export interface Host {
+  readonly os: string;
+  readonly cpu: string;
+  /** `glibc` or `musl` on Linux; undefined elsewhere, where no package states a libc. */
+  readonly libc?: "glibc" | "musl";
+}
+
+/** The platform this process runs on. */
+export function hostOf(): Host {
+  if (process.platform !== "linux") return { os: process.platform, cpu: process.arch };
+  const header = process.report.getReport() as { header?: { glibcVersionRuntime?: string } };
+  return { os: process.platform, cpu: process.arch, libc: header.header?.glibcVersionRuntime ? "glibc" : "musl" };
+}
+
+/**
+ * Whether the stated `os`, `cpu` or `libc` value `stated` excludes `value`, as npm reads it: a string or a list of
+ * strings, each a value to hold or, written `!<value>`, one to refuse; absent excludes nothing. A host with no libc is
+ * excluded by any stated libc.
+ */
+function excludes(stated: unknown, value: string | undefined): boolean {
+  if (stated === undefined) return false;
+  const values = (Array.isArray(stated) ? stated : [stated]).filter((item): item is string => typeof item === "string");
+  if (value === undefined) return values.length > 0;
+  if (values.includes(`!${value}`)) return true;
+  const held = values.filter((item) => !item.startsWith("!"));
+  return held.length > 0 && !held.includes(value);
+}
+
+/**
+ * The targets of every entry of the bundled lockfile under `repositoryRoot`, by package name: the third element of an
+ * entry `[<name>@<version>, ..., <targets>, ...]`, an object, or an empty one where it is none; or null when the
+ * lockfile is not a JSONC object with a `packages` object.
+ */
+function lockedTargets(repositoryRoot: string): Map<string, Record<string, unknown>[]> | null {
+  let lock: unknown;
+  try {
+    lock = Bun.JSONC.parse(readFileSync(path.join(repositoryRoot, ...BUNDLED_LOCKFILE.split("/")), "utf8"));
+  } catch {
+    return null;
+  }
+  if (!isRecord(lock) || !isRecord(lock.packages)) return null;
+  const targets = new Map<string, Record<string, unknown>[]>();
+  for (const entry of Object.values(lock.packages)) {
+    if (!Array.isArray(entry) || typeof entry[0] !== "string") continue;
+    const name = entry[0].slice(0, entry[0].lastIndexOf("@"));
+    targets.set(name, [...(targets.get(name) ?? []), isRecord(entry[2]) ? entry[2] : {}]);
+  }
+  return targets;
+}
+
+/** Whether every entry `locked` holds of a package excludes `host`: true only where it holds one at least. */
+function lockedAway(locked: readonly Record<string, unknown>[] | undefined, host: Host): boolean {
+  if (locked === undefined || locked.length === 0) return false;
+  return locked.every(
+    (targets) => excludes(targets.os, host.os) || excludes(targets.cpu, host.cpu) || excludes(targets.libc, host.libc),
+  );
 }
 
 /** What the check found: its problems, and on a pass the lines naming what it compared. */
@@ -214,9 +281,6 @@ export interface CheckResult {
   readonly problems: string[];
   readonly lines: string[];
 }
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
@@ -499,9 +563,20 @@ interface ComparedPackage {
   readonly sourceFiles: number;
   readonly driverFiles: number;
   readonly drivers: readonly string[];
+  /**
+   * The drivers declared only under `optionalDependencies` that are not installed and that the bundled lockfile locks
+   * only for another platform, so not compared.
+   */
+  readonly absent: readonly string[];
   readonly excepted: readonly CoreImportedDriver[];
   readonly grants: readonly Marker[];
   readonly sentences: readonly Marker[];
+}
+
+/** What a package's optional drivers are read against: the host, and the bundled lockfile's targets, read once. */
+interface OptionalReading {
+  readonly host: Host;
+  readonly locked: () => Map<string, Record<string, unknown>[]> | null;
 }
 
 /** Reads the package at `directory` into `digests`; its summary, or its refusals. */
@@ -509,6 +584,7 @@ function comparedPackage(
   directory: string,
   exceptions: readonly CoreImportedDriver[],
   digests: Map<string, string>,
+  optional: OptionalReading,
 ): ComparedPackage | string[] {
   const packageFile = path.join(directory, "package.json");
   let manifest: unknown;
@@ -542,10 +618,36 @@ function comparedPackage(
     ...new Set(DRIVER_FIELDS.flatMap((field) => Object.keys(isRecord(manifest[field]) ? manifest[field] : {}))),
   ].sort();
   const excepted = exceptions.filter((entry) => declared.includes(entry.driver));
-  const drivers = declared.filter((driver) => !excepted.some((entry) => entry.driver === driver));
+  const required = new Set(
+    ["dependencies", "peerDependencies"].flatMap((field) =>
+      Object.keys(isRecord(manifest[field]) ? manifest[field] : {}),
+    ),
+  );
+  const candidates = declared.filter((driver) => !excepted.some((entry) => entry.driver === driver));
+  const drivers: string[] = [];
+  const absent: string[] = [];
+  // The unreadable lockfile is refused once per package, whatever number of its optional drivers it leaves unread.
+  let lockUnread = false;
   let driverFiles = 0;
-  for (const driver of drivers) {
+  for (const driver of candidates) {
     const installed = installedPackage(driver, directory);
+    if (installed === null && !required.has(driver)) {
+      const locked = optional.locked();
+      const { host } = optional;
+      if (locked === null) {
+        if (lockUnread) continue;
+        lockUnread = true;
+        refusals.push(
+          `${PREFIX}: ${BUNDLED_LOCKFILE} is not a JSONC object with a packages object, so no optional driver that is not installed can be read as locked for another host`,
+        );
+      } else if (lockedAway(locked.get(driver), host)) absent.push(driver);
+      else {
+        refusals.push(
+          `${PREFIX}: ${driver}, an optional driver ${name} declares, is not installed in any node_modules above ${directory}, and ${BUNDLED_LOCKFILE} does not lock it only for another os, cpu or libc than this host's (${[host.os, host.cpu, host.libc ?? "no libc"].join(", ")})`,
+        );
+      }
+      continue;
+    }
     if (installed === null) {
       refusals.push(
         `${PREFIX}: ${driver}, a driver ${name} declares, is not installed in any node_modules above ${directory}`,
@@ -556,12 +658,13 @@ function comparedPackage(
       refusals.push(
         `${PREFIX}: ${refused.link} is a symbolic link or junction inside ${driver}'s directory, a driver ${name} declares, ${linkReason(refused, "that directory or in its nested node_modules")}${refused.exists ? ", so the check would not compare it" : ""}`,
       );
+    drivers.push(driver);
     driverFiles += filesOutsideNodeModules(installed, [installed], onLink).filter((file) =>
       record(file, `${driver} ${relativeOf(installed, file)}, a driver ${name} declares`),
     ).length;
   }
   if (refusals.length > 0 || Array.isArray(markers)) return refusals;
-  return { name, sourceFiles: sources.length, driverFiles, drivers, excepted, ...markers };
+  return { name, sourceFiles: sources.length, driverFiles, drivers, absent, excepted, ...markers };
 }
 
 /** Every string under `value`, in order: the value itself, or the strings of its items or member values. */
@@ -704,10 +807,10 @@ export function checkBuildOutput(options: CheckOptions): CheckResult {
 
   const directories: string[] = [];
   const seen = new Set<string>();
+  const bundled = bundledSet(repositoryRoot);
+  if (!bundled.ok) refusals.push(bundled.refusal);
   const candidates = [
-    ...providerPackageDirectories(repositoryRoot).map((directory: string) =>
-      path.join(repositoryRoot, ...directory.split("/")),
-    ),
+    ...(bundled.ok ? bundled.packages.map((pkg) => pkg.directory) : []),
     ...options.packageDirectories,
   ];
   for (const directory of candidates) {
@@ -725,14 +828,22 @@ export function checkBuildOutput(options: CheckOptions): CheckResult {
     seen.add(real);
     directories.push(directory);
   }
-  if (candidates.length === 0) {
-    refusals.push(`${PREFIX}: no provider package to compare: the repository holds none and none was named`);
+  if (bundled.ok && candidates.length === 0) {
+    refusals.push(`${PREFIX}: no provider package to compare: the bundled list names none and none was named`);
   }
 
   const digests = new Map<string, string>();
   const packages: ComparedPackage[] = [];
+  let locked: ReturnType<typeof lockedTargets> | undefined;
+  const optional: OptionalReading = {
+    host: options.host,
+    locked: () => {
+      if (locked === undefined) locked = lockedTargets(repositoryRoot);
+      return locked;
+    },
+  };
   for (const directory of directories) {
-    const compared = comparedPackage(directory, options.exceptions, digests);
+    const compared = comparedPackage(directory, options.exceptions, digests, optional);
     if (Array.isArray(compared)) refusals.push(...compared);
     else packages.push(compared);
   }
@@ -774,7 +885,7 @@ export function checkBuildOutput(options: CheckOptions): CheckResult {
     lines: packages
       .flatMap((pkg) =>
         [
-          `${pkg.name}: none of ${files.length} files under ${path.join(standalone, ".next")} and node_modules equals one of its ${pkg.sourceFiles} source files or ${pkg.driverFiles} files of its drivers (${pkg.drivers.length === 0 ? "none" : pkg.drivers.join(", ")}), or holds its name`,
+          `${pkg.name}: none of ${files.length} files under ${path.join(standalone, ".next")} and node_modules equals one of its ${pkg.sourceFiles} source files or ${pkg.driverFiles} files of its drivers (${pkg.drivers.length === 0 ? "none" : pkg.drivers.join(", ")}), or holds its name${pkg.absent.length === 0 ? "" : `; its optional drivers ${pkg.absent.join(", ")} are locked for another os, cpu or libc and not installed, so not compared`}`,
         ].concat(
           pkg.excepted.map((entry) => `${pkg.name}: ${entry.driver} not compared, since ${entry.importer} imports it`),
         ),
@@ -805,6 +916,7 @@ export function main(argv: readonly string[]): number {
     standalone: line.standalone,
     packageDirectories: line.packageDirectories,
     exceptions: CORE_IMPORTED_DRIVERS,
+    host: hostOf(),
   });
   for (const problem of problems) console.error(problem);
   for (const passed of lines) console.log(passed);

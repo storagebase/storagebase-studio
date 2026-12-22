@@ -11,7 +11,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { type GrantRegister, parseGrantRegister, type RegisterGrants, type RegisterRow } from "@libredb/grant-register";
+import { type GrantRegister, parseGrantRegister, type RegisterGrants, type RegisterRow } from "@/lib/grant-register";
 import { MODULE_MCP_TOOLS } from "@/lib/agent/languages/mcp";
 import {
   type EngineGrants,
@@ -51,7 +51,7 @@ import {
   moduleMcpToolConflicts,
   type RefusedForCatalog,
 } from "@/lib/db/server-catalog-compose";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { logger } from "@/lib/logger";
 import { typeIdRefusal } from "@/lib/db/type-id";
 import { catalogConflictRefusal } from "@/lib/provider-host/provider-refusals";
@@ -74,7 +74,7 @@ import { readingOfRecord } from "@/lib/sql/dangerous-query";
 import { recordCapabilities } from "@/lib/db/client-capabilities";
 import { grammarFromFacts } from "@/lib/db/sql-grammar";
 import { SqlWrittenOnServerError } from "@/lib/db/sql-writing";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import {
   admittedFor,
   admittedManifest,
@@ -120,16 +120,18 @@ import {
   statementCompletion,
   statementTokenizer,
 } from "../../../helpers/planted-completions";
+import { sdkFixtureFile } from "../../../helpers/sdk-files";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..", "..", "..");
 /** The SDK's tokenizer fixture: a command language's tokenizer stated as data. */
-const TOKENIZER_FIXTURE_FILE = path.join(ROOT, "packages/provider-sdk/tests/fixtures/tokenizer/command-words.json");
+const TOKENIZER_FIXTURE_FILE = sdkFixtureFile("tokenizer/command-words.json");
 
 /** Every member of an engine record, legacy or package. */
 const RECORD_KEYS = [
   "catalog",
   "client",
   "connection",
+  "declaration",
   "displayName",
   "explainReading",
   "fieldRules",
@@ -139,6 +141,7 @@ const RECORD_KEYS = [
   "maintenance",
   "offers",
   "paging",
+  "plan",
   "presentation",
   "readQueryForms",
   "relatives",
@@ -465,6 +468,8 @@ describe("one engine record for every engine", () => {
     expect(Object.keys(packaged.engine).sort()).toEqual(RECORD_KEYS);
     expect(Object.keys(packaged.engine.offers).sort()).toEqual(OFFER_KEYS);
     expect(Object.keys(packaged.engine.source).sort()).toEqual(["digest", "name", "package", "version"]);
+    // The record carries its engine's declaration by reference, the one its package's admitted manifest states.
+    expect(packaged.engine.declaration).toBe(packaged.engine.source.package.manifest.engines[0]);
   });
 
   // A legacy engine's record stated its facets row and true until LibreDB, the last legacy engine, moved into its provider
@@ -1258,6 +1263,7 @@ describe("what the catalog composes", () => {
       "fields",
       "fingerprintFields",
       "hostEndpoint",
+      "hostReading",
       "operatorOnlyFields",
       "readsTrustMaterial",
       "refused",
@@ -2202,6 +2208,7 @@ describe("a package engine's register row", () => {
     confirmExemptForms: [],
     decidesAlone: false,
     reviewedGrammar: false,
+    reviewedStatementGrammar: null,
     reviewedLanguage: false,
   };
 
@@ -2290,6 +2297,7 @@ describe("a package engine's register row", () => {
       confirmExemptForms: [],
       decidesAlone: false,
       reviewedGrammar: false,
+      reviewedStatementGrammar: null,
       reviewedLanguage: false,
     });
     expect(Object.isFrozen(granted)).toBe(true);
@@ -2736,13 +2744,16 @@ describe("a package engine's register row", () => {
       readsSqlText: true,
       confirmExemptForms: [],
       redaction: { kind: "none" },
-      grammarSha256: null,
+      grammar: null,
     });
 
     // The same row on the same package stating the minimal manifest's SQL text reviews its grammar.
     const statedRecord = recordOf(admittedFor("acme-nosql", stated));
     expect(statedRecord.statementGrammar).not.toBeNull();
     expect(statedRecord.grants.reviewedGrammar).toBe(true);
+    // The grammar the row reviewed is the record's own statement grammar, and none where no row reviewed one.
+    expect(statedRecord.grants.reviewedStatementGrammar).toBe(statedRecord.statementGrammar);
+    expect(nullRecord.grants.reviewedStatementGrammar).toBeNull();
     expect(statedRecord.grants.decidesAlone).toBe(true);
   });
 
@@ -2821,7 +2832,7 @@ describe("a package engine's register row", () => {
       readsSqlText: true,
       confirmExemptForms: [],
       redaction: { kind: "none" },
-      grammarSha256: null,
+      grammar: null,
     });
     const record = composeServerCatalog([pkg], [], register()).engines.get("acmenosqlrow");
     if (record === undefined) throw new Error("the catalog composed no record of the planted engine");
@@ -2985,7 +2996,12 @@ describe("a package engine's register row", () => {
       const served = admittedFor("acme-formed", admittedManifest("acmeformed", formed));
       const reviewed = composeServerCatalog([served], [], registerOf(reviewedRow(served, "acmeformed")));
       const forms = reviewed.engines.get("acmeformed")?.readQueryForms;
-      expect(forms).toEqual({ statements, paging: "LIMIT n OFFSET m", pagesWithOffset: true });
+      expect<unknown>(forms).toEqual({
+        statements,
+        paging: "LIMIT n OFFSET m",
+        pagesWithOffset: true,
+        grammar: reviewed.engines.get("acmeformed")?.statementGrammar,
+      });
       expect(Object.isFrozen(forms)).toBe(true);
       // The client catalog's SQL text gains nothing: the record's sqlText holds its four members.
       expect(Object.keys(reviewed.engines.get("acmeformed")?.sqlText ?? {}).sort()).toEqual([
@@ -3101,7 +3117,7 @@ describe("a package engine's register row", () => {
     );
     expect(servedRecord("acmeubunreviewed").offers).toBe(servedRecord("acmeubunpaged").offers);
     expect(Object.isFrozen(servedRecord("acmeubpaged").offers)).toBe(true);
-    // Every legacy record offers it: its provider's own prepare writes the page of Load All.
+    // Every legacy record offers it: its provider's own prepare writes the unbounded page.
   });
 
   /**

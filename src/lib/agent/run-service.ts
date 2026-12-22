@@ -49,7 +49,6 @@ import { AGENT_WORKFLOW_BUDGETS } from "./execution-policy";
 import type { AgentStatementLanguageId } from "./agent-manifest";
 import { type AgentGoalVerifierId, verifyRunGoal, withheldGoalRule } from "./goal-verifier";
 import type { AgentHistoryCursor, AgentHistoryPage } from "./history";
-import type { AgentPackEvidenceRunEvent } from "./languages/client";
 import { servedClientPacks } from "./languages/server";
 import type { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import type { RunReadAllowance } from "@/lib/db/read-allowance";
@@ -92,11 +91,10 @@ export interface AgentRunEnding {
  * outside this set is written by the lifecycle methods below, which is what keeps
  * the write-ahead ordering in one place.
  *
- * The core's own narrative kinds, every evidence event a language pack declares, and the evidence event of a curated
- * reading a statement language declares as data (`declared-evidence`): each of those is written by the drive beside a
- * step that settles on its own, so none settles one.
+ * The core's own narrative kinds and the evidence event of a curated reading a statement language declares as data
+ * (`declared-evidence`), which the drive writes beside a step that settles on its own, so it settles none.
  */
-export type AgentRunNarrativeEvent = CoreNarrativeEvent | AgentPackEvidenceRunEvent | DeclaredEvidenceRunEvent;
+export type AgentRunNarrativeEvent = CoreNarrativeEvent | DeclaredEvidenceRunEvent;
 
 /** The evidence event of a declared curated reading, written inside its settled step (`readDeclaredReading`). */
 type DeclaredEvidenceRunEvent = Extract<AgentRunEvent, { kind: "declared-evidence" }>;
@@ -331,6 +329,11 @@ export class AgentRunService {
     this.store = options.store;
     this.resources = options.resources;
     this.clock = options.clock ?? Date.now;
+  }
+
+  /** Every run id this service's world holds, for the resume sweep; see `AgentRunStore.listRunIds`. */
+  async listRunIds(): Promise<readonly string[]> {
+    return this.store.listRunIds();
   }
 
   /**

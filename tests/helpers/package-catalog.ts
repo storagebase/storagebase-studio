@@ -11,7 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { RegisterGrants, RegisterPackageRow } from "@libredb/grant-register";
+import type { RegisterGrants, RegisterPackageRow } from "@/lib/grant-register";
 import { ABSENT_READINGS, type AbsentReadingMember } from "@libredb/provider-sdk/absent-readings";
 import type {
   PlanRenderFunction,
@@ -27,11 +27,7 @@ import type {
   SqlWritingFacts,
   StatementLanguageData,
 } from "@libredb/provider-sdk/manifest";
-import {
-  type EngineGrants,
-  UNGRANTED_DENIED_FILE_ACCESS_SENTENCE,
-  UNGRANTED_SSH_TUNNEL_SENTENCE,
-} from "@/lib/db/claim-grants";
+import { UNGRANTED_DENIED_FILE_ACCESS_SENTENCE, UNGRANTED_SSH_TUNNEL_SENTENCE } from "@/lib/db/claim-grants";
 import { engineLanguageSha256 } from "@/lib/db/language-digest";
 import { hostManifestValidator } from "@/lib/provider-host/admission";
 import {
@@ -42,14 +38,14 @@ import {
 } from "@/lib/db/server-catalog";
 import type { AdmittedForCatalog } from "@/lib/db/server-catalog-compose";
 import { publishedServerCatalog } from "./planted-client-catalog";
+import type { GrantChange } from "./grant-change";
+import { bundledPackage } from "../../scripts/bundled-set.mjs";
+import { sdkFixtureFile, sdkSchemaFile } from "./sdk-files";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..");
-const SCHEMA_FILE = path.join(REPOSITORY_ROOT, "packages/provider-sdk/src/manifest/manifest.schema.json");
-const MINIMAL_MANIFEST_FILE = path.join(REPOSITORY_ROOT, "packages/provider-sdk/tests/fixtures/minimal-manifest.json");
-const SQL_WRITING_FACTS_FILE = path.join(
-  REPOSITORY_ROOT,
-  "packages/provider-sdk/tests/fixtures/sql-writing-facts.json",
-);
+const SCHEMA_FILE = sdkSchemaFile();
+const MINIMAL_MANIFEST_FILE = sdkFixtureFile("minimal-manifest.json");
+const SQL_WRITING_FACTS_FILE = sdkFixtureFile("sql-writing-facts.json");
 
 /** The host's validator, compiled once for the file. */
 export const VALIDATOR = hostManifestValidator(readFileSync(SCHEMA_FILE));
@@ -509,8 +505,8 @@ export function kindWordsModel(kindWords: readonly { readonly kind: string }[]):
 /**
  * The loosest request of every claim the SDK's validator admits for an engine, each opposite its restrictive value,
  * the denied file access refusal left out, which requests none (its absent reading, null):
- * PostgreSQL's agent segment and monitoring panels, read from its provider package's committed manifest
- * (packages/provider-postgres/libredb-provider.json), so its statement language is `sql`, with
+ * PostgreSQL's agent segment and monitoring panels, read from its bundled provider package's manifest
+ * (`bundledPackage`, scripts/bundled-set.mjs), so its statement language is `sql`, with
  * its catalog read requested as a command, and an object model stating the kinds its catalog capture's kind words name
  * (`kindWordsModel`). The agent segment leaves its retry out and states its capture as null: an engine planted with
  * these claims exports no function table, so a retry or a capture builder it named would be refused as missing. The server level, whose
@@ -520,9 +516,9 @@ export function kindWordsModel(kindWords: readonly { readonly kind: string }[]):
  */
 export function withLoosestClaims(engine: EditableEngine): void {
   const postgres = (
-    JSON.parse(
-      readFileSync(path.join(REPOSITORY_ROOT, "packages/provider-postgres/libredb-provider.json"), "utf8"),
-    ) as { engines: unknown[] }
+    JSON.parse(readFileSync(bundledPackage(REPOSITORY_ROOT, "provider-postgres").manifestFile, "utf8")) as {
+      engines: unknown[];
+    }
   ).engines[0] as {
     agent: {
       overlay: {
@@ -1013,7 +1009,7 @@ export function withEngineRecord(
  * @throws {Error} Naming the engine, for an engine `base` holds no record of.
  */
 export function craftedCatalog(
-  changes: Readonly<Record<string, Partial<EngineGrants>>>,
+  changes: Readonly<Record<string, GrantChange>>,
   statementGrammar: Readonly<Record<string, EngineRecord["statementGrammar"]>> = {},
   base: ServerCatalog = publishedServerCatalog(),
 ): ServerCatalog {
@@ -1156,13 +1152,15 @@ export function withUrlForm(
 }
 
 /** An agent credential form a planted package's engine declares and its register row grants. */
-export type PlantedAgentCredentialForm = "pair" | "token";
+export type PlantedAgentCredentialForm = "pair" | "token" | "service-account-key" | "dedicated-user";
 
 /**
  * The declaration edit and the register row members of a planted engine that takes the seed's agent credential in
  * `form`: `pair` takes an agent user and an agent password together (the manifest's agent credential form claim `pair`,
  * so its seed credential's form is `pair`, the grant's `agentCredentialForm` null), `token` takes an agent token alone
- * (the claim `token`, so the seed form `secret`, the grant's `agentCredentialForm` `token`). The manifest states the
+ * (the claim `token`, so the seed form `secret`, the grant's `agentCredentialForm` `token`), `service-account-key` takes a
+ * service-account key alone (the seed form `secret`) and `dedicated-user` an agent user other than the connection's own
+ * with its password (the seed form `pair`), each granted as its claim. The manifest states the
  * seed credential's superseding fields only (`seedAgentCredentialForm`). The row requires no agent credential; a case
  * that needs more spreads its own members beside these.
  */
@@ -1170,8 +1168,9 @@ export function plantedAgentCredential(form: PlantedAgentCredentialForm): {
   readonly edit: (engine: EditableEngine) => void;
   readonly row: Partial<RegisterGrants>;
 } {
-  const agentCredential = Object.freeze({ form: form === "pair" ? "pair" : "secret", supersededBy: Object.freeze([]) });
-  const agentCredentialForm = form === "pair" ? null : "token";
+  const seedForm = form === "pair" || form === "dedicated-user" ? "pair" : "secret";
+  const agentCredential = Object.freeze({ form: seedForm, supersededBy: Object.freeze([]) });
+  const agentCredentialForm = form === "pair" ? null : form;
   return {
     edit: (engine) => {
       engine.connection.agentCredential = { supersededBy: [] };

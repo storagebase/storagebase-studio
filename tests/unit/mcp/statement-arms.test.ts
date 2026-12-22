@@ -54,9 +54,11 @@ import { plantedEngineId } from "../../helpers/generator-engine";
 import { acmereadData, acmereadReadingData } from "../../helpers/declared-agent-language";
 import { AGENT_LANGUAGE_COPY } from "../../helpers/bundled-agent-registry";
 import { shippedEngines } from "../../helpers/shipped-engines";
+import { sdkSchemaFile } from "../../helpers/sdk-files";
+import { fakeUnavailable } from "../../helpers/mcp-fixtures";
 
-/** The SDK's manifest schema, from this file's directory. */
-const SDK_SCHEMA = "../../../packages/provider-sdk/src/manifest/manifest.schema.json";
+/** The installed SDK's manifest schema. */
+const SDK_SCHEMA = sdkSchemaFile();
 
 /**
  * The bundled set's arms: nothing is installed when this file loads, and every case that reads them runs with nothing
@@ -341,8 +343,11 @@ describe("the SQL arm", () => {
     expect<readonly string[]>(RUN_READ_QUERY_ARM.types).toEqual(RUN_READ_QUERY_TYPES);
     expect(RUN_READ_QUERY_ARM.description).toBe(RUN_READ_QUERY_DESCRIPTION);
     expect(RUN_READ_QUERY_ARM.inputSchema.shape).toHaveProperty("offset");
-    expect(RUN_READ_QUERY_ARM.canonicalize("SELECT 1")).toBe("SELECT 1");
-    expect(RUN_READ_QUERY_ARM.canonicalize({ sql: "SELECT 1" })).toBeNull();
+    // The statement is parsed as a non-empty string before the handler runs, so an object or empty one never reaches it.
+    expect(
+      RUN_READ_QUERY_ARM.inputSchema.safeParse({ connection_id: "seed:shop", sql: { sql: "SELECT 1" } }).success,
+    ).toBe(false);
+    expect(RUN_READ_QUERY_ARM.inputSchema.safeParse({ connection_id: "seed:shop", sql: "" }).success).toBe(false);
     // The fence reads the record of the engine it names: PostgreSQL's served package (#3177).
     await withCatalog(SERVING_POSTGRES, () => {
       expect(RUN_READ_QUERY_ARM.fence("SELECT 1", "postgres")).toBeNull();
@@ -411,7 +416,12 @@ describe("the SQL arm", () => {
       const engine = servedEngineRecord(id);
       // The premise: Studio writes none of its pages, and the record holds the forms the declaration states.
       expect(engine.paging).toBeNull();
-      expect(engine.readQueryForms).toEqual({ statements, paging, pagesWithOffset: true });
+      expect<unknown>(engine.readQueryForms).toEqual({
+        statements,
+        paging,
+        pagesWithOffset: true,
+        grammar: engine.statementGrammar,
+      });
       const served = mcpStatementEngines("sql");
       expect(served[served.length - 1]).toBe(engine);
       const arm = mcpStatementSurface().arms.sql;
@@ -479,6 +489,7 @@ describe("list_connections on a connection whose type names no provider (FND-1)"
     };
     const context = {
       caller: { username: "alice", role: "admin" },
+      unavailable: fakeUnavailable({ username: "alice", role: "admin" }),
       visibleConnections: async () => [record],
     } as unknown as McpConnectionContext;
     registerListConnections({ registerTool } as unknown as McpServer, context);
@@ -539,6 +550,7 @@ describe("list_connections on a connection of an engine a provider package serve
     });
     const context = {
       caller: { username: "alice", role: "admin" },
+      unavailable: fakeUnavailable({ username: "alice", role: "admin" }),
       visibleConnections: async () => [record("acmelistgone"), record("acmelistserved")],
     } as unknown as McpConnectionContext;
     registerListConnections({ registerTool } as unknown as McpServer, context);
@@ -734,6 +746,7 @@ describe("a provider package's own language", () => {
       };
       const context = {
         caller: { username: "alice", role: "admin" },
+        unavailable: fakeUnavailable({ username: "alice", role: "admin" }),
         visibleConnections: async () => [record],
       } as unknown as McpConnectionContext;
       registerListConnections({ registerTool } as unknown as McpServer, context);
@@ -749,7 +762,7 @@ describe("a provider package's own language", () => {
     });
     // The SDK bounds a declared least above the shared least and at most the default a call that names no timeout
     // takes, so that call is never below it.
-    const least = JSON.parse(readFileSync(join(import.meta.dir, SDK_SCHEMA), "utf8")).$defs.agentMcpLeastTimeout;
+    const least = JSON.parse(readFileSync(SDK_SCHEMA, "utf8")).$defs.agentMcpLeastTimeout;
     expect(least.properties.ms.minimum).toBe(MCP_TIMEOUT_BOUNDS_MS.min + 1);
     expect(least.properties.ms.maximum).toBe(
       RUN_READ_QUERY_ARM.inputSchema.parse({ connection_id: "c", sql: "x" }).timeout_ms,

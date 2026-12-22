@@ -6,7 +6,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { BUNDLED_LIST } from "../../../scripts/bundled-providers";
+import { installedDirectory, plantedBundledList, plantedInstalledPackage } from "../../helpers/planted-bundled-list";
 import { plantedRoot, removePlantedRoot } from "../../helpers/planted-package";
 import {
   publishedConnectableProductCount,
@@ -31,12 +31,13 @@ describe("the published engine set", () => {
   ): string {
     const root = plantedRoot({
       copy: [],
-      workspaces: false,
       linkNodeModules: false,
       files: {
-        [BUNDLED_LIST]: `${JSON.stringify({ packages: ["packages/provider-planted"] })}\n`,
-        "packages/provider-planted/package.json": `${JSON.stringify({ name: "@acme/provider-planted", version: "1.0.0" })}\n`,
-        "packages/provider-planted/libredb-provider.json": `${JSON.stringify(compatibility === null ? { engines } : { engines, compatibility })}\n`,
+        ...plantedBundledList(["@libredb/provider-planted"]),
+        ...plantedInstalledPackage(
+          "@libredb/provider-planted",
+          compatibility === null ? { engines } : { engines, compatibility },
+        ),
       },
     });
     roots.push(root);
@@ -84,13 +85,13 @@ describe("the published engine set", () => {
       null,
     );
     expect(() => publishedWireCompatibleNames(uncounted)).toThrow(
-      `${join(uncounted, "packages", "provider-planted", "libredb-provider.json")} states no compatibility array`,
+      `${join(uncounted, ...installedDirectory("@libredb/provider-planted").split("/"), "libredb-provider.json")} states no compatibility array`,
     );
 
     // A manifest that cannot be read is named.
     const unreadable = plantedList([{ id: "acmeplantedext", location: "external" }]);
     expect(() => publishedExternalEngines(unreadable)).toThrow(
-      `${join(unreadable, "packages", "provider-planted", "libredb-provider.json")} does not state each engine's id, displayName and location`,
+      `${join(unreadable, ...installedDirectory("@libredb/provider-planted").split("/"), "libredb-provider.json")} does not state each engine's id, displayName and location`,
     );
   });
 });

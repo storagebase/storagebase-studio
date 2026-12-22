@@ -1,25 +1,42 @@
 import { storedFieldClasses } from "@/lib/db/stored-field-classes";
 import { logger } from "@/lib/logger";
-import { decryptConnections, encryptConnections, type OmittedSecret } from "./connection-secrets";
-import { readStoredSecret, sealSecret } from "./encryption";
+import { decryptConnections, encryptConnections, rebindConnections } from "./connection-secrets";
+import { readStoredSecret, requireStorageEncryptionKey, sealSecret } from "./encryption";
 import { type AccountFactorField, accountBinding } from "./envelope-binding";
 import { requiresVersionTwo, VERSION_TWO_NOT_RECORDED } from "./envelope-settings";
+import { subjectOwnerKey } from "./owner-key";
+import { StoredConnectionsUnreadable } from "./types";
 import type {
   AccountUpdateOptions,
+  ConnectionReadResult,
   AccountWriteOptions,
   CredentialEnvelopeState,
+  OwnerClaimOffer,
+  OwnerClaimRefusal,
+  OwnerRowsMove,
+  OmittedSecret,
+  OwnerRowsMoveResult,
   PasskeyMatch,
   PasskeyRegistrationWrite,
   PasskeyRemovalWrite,
   PasskeySignInWrite,
+  ProviderPlanApply,
+  ProviderSetVersion,
+  ProviderSetVersionSummary,
+  ResealedOwnerConnections,
   SealableStorageProvider,
-  ServerStorageProvider,
+  SealedStorageProvider,
   StorageCollection,
   StorageData,
   StoredAccount,
+  StoredConnectionEngines,
   StoredCredentialRewrite,
   StoredCredentialRewriteResult,
+  StoredOwnerClaim,
+  StoredOwnerKey,
   StoredPasskey,
+  StoredProviderPlan,
+  StoredReplica,
 } from "./types";
 import type { DatabaseConnection } from "@/lib/types";
 
@@ -94,6 +111,11 @@ function idText(id: unknown): string {
   return typeof id === "string" ? id : JSON.stringify(id);
 }
 
+/** A value not handed back, as a report names it: `<connection id> <field path> (<reason>)`, never the value. */
+function omittedName({ id, path, reason }: OmittedSecret): string {
+  return `${idText(id)} ${path} (${reason})`;
+}
+
 /**
  * One line per read, naming every omitted value as `<connection id> <field path> (<reason>)`, not
  * one line per field. A read happens on every page load through the sync hook, and a per-field line
@@ -102,7 +124,7 @@ function idText(id: unknown): string {
  */
 function reportOmitted(omitted: OmittedSecret[]): void {
   if (omitted.length === 0) return;
-  const names = omitted.map(({ id, path, reason }) => `${idText(id)} ${path} (${reason})`).join(", ");
+  const names = omitted.map(omittedName).join(", ");
   const advice = (
     [
       ["unopenable", UNOPENABLE_ADVICE],
@@ -121,19 +143,64 @@ function reportOmitted(omitted: OmittedSecret[]): void {
   );
 }
 
+/** `owner`'s stored connections opened, every value left out reported to the log in one line and handed back too. */
+function openConnections(
+  owner: string,
+  connections: DatabaseConnection[],
+  state: CredentialEnvelopeState,
+): ConnectionReadResult {
+  const read = decryptConnections(owner, connections, state, storedFieldClasses);
+  reportOmitted(read.omitted);
+  return read;
+}
+
 /**
- * The connection list a write is checked against, from the `data` text of the user's stored `connections` row: null
- * when there is none, or when the text does not parse, which a read takes for no list either (`getCollection` of each
- * shipped provider), so such a row is replaced by the write as before. Checked against no list, a record whose engine
- * is unserved has no stored value to equal, so this reading lets through no value a parsed list would refuse.
+ * The connection list a write is checked against, from the `data` text of `userId`'s stored `connections` row: null
+ * when there is no row, else the text parsed.
+ *
+ * @throws {StoredConnectionsUnreadable} When the text does not parse as JSON, carrying the user whose row it is. It is
+ * raised inside the store's own write (`SealableStorageProvider.mergeOverStoredConnections`), which then writes
+ * nothing, so the write that would have replaced the row is refused and the row stays as it is. A read still takes
+ * such a row for no list, with a warning (`getCollection` and `getAllData` of each shipped provider).
  */
-function storedConnectionList(stored: string | null): unknown {
+function storedConnectionList(userId: string, stored: string | null): unknown {
   if (stored === null) return null;
   try {
     return JSON.parse(stored) as unknown;
   } catch {
-    return null;
+    throw new StoredConnectionsUnreadable(userId);
   }
+}
+
+/**
+ * The `connections` row of `from`, `stored` as the store holds it, sealed again for `to` (`rebindConnections`), or why
+ * it is not: every connection and field that stands in the way, or the row itself when it holds no list. `omitted` names
+ * each value left out, which only `omitUnreadable` allows.
+ */
+function resealForOwner(
+  from: string,
+  to: string,
+  stored: string,
+  state: CredentialEnvelopeState,
+  omitUnreadable: boolean,
+): { row: ResealedOwnerConnections; omitted: string[] } {
+  const blocked = (reason: string) => ({ row: { kind: "blocked" as const, reason }, omitted: [] });
+  let list: unknown;
+  try {
+    list = JSON.parse(stored);
+  } catch {
+    return blocked("the connections row does not parse as JSON");
+  }
+  if (!Array.isArray(list)) return blocked("the connections row is not a list");
+  const result = rebindConnections(from, to, list as DatabaseConnection[], state, storedFieldClasses, omitUnreadable);
+  if (result.kind === "rebound") {
+    return {
+      row: { kind: "resealed", data: JSON.stringify(result.connections) },
+      omitted: result.omitted.map(omittedName),
+    };
+  }
+  const unbindable = result.unbindable.map((index) => `connections[${index}] (unbindable)`);
+  return blocked([...unbindable, ...result.omitted.map(omittedName)].join(", "));
 }
 
 /**
@@ -183,7 +250,7 @@ function openAccount(account: StoredAccount, state: CredentialEnvelopeState): St
   };
 }
 
-class CredentialEncryptingProvider implements ServerStorageProvider {
+class CredentialEncryptingProvider implements SealedStorageProvider {
   /** The store's envelope state, read once by initialize; null before it. */
   private state: CredentialEnvelopeState | null = null;
 
@@ -253,14 +320,14 @@ class CredentialEncryptingProvider implements ServerStorageProvider {
     if (collection !== CONNECTIONS || value === null) return value;
     // TypeScript cannot narrow StorageData[K] from a runtime comparison on K, so the two casts are
     // unavoidable; the runtime guard above is what makes them sound.
-    const { connections, omitted } = decryptConnections(
-      userId,
-      value as DatabaseConnection[],
-      state,
-      storedFieldClasses,
-    );
-    reportOmitted(omitted);
-    return connections as StorageData[K];
+    return openConnections(userId, value as DatabaseConnection[], state).connections as StorageData[K];
+  }
+
+  async readConnections(userId: string): Promise<ConnectionReadResult> {
+    const state = this.envelopeState();
+    const value = await this.inner.getCollection(userId, "connections");
+    if (value === null) return { connections: [], omitted: [] };
+    return openConnections(userId, value, state);
   }
 
   setCollection<K extends StorageCollection>(userId: string, collection: K, data: StorageData[K]): Promise<void> {
@@ -288,7 +355,7 @@ class CredentialEncryptingProvider implements ServerStorageProvider {
   ): Promise<void> {
     const state = this.envelopeState();
     return this.inner.mergeOverStoredConnections(userId, others, (stored) =>
-      encryptConnections(userId, connections, state, storedFieldClasses, storedConnectionList(stored)),
+      encryptConnections(userId, connections, state, storedFieldClasses, storedConnectionList(userId, stored)),
     );
   }
 
@@ -348,8 +415,99 @@ class CredentialEncryptingProvider implements ServerStorageProvider {
   deletePasskey(write: PasskeyRemovalWrite): Promise<void> {
     return this.inner.deletePasskey(write);
   }
+
+  // The provider set tables hold no credential: each method is the inner store's, unchanged.
+
+  readDesiredProviderSet(): Promise<ProviderSetVersion | null> {
+    return this.inner.readDesiredProviderSet();
+  }
+
+  listProviderSetVersions(): Promise<ProviderSetVersionSummary[]> {
+    return this.inner.listProviderSetVersions();
+  }
+
+  readProviderSetVersion(version: number): Promise<ProviderSetVersion | null> {
+    return this.inner.readProviderSetVersion(version);
+  }
+
+  writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void> {
+    return this.inner.writeProviderPlan(plan, purgeExpiredBefore);
+  }
+
+  readProviderPlan(id: string): Promise<StoredProviderPlan | null> {
+    return this.inner.readProviderPlan(id);
+  }
+
+  applyProviderPlan(apply: ProviderPlanApply): Promise<ProviderSetVersion> {
+    return this.inner.applyProviderPlan(apply);
+  }
+
+  reportReplica(row: StoredReplica): Promise<void> {
+    return this.inner.reportReplica(row);
+  }
+
+  listReplicas(): Promise<StoredReplica[]> {
+    return this.inner.listReplicas();
+  }
+
+  pruneReplicas(seenBefore: string): Promise<number> {
+    return this.inner.pruneReplicas(seenBefore);
+  }
+
+  /** The owner, id, name and type of every stored connection, read by the inner store; nothing is opened. */
+  listConnectionEngines(): Promise<StoredConnectionEngines> {
+    return this.inner.listConnectionEngines();
+  }
+
+  // The owner claims hold no credential: each method is the inner store's, unchanged, except the move.
+
+  listOwnerKeys(): Promise<StoredOwnerKey[]> {
+    return this.inner.listOwnerKeys();
+  }
+
+  hasOwnerRows(owner: string): Promise<boolean> {
+    return this.inner.hasOwnerRows(owner);
+  }
+
+  recordOwnerClaims(offers: readonly OwnerClaimOffer[]): Promise<void> {
+    return this.inner.recordOwnerClaims(offers);
+  }
+
+  listOwnerClaims(): Promise<StoredOwnerClaim[]> {
+    return this.inner.listOwnerClaims();
+  }
+
+  readOwnerClaims(subject: string): Promise<StoredOwnerClaim[]> {
+    return this.inner.readOwnerClaims(subject);
+  }
+
+  refuseOwnerClaim(refusal: OwnerClaimRefusal): Promise<StoredOwnerClaim> {
+    return this.inner.refuseOwnerClaim(refusal);
+  }
+
+  deleteOwnerRows(legacyKey: string): Promise<number> {
+    return this.inner.deleteOwnerRows(legacyKey);
+  }
+
+  /**
+   * The inner store's move, with the re-seal from the earlier key's binding to the subject's. The key is derived first,
+   * as the operator re-seal does (./reseal.ts): without usable key material every value would read as unopenable and the
+   * claim would be recorded as blocked over a setting, so the move throws by name instead.
+   */
+  async moveOwnerRows(move: OwnerRowsMove): Promise<OwnerRowsMoveResult> {
+    const state = this.envelopeState();
+    requireStorageEncryptionKey();
+    const to = subjectOwnerKey(move.subject);
+    let omitted: string[] = [];
+    const claim = await this.inner.moveResealedOwnerRows(move, (stored) => {
+      const resealed = resealForOwner(move.legacyKey, to, stored, state, move.omitUnreadable);
+      omitted = resealed.omitted;
+      return resealed.row;
+    });
+    return { claim, omitted };
+  }
 }
 
-export function withCredentialEncryption(provider: SealableStorageProvider): ServerStorageProvider {
+export function withCredentialEncryption(provider: SealableStorageProvider): SealedStorageProvider {
   return new CredentialEncryptingProvider(provider);
 }

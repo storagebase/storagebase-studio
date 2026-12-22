@@ -5,7 +5,8 @@ import "../helpers/mock-navigation";
 import React from "react";
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { QuerySafetyDialog, writesUnderGrammar } from "@/components/QuerySafetyDialog";
+import { QuerySafetyDialog } from "@/components/QuerySafetyDialog";
+import { writesUnderGrammar } from "@/lib/sql/dangerous-query";
 import { generateSelectQuery, generateTableQuery } from "@/lib/query-generators";
 import type { TypedConfirmation } from "@/lib/editor/statement-analysis";
 import { DEFAULT_SQL_GRAMMAR, type SqlGrammar } from "@libredb/provider-sdk/sql";
@@ -70,7 +71,7 @@ function onHashComment(sql: string): boolean {
 
 /**
  * The browser gate's verdict on `sql` under DuckDB's entry as the browser holds it from its provider package's catalog
- * (packages/provider-duckdb): the second SQL dialect beside PostgreSQL these cases read, since no engine Studio bundles
+ * (@libredb/provider-duckdb): the second SQL dialect beside PostgreSQL these cases read, since no engine Studio bundles
  * is one after DuckDB's move into its provider package.
  */
 function onDuckDb(sql: string): boolean {
@@ -1689,16 +1690,15 @@ describe("isDangerousQuery", () => {
     expect(isDangerousQuery(query, "postgres")).toBe(false);
   });
 
-  // PostgreSQL served from its provider package (#3177): a package engine's explain claim is read under either value, so
-  // an EXPLAIN whose body is an UPDATE … SET or a DO block now asks, as the body alone would (answer change
-  // postgres/explainAnalyzeConfirmation, the stricter side).
+  // PostgreSQL served from its provider package (#3177): its register row reviewed the grammar, so its explain claim is
+  // read as declared, as the legacy gate read it, and an EXPLAIN whose body is an UPDATE … SET or a DO block only plans.
   test.each([
     ["a plain EXPLAIN of an UPDATE … SET", "EXPLAIN UPDATE users SET id = 0"],
     ["ANALYZE false around an UPDATE … SET", "EXPLAIN (ANALYZE false) UPDATE users SET id = 0"],
     ["a DO block that is only planned", "EXPLAIN DO $$ BEGIN DELETE FROM t; END $$"],
     ["ANALYZE false around a DO block", "EXPLAIN (ANALYZE false) DO $$ BEGIN DELETE FROM t; END $$"],
-  ])("prompts on PostgreSQL's served record for %s", (_label, query) => {
-    expect(isDangerousQuery(query, "postgres")).toBe(true);
+  ])("does not prompt on PostgreSQL's served record for %s", (_label, query) => {
+    expect(isDangerousQuery(query, "postgres")).toBe(false);
   });
 
   test("does not prompt for EXPLAIN ANALYZE on a dialect whose EXPLAIN does not execute", () => {
@@ -1947,7 +1947,7 @@ describe("isDangerousQuery", () => {
   // because it read the `DELETE`, the name reading because it could not read the
   // statement at all (#297), which is also what the dialog then tells the operator.
   // Which reading resolves that text is pinned in the "hasUnterminatedSpan" describe
-  // of packages/provider-sdk/tests/sql/spans.test.ts. The subscript reading is a
+  // of libredb-studio-plugins/sdk/tests/sql/spans.test.ts. The subscript reading is a
   // planted engine whose grammar states it.
   const subscriptEngine = (): ClientEngine =>
     plantedSqlEngine({
@@ -2969,7 +2969,7 @@ describe("a PostgreSQL DO block asks", () => {
 });
 
 describe("DuckDB's INSERT OR REPLACE asks", () => {
-  // DuckDB's entry as the browser holds it from its provider package's catalog (packages/provider-duckdb), whose
+  // DuckDB's entry as the browser holds it from its provider package's catalog (@libredb/provider-duckdb), whose
   // declared grammar names the form and whose register row grants it.
   const duckdb = committedPackageEngine("provider-duckdb", "duckdb").engine;
   // Measured on DuckDB 1.5.5: INSERT OR REPLACE overwrote (1, 'a', 'keep-me') with (1, 'new', NULL) from the editor with

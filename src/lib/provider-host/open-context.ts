@@ -68,7 +68,8 @@
  *   tunnel and never off the record. `tunnelRoute` is never handed: no package keys anything on the bastion.
  * - `tls`: a copy of the connection's `ssl` when it sets one whose mode the declaration lists (`connection.tls.modes`),
  *   refused by name otherwise.
- * - `egress`: core's egress decision (src/lib/db/egress-decision.ts), and `socketEgress`, the socket egress service built
+ * - `egress`: core's egress decision (src/lib/db/egress-decision.ts), with private hosts reachable for an entry of the
+ *   operator's own seed file (`OPERATOR_SEED` in src/lib/types.ts), and `socketEgress`, the socket egress service built
  *   from it (`packageSocketEgress`), which every later call of the session gets too.
  * - `metadataEgress`: exactly where the package's manifest states a metadata endpoint (`runtime.metadataEndpoint`), the
  *   record's grant holds `metadataEndpoint`, the connection is an operator's seed whose credential text the server side
@@ -101,6 +102,7 @@
  *   Connection's own, and on every other Studio open the connection's query timeout or Studio's default
  *   (`connectionStatementTimeout` in src/lib/db/statement-timeout.ts); no key where a request states none, which
  *   `openEngine` refuses as a host defect. It is no deadline, and the package bounds its connect's waits by it.
+ * - `operatorQueryTimeoutMs`: the connection's own query timeout, exactly where it sets one a call may run under.
  * No `tunnelRoute` or `timezone`: a tunnel core opens is handed as above.
  */
 import { lookup as runtimeLookup } from "node:dns";
@@ -111,6 +113,7 @@ import {
   DEFAULT_CONNECT_BUDGET_MS,
   type EnvReader,
   envReader,
+  isStatementTimeout,
   type OpenContext,
   type SocketEgress,
   type TlsSettings,
@@ -119,7 +122,7 @@ import type { MetadataEndpoint, ProviderManifest } from "@libredb/provider-sdk/m
 import { callStudioVersion } from "@/lib/app-version";
 import { egressDecision } from "@/lib/db/egress-decision";
 import { DatabaseConfigError, markNotSent } from "@/lib/db/errors";
-import { socketEgress } from "@/lib/db/http/egress-policy";
+import { linkLocalRefusingSocketEgress, socketEgress } from "@/lib/db/http/egress-policy";
 import { openedHostOf } from "@/lib/db/http/endpoint";
 import { admittedFile, admittedHostPaths, type FileRefusalForm, packageStateDirectory } from "@/lib/db/provider-files";
 import { handedReadRoots } from "@/lib/db/read-roots";
@@ -128,9 +131,11 @@ import { trustMaterial } from "@/lib/db/trust-material";
 import { DEFAULT_POOL_CONFIG, type EgressDecision, type ProviderExecutionContext } from "@/lib/db/types";
 import {
   LITERAL_SEED_FILE,
+  OPERATOR_SEED,
   TUNNEL_FAR_END,
   type TunnelFarEnd,
   type WithLiteralSeedFile,
+  type WithOperatorSeed,
   type WithTunnelFarEnd,
 } from "@/lib/types";
 import { declaredPathValue, launchDirectory } from "./launch-directory";
@@ -139,7 +144,7 @@ import { recordSocketEgressRefusal } from "./socket-egress-refusals";
 /** What `packageOpenContext` builds an open context from. */
 export interface PackageOpenRequest {
   /** The connection, where core opened its SSH tunnel the copy `tunnelledConnection` makes (src/lib/db/factory.ts). */
-  readonly connection: EngineConnection & WithLiteralSeedFile & WithTunnelFarEnd;
+  readonly connection: EngineConnection & WithLiteralSeedFile & WithOperatorSeed & WithTunnelFarEnd;
   readonly engine: EngineRecord;
   /**
    * The caller's file-access posture, under governance the owner and the owner's pool size, and, for a read-only
@@ -212,7 +217,7 @@ function recordingLookup(checked: LookupFunction): LookupFunction {
 }
 
 /**
- * The socket egress service a package's calls are handed: core's socket rule, `socketEgress` with
+ * The socket egress service a package's calls are handed: core's socket rule, `linkLocalRefusingSocketEgress`, with
  * link-local and metadata addresses always refused, under `decision`, which the
  * service holds and nothing else; it reads no setting itself. `lookup(host)` throws core's refusal for a literal the
  * rule refuses, before any socket exists, and otherwise answers the lookup the socket dials through, which checks every
@@ -226,14 +231,11 @@ function recordingLookup(checked: LookupFunction): LookupFunction {
 function packageSocketEgress(decision: EgressDecision): SocketEgress {
   return Object.freeze({
     lookup(host: string): LookupFunction {
-      let lookup: LookupFunction | undefined;
+      let lookup: LookupFunction;
       try {
-        lookup = socketEgress(host, { refusesLinkLocal: true }, decision);
+        lookup = linkLocalRefusingSocketEgress(host, decision);
       } catch (error) {
         throw recordedRefusal(error);
-      }
-      if (lookup === undefined) {
-        throw new Error("Core's socket rule answered no lookup with link-local refusal on, a host defect.");
       }
       return recordingLookup(lookup);
     },
@@ -357,7 +359,7 @@ function declaredValues(
     values[field] = Array.isArray(value) ? Object.freeze([...value]) : value;
   }
   // A bare host is handed as the open check read it, one `/` at its end left off; a host the engine states as an
-  // endpoint URL is the package's to read, and is handed as written (`openedHostOf`).
+  // endpoint URL or as a name of its own is the package's to read, and is handed as written (`openedHostOf`).
   if (typeof values.host === "string") values.host = openedHostOf(engine.connection, values.host) as string;
   if (farEnd !== undefined) {
     values.host = connection.host as string;
@@ -495,6 +497,12 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
   // sendsStatements never reaches a package alone: a session opened to be sent statements here is always read-only.
   const readOnly = execution.readOnly === true;
   const decision = egressDecision();
+  // `DB_HTTP_BLOCK_PRIVATE_HOSTS` keeps whoever names a host off the server's private network, and the operator named
+  // this one's, so its open reaches them. The mark decides, never the `seed:` id, which rows others wrote carry too. The
+  // addresses no connection reaches stay refused by the socket egress whatever the decision says, and the metadata
+  // endpoint keeps the process's.
+  const dialDecision: EgressDecision =
+    connection[OPERATOR_SEED] === true ? { ...decision, blocksPrivateHosts: false } : decision;
   const farEnd = connection[TUNNEL_FAR_END];
   const values = declaredValues(connection, engine, farEnd);
   const readRoots = handedReadRoots(engine, connection, execution);
@@ -516,8 +524,8 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
     ...(request.serverLevel === true && { serverLevel: true as const }),
     ...(farEnd !== undefined && { tunnelFarEnd: Object.freeze({ host: farEnd.host, port: farEnd.port }) }),
     ...(tls !== undefined && { tls }),
-    egress: decision,
-    socketEgress: packageSocketEgress(decision),
+    egress: dialDecision,
+    socketEgress: packageSocketEgress(dialDecision),
     ...(metadataEgress !== undefined && { metadataEgress }),
     trust: engine.connection.readsTrustMaterial ? trustMaterial() : { certificates: [] },
     policy: {
@@ -534,5 +542,7 @@ export function packageOpenContext(request: PackageOpenRequest): OpenContext & {
     env,
     ...(studioVersion !== undefined && { studioVersion }),
     ...(request.statementTimeoutMs !== undefined && { statementTimeoutMs: request.statementTimeoutMs }),
+    ...(connection.queryTimeout !== undefined &&
+      isStatementTimeout(connection.queryTimeout) && { operatorQueryTimeoutMs: connection.queryTimeout }),
   };
 }

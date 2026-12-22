@@ -85,6 +85,7 @@ import { isPackageFailure, type PackageAnswers, packageAnswers, packageFailureAn
 import { hostCore } from "@/lib/provider-host/instance";
 import { driveCaller, type GrantedRead, readGrantedHealth, readGrantedPanel } from "@/lib/api/provider-monitoring";
 import { runComposedSessionStatement } from "@/lib/api/composed-statement";
+import { withoutJsonTexts } from "@/lib/api/json-texts";
 import { runReadOnlyExecute } from "@/lib/api/read-only-execute";
 import { type AuditReason, emitAuditEvent } from "@/lib/audit";
 import type { PanelMember } from "@/lib/db/engine-facets/monitoring";
@@ -123,6 +124,7 @@ import {
   isStatementReadOperation,
 } from "@/lib/db/operations/descriptors";
 import { type EngineConnection, type EngineRecord, servedEngineRecord } from "@/lib/db/server-catalog";
+import { assertStatementsReviewed } from "@/lib/db/statement-review";
 import type { AgentEngineCapabilities, AgentEngineLabels } from "@/lib/agent/engine-view";
 import {
   type AuditedInvocation,
@@ -183,10 +185,9 @@ import { nonFiniteWord } from "@/lib/non-finite";
 import { hasOptimizerHint } from "@/lib/sql/optimizer-hints";
 import {
   type AgentStatementArgument,
+  AgentManifestError,
   type AgentStatementLanguageId,
-  type AgentWorkflowVariant,
   PLAN_ESTIMATE_OPERATIONS,
-  requiredVariant,
 } from "./agent-manifest";
 import { connectionIdentity, heldSnapshotForConnection, rowBudgetIn } from "./context-snapshot";
 import { offersRefusalExamples } from "./models";
@@ -200,6 +201,8 @@ import type {
   AgentUnlistedParent,
   AgentUnlistedParentsNotNamed,
   AgentUnreadPart,
+  AgentUnreadPartAddress,
+  AgentUnreadPartRead,
 } from "./types";
 import { composeCatalogRead, composeEstimatingExplain, composeStatisticsAvailabilityProbe } from "./composed-sql";
 import {
@@ -213,25 +216,25 @@ import type { AgentDeadlineDenyCode, AgentRunDeadline } from "./deadline";
 import { AGENT_MINIMUM_CALL_MS, AGENT_WORKFLOW_BUDGETS } from "./execution-policy";
 import type { AgentRepairDenyCode, AgentRepairLedger } from "./repair-ledger";
 import { fingerprintStatement } from "./repair-ledger";
-import { AGENT_EVIDENCE_EVENTS, statementFamilyOf } from "./languages/client";
+import { statementFamilyOf } from "./languages/client";
 import { engineServerDialect } from "./package-dialect";
 import type {
   AgentDeclaredReadOperation,
   AgentFamilyOperationIds,
+  AgentOfferedTool,
   AgentPlanReading,
   AgentRecommendationCard,
+  AgentToolOverrides,
 } from "./languages/pack";
 import {
   CURATED_CALL_LANGUAGE,
   LANGUAGE_BASE_DEFINITIONS,
   REFERENCE_RECOMMEND_CHANGE,
-  REFERENCE_RECOMMENDATION_CARD,
   REFERENCE_STATEMENT_DEFINITIONS,
   languageServer,
   languageServerPack,
   runServerPack,
   serverLanguageClientPack,
-  servedClientPacks,
 } from "./languages/server";
 import { type AgentAutoExecutePlan, evaluateAutoExecute } from "./auto-execute";
 import { type AgentPlanSummary, agentPlanReading, summarisePlan } from "./plan-summary";
@@ -311,6 +314,14 @@ declare const declaredTool: unique symbol;
  */
 export type AgentDeclaredToolName = string & { readonly [declaredTool]: true };
 
+/**
+ * A tool Studio's agent defines itself, every `AgentToolName` but a declared reading's: the names
+ * `AGENT_TOOL_DEFINITIONS` holds, each resolved through `agentToolDefinition`. A declared reading's tool is never
+ * looked up by its name: the server facet of its language carries its definition in the workflow's list
+ * (`AgentLanguageServerPack.workflowTools`).
+ */
+export type AgentCoreToolName = Exclude<AgentToolName, AgentDeclaredToolName>;
+
 declare const declaredReadingOperation: unique symbol;
 
 /**
@@ -354,6 +365,15 @@ export interface AgentToolDefinition {
   readonly inputSchema: z.ZodType<unknown>;
   /** The canonical operation this tool drives; absent for the tool that reaches no database. */
   readonly operationId?: AgentOperationId;
+}
+
+/**
+ * A `recommend_change` definition and the card that reads a call of it, carried together, so the card that owns the
+ * offered schema is the definition's own and never looked up beside it.
+ */
+export interface AgentRecommendChangeDefinition extends AgentToolDefinition {
+  readonly name: "recommend_change";
+  readonly card: AgentRecommendationCard;
 }
 
 /**
@@ -1097,64 +1117,102 @@ export const AGENT_TOOL_DEFINITIONS: Readonly<Record<AgentToolName, AgentToolDef
 } satisfies Record<AgentToolName, AgentToolDefinition>);
 
 /**
- * The definition a run of `workflow` in `language` is offered for the tool `name`.
+ * The definition a run of `workflow` in `language` is offered for Studio's own tool `name`.
  *
  * Every SQL run, and every run recorded before languages existed, reads the record above unchanged, which is what
  * keeps the SQL tool schemas byte-identical. A workflow on a later language overrides only the entries whose argument
- * it names differently, and a declared language's reading workflow defines its reading's tool there, which the record
- * above never holds; the lookup is here so that the run loop's offer and its dispatch read the same definition. Both
- * records are read with `Object.hasOwn`, so a declared tool name never reads an inherited member.
- *
- * @throws {Error} A host defect, naming the tool: a name neither the workflow's overrides nor Studio's record holds.
+ * it names differently; the lookup is here so that the run loop's offer and its dispatch read the same definition.
+ * Total: the record above holds every core name. A declared reading's tool is not a core name, and its definition is
+ * the one its language's server facet carries in the workflow's list (`workflowTools`).
  */
 export function agentToolDefinition(
   language: AgentStatementLanguageId | undefined,
   workflow: AgentRunWorkflowType,
-  name: AgentToolName,
+  name: AgentCoreToolName,
 ): AgentToolDefinition {
-  const overrides = languageServerPack(statementFamilyOf(language)).toolOverrides[workflow];
-  if (overrides !== undefined && Object.hasOwn(overrides, name)) return overrides[name] as AgentToolDefinition;
-  if (Object.hasOwn(AGENT_TOOL_DEFINITIONS, name)) return AGENT_TOOL_DEFINITIONS[name];
-  throw new Error(
-    `The tool ${JSON.stringify(name)} has no definition for a ${workflow} run of ${statementFamilyOf(language)}: a host defect.`,
+  return (
+    languageServerPack(statementFamilyOf(language)).toolOverrides[workflow]?.[name] ?? AGENT_TOOL_DEFINITIONS[name]
+  );
+}
+
+/**
+ * The `recommend_change` definition a run of `workflow` in `language` is offered, with the card it carries: the
+ * workflow's override where its family replaces it, and the reference definition otherwise, the one
+ * `agentToolDefinition` answers for the same run.
+ */
+function recommendChangeDefinition(
+  language: AgentStatementLanguageId | undefined,
+  workflow: AgentRunWorkflowType,
+): AgentRecommendChangeDefinition {
+  return (
+    languageServerPack(statementFamilyOf(language)).toolOverrides[workflow]?.recommend_change ??
+    REFERENCE_RECOMMEND_CHANGE
   );
 }
 
 /** Planning is toolless. Not "filtered to nothing" — there is nothing to filter. */
 const NO_TOOLS: readonly AgentToolDefinition[] = Object.freeze([]);
 
-/**
- * Workflow type → the tools that workflow may use (#330 T2), read from the workflow's
- * variant in `agent-manifest.ts`, which is the one place a tool set is decided, with
- * `inspect_operations` offering only the readings of the run's recorded engine.
- *
- * Memoised per VARIANT and per list of offered readings, not per workflow, language or
- * engine, so a run is handed the same frozen array on every turn, as it was when each
- * set was a constant here, two variants of one workflow can never share a set by
- * accident, and two engines that offer the same readings share one.
- */
-const VARIANT_TOOLS = new WeakMap<AgentWorkflowVariant, Map<string, readonly AgentToolDefinition[]>>();
+/** The overrides of a workflow whose language replaces no definition, one key for every such workflow's offer. */
+const NO_OVERRIDES: AgentToolOverrides = Object.freeze({});
 
+/**
+ * Workflow type → the tools that workflow may use (#330 T2), read from the server facet of
+ * the run's language (`workflowTools`), whose list states the tools its client variant in
+ * `agent-manifest.ts` names, in the same order, built from the same rule
+ * (`tests/unit/lib/agent/offered-tool-lists.test.ts` holds the two equal), with
+ * `inspect_operations` offering only the readings of the run's recorded engine. A core
+ * name is resolved by `agentToolDefinition`; a declared reading's tool is its carried
+ * definition.
+ *
+ * Memoised per offered list, per the workflow's overrides and per list of offered
+ * readings, the three things an offer is resolved from, not per workflow, language or
+ * engine, so a run is handed the same frozen array on every turn, as it was when each
+ * set was a constant here, two lists of one workflow can never share a set by accident,
+ * and two engines that offer the same readings share one.
+ */
+const OFFERED_TOOLS = new WeakMap<
+  readonly AgentOfferedTool[],
+  WeakMap<AgentToolOverrides, Map<string, readonly AgentToolDefinition[]>>
+>();
+
+/**
+ * The tools a run of `workflow` in `language` is offered, as its server facet lists them.
+ *
+ * @throws {AgentManifestError} Naming both, where the language offers no tools for the workflow: it has no variant of
+ *   it, which the run header check refuses before a run is driven.
+ */
 function workflowTools(
   language: AgentStatementLanguageId | undefined,
   workflow: AgentRunWorkflowType,
   engine: string | undefined,
 ): readonly AgentToolDefinition[] {
-  const variant = requiredVariant(language, workflow, servedClientPacks());
-  let byReadings = VARIANT_TOOLS.get(variant);
+  const family = statementFamilyOf(language);
+  const pack = languageServerPack(family);
+  const offered = Object.hasOwn(pack.workflowTools, workflow) ? pack.workflowTools[workflow] : undefined;
+  if (offered === undefined) throw new AgentManifestError(`no ${workflow} variant for ${family}`);
+  const overrides = pack.toolOverrides[workflow] ?? NO_OVERRIDES;
+  let byOverrides = OFFERED_TOOLS.get(offered);
+  if (byOverrides === undefined) {
+    byOverrides = new WeakMap();
+    OFFERED_TOOLS.set(offered, byOverrides);
+  }
+  let byReadings = byOverrides.get(overrides);
   if (byReadings === undefined) {
     byReadings = new Map();
-    VARIANT_TOOLS.set(variant, byReadings);
+    byOverrides.set(overrides, byReadings);
   }
   const readings = agentReadingsOf(engine);
   const key = readings.join(",");
   let tools = byReadings.get(key);
   if (tools === undefined) {
     tools = Object.freeze(
-      variant.tools.map((name) =>
-        name === "inspect_operations"
-          ? inspectOperationsDefinition(readings)
-          : agentToolDefinition(language, workflow, name),
+      offered.map((tool) =>
+        typeof tool !== "string"
+          ? tool.definition
+          : tool === "inspect_operations"
+            ? inspectOperationsDefinition(readings)
+            : agentToolDefinition(language, workflow, tool),
       ),
     );
     byReadings.set(key, tools);
@@ -1515,7 +1573,7 @@ function auditDeadlineRefusal(
  * Note which classes are deliberately NOT here, because both look like they belong
  * and both would re-break the repair loop:
  *
- * - **`PermissionDeniedError`**, which `mapDatabaseError` answers for a privilege the
+ * - **`PermissionDeniedError`**, which a provider answers for a privilege the
  *   credential lacks (`src/lib/db/errors.ts`), such as `permission denied for table
  *   secrets`. It is routine on the least-privilege `agentUser` this programme recommends,
  *   whose per-table `SELECT` grants are what bound an agent's reads, so it is the model's
@@ -1529,7 +1587,7 @@ function auditDeadlineRefusal(
  *   the model can make. Since #1145 an engine's own statement timeout - the budget
  *   this layer itself installs through the engine's read-only session, which sets the
  *   timeout inside its transaction (its provider package's session module)
- *   - no longer arrives here: `mapDatabaseError` now recognises `canceling statement
+ *   - no longer arrives here: the provider's error mapping recognises `canceling statement
  *   due to statement timeout` BEFORE its cancellation branch and returns a
  *   `TimeoutError` (`errors.ts`), which is also repairable at this phase, so the
  *   repair loop is unchanged. Both classes stay OUT of `ENVIRONMENT_FAILURES`.
@@ -1537,7 +1595,7 @@ function auditDeadlineRefusal(
  *   persisted state between tool calls, NOT by expecting a driver cancel to
  *   propagate out of this layer — it does not.
  *
- * HONEST LIMIT: this split is only as sharp as `mapDatabaseError`'s classification,
+ * HONEST LIMIT: this split is only as sharp as the provider's error classification,
  * which is SUBSTRING matching on the engine's message, and it is imprecise in BOTH
  * directions. Verified: `no such table: pooled_items` matches `pool` and arrives as
  * `PoolExhaustedError`, so a plainly repairable missing relation propagates and ends
@@ -1572,16 +1630,15 @@ const ENVIRONMENT_FAILURES = [
  * acquisition phase needs no predicate at all.
  *
  * Classified BY EXCLUSION rather than by naming the repairable classes, and that is
- * the load-bearing part. `mapDatabaseError` is what every profiled provider routes a
- * driver error through, and its fall-through is the BASE `DatabaseError` (the final
- * fallback in `mapDatabaseError()` in `src/lib/db/errors.ts`) — so an enumeration of
+ * the load-bearing part. A provider's error classification falls through to the BASE
+ * `DatabaseError` (`src/lib/db/errors.ts`), so an enumeration of
  * `QueryError | TimeoutError` missed the most canonical repairable failure of all:
  * `no such table: ordrs` on one shipped engine, and another's `operator does not exist`,
  * `invalid input syntax for type …`, `function … does not exist` and `division by zero`.
  * Each of those escaped this layer as a raw throw instead of becoming a repairable
  * refusal, which killed the repair loop for exactly the errors it exists to serve.
  *
- * Exclusion also fails in the right direction as `mapDatabaseError` grows: a new
+ * Exclusion also fails in the right direction as a provider's classification grows: a new
  * message pattern that lands on the base class is treated as the model's problem and
  * offered a repair, rather than crashing the run. A new ENVIRONMENT class has to be
  * added to the list above; the reflective test that walks the error module's exports
@@ -1705,13 +1762,21 @@ export async function executeAgentOperation(
   });
 }
 
-/** `result` with the rows `mapRows` turns its rows into, and the columns and the count those rows carry. */
+/**
+ * `result` with the rows `mapRows` turns its rows into, the columns and the count those rows carry, and no text of a
+ * cell they replace.
+ */
 function withMappedRows(
   result: QueryResult,
   mapRows: (rows: readonly Record<string, unknown>[]) => AgentCatalogRows,
 ): QueryResult {
   const mapped = mapRows(result.rows);
-  return { ...result, rows: [...mapped.rows], fields: [...mapped.fields], rowCount: mapped.rows.length };
+  return {
+    ...withoutJsonTexts(result),
+    rows: [...mapped.rows],
+    fields: [...mapped.fields],
+    rowCount: mapped.rows.length,
+  };
 }
 
 /** The row mapper of `dialect`'s catalog read for one kind, or undefined where its statement answers the rows itself. */
@@ -2667,8 +2732,9 @@ function describeIssue(issue: z.core.$ZodIssue, where: string, input: unknown): 
   if (issue.code === "invalid_value") return `${where}: expected one of ${issue.values.join(", ")}`;
   /*
       A custom issue carries its sentence, because a declared field's rule is written as one: a curated reading's or a
-      recommendation card's field rule (src/lib/db/operations/declared-reading.ts), and a request field's refusal in
-      its language's declared sentence. Each is Studio's or the language's own words and quotes no value, so it is
+      recommendation card's rationale rule (src/lib/db/operations/declared-reading.ts), a card's DNS label leaf
+      refused in the SDK's sentence (src/lib/agent/languages/declared-card.ts), and a request field's refusal in
+      its language's declared sentence. Each is Studio's, the SDK's or the language's own words and quotes no value, so it is
       named as it is; the bare code told a model nothing it could act on.
     */
   if (issue.code === "custom") return `${where}: ${issue.message}`;
@@ -3088,7 +3154,7 @@ async function walkObjectInventory(
   // The deepest level's words, because the scope keeps or skips containers at that level, and an unread part of a
   // container is named by them.
   const level = capabilities.containerLevels?.[containerDepth(capabilities) - 1];
-  const at = (container: readonly string[]): Pick<AgentUnreadPart, "container" | "containerLabel"> =>
+  const at = (container: readonly string[]): AgentUnreadPartAddress =>
     level === undefined ? {} : { container: container.join("."), containerLabel: level.label };
   /**
    * Whether some read answered what the inventory holds: a listing, or a count the walk takes as the answer without
@@ -3420,7 +3486,11 @@ function unreadPartRule(
 }
 
 /** Records in `unread` the read `where` names as one the walk could not make, or throws `error` on (`PartFailure`). */
-function recordUnreadPart(unread: UnreadParts, error: unknown, where: Omit<AgentUnreadPart, "reason">): void {
+function recordUnreadPart(
+  unread: UnreadParts,
+  error: unknown,
+  where: Omit<AgentUnreadPartRead, "reason"> & AgentUnreadPartAddress,
+): void {
   const failed = unread.part(error);
   unread.first ??= failed;
   if (unread.named.length < UNREAD_PARTS_NAMED_MAX) unread.named.push({ ...where, reason: failed.reason });
@@ -3497,6 +3567,10 @@ export type AgentStatisticsStatement = "availability" | "estimates";
  * One statement of the run's statistics read, taken by the server while it grounds a run, under the profile the run
  * grounds under (`groundingStatementsUnderExecutionProfile`).
  *
+ * First, under either profile, an engine Studio's review record does not list (its record's `agentExecution` grant) is
+ * refused by name (`assertStatementsReviewed`), so neither statement is composed into a call, audited, opened or sent
+ * on it.
+ *
  * Under the execution profile it is the composed read every other grounding statement is: `readStatementForGrounding`
  * for the probe and `readCatalogForGrounding` for the estimates, through `queryReadOnly`. Under the operations profile
  * it is the curated family `readObjectInventoryForGrounding` belongs to, and audited the same way, under the
@@ -3511,12 +3585,16 @@ export type AgentStatisticsStatement = "availability" | "estimates";
  * timeout, which `readSchemaStatistics` reports like any other read that did not complete. The read counts against the
  * run's concurrency until its provider or session call settles, as a read-only statement does, and a failure after
  * Studio stopped waiting is logged under `agent/statistics` by kind and code.
+ *
+ * @throws {StudioProfileRefusal} `PROFILE_ENGINE_NOT_REVIEWED`, before anything is sent, for an engine whose record does
+ * not grant agent execution.
  */
 export async function readStatisticsForGrounding(
   context: AgentToolContext,
   statement: AgentStatisticsStatement,
 ): Promise<AgentToolOutcome> {
   const engine = runEngine(context);
+  assertStatementsReviewed(engine.id);
   const dialect = engine.id;
   if (groundingStatementsUnderExecutionProfile(context)) {
     return statement === "availability"
@@ -4670,25 +4748,15 @@ export function recommendChangeTool(
     throw new Error("agent tool layer: the recommendation's run record does not belong to this run");
   }
 
-  const definition = agentToolDefinition(context.statementLanguage, context.workflowType, "recommend_change");
   /*
-    The card that owns the offered schema reads the call: the run family's own card where its workflow offers it (a
-    language declared as data offers the card its data states, composed by `languages/declared-card.ts`), and the
-    reference statement card otherwise, which every SQL run's definition is. Only the hooks that card declares
-    apply, because the statement card's readings and refusal copy are about a statement: the displaced-field repair
-    moves SQL between fields, and the shape sentence describes a CREATE INDEX or a SELECT. Neither says anything true
-    about another card. A schema neither card owns is a pack defect, and it fails by name.
+    The card the offered definition carries reads the call: the run family's own card where its workflow replaces the
+    definition (a language declared as data offers the card its data states, composed by `languages/declared-card.ts`),
+    and the reference statement card otherwise, which every SQL run's definition carries. Only the hooks that card
+    declares apply, because the statement card's readings and refusal copy are about a statement: the displaced-field
+    repair moves SQL between fields, and the shape sentence describes a CREATE INDEX or a SELECT. Neither says anything
+    true about another card.
   */
-  const family = statementFamilyOf(context.statementLanguage);
-  const card: AgentRecommendationCard | undefined = [
-    languageServerPack(family).recommendationCard,
-    REFERENCE_RECOMMENDATION_CARD,
-  ].find((owner) => owner?.inputSchema === definition.inputSchema);
-  if (card === undefined) {
-    throw new Error(
-      `agent tool layer: no recommendation card owns the recommend_change schema ${family} offers for ${context.workflowType}`,
-    );
-  }
+  const { card } = recommendChangeDefinition(context.statementLanguage, context.workflowType);
   /*
     The two evidence readers wrap the CARD's prepared input, not the raw one. The card's `prepare`
     hook is where a displaced field is moved back, and these two answer a different question one
@@ -4724,17 +4792,10 @@ export function recommendChangeTool(
 }
 
 /**
- * The event kinds that carry an artifact this run produced: the core's two, and every evidence kind a language pack
- * declares citable. A set rather than comparisons, so a later reading that produces an artifact of its own is added
- * once and is citable everywhere `producedArtifact` is read.
+ * The event kinds that carry an artifact this run produced. A set rather than comparisons, so a later reading that
+ * produces an artifact of its own is added once and is citable everywhere `producedArtifact` is read.
  */
-const ARTIFACT_EVENTS: ReadonlySet<string> = new Set([
-  "tool-completed",
-  "table-profiled",
-  ...Object.entries<{ readonly citable: boolean }>(AGENT_EVIDENCE_EVENTS).flatMap(([kind, spec]) =>
-    spec.citable ? [kind] : [],
-  ),
-]);
+const ARTIFACT_EVENTS: ReadonlySet<string> = new Set(["tool-completed", "table-profiled"]);
 
 /**
  * The artifact this run produced under that id, or null.

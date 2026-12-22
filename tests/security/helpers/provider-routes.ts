@@ -31,13 +31,11 @@ export const ALL_ROUTES = discoverRoutes(API_ROOT_DIR);
  * unexplained addition here is exactly the hand-maintained-inventory drift this enumeration exists
  * to prevent, and the sanity check there fails if a key does not match a route that actually exists.
  *
- * Two entries (`agent/drive` and `mcp`) are NOT in that category and say so in their own reasons:
- * each does reach a provider, and each is exempt from THIS enumeration only because the
- * enumeration probes with a POST carrying no credential and asserts guardRoute's exact 401 body.
- * Neither takes a user session. `agent/drive` is the durable transport's callback and verifies a
- * server-minted single-purpose credential, proven in tests/api/agent/drive.test.ts; `mcp` is
- * called by an MCP client of the user's own and verifies a scoped bearer token, because a session
- * cookie must not open a machine API, proven in tests/security/mcp-auth.test.ts. An exemption
+ * One entry (`mcp`) is NOT in that category and says so in its own reason: it does reach a
+ * provider, and it is exempt from THIS enumeration only because the enumeration probes with a
+ * POST carrying no credential and asserts guardRoute's exact 401 body. It takes no user session:
+ * it is called by an MCP client of the user's own and verifies a scoped bearer token, because a
+ * session cookie must not open a machine API, proven in tests/security/mcp-auth.test.ts. An exemption
  * whose reason is a different verified control is the only kind allowed here; "it has no auth"
  * never is.
  */
@@ -51,12 +49,24 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
     "reads the CapRover discovery status for the admin Overview card: an export file on disk, plus a bare TCP reachability probe for built-image candidates, and never a database or LLM provider (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/discovery.test.ts)",
   "admin/governance":
     "reads the governance status for the admin Overview card: the in-process governance state, the process environment and the keyring file, and never a database or LLM provider or the governance source itself (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/governance.test.ts)",
+  "admin/providers":
+    "reads the provider package states the server's boot recorded in this process for the admin tab Provider packages and, in provider install store mode, the desired provider set from the app's own storage backend (STORAGE_PROVIDER), and never a database or LLM provider nor any package code (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/providers.test.ts)",
+  "admin/providers/catalog":
+    "reads the provider catalog through the installer run as a child process (src/lib/provider-install/installer-child.ts), which reads the npm registry, and the desired provider set from the app's own storage backend; it imports no package code and opens no database or LLM provider (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/providers-catalog.test.ts)",
+  "admin/providers/plans":
+    "tries a planned provider set with the installer run as a child process, whose own child admission is the only place package code runs, and writes the plan to the app's own storage backend; it imports no package code and opens no database or LLM provider. It calls guardRoute with the query bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/providers-plans.test.ts)",
+  "admin/providers/plans/[id]/apply":
+    "applies a stored plan as the next provider set version in the app's own storage backend by its compare and set; no database or LLM provider and no package code. It calls guardRoute with the query bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/providers-apply.test.ts)",
+  "admin/providers/packages/[name]":
+    "applies a stored removal plan as the next provider set version in the app's own storage backend; no database or LLM provider and no package code (DELETE, no POST export). It calls guardRoute with the query bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/providers-apply.test.ts)",
+  "admin/providers/rollout":
+    "reads the provider set versions and the replicas' reports from the app's own storage backend; no database or LLM provider and no package code (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/providers-rollout.test.ts)",
   "admin/seed-sources":
     "reads the operator seed sources' status for the admin Overview card: seed files on disk and the process environment, and never a database or LLM provider (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/seed-sources.test.ts)",
+  "admin/storage-owners":
+    "lists and decides who the storage rows of earlier releases belong to, in the app's own storage backend (STORAGE_PROVIDER), not a user database or LLM provider. It calls guardRoute with the query bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/storage-owners.test.ts)",
   "agent/config":
     "answers whether the agent runtime is enabled, from process.env alone; no database or LLM provider (GET, no POST export). It still requires a session — a bare getSession() like connections/managed, because metering a visibility probe out of the ai bucket would spend a run's budget on rendering a panel — and tests/api/agent/config.test.ts proves an unauthenticated caller learns nothing about the flag",
-  "agent/drive":
-    "reaches a provider, but is the durable transport's callback and can have no user session: it verifies a server-minted single-purpose credential and its 401 body differs from guardRoute's on purpose (tests/api/agent/drive.test.ts)",
   "agent/runs/[runId]":
     "reads, cancels, pauses and resumes one run's own durable ledger; the resume action drives the run in-process, which reaches a provider, but the route still requires a session (guardRoute, through src/lib/api/agent-run-access.ts)",
   "agent/runs/[runId]/artifacts/[correlationId]":
@@ -92,6 +102,8 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
   storage: "reaches the app's own storage backend (STORAGE_PROVIDER), not a user database or LLM provider (GET only)",
   "storage/[collection]": "same storage backend as above, scoped to the caller's own data (PUT, no POST export)",
   "storage/config": "publicly documents whether server storage is enabled; no session, no provider (GET only)",
+  "storage/owner":
+    "same storage backend as above: the caller's own earlier storage keys and what became of them (GET, no POST export)",
   "storage/migrate": "same storage backend as above; its own 401 body differs from guardRoute's on purpose",
 };
 

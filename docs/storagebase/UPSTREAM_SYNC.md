@@ -1,8 +1,7 @@
 # Upstream sync runbook (StorageBase fork)
 
 The fork tracks `libredb/libredb-studio`. This is the repeatable procedure for pulling their work in;
-`.github/workflows/storagebase-upstream-sync.yml` runs it weekly on schedule and can be started from
-the Actions tab at any time. The acceptance bar for the porting work was simple: **merging the next
+`.github/workflows/storagebase-upstream-sync.yml` does it when started from the Actions tab. The acceptance bar for the porting work was simple: **merging the next
 upstream tag produces zero conflicts outside the SEAMS.md ledger.**
 
 ## Remotes
@@ -26,7 +25,12 @@ upstream tag produces zero conflicts outside the SEAMS.md ledger.**
 5. The full gate: `bun run format && bun run lint && bun run typecheck && bun run knip && bun run
    chart:check && bun run channels:showcase:check && bun run readme:check && bun run security:check
    && bun run test && bun run build`.
-6. Push the branch, open the PR against `main`.
+6. **Image:** if `tests/storagebase/unit/dockerfile-drift.test.ts` fails, copy upstream's `Dockerfile` over
+   `deploy/storagebase/Dockerfile.storagebase` and put the `FORK DELTA` blocks back.
+7. Push the branch, open the PR against `main`. Merge it with a merge commit, never a squash: a squash
+   loses the upstream parent and the next sync conflicts on everything again.
+8. `gh workflow list` after the merge: a workflow that upstream added arrives switched on
+   ([CI.md](CI.md)).
 
 ## When the merge conflicts
 
@@ -38,9 +42,6 @@ with the conflict treatment:
   `recordQueryEvent`.
 - `src/lib/audit.ts` (S3): keep upstream's event shapes; the tap stays the last line of
   `emitAuditEvent`.
-- `src/lib/db/providers/keyvalue/redis.ts` (S4): keep upstream's options; the sentinel spread stays
-  inside the `new Redis({...})` call. The day upstream takes the Sentinel PR, delete the seam here
-  and the row in SEAMS.md.
 - `package.json` (S5): keep upstream's everything; the fork contributes only the `"workspaces"` line.
   Dependencies belong in `packages/storagebase-deps`, never here.
 - `next.config.ts` (S6), `knip.json` (S7): keep upstream's lists; the fork's spread/entries stay.
@@ -72,8 +73,9 @@ If a merge ever names one of these, two fork commits disagree — resolve within
 | Date | Upstream ref | Result |
 |---|---|---|
 | 2026-11-18 | `libredb/main` @ `c8bf0db4a` (30 commits past tag 1.3.0, dep bumps only) | **Green.** Merged into `dryrun/upstream-sync` (merge commit `d12ae517`). Exactly one conflict: `bun.lock`, resolved by S10's policy (take upstream's lockfile, `bun install` regenerates the workspace half). `package.json` (S5) and `src/lib/audit.ts` (S3) auto-merged cleanly and kept their seams within budget; no other file conflicted and no layering bug was found. Post-merge `seam-check` green against the new base (19 ledger rows, 264 changed paths, all within budget), `typecheck` green, fork suite 71 files / 745 tests green, route-auth + governance-grants 100 tests green. No seam's spend changed: the merge absorbed upstream's change into the new base without moving a fork edit. |
-| 2026-12-14 | tag `2.0.0` | Merged into `sync/upstream-2.0.0` (merge commit `e42dce28d`). 12 conflicts: `src/lib/db/providers/keyvalue/redis.ts` (`git rm`, S4 deleted — provider-redis package serves Sentinel natively), the retired backlog document (S25, `git rm`), `bunfig.toml` and `bun.lock` (take theirs; S30 deleted), `next.config.ts` + `CLAUDE.md` + `tests/unit/lib/no-engine-branches.test.ts` + `tests/unit/helm-pin-matrix.test.ts` + `tests/security/kubernetes-access-callers.test.ts` + `src/components/github-repo-link.tsx` (take theirs, re-apply seam), `src/app/page.tsx` (both wrappers nested). Moved: S12 `tests/unit/db/kafka/seam-guard.test.ts` → `packages/provider-kafka/tests/unit/seam-guard.test.ts`. |
+| 2026-12-14 | tag `2.0.0` | Merged into `sync/upstream-2.0.0` (merge commit `e42dce28d`). 12 conflicts: `src/lib/db/providers/keyvalue/redis.ts` (`git rm`, S4 deleted — provider-redis package serves Sentinel natively), the retired backlog document (S25, `git rm`), `bunfig.toml` and `bun.lock` (take theirs; S30 deleted), `next.config.ts` + `CLAUDE.md` + `tests/unit/lib/no-engine-branches.test.ts` + `tests/unit/helm-pin-matrix.test.ts` + `tests/security/kubernetes-access-callers.test.ts` + `src/components/github-repo-link.tsx` (take theirs, re-apply seam), `src/app/page.tsx` (both wrappers nested). Moved: S12 `tests/unit/db/kafka/seam-guard.test.ts` → `the provider-kafka package`. |
+| 2026-12-22 | tag `2.5.0` | 15 conflicts, all in ledger seams or `bun.lock`. Upstream moved its provider packages to npm and dropped the workspace, so S35, S36, S39, S42 and S44-S47 went away, S30 and the `workspaces` line of S5 came back, and S38 became one filter line. The unused `src/storagebase/redis-sentinel` module was removed. `Dockerfile.storagebase` was rebuilt from upstream's. |
 
 ## Upstream PRs from this fork
 
-- [libredb/libredb-studio#2314](https://github.com/libredb/libredb-studio/pull/2314) — Redis Sentinel connections, offered from `storagebase:upstream-pr/redis-sentinel`. When it merges, delete seam S4 from `src/lib/db/providers/keyvalue/redis.ts`, remove its `SEAMS.md` row, and keep only the fork's options builder if another deployment still needs the `redis-sentinel://` string form (otherwise remove that too).
+- [libredb/libredb-studio#2314](https://github.com/libredb/libredb-studio/pull/2314) — Redis Sentinel connections. Upstream's Redis provider serves Sentinel; the fork carries no code for it.

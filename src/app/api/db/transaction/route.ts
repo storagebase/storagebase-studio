@@ -1,6 +1,8 @@
 import { INVALID_REQUEST_BODY, readJsonObject } from "@/lib/api/json-object-body";
 import { pageOptionError } from "@/lib/api/page-probe";
 import { NextRequest, NextResponse } from "next/server";
+import type { SessionState } from "@libredb/provider-sdk/errors";
+import { sessionPrincipal } from "@/lib/session-principal";
 import { editorCacheKey } from "@/lib/db/factory";
 import type { QueryPrepareOptions } from "@/lib/db/types";
 import { createErrorResponse } from "@/lib/api/errors";
@@ -37,7 +39,9 @@ import {
   transactionOffered,
   type UnansweredCall,
 } from "@/lib/api/editor-transaction";
+import { withoutJsonTexts } from "@/lib/api/json-texts";
 import { logger } from "@/lib/logger";
+import type { JsonCellText, QueryWarning } from "@/lib/types";
 import {
   connectionTextScrub,
   type ProviderTextScrub,
@@ -48,7 +52,7 @@ import type { UserPayload } from "@/lib/auth";
 import { clientAddress } from "@/lib/api/client-address";
 import type { GovernedConnection } from "@/lib/governance/visible";
 import { admitQueryExecution } from "@/lib/query-events/admission";
-import { gateRun } from "@/lib/api/run-confirmation";
+import { gateHttpRun } from "@/lib/api/run-confirmation";
 import { runConfirmationIssuerForSession } from "@/lib/api/run-confirmation-token";
 import { queryEventStart } from "@/lib/query-events/build";
 import {
@@ -90,6 +94,10 @@ interface ScriptStatement {
   readonly rows?: Record<string, unknown>[];
   readonly fields?: string[];
   readonly rowCount?: number;
+  /** The texts of its rows' JSON documents (`QueryResult.jsonTexts`), which the answer states in its main result alone. */
+  readonly jsonTexts?: readonly JsonCellText[];
+  /** Studio's word that its rows go without those texts (`rowsHeldWithTexts`), absent otherwise. */
+  readonly warnings?: readonly QueryWarning[];
   readonly executionTime: number;
   readonly error?: string;
 }
@@ -123,6 +131,9 @@ async function runScriptInTransaction(
   answers: PackageAnswers,
 ) {
   const statements: ScriptStatement[] = [];
+  // The last successful statement is the script's own outcome (#2271): a write or an empty
+  // SELECT is shown as itself, not by the last result that happened to carry rows.
+  let shown: ScriptStatement | undefined;
   let totalExecutionTime = 0;
   let stopped: UnansweredCall | undefined;
   for (const [index, unit] of units.entries()) {
@@ -134,11 +145,15 @@ async function runScriptInTransaction(
       rows: rowsWithNonFiniteWords(result.rows),
       fields: result.fields,
       rowCount: result.rowCount,
+      ...(result.jsonTexts && { jsonTexts: result.jsonTexts }),
+      ...(result.warnings && { warnings: result.warnings }),
     }));
     const executionTime = Math.round(performance.now() - startTime);
     totalExecutionTime += executionTime;
     if (outcome.kind === "answered") {
-      statements.push({ ...identity, status: "success", ...outcome.value, executionTime });
+      shown = { ...identity, status: "success", ...outcome.value, executionTime };
+      // Its JSON texts are sent once, in the main result, as `/api/db/multi-query` sends a script's.
+      statements.push(withoutJsonTexts(shown));
       continue;
     }
     const failure = answers.answer("execute", outcome.error);
@@ -152,13 +167,12 @@ async function runScriptInTransaction(
     if (outcome.kind === "unanswered") stopped = { ...outcome, error: failure as Error };
     break;
   }
-  // The last successful statement is the script's own outcome (#2271): a write or an empty
-  // SELECT is shown as itself, not by the last result that happened to carry rows.
-  const shown = [...statements].reverse().find((r) => r.status === "success");
   const answer = {
     rows: shown?.rows ?? [],
     fields: shown?.fields ?? [],
     rowCount: shown?.rowCount ?? 0,
+    ...(shown?.jsonTexts && { jsonTexts: shown.jsonTexts }),
+    ...(shown?.warnings && { warnings: shown.warnings }),
     executionTime: totalExecutionTime,
     multiStatement: true,
     statementCount: units.length,
@@ -291,6 +305,7 @@ function eventError(scrub: ProviderTextScrub, error: unknown): { errorCode?: str
  * transaction left, the record released and the terminal event `closedEnd`, or `unknown` on an unresolved record. The
  * read settles the record only when it is unchanged since `call`'s mark, taken right after its own count
  * (`settleTransaction`); a call Studio stopped waiting for moves from in flight to unsettled (`stopOwnerCall`).
+ * Returns the state the call left, unknown where none was read after it, which the error answer carries.
  */
 function settleFailure(
   owned: string,
@@ -299,17 +314,18 @@ function settleFailure(
   failure: FailedCall | UnansweredCall | NotSentCall,
   detail: TransactionEventDetail,
   closedEnd: TransactionEnd,
-): void {
+): SessionState {
+  const state = failure.kind === "failed" ? failure.sessionState : "unknown";
   if (failure.kind === "not-sent") {
     if (owner !== null) recordTransactionStatement(owner, detail);
-    return;
+    return state;
   }
-  const state = failure.kind === "failed" ? failure.sessionState : "unknown";
   settleTransaction(owned, state, call.mark);
   if (failure.kind === "unanswered") stopOwnerCall(owned, call, failure.settled);
-  if (owner === null) return;
+  if (owner === null) return state;
   if (state === "not-in-transaction") endTransactionEvent(owner, endAsSeen(owner, closedEnd), detail);
   else recordTransactionStatement(owner, detail);
+  return state;
 }
 
 /**
@@ -396,6 +412,9 @@ export async function POST(req: NextRequest) {
   // The caller's call on its transaction's record, counted from before it is sent until it answers (`startOwnerCall`);
   // held out here so the `finally` below drops its count on every path, after the answer settled the record.
   let counted: OwnerCall | undefined;
+  // The session state a statement, COMMIT or ROLLBACK that failed left, held out here for the `catch` below: until one
+  // fails there is none to answer.
+  let stateAfterFailure: SessionState | undefined;
   try {
     // A body that is not a JSON object is a malformed request, refused before any connection resolves.
     const body = await readJsonObject(req);
@@ -478,7 +497,7 @@ export async function POST(req: NextRequest) {
       | { readonly sql: string; readonly params: unknown[] | undefined; readonly unconfirmed: boolean }
       | undefined;
     if (checked !== undefined) {
-      const gate = await gateRun({
+      const gate = await gateHttpRun({
         route: "transaction",
         issuer: runConfirmationIssuerForSession(guard.session),
         connection,
@@ -593,10 +612,8 @@ export async function POST(req: NextRequest) {
       // still runs no read releases it, whatever state it finds.
       owner = resolveTransaction(owned, owner, sessionState, readMark);
     }
-    // Under governance the owner is the subject, and the username a display label that can change
-    // (docs/GOVERNANCE.md#row-semantics).
-    const ownedByYou =
-      owner !== null && (subject === undefined ? owner.username === guard.session.username : owner.subject === subject);
+    const principal = sessionPrincipal(guard.session);
+    const ownedByYou = owner !== null && owner.principal === principal;
     const heldByAnother = owner !== null && !ownedByYou;
 
     if (owner !== null && !ownedByYou && action !== "status") {
@@ -663,7 +680,7 @@ export async function POST(req: NextRequest) {
             subject === undefined ? undefined : transactionEventScope(guard.session, subject, connection, req);
           const claimed = claimTransaction(
             owned,
-            guard.session.username,
+            principal,
             subject,
             providerKey,
             events,
@@ -708,7 +725,7 @@ export async function POST(req: NextRequest) {
         const ended = await endTransaction(target, "commit", caller);
         if (ended.kind !== "answered") {
           const failure = answering.answer("transaction", ended.error);
-          settleFailure(
+          stateAfterFailure = settleFailure(
             owned,
             ownCall,
             owner,
@@ -734,7 +751,7 @@ export async function POST(req: NextRequest) {
         const ended = await endTransaction(target, "rollback", caller);
         if (ended.kind !== "answered") {
           const failure = answering.answer("transaction", ended.error);
-          settleFailure(
+          stateAfterFailure = settleFailure(
             owned,
             ownCall,
             owner,
@@ -780,6 +797,7 @@ export async function POST(req: NextRequest) {
         // The splitter reads the grammar the engine's record states; a record that states no SQL text states none, and
         // its text is sent as one statement.
         let statementSql: string = sql;
+        let statementStart = 0;
         const grammar = engine.statementGrammar;
         if (bound.params === undefined && grammar !== null) {
           const units = splitExecutionUnits(sql, grammar).filter((unit) => countCodeStatements(unit.sql, grammar) > 0);
@@ -800,14 +818,23 @@ export async function POST(req: NextRequest) {
               confirmation,
             });
           }
-          if (units.length === 1) statementSql = units[0].sql;
+          if (units.length === 1) {
+            statementSql = units[0].sql;
+            statementStart = units[0].start;
+          }
         }
 
         // One statement runs through the provider host, its page held to the host's page budget as on
         // POST /api/db/query, and answers the session state after it (`runInTransaction`).
         const ran = await runInTransaction(
           target,
-          { statement: statementSql, params: bound.params, options, scrub: connectionScrub },
+          {
+            statement: statementSql,
+            inRequest: (position) => statementStart + position,
+            params: bound.params,
+            options,
+            scrub: connectionScrub,
+          },
           caller,
         );
         if (ran.kind !== "answered") {
@@ -815,7 +842,7 @@ export async function POST(req: NextRequest) {
           // (TRANSACTION_LOST), or the statement was a COMMIT the server ended in failure. The record goes now, with
           // the transaction's terminal event, so the next request's reconcile does not record it as timed out.
           const failure = answering.answer("execute", ran.error);
-          settleFailure(
+          stateAfterFailure = settleFailure(
             owned,
             ownCall,
             owner,
@@ -882,7 +909,15 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (error) {
-    return createErrorResponse(error, { route: ROUTE, scrub, logged: answers?.logged(error) === true });
+    const answer = createErrorResponse(error, { route: ROUTE, scrub, logged: answers?.logged(error) === true });
+    if (stateAfterFailure === undefined) return answer;
+    // As a statement that answered says whether the transaction is still open, so does one that failed: a COMMIT the
+    // server refused has usually ended it, and without this the editor would offer COMMIT and ROLLBACK on a
+    // transaction that is gone (`handleTransaction` in src/hooks/use-transaction-control.ts).
+    return NextResponse.json(
+      { ...(await answer.json()), inTransaction: inTransactionAnswer(stateAfterFailure) },
+      { status: answer.status },
+    );
   } finally {
     if (counted !== undefined) finishOwnerCall(counted);
   }

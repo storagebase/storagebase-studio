@@ -2,7 +2,7 @@ import type { ExecuteRequest, TransactionAction, TransactionRequest } from "@lib
 import { CLEANUP_DEADLINE_MS, checkConsoleFacet } from "@libredb/provider-sdk/calls";
 import type { SessionState } from "@libredb/provider-sdk/errors";
 import {
-  callContext,
+  withCallContext,
   type EditorQueryBody,
   EXECUTE_SLACK_MS,
   executeDeadlineFor,
@@ -10,7 +10,7 @@ import {
   executeViewsFor,
   hostPorts,
 } from "@/lib/api/editor-query";
-import { notePackageBound } from "@/lib/api/package-errors";
+import { notePackageBound, type RequestPosition } from "@/lib/api/package-errors";
 import { type ConsoleTarget, markedCall, type StatementForm } from "@/lib/api/session-target";
 import { errorCode, errorKind } from "@/lib/db/error-record";
 import { DatabaseError, markNotSent, StudioOffsetRefusal, waitedSeconds } from "@/lib/db/errors";
@@ -110,6 +110,8 @@ export type StatementOutcome =
 /** One statement inside the transaction: its text, its bound params, its page options and the connection's scrub. */
 export interface TransactionStatement {
   readonly statement: string;
+  /** Where `statement` is a part of the request's own text: the place there a failure's position is answered as. */
+  readonly inRequest?: RequestPosition;
   readonly params?: readonly unknown[];
   readonly options: QueryPrepareOptions;
   readonly scrub: ProviderTextScrub;
@@ -183,11 +185,8 @@ function transactionOn(
 ): Promise<TransactionRecord> {
   const core = hostCore();
   return markedCall(target, () =>
-    core.transactionCall(
-      target.session,
-      request,
-      callContext(deadline, signal, target.env, target.socketEgress),
-      hostPorts(route),
+    withCallContext(deadline, signal, target, (ctx) =>
+      core.transactionCall(target.session, request, ctx, hostPorts(route)),
     ),
   );
 }
@@ -358,19 +357,16 @@ export async function runInTransaction(
   let record: ExecuteRecord | undefined;
   try {
     try {
-      record = await core.executeCall(
-        form.session,
-        request,
-        callContext(executeDeadlineFor(target.timeout(), now), caller.signal, target.env, target.socketEgress),
-        form.pumpLimits,
-        hostPorts(caller.route),
+      record = await withCallContext(executeDeadlineFor(target.timeout(), now), caller.signal, target, (ctx) =>
+        core.executeCall(form.session, request, ctx, form.pumpLimits, hostPorts(caller.route)),
       );
+      // The package makes each of the page's JSON texts as the body walks them, so it can fail here too.
+      return answeredStatement(record, form.body, views);
     } catch (error) {
       // An error that names the bound Studio wrote says so; a statement sent as written gets no note.
-      const noted = notePackageBound(error, run.statement, form.statement);
+      const noted = notePackageBound(error, run.statement, form.statement, run.inRequest);
       return { kind: "failed", error: noted, sessionState: await readTransactionStateOrUnknown(target, caller) };
     }
-    return answeredStatement(record, form.body, views);
   } finally {
     target.ended(record);
   }

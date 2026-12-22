@@ -66,7 +66,6 @@ export function resourceSeedPath(): string {
 }
 
 /** The class the role schema refuses, same as upstream's seed roles (src/lib/seed/types.ts). */
-// eslint-disable-next-line no-control-regex -- control characters are exactly what a role name may not hold
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f-\x9f]/;
 
 const AllowedSeedRoleSchema = z

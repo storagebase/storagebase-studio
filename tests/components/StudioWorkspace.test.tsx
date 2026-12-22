@@ -79,9 +79,7 @@ const mockProceedSafetyCheck = mock(() => {});
 const mockCancelQuery = mock(() => {});
 const mockSetSafetyCheckQuery = mock(() => {});
 const mockSetBottomPanelMode = mock(() => {});
-const mockHandleUnlimitedQuery = mock(() => {});
 const mockHandleLoadMore = mock(() => {});
-const mockSetUnlimitedWarningOpen = mock(() => {});
 // Toast
 const mockToast = mock((_args?: unknown) => {});
 // URL (for export tests)
@@ -164,13 +162,8 @@ mock.module("@/workspace/hooks/use-query-adapter", () => ({
       proceedSafetyCheck: mockProceedSafetyCheck,
       cancelQuery: mockCancelQuery,
       handleLoadMore: mockHandleLoadMore,
-      handleUnlimitedQuery: mockHandleUnlimitedQuery,
       safetyCheckQuery: null,
       setSafetyCheckQuery: mockSetSafetyCheckQuery,
-      unlimitedWarningOpen: false,
-      setUnlimitedWarningOpen: mockSetUnlimitedWarningOpen,
-      pendingUnlimitedQuery: null,
-      setPendingUnlimitedQuery: mock(() => {}),
       historyKey: 0,
       bottomPanelMode: "results",
       setBottomPanelMode: mockSetBottomPanelMode,
@@ -187,7 +180,7 @@ mock.module("@/hooks/use-tab-manager", () => ({
   // Named as a hook because it is one: it holds state for the tests that set `tabManagerHoldsState`.
   useTabManager: mock(function useTabManagerDouble(args: Record<string, unknown>) {
     capturedTabManagerArgs = args;
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const { useState } = require("react") as typeof import("react");
     const [heldTabs, setHeldTabs] = useState<QueryTab[]>([baseTab]);
     const held = tabManagerHoldsState
@@ -232,7 +225,7 @@ mock.module("@/hooks/use-toast", () => ({
 // ---- Mock child components ----
 
 mock.module("@/components/sidebar", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
     Sidebar: (props: Record<string, unknown>) => {
@@ -244,7 +237,7 @@ mock.module("@/components/sidebar", () => {
 });
 
 mock.module("@/components/QueryEditor", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   const QueryEditor = React.forwardRef((props: Record<string, unknown>, ref: unknown) => {
     capturedQueryEditorProps = props;
@@ -257,7 +250,7 @@ mock.module("@/components/QueryEditor", () => {
 // Mock the studio sub-components barrel (same rationale as Studio.test.tsx:
 // StudioWorkspace imports from '@/components/studio/index').
 mock.module("@/components/studio/index", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
     StudioMobileHeader: () => null,
@@ -280,7 +273,7 @@ mock.module("@/components/studio/index", () => {
 
 mock.module("@/components/SchemaDiagram", () => ({
   SchemaDiagram: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedSchemaDiagramProps = props;
     return React.createElement("div", { "data-testid": "schemadiagram" }, "SchemaDiagram");
@@ -289,7 +282,7 @@ mock.module("@/components/SchemaDiagram", () => ({
 
 mock.module("@/components/SaveQueryModal", () => ({
   SaveQueryModal: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedSaveQueryModalProps = props;
     return props.isOpen ? React.createElement("div", { "data-testid": "savequerymodal" }, "SaveQueryModal") : null;
@@ -298,7 +291,7 @@ mock.module("@/components/SaveQueryModal", () => ({
 
 mock.module("@/components/DataImportModal", () => ({
   DataImportModal: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedDataImportModalProps = props;
     return props.isOpen ? React.createElement("div", { "data-testid": "dataimportmodal" }, "DataImportModal") : null;
@@ -307,7 +300,7 @@ mock.module("@/components/DataImportModal", () => ({
 
 mock.module("@/components/QuerySafetyDialog", () => ({
   QuerySafetyDialog: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedSafetyDialogProps = props;
     return props.isOpen
@@ -319,7 +312,7 @@ mock.module("@/components/QuerySafetyDialog", () => ({
 
 mock.module("@/components/DataProfiler", () => ({
   DataProfiler: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedDataProfilerProps = props;
     return props.isOpen ? React.createElement("div", { "data-testid": "dataprofiler" }, "DataProfiler") : null;
@@ -328,7 +321,7 @@ mock.module("@/components/DataProfiler", () => ({
 
 mock.module("@/components/CodeGenerator", () => ({
   CodeGenerator: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedCodeGeneratorProps = props;
     return props.isOpen ? React.createElement("div", { "data-testid": "codegenerator" }, "CodeGenerator") : null;
@@ -337,7 +330,7 @@ mock.module("@/components/CodeGenerator", () => ({
 
 mock.module("@/components/TestDataGenerator", () => ({
   TestDataGenerator: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedTestDataGeneratorProps = props;
     return props.isOpen
@@ -347,7 +340,7 @@ mock.module("@/components/TestDataGenerator", () => ({
 }));
 
 mock.module("@/components/ui/resizable", () => {
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
     ResizablePanelGroup: ({ children }: Record<string, unknown>) =>
@@ -492,9 +485,7 @@ describe("StudioWorkspace", () => {
     mockCancelQuery.mockClear();
     mockSetSafetyCheckQuery.mockClear();
     mockSetBottomPanelMode.mockClear();
-    mockHandleUnlimitedQuery.mockClear();
     mockHandleLoadMore.mockClear();
-    mockSetUnlimitedWarningOpen.mockClear();
     mockToast.mockClear();
     mockCreateObjectURL.mockClear();
     mockRevokeObjectURL.mockClear();
@@ -1357,8 +1348,39 @@ describe("StudioWorkspace", () => {
 
     expect(mockExecuteDialogStatement.mock.calls).toEqual([
       ["INSERT INTO t VALUES (1)", dbConn.id, undefined],
-      ["INSERT INTO t VALUES (2)", dbConn.id],
+      ["INSERT INTO t VALUES (2)", dbConn.id, undefined],
     ] as never);
+  });
+
+  test("the Test Data dialog's failure channel reaches the adapter with the connection its dialog was opened on", async () => {
+    renderWorkspace();
+    act(() => sidebarActions().onGenerateTestData?.(usersObject));
+    const onFailure = mock((_message: string) => {});
+
+    await act(async () => {
+      await (
+        capturedTestDataGeneratorProps.onExecuteQuery as (
+          sql: string,
+          onFailure?: (message: string) => void,
+        ) => Promise<unknown>
+      )("INSERT INTO t VALUES (2)", onFailure);
+    });
+
+    expect(mockExecuteDialogStatement).toHaveBeenCalledWith("INSERT INTO t VALUES (2)", dbConn.id, onFailure);
+  });
+
+  test("the Test Data run answers the adapter's outcome", async () => {
+    renderWorkspace();
+    act(() => sidebarActions().onGenerateTestData?.(usersObject));
+    const run = capturedTestDataGeneratorProps.onExecuteQuery as (
+      sql: string,
+      onFailure?: (message: string) => void,
+    ) => Promise<boolean>;
+
+    mockExecuteDialogStatement.mockImplementationOnce(async () => false);
+    expect(await run("INSERT INTO t VALUES (2)", () => {})).toBe(false);
+    mockExecuteDialogStatement.mockImplementationOnce(async () => true);
+    expect(await run("INSERT INTO t VALUES (2)", () => {})).toBe(true);
   });
 
   test("the import modal's run is refused through its failure channel while no connection is open", async () => {
@@ -1699,17 +1721,6 @@ describe("StudioWorkspace", () => {
     connAdapterOverride = { activeConnection: null };
     renderWorkspace();
     expect(capturedSafetyDialogProps.connectionName).toBeUndefined();
-  });
-
-  // =========================================================================
-  // Unlimited query warning dialog
-  // =========================================================================
-
-  test("unlimited warning dialog renders when open", () => {
-    queryAdapterOverride = { unlimitedWarningOpen: true };
-    const { baseElement } = renderWorkspace();
-    expect(baseElement.textContent).toContain("Load all results?");
-    expect(baseElement.textContent).toContain("Load All");
   });
 
   // =========================================================================

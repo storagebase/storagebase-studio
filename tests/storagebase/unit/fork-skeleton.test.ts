@@ -28,7 +28,7 @@ describe("the fork SDK list, held equal in every copy", () => {
   });
 
   test("the deps workspace declares exactly the externals list", () => {
-    const manifest = JSON.parse(readFileSync(join(ROOT, "packages", "storagebase-deps", "package.json"), "utf8")) as {
+    const manifest = JSON.parse(readFileSync(join(ROOT, "packages/storagebase-deps/package.json"), "utf8")) as {
       dependencies: Record<string, string>;
     };
 

@@ -28,7 +28,7 @@
 # WHAT THIS VARIANT GIVES UP, so nobody has to discover it at runtime:
 #
 #   1. The native files of the provider packages this image's variant of
-#      distribution/bundled-providers.json lists (-22 MB, measured 2026-09-18):
+#      distribution/bundled/package.json lists (-22 MB, measured 2026-09-18):
 #      the single biggest removable item in the image. The bundled-providers
 #      stage leaves those packages' native files out (`--variant alpine-slim`)
 #      and keeps the packages, so the absence is inert until somebody opens a
@@ -47,7 +47,7 @@
 # tracing copies into `.next/standalone` the project files whose path matches a
 # file read of the server, and this variant was the first to run
 # `scripts/lib/prune-standalone-payload.sh` over it. All three files run it now,
-# so `src/`, `packages/` and the other entries it names are out of every image
+# so `src/` and the other entries it names are out of every image
 # rather than out of the smallest one - it was
 # never a size trade, it is issue #124 closing for the container channel.
 #
@@ -71,39 +71,19 @@
 # Channel E2E job now runs it against this image.
 # ==============================================================================
 
-# Every workspace package's package.json, and nothing else of the package, for
-# the deps stage's install: this stage copies packages/ and keeps the
-# package.json of each directory right under it, the root package.json's
-# workspaces glob, in a tree of its own, since a wildcard COPY flattens
-# directories; so no line here names a package. The install layer stays cached
-# while those files are the same bytes, since a COPY --from is keyed by the
-# checksum of the files it copies. Its base is the deps stage's, so one image
-# bump moves both.
-FROM oven/bun:1.4.4-alpine AS workspace-manifests
-WORKDIR /usr/src/workspace
-COPY packages ./packages
-RUN mkdir manifests && for manifest in packages/*/package.json; do mkdir -p "manifests/$(dirname "$manifest")" && cp "$manifest" "manifests/$manifest"; done
-
-FROM oven/bun:1.4.4-alpine AS deps
+FROM oven/bun:1.4.5-alpine AS deps
 WORKDIR /usr/src/app
 RUN apk add --no-cache python3 make g++
-# patches/ holds the driver patches package.json's patchedDependencies names; bun install applies
-# them and refuses to run without them (docs/TOOLCHAIN.md, "Patched dependencies").
-# bunfig.toml carries the hoisted linker, and every workspace package's package.json comes from the
-# workspace-manifests stage before the install; without either the install still exits 0, in another
-# layout or without the package (packages/README.md, "Docker").
 # The provider loader is a file: dependency, copied whole: without its directory the frozen install fails, and with only
 # its package.json the install exits 0 with no code (docs/TOOLCHAIN.md, "The provider loader").
 COPY src/lib/provider-loader/ ./src/lib/provider-loader/
-COPY package.json bun.lock bunfig.toml ./
-COPY patches ./patches
-COPY --from=workspace-manifests /usr/src/workspace/manifests/packages ./packages
+COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 # Studio's bundled providers directory (docs/DISTRIBUTION.md, "Bundled providers
-# directory"): the bundled step packs and locks the packages
-# distribution/bundled-providers.json lists. It runs under Bun on the deps
-# stage's workspace install, which only this stage has, so it gets a stage of
+# directory"): the bundled step installs and locks the packages
+# distribution/bundled/package.json lists. It runs under Bun on the deps
+# stage's dependency install, which only this stage has, so it gets a stage of
 # its own built on deps, and the builder below stays Node only. It writes into
 # an existing empty directory outside the source tree, as the step requires
 # (scripts/bundled-providers.ts); the runner copies that directory to
@@ -125,7 +105,7 @@ RUN set -eux; \
 # step most sensitive to the toolchain, and pinning it keeps this file's output
 # a function of the lockfile rather than of Alpine's current package index.
 # The RUNTIME below is a different Node on purpose - see that stage.
-FROM node:26.14.0-alpine3.23 AS builder
+FROM node:26.15.1-alpine3.25 AS builder
 WORKDIR /usr/src/app
 RUN apk add --no-cache bash
 COPY --from=deps /usr/src/app/node_modules ./node_modules
@@ -144,9 +124,14 @@ ENV USER_PASSWORD=$USER_PASSWORD_BUILD
 RUN node scripts/copy-monaco.mjs && npx next build
 
 # The lock command's module, dist/providers-lock.mjs, which the runner copies
-# for the image's `libredb-studio providers lock` (scripts/build-lock-module.mjs).
-# dist/ is not in the build context, so it is built here from source.
+# for the image's `libredb-studio providers lock` (scripts/build-lock-module.mjs),
+# and the installer's module with its child admission, dist/providers-install.mjs
+# and dist/providers-admit.mjs, for `libredb-studio providers install`
+# (scripts/build-install-module.mjs, scripts/build-admit-module.mjs).
+# dist/ is not in the build context, so they are built here from source.
 RUN node scripts/build-lock-module.mjs
+RUN node scripts/build-admit-module.mjs
+RUN node scripts/build-install-module.mjs
 
 # Prune BOTH module trees, and both for the same reason the -alpine file
 # explains at length: `next build` writes a second, traced copy of some packages
@@ -185,7 +170,6 @@ RUN set -eux; \
     test -f "node_modules/better-sqlite3/prebuilds/linuxmusl-${ARCH}.node"; \
     test -f .next/standalone/server.js; \
     test ! -e .next/standalone/src; \
-    test ! -e .next/standalone/packages; \
     test ! -e .next/standalone/Dockerfile.alpine-slim; \
     test -f public/monaco/vs/nls/lang/tr.js; \
     test "$(find public/monaco/vs -maxdepth 1 -name '*.worker-*.js' | wc -l)" \
@@ -203,9 +187,11 @@ RUN set -eux; \
 # the binary plus ~7 MB for the libraries it pulls in.
 #
 # TWO REAL COSTS, both measured rather than waved away:
-#   - The version follows Alpine's index (v24.18.1 today), not a Dependabot-
-#     tracked pin. It satisfies package.json `engines` (>=24) and it is the
-#     runtime, not the compiler - the build above is still pinned.
+#   - The version follows Alpine's index (v26.15.1 on 2026-12-19), not a
+#     Dependabot-tracked pin, so a security release of Node.js reaches this
+#     image only when it is rebuilt. It satisfies package.json `engines`
+#     (>=24) and it is the runtime, not the compiler - the build above is
+#     still pinned.
 #   - Alpine ships English-only ICU data, so a default-locale `Intl` call
 #     formats in English. Safe HERE, and that is read off the code: every
 #     server-side locale call in `src` passes "en-US" explicitly, and every
@@ -228,7 +214,8 @@ RUN set -eux; \
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
-ENV NODE_OPTIONS="--max-old-space-size=384"
+# --max-semi-space-size=8 caps V8's young generation (see Dockerfile, #3532).
+ENV NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=8"
 ENV WORKFLOW_LOCAL_DATA_DIR=/app/data/workflow
 
 # Studio's shutdown handler owns the exit on SIGTERM and SIGINT: it closes the
@@ -246,12 +233,16 @@ COPY --chown=nextjs:nodejs --from=builder /usr/src/app/public ./public
 COPY --chown=nextjs:nodejs --from=builder /usr/src/app/.next/standalone ./
 COPY --chown=nextjs:nodejs --from=builder /usr/src/app/.next/static ./.next/static
 COPY --chown=nextjs:nodejs --from=builder /usr/src/app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
-# Studio's bundled providers directory, packed and locked in the bundled-providers
+# Studio's bundled providers directory, installed and locked in the bundled-providers
 # stage above; LIBREDB_BUNDLED_PROVIDERS_DIR names it for the server, and the Helm
 # chart and the OpenShift operator inherit this ENV (docs/DISTRIBUTION.md,
 # "Bundled providers directory").
 COPY --chown=nextjs:nodejs --from=bundled-providers /usr/src/bundled-providers ./providers
 ENV LIBREDB_BUNDLED_PROVIDERS_DIR=/app/providers
+# The provider installer module the runner copies below; the server's boot install
+# runs it as a child in provider install store mode (docs/DISTRIBUTION.md,
+# "Provider installer").
+ENV LIBREDB_PROVIDER_INSTALLER=/usr/local/lib/libredb-studio/providers-install.mjs
 # The notices of code a provider package's native addon links, which the
 # addon's npm tarball does not carry (keep scripts/build-standalone-payload.sh
 # in sync).
@@ -292,11 +283,14 @@ COPY docker/discover.mjs /usr/local/lib/libredb-studio/discover.mjs
 # The Kubernetes discovery exporter's token reads the credential Secrets of the
 # opted-in namespaces, so it is copied WITHOUT --chown too.
 COPY docker/discover-kubernetes.mjs /usr/local/lib/libredb-studio/discover-kubernetes.mjs
-# The lock command (docs/DISTRIBUTION.md, "Docker"): the module the builder
-# built and the wrapper that runs only `providers lock`, linked onto PATH as
-# `libredb-studio`. Copied WITHOUT --chown: no uid 1001 process may rewrite
-# what an operator runs.
+# The providers commands (docs/DISTRIBUTION.md, "Docker"): the modules the
+# builder built, the installer's child admission beside the installer, and the
+# wrapper that runs only `providers lock` and `providers install`, linked onto
+# PATH as `libredb-studio`. Copied WITHOUT --chown: no uid 1001 process may
+# rewrite what an operator runs.
 COPY --from=builder /usr/src/app/dist/providers-lock.mjs /usr/local/lib/libredb-studio/providers-lock.mjs
+COPY --from=builder /usr/src/app/dist/providers-install.mjs /usr/local/lib/libredb-studio/providers-install.mjs
+COPY --from=builder /usr/src/app/dist/providers-admit.mjs /usr/local/lib/libredb-studio/providers-admit.mjs
 COPY --chmod=755 docker/libredb-studio.mjs /usr/local/lib/libredb-studio/libredb-studio.mjs
 RUN ln -s /usr/local/lib/libredb-studio/libredb-studio.mjs /usr/local/bin/libredb-studio
 

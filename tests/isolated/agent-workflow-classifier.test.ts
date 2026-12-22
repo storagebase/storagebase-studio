@@ -17,7 +17,7 @@ import { logger } from "@/lib/logger";
 import { LLMConfigError, LLMStreamError } from "@/lib/llm/types";
 import type { AgentModel } from "@/lib/agent/model-adapter";
 import { AgentManifestError } from "@/lib/agent/agent-manifest";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import type { StatementLanguageData } from "@libredb/provider-sdk/manifest";
 import { type EngineRecord, forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { servedAvailabilityTables } from "@/lib/agent/languages/server";
@@ -89,13 +89,11 @@ const createAgentModel = mock<(options?: { fetch?: unknown }) => Promise<AgentMo
 const mapAgentModelError = mock((error: unknown) => new LLMStreamError(String(error), "gemini"));
 const RUN_OPTIONS = { openai: { store: false } };
 const agentProviderOptions = mock<(model: AgentModel) => typeof RUN_OPTIONS>(() => RUN_OPTIONS);
-const refusedEffortError = mock<(warnings: unknown, model: AgentModel) => LLMConfigError | undefined>(() => undefined);
 
 mock.module("@/lib/agent/model-adapter", () => ({
   createAgentModel,
   mapAgentModelError,
   agentProviderOptions,
-  refusedEffortError,
 }));
 
 const { AGENT_WORKFLOW_CLASSIFY_TIMEOUT_MS, classifyAgentWorkflow } = await import("@/lib/agent/workflow-classifier");
@@ -113,8 +111,6 @@ beforeEach(() => {
   createAgentModel.mockClear();
   mapAgentModelError.mockClear();
   agentProviderOptions.mockClear();
-  refusedEffortError.mockClear();
-  refusedEffortError.mockImplementation(() => undefined);
   createAgentModel.mockImplementation(async () => model());
   replies("investigation");
 });
@@ -470,14 +466,6 @@ describe("everything that can go wrong resolves to an unclassified investigation
 
     expect(await classifyAgentWorkflow("anything")).toEqual(FALLBACK as never);
     expect(mapAgentModelError).toHaveBeenCalledTimes(1);
-  });
-
-  test("a reasoning effort the model refused, which the SDK would otherwise drop in silence", async () => {
-    const refused = new LLMConfigError('LLM_MODEL_EFFORT "none" was refused', "openai");
-    refusedEffortError.mockImplementation(() => refused);
-
-    expect(await classifyAgentWorkflow("anything")).toEqual(FALLBACK as never);
-    expect(mapAgentModelError).toHaveBeenCalledWith(refused, "gemini");
   });
 
   test("a model that cannot even be built", async () => {

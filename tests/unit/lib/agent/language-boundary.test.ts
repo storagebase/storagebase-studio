@@ -73,7 +73,7 @@ import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import * as manifest from "@/lib/agent/agent-manifest";
 import * as languages from "@/lib/agent/languages";
 import * as languageClients from "@/lib/agent/languages/client";
@@ -129,11 +129,10 @@ const FACET_TOOLS: ReadonlySet<string> = new Set(
   Object.values(languageMcpFacets.agentLanguageMcpFacets()).flatMap((facet) => (facet === null ? [] : [facet.tool])),
 );
 
-/** The names a pack owns beside its id (R1g): its refusal codes, shortfalls and requirements. */
+/** The names a pack owns beside its id (R1g): its refusal codes and shortfalls. */
 const PACK_NAMES: ReadonlySet<string> = new Set([
   ...Object.keys(languageClients.AGENT_PACK_READING_REFUSAL_HEADLINES),
   ...Object.keys(languageClients.AGENT_PACK_SHORTFALL_SENTENCES),
-  ...Object.keys(languageClients.AGENT_PACK_REQUIREMENTS),
 ]);
 
 /** The id R1 leaves out: the default family's, whose literals and table reads are R5's. */
@@ -1111,10 +1110,10 @@ describe("planted violations yield exactly their findings", () => {
 
   test("the default family's row read off a language-keyed table, an alias or a pattern fails R5b", () => {
     const scan = (code: string): string[] => boundaryFindings(plantInFunction(TOOLS, "agentToolDefinition", code));
-    expect(scan("void AGENT_WORKFLOW_VARIANTS.sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
-    expect(scan('void AGENT_WORKFLOW_VARIANTS["sql"];')).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
-    expect(scan("const v = AGENT_LANGUAGE_COPY; void v.sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
-    expect(scan("const { sql } = AGENT_WORKFLOW_VARIANTS;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
+    expect(scan("void AGENT_PLAN_ESTIMATE_OPERATION.sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
+    expect(scan('void AGENT_PLAN_ESTIMATE_OPERATION["sql"];')).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
+    expect(scan("const v = MODULE_CLIENT_PACKS; void v.sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
+    expect(scan("const { sql } = MODULE_SERVER_PACKS;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
     expect(scan("void manifest.AGENT_PLAN_ESTIMATE_OPERATION.sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
     // A table an accessor answers: called, aliased, called off a namespace, or imported under another name.
     expect(scan("void workflowToolRules().sql;")).toEqual([`${TOOLS}#agentToolDefinition: R5b sql`]);
@@ -1132,10 +1131,9 @@ describe("planted violations yield exactly their findings", () => {
 
   test("the derived language-keyed tables are the ones the core reads by family", () => {
     expect([...LANGUAGE_TABLES].sort()).toEqual([
-      "AGENT_LANGUAGE_COPY",
       "AGENT_PLAN_ESTIMATE_OPERATION",
-      "AGENT_WORKFLOW_VARIANTS",
       "MODULE_CLIENT_PACKS",
+      "MODULE_SERVER_PACKS",
     ]);
     expect([...LANGUAGE_TABLE_ACCESSORS].sort()).toEqual([
       "agentLanguageMcpFacets",
@@ -1327,13 +1325,12 @@ describe("planted violations yield exactly their findings", () => {
     // The verdict reads the module languages' client facets to tell a declared language's rule form, so its closure
     // reaches them directly.
     // `tools.ts` reads `statementFamilyOf` itself too, so the shortest cycle through the client packs closes on it.
-    // The SQL statement card reads the manifest's plan operations, so a cycle closes there from both of its importers.
+    // The SQL statement card reads the manifest's plan operations, so a cycle closes there from its importer.
     const toCard = `${manifest} -> ${clients} -> ${client} -> ${TOOLS} -> ${LANGUAGES}/server.ts`;
     expect(layeringFindings(planted)).toEqual([
       `R3 client: ${clients} reaches ${TOOLS} through ${clients} -> ${client} -> ${TOOLS}`,
       `R3 client: ${client} reaches ${TOOLS} through ${client} -> ${TOOLS}`,
       `R3 cycle: ${toCard} -> ${LANGUAGES}/sql/recommendation.ts -> ${manifest}`,
-      `R3 cycle: ${toCard} -> ${LANGUAGES}/sql/server.ts -> ${LANGUAGES}/sql/recommendation.ts -> ${manifest}`,
       `R3 cycle: ${clients} -> ${client} -> ${TOOLS} -> ${clients}`,
       `R3 cycle: ${clients} -> ${client} -> ${TOOLS} -> ${LANGUAGES}/server.ts -> ${clients}`,
       `R3 cycle: ${clients} -> ${client} -> ${TOOLS} -> ${LANGUAGES}/server.ts -> ${LANGUAGES}/declared-card.ts -> ${LANGUAGES}/declared-registry.ts -> ${clients}`,

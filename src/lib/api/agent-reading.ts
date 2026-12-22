@@ -1,6 +1,6 @@
-import { type AgentReadingRequest, deadlineSignal } from "@libredb/provider-sdk/calls";
+import type { AgentReadingRequest, DeclaredAgentReadingAnswer } from "@libredb/provider-sdk/calls";
 import type { AgentCuratedReading } from "@libredb/provider-sdk/manifest";
-import { contextOn, hostPorts } from "@/lib/api/editor-query";
+import { hostPorts, withCallContext } from "@/lib/api/editor-query";
 import { isPackageFailure, packageStatementFailure } from "@/lib/api/package-errors";
 import { packageRows } from "@/lib/api/package-rows";
 import { packageColumnChannels } from "@/lib/api/package-result-columns";
@@ -55,8 +55,8 @@ import type { QueryResult } from "@/lib/types";
  * (`packageColumnChannels` in ./package-result-columns), the rows answered as its row count and the call's own time as
  * its execution time, held by `holdReadOnlyRows` to the budget's bytes in the caller's own refusal (`refuseBytes`),
  * since a reading past the bytes is answered in its own advice, and to no row bound, since the host core's check
- * already answered rows past the ceiling as `over-ceiling` before any was read. A declared refusal and `over-ceiling`
- * are answered as outcomes, never as rows, for the caller to word.
+ * already answered rows past the ceiling as `over-ceiling` before any was read. A declared refusal, with the row the
+ * reading states for its code, and `over-ceiling` are answered as outcomes, never as rows, for the caller to word.
  */
 
 /** One curated reading for the host core, with the budget its answer is held to. */
@@ -82,11 +82,13 @@ export interface AgentReadingCall {
   readonly packageAnswered?: (answer: unknown) => void;
 }
 
-/** What a curated reading answered: its rows as a held result, one of its declared refusals, or its over-ceiling. */
+/**
+ * What a curated reading answered: its rows as a held result, one of its declared refusals with the row the reading
+ * states for its code, or its over-ceiling.
+ */
 export type AgentReadingOutcome =
   | { readonly kind: "rows"; readonly result: QueryResult }
-  | { readonly kind: "refused"; readonly code: string }
-  | { readonly kind: "over-ceiling" };
+  | Exclude<DeclaredAgentReadingAnswer, { readonly kind: "rows" }>;
 
 /**
  * Reads `call.reading` on `target`'s read-only statement session through the host core and holds the answer to
@@ -130,15 +132,17 @@ export async function runAgentReading(
   let record: AgentReadingRecord;
   try {
     record = await markedCall(target, () =>
-      core.agentReadingCall(
-        session,
-        request,
-        {
-          ...contextOn(deadline, deadlineSignal(deadline, call.caller), target.env, target.socketEgress),
-          // The run's or the call's ledger, the one a read-only execute is handed in its budget, as a host service.
-          ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
-        },
-        hostPorts(call.route),
+      withCallContext(deadline, call.caller, target, (ctx) =>
+        core.agentReadingCall(
+          session,
+          request,
+          {
+            ...ctx,
+            // The run's or the call's ledger, the one a read-only execute is handed in its budget, as a host service.
+            ...(budget.readAllowance !== undefined && { readAllowance: packageReadAllowance(budget.readAllowance) }),
+          },
+          hostPorts(call.route),
+        ),
       ),
     );
   } catch (error) {

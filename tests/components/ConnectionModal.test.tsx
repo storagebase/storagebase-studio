@@ -577,7 +577,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "With no SSL mode this driver sends the password in cleartext, so the connection is refused unless this is ticked. Choose an SSL mode under SSL / TLS instead wherever the server offers one.",
     },
   },
-  // Mirrored from the real entry (#1089 6.1), which packages/provider-etcd/libredb-provider.json states.
+  // Mirrored from the real entry (#1089 6.1), which libredb-studio-plugins/providers/etcd/libredb-provider.json states.
   etcd: {
     fieldHints: {
       host: "A name or address only. For etcdctl's --endpoints=https://10.0.0.5:2379, type 10.0.0.5 here, 2379 in Port, and choose an SSL mode under SSL / TLS.",
@@ -586,7 +586,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "etcd receives the password, then a token on every call, so a password needs an SSL mode other than disable, with or without an SSH tunnel.",
     },
   },
-  // Mirrored from the real entry (Neo4j spec A7), which packages/provider-neo4j/libredb-provider.json states.
+  // Mirrored from the real entry (Neo4j spec A7), which libredb-studio-plugins/providers/neo4j/libredb-provider.json states.
   neo4j: {
     fieldHints: { database: "Leave empty to use the server's home database." },
   },
@@ -690,7 +690,7 @@ const MOCK_FIELD_COPY: Record<string, MockFieldCopy> = {
         "Sends the username and password in clear text to the management API and the AMQP port, where anyone on the path can read them. Prefer an SSL mode and the TLS ports 15671 and 5671.",
     },
   },
-  // Mirrored from the real entry, which packages/provider-spark/libredb-provider.json states.
+  // Mirrored from the real entry, which libredb-studio-plugins/providers/spark/libredb-provider.json states.
   spark: {
     fieldLabels: { host: "Host", port: "Port", password: "Token", database: "Catalog", schema: "Namespace" },
     fieldPlaceholders: { database: "server default (spark_catalog)", schema: "catalog default" },
@@ -1499,6 +1499,28 @@ describe("ConnectionModal", () => {
     expect(mockSetType).toHaveBeenCalledWith("mysql");
     expect(mockSetPort).toHaveBeenCalledWith("3306");
     expect(mockSetTestResult).toHaveBeenCalledWith(null);
+  });
+
+  // #3632: the AI access panel is the standalone shell's, handed in; the dialog draws it after the SSL / TLS and SSH
+  // panels and outside their file-engine condition.
+  test("the panel a shell passes is drawn for a network and a file engine alike", () => {
+    const edited = { id: "own-pg", name: "Own", type: "postgres", createdAt: new Date(0) };
+    const aiAccessPanel = mock((form: { readonly type: string | null }, editing: { readonly id: string } | null) =>
+      React.createElement("div", { "data-testid": "shell-ai-access" }, `${form.type} ${editing?.id ?? "new"}`),
+    );
+    for (const type of ["postgres", "sqlite"]) {
+      mockFormOverrides = { type };
+      const { getByTestId, unmount } = render(
+        React.createElement(ConnectionModal, createDefaultProps({ aiAccessPanel, editConnection: edited })),
+      );
+      expect(getByTestId("shell-ai-access").textContent).toBe(`${type} own-pg`);
+      unmount();
+    }
+  });
+
+  test("a shell that passes no panel draws none", () => {
+    const { queryByTestId } = render(React.createElement(ConnectionModal, createDefaultProps()));
+    expect(queryByTestId("shell-ai-access")).toBeNull();
   });
 
   // ── 32. SQLite type renders the file path input and its onChange updates database ──
@@ -2682,6 +2704,20 @@ describe("ConnectionModal: a sign-in select's fields, the account-only host row 
     // The engine declares no Host hint, so none is drawn and the box names none.
     expect(container.querySelector('[data-testid="host-hint"]')).toBeNull();
     expect(account.getAttribute("aria-describedby")).toBeNull();
+  });
+
+  test("the host a Host box's reading reads is drawn as its hint, which the box names", () => {
+    mockFormOverrides = {
+      type: "acmesignin",
+      host: "myorg-myacct",
+      hostHint: "Studio connects to myorg-myacct.acme-cloud.example.",
+    };
+    const { container } = render(React.createElement(ConnectionModal, createDefaultProps()));
+    const account = container.querySelector("#host") as HTMLInputElement;
+    expect(container.querySelector('[data-testid="host-hint"]')?.textContent).toBe(
+      "Studio connects to myorg-myacct.acme-cloud.example.",
+    );
+    expect(account.getAttribute("aria-describedby")).toBe("host-hint");
   });
 
   test("an engine with a port keeps host and port side by side, the localhost example and the static hint", () => {

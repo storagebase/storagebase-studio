@@ -37,7 +37,7 @@ import {
   sparseRowsSource,
 } from "@libredb/provider-sdk/calls";
 import { PROVIDER_PROFILE_DENY_CODES, providerError } from "@libredb/provider-sdk/errors";
-import { encodeValue } from "@libredb/provider-sdk/values";
+import { encodeValue, MAX_VALUE_DEPTH, ValueCodecError } from "@libredb/provider-sdk/values";
 import { PACKAGE_DEFECT_PREFIX } from "@/lib/api/package-errors";
 import type { ReadOnlyStatementTarget } from "@/lib/api/session-target";
 import { getServerAuditBuffer } from "@/lib/audit";
@@ -48,7 +48,7 @@ import {
   getOrCreateEditorSession,
   getProviderCacheStats,
 } from "@/lib/db/factory";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { LINK_LOCAL_HOST } from "@/lib/db/http/egress-policy";
 import { engineAuthor, PROVIDER_TEXT_WITHHELD } from "@/lib/db/operations/provider-text";
 import { type EngineConnection, forgetServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
@@ -65,10 +65,10 @@ import {
 import {
   moreRowsThanPageableHint,
   nextPageHint,
+  offsetRefusalText,
   profileRefusalText,
   timeoutText,
 } from "@/lib/mcp/tools/read-query-limits";
-import { type McpStatementInput, runStatement } from "@/lib/mcp/tools/run-statement";
 import { type McpStatementArm, mcpStatementArm, type McpStatementTool } from "@/lib/mcp/tools/statement-arms";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import type { OpenWait } from "@/lib/provider-host/core/open-once";
@@ -83,6 +83,7 @@ import {
   withLoosestClaims,
   withReadQueryForms,
 } from "../../helpers/package-catalog";
+import { runArmStatement } from "../../helpers/run-arm-statement";
 import {
   admitSessionPackages,
   declaredGrammarSha256,
@@ -93,6 +94,7 @@ import { CELL_BIG_DIGITS, CELL_INSTANT_TEXT, TAGGED_COLUMNS, taggedRow } from ".
 import { SPARSE_COLUMNS, sparseDocumentRows } from "../../helpers/package-sparse-rows";
 import { VECTOR_RESULT_COLUMNS, vectorResultRow } from "../../helpers/package-vector-result";
 import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
+import { inlinedSdkCopy } from "../../helpers/sdk-copy";
 
 pinMcpTestEnvironment();
 
@@ -172,6 +174,21 @@ const SESSION_SQL_PACKAGE: SessionPackage = {
       statements: SQL_STATEMENTS,
       sessionPaging: { paging: SESSION_SQL_PAGING, pagesWithOffset: true },
     };
+  },
+};
+/**
+ * A package SQL engine whose pages Studio writes with LIMIT alone: its SQL has no OFFSET, so no call to it is paged with
+ * an offset.
+ */
+const LIMIT_SQL = "acmemcplimitsql";
+const LIMIT_SQL_PACKAGE: SessionPackage = {
+  name: "acme-mcp-limit-sql",
+  engine: LIMIT_SQL,
+  honours: ["readOnly"],
+  offered: ["monitoring.panel"],
+  edit: (engine) => {
+    SQL_PACKAGE.edit?.(engine);
+    (engine.sqlText.paging as { clause: string }).clause = "limit";
   },
 };
 const PACKAGES = {
@@ -257,8 +274,16 @@ function readingPastByCount(data: ReturnType<typeof acmereadData>, way: string):
 /** The row's grants beside the language's: an admin's full file access read with no refusal. */
 const OPEN = { deniedFileAccessRefusal: null } as const;
 const providers = scratchDirectory("studio-mcp-run-package-");
+/** Where a package's own copy of the SDK's values export is inlined (tests/helpers/sdk-copy.ts). */
+const sdkCopy = scratchDirectory("studio-mcp-sdk-copy-");
+/** A provider package's own copy of the SDK's value codec error, which is not Studio's class. */
+let PackageValueCodecError: typeof ValueCodecError;
 
 beforeAll(async () => {
+  ({ ValueCodecError: PackageValueCodecError } = await inlinedSdkCopy<{ ValueCodecError: typeof ValueCodecError }>(
+    "values",
+    sdkCopy,
+  ));
   installHostCore(createHostCore(), "test");
   await admitSessionPackages(
     providers,
@@ -309,6 +334,7 @@ beforeAll(async () => {
       { name: PACKAGES[COUNT], engine: COUNT, honours: ["readOnly"], edit: withMcpPackageLanguage(COUNT_DATA) },
       SQL_PACKAGE,
       SESSION_SQL_PACKAGE,
+      LIMIT_SQL_PACKAGE,
     ],
     {
       [CODE]: { ...OPEN, ...mcpPackageLanguageRow(CODE_DATA.name, languageDataSha256(CODE_DATA)) },
@@ -356,6 +382,16 @@ beforeAll(async () => {
         readRootsRequired: false,
         grammarSha256: declaredGrammarSha256(SESSION_SQL_PACKAGE),
       },
+      [LIMIT_SQL]: {
+        ...OPEN,
+        agentExecution: true,
+        exposable: true,
+        statementRead: true,
+        statementLanguage: "sql",
+        agentCredentialRequired: false,
+        readRootsRequired: false,
+        grammarSha256: declaredGrammarSha256(LIMIT_SQL_PACKAGE),
+      },
     },
   );
 });
@@ -370,6 +406,7 @@ afterAll(async () => {
   forgetServerCatalog();
   forgetHostCore();
   removeScratch(providers);
+  removeScratch(sdkCopy);
 });
 
 /** A context whose visible connections are `listed`, every other member the real context's. */
@@ -436,11 +473,14 @@ async function call(
   planted: { context?: PlantedContext; arm?: McpStatementArm } = {},
 ): Promise<Answered> {
   const arm = planted.arm ?? armOf(engine);
-  const parsed = arm.inputSchema.parse({ connection_id: listed.id, [arm.argument]: request, ...args });
-  return (await runStatement(arm, parsed as McpStatementInput, {
-    context: planted.context ?? new PlantedContext([listed]),
-    signal: new AbortController().signal,
-  })) as Answered;
+  return (await runArmStatement(
+    arm,
+    { connection_id: listed.id, [arm.argument]: request, ...args },
+    {
+      context: planted.context ?? new PlantedContext([listed]),
+      signal: new AbortController().signal,
+    },
+  )) as Answered;
 }
 
 /** What one package's hooks saw. */
@@ -623,7 +663,7 @@ describe("a provider package's engine on its own language's MCP statement tool",
     // The statement reaches the package as the language admitted it, under MCP's budgets, one row past the cap.
     expect(seen.executes).toEqual([
       {
-        statement: arm.canonicalize('{"read":"topics"}') as string,
+        statement: '{"read":"topics"}',
         page: { limit: MCP_PROVIDER_ROW_CAP + 1, offset: 0 },
         readOnly: { budget: { maxRows: MCP_PROVIDER_ROW_CAP, maxBytes: MCP_PROVIDER_BYTE_CAP } },
       },
@@ -772,7 +812,7 @@ describe("a provider package's engine on its own language's MCP statement tool",
           truncated: true,
           truncated_by: "max_rows",
           pagination: { offset: 0, limit: 2, hasMore: true, nextOffset: null, wasLimited: false },
-          hint: arm.moreRows(arm.canonicalize('{"read":"topics"}') as string, CODE as never, {
+          hint: arm.moreRows('{"read":"topics"}', CODE as never, {
             maxRows: 2,
             shown: 2,
             cut: "max_rows",
@@ -886,6 +926,43 @@ describe("a provider package's engine on its own language's MCP statement tool",
           error: { kind: "query", code: "QUERY_ERROR", outcome: "unknown" },
         });
         expect(linesOf(error, "A provider package's execute failed")).toHaveLength(1);
+      }
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  test("a value codec refusal a package's result source throws is answered as the package's failure, whichever copy of the SDK built it", async () => {
+    // A published package inlines its own copy of the SDK, so its codec's refusal is no instance of Studio's class. The
+    // tool reads the codec's class only for Studio's own refusal: a package's failure reaches it as the record's
+    // statement failure, in the package's words behind the notice, from either copy.
+    expect(PackageValueCodecError).not.toBe(ValueCodecError);
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      for (const Codec of [ValueCodecError, PackageValueCodecError]) {
+        const words = `the cell at /0/1 is no value the codec carries ${randomUUID()}`;
+        hooksFor(WORDS, {
+          execute: () =>
+            Promise.resolve({
+              results: [
+                {
+                  columns: [{ name: "topic" }],
+                  next: () => Promise.reject(new Codec(words, "/0/1")),
+                  close: () => Promise.resolve(),
+                },
+              ],
+              warnings: [],
+              executionTimeMs: 1,
+              pageApplied: false,
+            }),
+        });
+        const answered = await call(WORDS, listedOf(WORDS), '{"read":"topics"}');
+        expect(answered.isError).toBe(true);
+        expect(answered.content.map(({ text }) => text)).toEqual([
+          databaseContentNotice(authorOf(WORDS)),
+          `${MCP_ENGINE_ERROR_PREFIX}${words}`,
+        ]);
+        await clearProviderCache();
       }
     } finally {
       error.mockRestore();
@@ -1104,7 +1181,7 @@ describe("a provider package's engine on its own language's MCP statement tool",
       const tooLarge = await call(WORDS, listedOf(WORDS), '{"read":"topics"}');
       expect(tooLarge.isError).toBe(true);
       expect(tooLarge.content.map(({ text }) => text)).toEqual([
-        arm.tooLarge(arm.canonicalize('{"read":"topics"}') as string, WORDS as never).rows as string,
+        arm.tooLarge('{"read":"topics"}', WORDS as never).rows as string,
       ]);
       expect(error.mock.calls.filter(([line]) => String(line).startsWith("A provider package's"))).toEqual([]);
     } finally {
@@ -1416,10 +1493,11 @@ describe("a provider package's SQL engine on run_read_query", () => {
   test("a page of a package SQL engine whose session writes its own page is sent with the statement as written, and the session applies it", async () => {
     // The premise: Studio writes none of its pages, and its record holds the paging words its declaration states.
     expect(servedEngineRecord(SESSION_SQL).paging).toBeNull();
-    expect(servedEngineRecord(SESSION_SQL).readQueryForms).toEqual({
+    expect<unknown>(servedEngineRecord(SESSION_SQL).readQueryForms).toEqual({
       statements: SQL_STATEMENTS,
       paging: SESSION_SQL_PAGING,
       pagesWithOffset: true,
+      grammar: servedEngineRecord(SESSION_SQL).statementGrammar,
     });
     const seen = hooksFor(SESSION_SQL, {
       execute: (request) => {
@@ -1540,6 +1618,28 @@ describe("a provider package's SQL engine on run_read_query", () => {
     expect(answered.content.map((block) => block.text).join("\n")).toContain(`[{"n":"${label}","m":null}]`);
   });
 
+  test("a package SQL engine's cell nested as deep as the host's pump admits reaches an MCP client whole", async () => {
+    // The pump measures each row as an array of its cells, so a cell nested inside 255 arrays is inside 256 with its
+    // row, the deepest the value codec carries. The answer writes the same row as an object of its cells, the same
+    // depth, so the cell is answered as the pump admitted it.
+    const depth = MAX_VALUE_DEPTH - 1;
+    let cell: unknown = randomUUID();
+    for (let level = 0; level < depth; level += 1) cell = [cell];
+    hooksFor(SQL, {
+      execute: () =>
+        Promise.resolve({
+          results: [rowsSource([{ name: "n" }], [[cell]])],
+          warnings: [],
+          executionTimeMs: 1,
+          pageApplied: false,
+        }),
+    });
+    const answered = await call(SQL, listedOf(SQL), "VALUES (1)", {}, { arm: SQL_ARM() });
+
+    expect(answered.isError).toBeUndefined();
+    expect(answered.structuredContent?.rows).toEqual([{ n: cell }]);
+  });
+
   test("a package SQL engine's undefined cell is refused as it is today, and no row is answered", async () => {
     hooksFor(SQL, {
       execute: () =>
@@ -1563,6 +1663,71 @@ describe("a provider package's SQL engine on run_read_query", () => {
     } finally {
       error.mockRestore();
     }
+  });
+
+  test("a package's refusal of a statement before it was sent is answered as not sent, behind the notice naming the package", async () => {
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      hooksFor(SQL, {
+        execute: () => Promise.reject(providerError("refused-before-send", { message: `held ${randomUUID()}` })),
+      });
+      getServerAuditBuffer().clear();
+      const refused = await call(SQL, listedOf(SQL), "SELECT n FROM t", {}, { arm: SQL_ARM() });
+
+      expect(refused.isError).toBe(true);
+      expect(refused.content.map(({ text }) => text)).toEqual([
+        providerTextNotice(authorOf(SQL)),
+        "The statement was refused before it reached the database: The provider package's execute failed (QUERY_ERROR); the server's log holds its words.",
+      ]);
+      expect(refused.structuredContent).toEqual({
+        error: { kind: "refused-before-send", code: "QUERY_ERROR", outcome: "not-sent" },
+      });
+      expect(auditEvents().at(-1)).toMatchObject({ target: "mcp/execution", reason: "mcp_statement_refused" });
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  test("a session-paged package's refusal of a non-zero offset is answered as an offset refusal, behind the notice naming the package", async () => {
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      hooksFor(SESSION_SQL, {
+        execute: () => Promise.reject(providerError("offset-unsupported", { message: `no offset ${randomUUID()}` })),
+      });
+      getServerAuditBuffer().clear();
+      const refused = await call(
+        SESSION_SQL,
+        listedOf(SESSION_SQL),
+        "SELECT n FROM t",
+        { offset: 2 },
+        { arm: SQL_ARM() },
+      );
+
+      expect(refused.isError).toBe(true);
+      expect(refused.content.map(({ text }) => text)).toEqual([
+        providerTextNotice(authorOf(SESSION_SQL)),
+        "The offset was refused before the statement was sent: The provider package's execute failed (QUERY_ERROR); the server's log holds its words.",
+      ]);
+      expect(auditEvents().at(-1)).toMatchObject({ target: "mcp/execution", reason: "mcp_offset_unsupported" });
+    } finally {
+      error.mockRestore();
+    }
+  });
+
+  test("an offset on an engine whose SQL has no OFFSET is refused in the words that say how to page there, and nothing is sent", async () => {
+    const seen = hooksFor(LIMIT_SQL, {});
+    getServerAuditBuffer().clear();
+    const refused = await call(LIMIT_SQL, listedOf(LIMIT_SQL), "SELECT n FROM t", { offset: 2 }, { arm: SQL_ARM() });
+
+    expect(refused).toEqual({
+      isError: true,
+      content: [{ type: "text", text: offsetRefusalText("SELECT n FROM t", LIMIT_SQL) }],
+    });
+    expect(offsetRefusalText("SELECT n FROM t", LIMIT_SQL)).toStartWith(
+      "This engine's SQL has no OFFSET, so this query cannot be paged with offset.",
+    );
+    expect(auditEvents().at(-1)).toMatchObject({ target: "mcp/execution", reason: "mcp_offset_unsupported" });
+    expect(seen.executes).toEqual([]);
   });
 
   test("a database named on a package engine's connection is refused before its session opens", async () => {

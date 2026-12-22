@@ -1,4 +1,4 @@
-import { deadlineSignal } from "@libredb/provider-sdk/calls";
+import { callDeadline } from "@/lib/provider-host/core/call-deadline";
 import type { ErrorKind } from "@libredb/provider-sdk/errors";
 import { type ObjectTree, objectTreeWithinCall } from "@/lib/api/object-tree";
 import type { ReadOnlyStatementTarget, TreeTarget } from "@/lib/api/session-target";
@@ -9,8 +9,7 @@ import { type ReadQueryForms, readQueryFormsOf } from "@/lib/sql/read-query-form
 import { servedEngineRecord } from "@/lib/db/server-catalog";
 import { analyzeUnderGrammar } from "@/lib/db/utils/query-limiter";
 import type { OpenWait } from "@/lib/provider-host/core/open-once";
-import type { ManagedConnection } from "@/lib/seed";
-import type { McpToolCall } from "../context";
+import type { McpListedConnection, McpToolCall } from "../context";
 
 /**
  * The pure rules run_read_query follows (#246).
@@ -206,19 +205,12 @@ export const ROW_OVER_CAP_TEXT =
 const NOT_PAGEABLE_TEXT = "This statement's result cannot be paged. Call again without offset.";
 
 /**
- * Which of the three cases kept the statement from being paged, read under the grammar the engine's record holds
- * (`EngineRecord.statementGrammar`).
- *
- * @throws {Error} Naming the engine, a host defect, for a record that carries read query forms and no statement
- *   grammar, which composition never builds.
+ * Which of the three cases kept the statement from being paged, read under the grammar the engine's read query forms
+ * carry (`ReadQueryForms.grammar`).
  */
 export function offsetRefusalText(sql: string, type: string): string {
-  const engine = servedEngineRecord(type);
-  const { rowLimit, paging, pagesWithOffset: offsetPages } = readQueryFormsOf(engine);
-  if (engine.statementGrammar === null) {
-    throw new Error(`run_read_query holds read query forms for ${engine.id}, whose record holds no statement grammar`);
-  }
-  const info = analyzeUnderGrammar(sql, engine.statementGrammar);
+  const { rowLimit, paging, pagesWithOffset: offsetPages, grammar } = readQueryFormsOf(servedEngineRecord(type));
+  const info = analyzeUnderGrammar(sql, grammar);
   if (info.type !== "SELECT") return NOT_PAGEABLE_TEXT;
   if (!offsetPages) {
     return `This engine's SQL has no OFFSET, so this query cannot be paged with offset. Page it in SQL: ${paging}.`;
@@ -282,8 +274,8 @@ export async function raceDeadline<T>(
 
 /**
  * An open of the call's connection, `open`, waited for within the call: it is handed a wait whose signal aborts when the
- * request's signal does or at `deadline` (`deadlineSignal`), so the host's open releases this call with that reason, and
- * it is raced against the same signal and deadline (`raceDeadline`), so the call's one deadline also bounds every step
+ * request's signal does or at `deadline` (`callDeadline`), released once the open settled, so the host's open releases
+ * this call with that reason, and it is raced against the same signal and deadline (`raceDeadline`), so the call's one deadline also bounds every step
  * of the open the wait does not reach, and nothing starts late. A failure that is the wait's own reason, by reference,
  * is that wait ending: `cancelled` when the request left, `timeout` otherwise, never a failure of the open.
  */
@@ -295,9 +287,14 @@ async function openWithinCall<T>(
   // The wait is built only once the step starts, so a step `raceDeadline` never starts arms no deadline timer.
   const handed: { wait?: OpenWait } = {};
   const raced = await raceDeadline(
-    () => {
-      handed.wait = { signal: deadlineSignal(deadline, tool.signal) };
-      return open(handed.wait);
+    async () => {
+      const wait = callDeadline(deadline, tool.signal);
+      handed.wait = { signal: wait.signal };
+      try {
+        return await open(handed.wait);
+      } finally {
+        wait.release();
+      }
     },
     tool.signal,
     deadline,
@@ -312,7 +309,7 @@ async function openWithinCall<T>(
  */
 export function metadataTargetWithinCall(
   tool: McpToolCall,
-  listed: ManagedConnection,
+  listed: McpListedConnection,
   deadline: number,
 ): Promise<Raced<TreeTarget>> {
   return openWithinCall(tool, (wait) => tool.context.metadataTarget(listed, wait), deadline);
@@ -324,7 +321,7 @@ export function metadataTargetWithinCall(
  */
 export function statementTargetWithinCall(
   tool: McpToolCall,
-  listed: ManagedConnection,
+  listed: McpListedConnection,
   deadline: number,
 ): Promise<Raced<ReadOnlyStatementTarget>> {
   return openWithinCall(tool, (wait) => tool.context.statementTarget(listed, wait), deadline);

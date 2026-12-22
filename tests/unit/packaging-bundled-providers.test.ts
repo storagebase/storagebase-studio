@@ -1,7 +1,7 @@
 /**
  * The payload builder's bundled providers directory (scripts/build-standalone-payload.sh): every payload holds
  * `providers/` beside `server.js`, written by the bundled step (scripts/bundled-providers.ts) from
- * the list `distribution/bundled-providers.json`, and the payload's `--smoke` boot names it with
+ * the list `distribution/bundled/package.json`, and the payload's `--smoke` boot names it with
  * `LIBREDB_BUNDLED_PROVIDERS_DIR`, so a release smoke boots through the shipped bundled lock, after the load probe
  * (scripts/lib/probe-native-addons.mjs) has held the extracted directory to the targets the payload states.
  *
@@ -13,6 +13,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { bundledPackages } from "../../scripts/bundled-set.mjs";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const SCRIPT = readFileSync(join(ROOT, "scripts", "build-standalone-payload.sh"), "utf8");
@@ -57,21 +58,17 @@ describe("the payload builder's bundled providers directory", () => {
     expect(probe).toBeLessThan(lineOf("      node server.js"));
   });
 
-  test("the payload script names no driver a bundled provider package declares, since that package's build carries its driver", () => {
-    // The bundled step packs each listed package's build, its driver inside, into providers/; a hand copy into the
+  test("the payload script names no driver a bundled provider package declares, since the bundled step places each with its package", () => {
+    // A published package declares no `dependencies`: its build carries its pure JavaScript drivers, and its native
+    // drivers are `optionalDependencies` the bundled step installs beside it under providers/. A hand copy into the
     // payload's node_modules would ship a second copy no code loads.
-    const listed = JSON.parse(readFileSync(join(ROOT, "distribution", "bundled-providers.json"), "utf8")) as {
-      packages: string[];
-    };
-    const drivers = listed.packages.flatMap((directory) =>
-      Object.keys(
-        (
-          JSON.parse(readFileSync(join(ROOT, directory, "package.json"), "utf8")) as {
-            dependencies?: Record<string, string>;
-          }
-        ).dependencies ?? {},
-      ),
-    );
+    const drivers = bundledPackages(ROOT).flatMap(({ directory }) => {
+      const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
+        dependencies?: Record<string, string>;
+        optionalDependencies?: Record<string, string>;
+      };
+      return [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.optionalDependencies ?? {})];
+    });
     expect(drivers.length).toBeGreaterThan(0);
 
     expect(drivers.filter((name) => SCRIPT.includes(`node_modules/${name}`))).toEqual([]);

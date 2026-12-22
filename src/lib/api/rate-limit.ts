@@ -118,14 +118,12 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
   },
   // Shared by every route that reaches an LLM provider or touches an agent run, so that
   // rotating between them cannot multiply the budget. Stated as a RULE rather than a count,
-  // because every count written here has been wrong: a route can join this bucket three ways
+  // because every count written here has been wrong: a route can join this bucket two ways
   // and each is invisible to a grep for the others. Directly, through
   // guardRoute({ bucket: "ai" }) - the /api/ai/* routes and POST /api/agent/runs.
   // Indirectly, through accessAgentRun, which passes the same bucket for all FOUR per-run
   // handlers: reading a run, cancelling one, streaming one, and fetching an artifact - note
   // that those four live in three route modules, so counting modules under-counts handlers.
-  // And by calling consumeRateLimit("ai", ...) with no bucket literal at all, which is what
-  // POST /api/agent/drive does.
   //
   // The one exception is GET /api/agent/config, which verifies its session with getSession
   // instead of guardRoute and is charged nothing: it reaches no provider, and a surface that
@@ -162,16 +160,24 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
   //
   // RE-COUNTED 2026-12-06, when db/sql-writing joined: one more route through handleObjectRequest.
   //
-  // THIRTY-NINE route files today, and there are three ways in, which is why one grep under-counts.
-  // Directly, twenty-six route files that pass bucket: "query" to guardRoute themselves
-  // (grep -rl 'bucket: "query"' src/app/api/ answers twenty-six files; grep -c on the same list
+  // RE-COUNTED 2026-12-15, when the provider install screen's five routes joined (#3539): six more
+  // direct call sites, since admin/providers had joined (#3537) without this count.
+  //
+  // RE-COUNTED 2026-12-16, when admin/storage-owners and storage/owner joined: two more
+  // direct call sites, since admin/storage-owners passes both its methods through one.
+  //
+  // FORTY-SEVEN route files today, and there are three ways in, which is why one grep under-counts.
+  // Directly, thirty-four route files that pass bucket: "query" to guardRoute themselves
+  // (grep -rl 'bucket: "query"' src/app/api/ answers thirty-four files; grep -c on the same list
   // finds one call site in each but auth/passkey and auth/totp, which have one per method, two
-  // each, so twenty-eight call sites): admin/accounts, admin/accounts/[email], admin/discovery,
-  // admin/fleet-health, admin/governance, admin/seed-sources, auth/passkey, auth/totp, db/cancel,
+  // each, so thirty-six call sites): admin/accounts, admin/accounts/[email], admin/discovery,
+  // admin/fleet-health, admin/governance, admin/providers, admin/providers/catalog,
+  // admin/providers/packages/[name], admin/providers/plans, admin/providers/plans/[id]/apply,
+  // admin/providers/rollout, admin/seed-sources, admin/storage-owners, auth/passkey, auth/totp, db/cancel,
   // db/disconnect, db/health, db/maintenance, db/maintenance/preview, db/monitoring, db/multi-query,
   // db/pool-stats, db/profile, db/provider-meta, db/query, db/statement/analyze, db/test-connection,
   // db/transaction, mcp/token, and the
-  // three storage routes (storage, storage/[collection], storage/migrate). Note db/health: only its
+  // four storage routes (storage, storage/[collection], storage/migrate, storage/owner). Note db/health: only its
   // POST is metered, because the GET is the container health probe and takes no connection. mcp/token
   // runs no query: its POST is metered here because the credential it mints reaches this workload,
   // and its GET reads the channel status with getSession and is charged nothing, as
@@ -213,6 +219,12 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
   // The governance status (`/api/admin/governance`) reaches no database or LLM provider, nor the
   // governance source: it reads the in-process governance state, and shares the bucket for the same
   // reason.
+  //
+  // The provider packages status (`/api/admin/providers`) reads the package states boot recorded in
+  // this process and, in store mode, the desired provider set from the storage database; the provider
+  // install screen's catalog, plans, plans/[id]/apply, packages/[name] and rollout routes read and write
+  // that database, and the catalog and plans routes run an installer child, one trial at a time per
+  // replica. All six share the bucket the storage database's other admin routes use.
   //
   // The storage family joined when AU1 moved it onto the shared 401 (2026-08-22), and that gave it
   // a limiter it never had. It belongs here rather than in a bucket of its own: under

@@ -1,15 +1,19 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { AgentComposedSqlError } from "@libredb/provider-sdk/agent";
 import { providerError } from "@libredb/provider-sdk/errors";
 import { asSchema } from "ai";
 import { z } from "zod";
 import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
-import type { AgentDeclaredLanguageId, AgentStatementLanguageId } from "@/lib/agent/agent-manifest";
+import {
+  type AgentDeclaredLanguageId,
+  AgentManifestError,
+  type AgentStatementLanguageId,
+} from "@/lib/agent/agent-manifest";
 import { AgentRunDeadline } from "@/lib/agent/deadline";
 import { AgentRepairLedger, fingerprintStatement } from "@/lib/agent/repair-ledger";
 import {
   AGENT_TOOL_DEFINITIONS,
   type AgentToolContext,
+  type AgentToolOutcome,
   agentToolDefinition,
   comparePlansTool,
   composeReportTool,
@@ -76,6 +80,7 @@ import {
   DatabaseConfigError,
   DatabaseError,
   ExecutionProfileError,
+  PermissionDeniedError,
   PoolExhaustedError,
   QueryError,
   ReadAllowanceExceededError,
@@ -96,7 +101,6 @@ import {
   providerTextScrub,
 } from "@/lib/db/operations/provider-text";
 import { secretForms } from "@/lib/db/utils/server-text";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
 import { byteBudgetSentence, measureRowBytes, rowBudgetSentence, TIME_BUDGET_PREFIX } from "@/lib/db/read-only-budget";
 import { typeIdRefusal, unknownTypeSentence } from "@/lib/db/type-id";
 import type { ProviderCapabilities } from "@/lib/db/types";
@@ -394,6 +398,10 @@ describe("selectAgentTools — the server decides, from the persisted mode and w
       expect(
         selectAgentTools({ ...persisted("agent", "investigation"), statementLanguage }).map((tool) => tool.name),
       ).toEqual(["run_read_query", "compose_report"]);
+      // A workflow the planted language offers no tools for is a named error, never another language's tools.
+      expect(() => selectAgentTools({ ...persisted("agent", "query-optimization"), statementLanguage })).toThrow(
+        new AgentManifestError("no query-optimization variant for acmeread"),
+      );
     });
   });
 
@@ -3634,36 +3642,42 @@ describe("runReadQueryTool — a database error is repairable, bounded, and neve
   });
 
   /**
-   * The engine messages below are run through `mapDatabaseError` rather than having
-   * a class picked for them, because that is the function every profiled provider
-   * routes its driver errors through (`postgres.ts`, as SQLite's legacy provider did). Hand-constructing
-   * a `QueryError` — which every other test in this describe does — is precisely the
-   * mock-fidelity gap that hid a real defect: `mapDatabaseError`'s fall-through is
-   * the BASE `DatabaseError`, so the most canonical failing identifier there is
-   * ("no such table") is not a `QueryError` at all.
+   * Each engine message below arrives as the error class a provider's error mapping answers it with, rather than as a
+   * `QueryError`, which every other test in this describe hand-constructs: the mapping's fall-through is the BASE
+   * `DatabaseError`, so the most canonical failing identifier there is ("no such table") is not a `QueryError` at all.
    */
   test.each([
-    ["no such table: ordrs", "sqlite"],
-    ["no such function: median", "sqlite"],
-    ["operator does not exist: text + integer", "postgres"],
-    ['invalid input syntax for type integer: "abc"', "postgres"],
-    ["function nosuch(integer) does not exist", "postgres"],
-    ["division by zero", "postgres"],
-    // The one this layer causes ITSELF via `SET LOCAL statement_timeout`. Since
-    // #1145, PostgreSQL's "canceling statement due to statement timeout" is
-    // recognised by `mapDatabaseError` BEFORE its cancellation branch and arrives as
-    // a `TimeoutError` carrying the engine's text — still repairable at this phase,
-    // because narrowing the read is exactly the repair that helps, so this must not
-    // leave the layer as a throw.
-    ["canceling statement due to statement timeout", "postgres"],
-    // A least-privilege `agentUser` with per-table grants (the deployment
-    // `execution-policy.ts` and postgres.md §12.3 recommend) makes this the model's
-    // routine first probe of an ungranted object. `mapDatabaseError` answers
-    // `PermissionDeniedError` for it, which stays out of `ENVIRONMENT_FAILURES`, so a
-    // run does not die on it every time and can learn to look elsewhere.
-    ["permission denied for table secrets", "postgres"],
-  ] as const)("a statement the engine rejected with %p is repairable, not a raw throw", async (message, dialect) => {
-    const mapped = mapDatabaseError(new Error(message), dialect);
+    ["no such table: ordrs", new DatabaseError("no such table: ordrs", "sqlite")],
+    ["no such function: median", new DatabaseError("no such function: median", "sqlite")],
+    [
+      "operator does not exist: text + integer",
+      new DatabaseError("operator does not exist: text + integer", "postgres"),
+    ],
+    [
+      'invalid input syntax for type integer: "abc"',
+      new DatabaseError('invalid input syntax for type integer: "abc"', "postgres"),
+    ],
+    [
+      "function nosuch(integer) does not exist",
+      new DatabaseError("function nosuch(integer) does not exist", "postgres"),
+    ],
+    ["division by zero", new DatabaseError("division by zero", "postgres")],
+    // The one this layer causes ITSELF via `SET LOCAL statement_timeout`. Since #1145 PostgreSQL's "canceling
+    // statement due to statement timeout" arrives as a `TimeoutError` carrying the engine's text, still repairable at
+    // this phase, because narrowing the read is exactly the repair that helps, so this must not leave the layer as a
+    // throw.
+    [
+      "canceling statement due to statement timeout",
+      new TimeoutError("Query timeout: canceling statement due to statement timeout", "postgres"),
+    ],
+    // A least-privilege `agentUser` with per-table grants (the deployment `execution-policy.ts` recommends) makes this
+    // the model's routine first probe of an ungranted object. It arrives as a `PermissionDeniedError`, which stays out
+    // of `ENVIRONMENT_FAILURES`, so a run does not die on it every time and can learn to look elsewhere.
+    [
+      "permission denied for table secrets",
+      new PermissionDeniedError("Permission denied: permission denied for table secrets", "postgres"),
+    ],
+  ] as const)("a statement the engine rejected with %p is repairable, not a raw throw", async (_message, mapped) => {
     const h = harness({}, async () => {
       throw mapped;
     });
@@ -3673,10 +3687,8 @@ describe("runReadQueryTool — a database error is repairable, bounded, and neve
     if (outcome.kind !== "refused" || outcome.refusal.class !== "database-error") {
       throw new Error(`expected a repairable database error, got ${JSON.stringify(outcome)}`);
     }
-    // The MAPPED message, not the raw engine text: `mapDatabaseError` rewrites some of
-    // them (an operator cancel collapses to "Query was cancelled"), and what the model
-    // sees is the mapped one. A PostgreSQL statement timeout, by contrast, keeps the
-    // engine's own wording since #1145.
+    // The MAPPED message, not the raw engine text: the mapping rewrites some of them, and what the model sees is the
+    // mapped one.
     expect(outcome.refusal.message).toBe(mapped.message);
     expect(outcome.refusal.statementFingerprint).toBe(fingerprintStatement("SELECT * FROM ordrs"));
     // It cost an attempt and is now unrepeatable — the whole point of being repairable.
@@ -3819,7 +3831,7 @@ describe("runReadQueryTool — a database error is repairable, bounded, and neve
 
     type ErrorConstructor = new (message: string, provider?: string) => Error;
     // `flatMap` rather than a filter with a type predicate: the module also exports
-    // plain functions (`mapDatabaseError`, the `is*` guards), so a predicate narrowing
+    // plain functions (the `is*` guards), so a predicate narrowing
     // the whole export union to a constructor is not assignable to it (TS2677). The
     // cast sits on the branch where the prototype chain has already been checked.
     const subclasses = Object.entries(errorModule).flatMap<[string, ErrorConstructor]>(([name, value]) =>
@@ -4231,7 +4243,7 @@ describe("the grounding seam — the server's own read, outside agent mode", () 
 
 describe("readCatalog — the extension-ownership fallback retry", () => {
   // PostgreSQL's retry moved into its provider package (#3177) with its cases: its functions are held by the package's
-  // overlay tests (packages/provider-postgres/tests/unit/overlay.test.ts), and a package's retry, its single attempt
+  // overlay tests (libredb-studio-plugins/providers/postgres/tests/unit/overlay.test.ts), and a package's retry, its single attempt
   // and its rewrite meeting the fence by tests/unit/lib/agent/package-sql-overlay.test.ts; a statement no engine
   // retries is held below.
   test("a database error that does not name those catalogs is not retried", async () => {
@@ -7807,6 +7819,42 @@ describe("a provider that answers past the run's budget", () => {
     });
   });
 
+  test("a read's artifact keeps the texts of its documents, which the model is not shown, and a catalog read whose rows are mapped keeps none", async () => {
+    const text = '{"n": 9007199254740993}';
+    const jsonTexts = [{ row: 0, column: 1, text }];
+    const mapped = plantedSqlOverlay({
+      mapRows: (_kind, given) => ({
+        fields: ["table_name"],
+        rows: given.map((row) => ({ table_name: row.TABLE_NAME ?? null })),
+      }),
+    });
+    const columns = [{ name: "TABLE_NAME" }, { name: "DOC" }];
+    await withPlanted(mapped.catalog, async () => {
+      const run = plantedOverlayRun(mapped, {
+        mode: "agent",
+        answer: async () => ({
+          results: [{ ...rowsSource(columns, [["logs", { n: "9007199254740993" }]]), jsonTexts }],
+          warnings: [],
+          executionTimeMs: 1,
+          pageApplied: false,
+        }),
+      });
+      const storedOf = (outcome: AgentToolOutcome) => {
+        if (outcome.kind !== "completed") throw new Error(`expected completed, got ${outcome.kind}`);
+        return run.context.artifacts.get(outcome.artifact.correlationId, 1_000)?.value;
+      };
+
+      const read = await runReadQueryTool(run.context, { sql: "SELECT * FROM logs" });
+      expect(storedOf(read)?.jsonTexts).toEqual(jsonTexts);
+      expect("modelText" in read && read.modelText.includes(text)).toBe(false);
+      expect("modelText" in read && read.modelText.includes("9007199254740993")).toBe(true);
+
+      const catalog = storedOf(await readCatalogForGrounding(run.context, { kind: "columns" }));
+      expect(catalog?.rows).toEqual([{ table_name: "logs" }]);
+      expect(Object.hasOwn(catalog ?? {}, "jsonTexts")).toBe(false);
+    });
+  });
+
   test("an answer that does not arrive within the statement timeout is refused as a statement failure", async () => {
     // 300 ms left on the run clamps the statement timeout to 300 ms, above the 250 ms a call needs at least.
     const h = harness({ deadline: new AgentRunDeadline(300, frozenClock) }, () => new Promise<QueryResult>(() => {}));
@@ -8426,7 +8474,14 @@ describe("a statement path on a provider package's engine", () => {
       const unsupported = { kind: "unavailable", reasonCode: "INVALID_TOOL_INPUT", detail: "UNSUPPORTED_DIALECT" };
       expect(await inspectPlanTool(h.context, { sql: "SELECT 1" })).toMatchObject(unsupported);
       expect(await inspectSchemaTool(h.context, { kind: "columns" })).toMatchObject(unsupported);
-      await expect(readStatisticsForGrounding(h.context, "estimates")).rejects.toBeInstanceOf(AgentComposedSqlError);
+      // The engine has no register row, so the review record does not list it, and the statistics read refuses it on
+      // that before anything is composed.
+      const refused = await readStatisticsForGrounding(h.context, "estimates").then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(refused).toBeInstanceOf(StudioProfileRefusal);
+      expect(refused instanceof StudioProfileRefusal && refused.reasonCode).toBe("PROFILE_ENGINE_NOT_REVIEWED");
     });
   });
 });

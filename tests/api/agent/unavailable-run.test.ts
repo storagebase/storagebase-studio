@@ -2,7 +2,7 @@
  * A run whose ledger header names a statement language, workflow or goal rule this Studio does not have, or has
  * retired (FND-1), driven through the real route handlers.
  *
- * Real: every per-run route, the drive route, the access gate, the run service and the store over a real
+ * Real: every per-run route, the access gate, the run service and the store over a real
  * `@workflow/world-local` in a temporary directory. Replaced: the session read, which needs a request scope, the
  * ledger world resolution, pointed at this file's world as `tests/isolated/agent-runtime.test.ts` points it, and the
  * four seams a route would reach a database or a model through, each a recorder that must never be called.
@@ -13,14 +13,9 @@
  */
 
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { createLocalWorld } from "@workflow/world-local";
 import { configureAgentModel, restoreAgentModel } from "../../helpers/agent-model-env";
 import { createMockRequest } from "../../helpers/mock-next";
 import { AGENT_ENABLED_ENV } from "@/lib/agent/config";
-import { AGENT_DRIVE_HEADER, mintAgentDriveToken } from "@/lib/agent/drive-token";
 import * as realModelAdapter from "@/lib/agent/model-adapter";
 import * as realRunStore from "@/lib/agent/run-store";
 import { runHeaderRefusal } from "@/lib/agent/run-ledger-ids";
@@ -33,12 +28,13 @@ import * as realAuth from "@/lib/auth";
 import * as realFactory from "@/lib/db/factory";
 import { logger } from "@/lib/logger";
 import * as realResolveConnection from "@/lib/seed/resolve-connection";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../../helpers/local-world";
 
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-unavailable-run-"));
-const world = createLocalWorld({ dataDir, recoverActiveRuns: false });
+const dataDir = ledgerFolder("agent-unavailable-run-");
+const world = localWorldAt(dataDir);
 
-afterAll(() => {
-  fs.rmSync(dataDir, { recursive: true, force: true });
+afterAll(async () => {
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 const OWNER = "ada";
@@ -75,7 +71,6 @@ const runRoute = await import("@/app/api/agent/runs/[runId]/route");
 const streamRoute = await import("@/app/api/agent/runs/[runId]/stream/route");
 const artifactRoute = await import("@/app/api/agent/runs/[runId]/artifacts/[correlationId]/route");
 const handoverRoute = await import("@/app/api/agent/runs/[runId]/handover/route");
-const driveRoute = await import("@/app/api/agent/drive/route");
 
 const store = new realRunStore.AgentRunStore({ world });
 
@@ -155,7 +150,7 @@ async function chunkCount(runId: string): Promise<number> {
   let count = 0;
   let cursor: string | undefined;
   for (;;) {
-    const page = await world.getStreamChunks(realRunStore.ledgerStreamName(runId), "", { cursor });
+    const page = await world.streams.getChunks(runId, realRunStore.ledgerStreamName(runId), { cursor });
     count += page.data.length;
     if (!page.hasMore || page.cursor === null) return count;
     cursor = page.cursor;
@@ -186,13 +181,6 @@ const ROUTES: Readonly<Record<string, Call>> = {
     runRoute.PATCH(
       createMockRequest(`/api/agent/runs/${runId}`, { method: "PATCH", body: { action: "resume" } }),
       params(runId),
-    ),
-  "POST drive": async (runId) =>
-    driveRoute.POST(
-      createMockRequest("/api/agent/drive", {
-        method: "POST",
-        headers: { [AGENT_DRIVE_HEADER]: await mintAgentDriveToken(runId) },
-      }),
     ),
 };
 
@@ -226,12 +214,8 @@ describe("a run whose ledger names an id this Studio does not have", () => {
     ["DELETE", "running", "cobol"],
     ["PATCH pause", "running", "cobol"],
     ["PATCH resume", "paused", "cobol"],
-    ["POST drive", "running", "cobol"],
-    ["POST drive", "running", "verifier"],
-    ["POST drive", "paused", "cobol"],
     ["PATCH resume", "paused", "verifier"],
     ["GET", "finished", "workflow"],
-    ["POST drive", "running", "workflow"],
     ["PATCH resume", "paused", "workflow"],
   ] as const)(
     "%s on a %s run (%s) answers the run's owner 409 AGENT_RUN_UNAVAILABLE by name and reaches nothing",

@@ -21,7 +21,7 @@ mock.module("@/components/schema-explorer/TableItem", () => ({
     onToggle: () => void;
     onGenerateCount?: (path: readonly string[]) => void;
   }) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     return React.createElement(
       "div",
@@ -55,7 +55,7 @@ import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog"
 import { plantedClientCatalog, publishedLibraryPackageEngines } from "../../helpers/planted-client-catalog";
 import { refusalOf, shapeOfRefusal } from "../../helpers/outside-the-union";
 import { ProviderUnavailableError, UnknownProviderError } from "@/lib/db/errors";
-import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id";
+import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id-sentences";
 
 // The library's build carries the packages the distribution lists, PostgreSQL's among them, so `LIBRARY_CATALOG` serves
 // their engines; the published component is imported after the mock and dynamically, for the reason

@@ -13,6 +13,7 @@ import { ObjectSourceView, type ObjectSourcePatch } from "@/components/object-so
 import { QueryEditor, QueryEditorRef } from "@/components/QueryEditor";
 import { StudioTabBar, QueryToolbar, BottomPanel } from "@/components/studio/index";
 import { StudioModals } from "@/components/studio/StudioModals";
+import type { TestDataRequestWriter } from "@/lib/test-data/values";
 import { DEFAULT_MASKING_CONFIG, type MaskingConfig } from "@/lib/data-masking";
 import type { DatabaseObject, ObjectRequestInput, SqlWritingInput } from "@/lib/db/types";
 import { activationRowActionForKind, findKind, kindHasSource, relationKindIds } from "@/lib/db/object-kinds";
@@ -285,9 +286,10 @@ function StudioWorkspaceView({
    */
   const { requestWriter } = conn;
   const requestingConnection = conn.activeConnection;
-  const { writeServerRequest, writeServerRowAction } = useMemo<{
+  const { writeServerRequest, writeServerRowAction, writeTestDataRequest } = useMemo<{
     readonly writeServerRequest?: ServerRequestWriter;
     readonly writeServerRowAction?: ServerRowActionWriter;
+    readonly writeTestDataRequest?: TestDataRequestWriter;
   }>(() => {
     if (requestingConnection === null || requestWriter === undefined) return {};
     const ask = async (input: ObjectRequestInput): Promise<string> => {
@@ -317,6 +319,16 @@ function StudioWorkspaceView({
           ...(scope.readRanges === undefined ? {} : { readRanges: scope.readRanges }),
         }),
       writeServerRowAction: (path, action) => ask({ form: "rowAction", path, action: action.id, kind: action.kind }),
+      // Generate Test Data's whole request, asked of the host; the dialog draws its own refusal and opens no tab, so
+      // neither the workspace's refusal line nor the apply guard stands between.
+      writeTestDataRequest: (path, columns, { rows, unique }) =>
+        requestWriter(requestingConnection, {
+          form: "insert",
+          path,
+          columns: columns.map(({ name, type }) => ({ name, type })),
+          rows,
+          unique,
+        }),
     };
   }, [requestingConnection, requestWriter]);
 
@@ -357,7 +369,7 @@ function StudioWorkspaceView({
     // host's `connections` prop, so a host that passes a fresh array on every
     // render would otherwise re-fetch the schema on every render. The ID is the
     // trigger this effect always meant — the active connection actually changing.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.activeConnection?.id]);
 
   /*
@@ -396,7 +408,7 @@ function StudioWorkspaceView({
         ? previous.map((tab) => (tab.type === tabType ? tab : { ...tab, type: tabType }))
         : previous,
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.activeConnection?.id, tabType]);
 
   // === Modal / overlay state ===
@@ -518,14 +530,16 @@ function StudioWorkspaceView({
     [importOpenedOn, conn.activeConnection, queryExec.executeDialogStatement],
   );
   /**
-   * The Test Data dialog's run, only on the connection the dialog was opened on. The dialog closes on Execute by its
-   * own contract, so a statement the adapter refuses says why on the tab it closes onto.
+   * The Test Data dialog's run, only on the connection the dialog was opened on. It answers as the import dialog's run
+   * does (#1396, #3316): a run the host failed or the adapter refused, another connection being the open one included,
+   * hands the dialog its sentence through `onFailure`, so the dialog stays open with the statement, the row count and
+   * the words, and any other run closes it.
    */
   const runTestData = useCallback(
-    (sql: string) => {
+    (sql: string, onFailure?: (message: string) => void) => {
       // The dialog is drawn only while it holds what it was opened on, so this is a caller that bypassed it.
       if (testDataDraft === null) throw new Error("The Test Data dialog ran a statement without being opened.");
-      return queryExec.executeDialogStatement(sql, testDataDraft.connectionId);
+      return queryExec.executeDialogStatement(sql, testDataDraft.connectionId, onFailure);
     },
     [testDataDraft, queryExec.executeDialogStatement],
   );
@@ -590,7 +604,10 @@ function StudioWorkspaceView({
       const writer =
         sqlWriter === undefined || connection === null
           ? undefined
-          : { write: (input: SqlWritingInput) => sqlWriter(connection, input), inputBytes: SQL_WRITING_BODY_MAX_BYTES };
+          : {
+              write: <I extends SqlWritingInput>(input: I) => sqlWriter(connection, input),
+              inputBytes: SQL_WRITING_BODY_MAX_BYTES,
+            };
       return buildResultFileWith(format, { ...source, csvDelimiter }, writer).catch((error: unknown) => {
         toast({
           title: "SQL export refused",
@@ -923,7 +940,7 @@ function StudioWorkspaceView({
     if (!inFlight) setRefusedWhileApplying(false);
   }, []);
 
-  const { addTab } = tabMgr;
+  const { addTab, openQueryTab } = tabMgr;
 
   /**
    * The new-tab shortcut, REFUSED while an object apply is in flight, and answered out loud (D82).
@@ -1018,6 +1035,15 @@ function StudioWorkspaceView({
     if (refuseWhileApplying()) return;
     addTab();
   }, [addTab, refuseWhileApplying]);
+
+  /** Schema Diff's "Open in Editor" (#3592). It opens and activates a tab, so it is refused on the same rule. */
+  const openMigrationInEditor = useCallback(
+    (sql: string) => {
+      if (refuseWhileApplying()) return;
+      openQueryTab(sql);
+    },
+    [openQueryTab, refuseWhileApplying],
+  );
 
   /**
    * The row menu's actions in THIS shell, which is four of the six (U22, #789).
@@ -1447,6 +1473,7 @@ function StudioWorkspaceView({
                         isLoadingMore={tabMgr.currentTab.isLoadingMore}
                         onExportResults={exportResults}
                         onCopyResults={copyResults}
+                        onOpenMigrationInEditor={openMigrationInEditor}
                       />
                     </ResizablePanel>
                   </ResizablePanelGroup>
@@ -1492,9 +1519,7 @@ function StudioWorkspaceView({
         testDataPath={testDataDraft?.path ?? null}
         onCloseTestData={closeTestData}
         onExecuteTestData={runTestData}
-        unlimitedWarningOpen={queryExec.unlimitedWarningOpen}
-        onUnlimitedWarningChange={queryExec.setUnlimitedWarningOpen}
-        onLoadAll={queryExec.handleUnlimitedQuery}
+        writeTestDataRequest={writeTestDataRequest}
       />
 
       {/*

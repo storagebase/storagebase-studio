@@ -67,7 +67,8 @@
  *   leaves it out, from its package's admitted declaration. It is no grant: the server's agent registries compose it only where
  *   `grants.statementLanguage` names
  *   it (`servedLanguageData` in ./operations/served-language-data);
- * - `explainReading`: how the gate reads the statement grammar's explain claim, `"either"` for a package's engine
+ * - `explainReading`: how the gate reads the statement grammar's explain claim, `"declared"` where the engine's register
+ *   row reviewed its grammar and the grammar declares that EXPLAIN ANALYZE executes, and `"either"` elsewhere
  *   (`StatementReading` in src/lib/sql/dangerous-query.ts);
  * - `maintenance`: the maintenance operations the engine offers before Studio connects, its package's declared list,
  *   which the maintenance routes read before any open;
@@ -163,6 +164,7 @@ import type {
   CredentialWarning,
   EngineDeclaration,
   ImplicitCommit,
+  KeyScanShape,
   Presentation,
   ProviderManifest,
   RefusedField,
@@ -170,6 +172,7 @@ import type {
   TlsMode,
 } from "@libredb/provider-sdk/manifest";
 import type { HostEndpointScheme } from "@libredb/provider-sdk/net";
+import type { HostReading } from "./connection-field-rules";
 import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import type { SqlWritingSpec } from "@/lib/db/sql-writing/types";
 import type { EngineGrants } from "@/lib/db/claim-grants";
@@ -183,11 +186,13 @@ import type { FieldRuleSpec } from "@/lib/db/connection-form";
 import type {
   CatalogEntry,
   ClientFactsEntry,
+  PlanOffer,
   SeedOnlyTemplate,
   SqlTextEntry,
 } from "@/lib/db/engine-catalog/projection";
 import type { MaintenanceOperation, StateDirectoryDeclaration } from "@/lib/db/types";
 import type { DatabaseConnection } from "@/lib/types";
+import { admitted } from "./admitted";
 import { ProviderUnavailableError, type TypeIdRefusal, UnknownProviderError } from "./errors";
 import {
   installedServerCatalog,
@@ -198,7 +203,7 @@ import {
   setServerCatalogSlot,
 } from "./server-catalog-slot";
 import { typeIdRefusal } from "./type-id";
-import { unavailableTypeSentence } from "./type-id-sentences";
+import { quoteTypeId, unavailableTypeSentence } from "./type-id-sentences";
 
 declare const ENGINE: unique symbol;
 
@@ -230,6 +235,12 @@ export interface EngineConnectionTables {
    * step, the tunnel decision's far end and the tunnel's local rewrite). Null where the declaration states none.
    */
   readonly hostEndpoint: { readonly schemes: readonly HostEndpointScheme[] } | null;
+  /**
+   * That the engine's host holds a name of its own, such as an account identifier or its URL, which names the one host
+   * Studio connects to: the declaration's `connection.hostReading`, each pattern compiled once (`compileHostReading`
+   * in ./connection-field-rules), which the open check's host step reads. Null where the declaration states none.
+   */
+  readonly hostReading: HostReading | null;
   /**
    * When a request on a connection of the engine resumes compute its service bills for: the declaration's
    * `connection.billedCompute`, copied and frozen, which core reads only through `recordResumesBilledCompute`
@@ -344,9 +355,9 @@ export interface EngineOffers {
    */
   readonly database: boolean;
   /**
-   * An unbounded page (`options.unlimited`), which Load All asks for: the page Studio writes where its record states
-   * `paging` and its execute
-   * serves the editor's session; any other package engine's session is sent a bounded page.
+   * An unbounded page (`options.unlimited` of the query, multi-query and transaction routes): the page Studio writes
+   * where its record states `paging` and its execute serves the editor's session; any other package engine's session is
+   * sent a bounded page.
    */
   readonly unboundedPage: boolean;
   /** An SSH tunnel core opens for the connection. */
@@ -419,6 +430,11 @@ export interface EngineRecord {
   readonly id: EngineId;
   readonly displayName: string;
   readonly source: EngineSource;
+  /**
+   * The engine's own declaration in its package's admitted manifest (`source.package.manifest`), by reference: what a
+   * reader of a declared fact reads, never a lookup of the manifest by the record's id.
+   */
+  readonly declaration: EngineDeclaration;
   readonly catalog: CatalogEntry;
   readonly connection: EngineConnectionTables;
   readonly fieldRules: FieldRuleSpec;
@@ -549,7 +565,23 @@ export interface EngineRecord {
    */
   readonly presentation: Presentation | null;
   readonly offers: EngineOffers;
+  /**
+   * How the server asks the engine's plan, composed once with its offer (`packagePlanOffer` in
+   * ./server-catalog-compose): as the editor's offer reads it (`declaredPlanOffer`), and for a plan asked by a statement
+   * the server builds, the statement grammar it is built and read under; null exactly where `offers.explain` is false.
+   * The editor field check hands it to the query route for an explain (`assertEditorFieldsOffered` in
+   * src/lib/api/editor-provider.ts).
+   */
+  readonly plan: ServerPlanOffer | null;
 }
+
+/**
+ * A plan offer as the server reads it: a plan built by a statement carries the grammar its statement is built and read
+ * under, and a plan asked by request carries none.
+ */
+export type ServerPlanOffer =
+  | (PlanOffer & { readonly asked: "statement"; readonly grammar: SqlGrammar })
+  | (PlanOffer & { readonly asked: "request" });
 
 /**
  * A compatible product an engine's package declares as its relative, as its manifest's compatibility entry states it:
@@ -670,6 +702,23 @@ export function servedPackage(engine: EngineRecord): ServedPackage {
  */
 export function declaredSessionModel(engine: EngineRecord): ComposedObjectModel | null {
   return servedPackage(engine).session.objectModel ?? null;
+}
+
+/**
+ * The key scan shape `engine`'s declaration states, for an engine whose package offers `objects.keyScan`: admission
+ * requires an object model of every engine of such a package (`object-model-missing`), and a key scan shape in it
+ * (`object-key-scan-missing`).
+ *
+ * @throws {Error} A host defect naming the rule and the engine, when the declaration states no model, or a model with
+ * no shape.
+ */
+export function declaredKeyScan(engine: EngineRecord): KeyScanShape {
+  const engineName = `The engine ${quoteTypeId(engine.id)}`;
+  return admitted(
+    admitted(declaredSessionModel(engine), "object-model-missing", engineName).keyScan,
+    "object-key-scan-missing",
+    engineName,
+  );
 }
 
 /**

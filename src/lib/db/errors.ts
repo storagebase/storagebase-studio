@@ -17,8 +17,7 @@ const QUERY_PREVIEW_MAX_LENGTH = 100;
  */
 export class DatabaseError extends Error {
   /**
-   * The five-character SQLSTATE the driver reported for the error this one was mapped from, when it reported one
-   * (`mapDatabaseError`), or the one a provider package's raised kind carried (`packageFailureAnswer` in
+   * The five-character SQLSTATE a provider package's raised kind carried (`packageFailureAnswer` in
    * src/lib/api/package-errors.ts). The query event of the failed statement records it (docs/GOVERNANCE.md, "Query
    * events"); no response carries it.
    */
@@ -261,8 +260,7 @@ export class AuthenticationError extends DatabaseError {
 /**
  * Permission denied - the database accepted the credential and refused the statement for a privilege that credential
  * lacks, such as a server's `permission denied for table orders`. Not an AuthenticationError, whose 401 tells the
- * user to re-enter a password that is right; `mapDatabaseError` reads which of the two a refusal is from the driver's
- * code.
+ * user to re-enter a password that is right.
  */
 export class PermissionDeniedError extends DatabaseError {
   constructor(message: string, provider?: string, query?: string) {
@@ -460,7 +458,7 @@ export class SerialisedResultRefusal extends QueryError {
 
 /**
  * Core's refusal of a provider's answer that held more rows than the read's row budget (`holdReadOnlyRows`, read by
- * `runReadOnlyExecute` and `runReadOnlyReading`). A `RowBudgetRefusal`, so a reader of the row
+ * `runReadOnlyPage` and the agent's statistics read). A `RowBudgetRefusal`, so a reader of the row
  * budget sees it whoever raised it; its own class, so its error record answers kind `studio-row-budget-refusal` and the
  * agent says it in Studio's voice where it fences a provider's as database content. Its `name` stays `QueryError`, so a
  * log line, an error body and a reader of the name see no difference. No provider constructs it;
@@ -521,15 +519,6 @@ export const NO_TRANSACTION_OPENED =
  * constant for the producer in core and the one reader, so the two can never drift apart.
  */
 export const NO_ACTIVE_TRANSACTION = "No active transaction";
-
-/**
- * What `beginTransaction({ requireReportedState: true })` raises when the server answered the
- * BEGIN without reporting any transaction state (see `BeginTransactionResult`). SANDBOX asks
- * for that, because it tells the user their changes were rolled back, and on such a server
- * nothing Studio can read would show it. A manual transaction is still opened there.
- */
-export const TRANSACTION_STATE_UNREPORTED =
-  "This server does not report whether a transaction is open, so Studio cannot prove that SANDBOX rolled anything back. SANDBOX is not available on this connection; BEGIN, COMMIT and ROLLBACK still are.";
 
 /**
  * Timeout error - query or connection timeout
@@ -690,11 +679,15 @@ export class StudioProfileRefusal extends ExecutionProfileError {
  * (src/lib/db/operations/provider-text.ts).
  */
 export class ProviderTextWithheldError extends DatabaseError {
+  /** The class the message names as replaced, set by `withholdProviderError` and absent on any other instance. */
+  readonly replaced?: string;
+
   /** `provider` names the connection's engine where the caller's scrub names one, and is absent otherwise. */
-  constructor(message: string, provider?: string) {
+  constructor(message: string, provider?: string, replaced?: string) {
     super(message, provider);
     this.name = "ProviderTextWithheldError";
     Object.setPrototypeOf(this, ProviderTextWithheldError.prototype);
+    this.replaced = replaced;
   }
 }
 
@@ -704,32 +697,6 @@ export class ProviderTextWithheldError extends DatabaseError {
 
 export function isDatabaseError(error: unknown): error is DatabaseError {
   return error instanceof DatabaseError;
-}
-
-export function isConnectionError(error: unknown): error is ConnectionError {
-  return error instanceof ConnectionError;
-}
-
-export function isQueryError(error: unknown): error is QueryError {
-  return error instanceof QueryError;
-}
-
-/**
- * Whether `error` is a budget refusal raised after the read began, a provider's or Studio's: an instance of one of the
- * five budget classes, Studio's three subclasses included. A provider's categorizer passes one through as it is, so it
- * keeps its class and its error kind. A refusal before send and a timeout are not budget refusals here: each already
- * keeps its own class.
- */
-export function isBudgetRefusal(
-  error: unknown,
-): error is RowBudgetRefusal | ByteBudgetRefusal | TimeBudgetRefusal | CutValueRefusal | SerialisedResultRefusal {
-  return (
-    error instanceof RowBudgetRefusal ||
-    error instanceof ByteBudgetRefusal ||
-    error instanceof TimeBudgetRefusal ||
-    error instanceof CutValueRefusal ||
-    error instanceof SerialisedResultRefusal
-  );
 }
 
 /**
@@ -789,14 +756,6 @@ export async function buildPhase<T>(build: () => Promise<T>): Promise<T> {
 /** Marks a database error or an execution profile refusal `not-sent` on the instance; any other value is left as is. */
 export function markNotSent(error: unknown): void {
   if (error instanceof DatabaseError || error instanceof ExecutionProfileError) error.outcome = "not-sent";
-}
-
-export function isTimeoutError(error: unknown): error is TimeoutError {
-  return error instanceof TimeoutError;
-}
-
-export function isAuthenticationError(error: unknown): error is AuthenticationError {
-  return error instanceof AuthenticationError;
 }
 
 export function isQueryCancelledError(error: unknown): error is QueryCancelledError {
