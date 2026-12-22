@@ -23,10 +23,8 @@ import {
   type McpCallRecord,
   type McpToolAuditReason,
 } from "../audit";
-import { mcpConnectionUnavailable } from "../availability";
-import type { ManagedConnection } from "@/lib/seed";
 import { metadataReadAnnotations } from "./annotations";
-import { DATABASE_ARGUMENT_DESCRIPTION, McpDatabaseChoiceError, packageDatabaseChoice } from "./database-choice";
+import { DATABASE_ARGUMENT_DESCRIPTION, McpDatabaseChoiceError, packageDatabaseRefusal } from "./database-choice";
 import {
   MCP_TIMEOUT_BOUNDS_MS,
   metadataTargetWithinCall,
@@ -40,8 +38,10 @@ import {
   MCP_CONNECTIONS_UNREADABLE,
   MCP_CONNECTIONS_UNREADABLE_TEXT,
   type McpConnectionContext,
+  type McpListedConnection,
   type McpReach,
   type McpToolCall,
+  mcpConnectionName,
   mcpTextScrub,
 } from "../context";
 import {
@@ -78,7 +78,7 @@ import {
  * record offers none, it reads the record's read-only metadata session instead (`metadataTargetWithinCall`),
  * opened through the package's own `open` under the read-only policy that sends no statement, so the package may
  * answer it less than it answers the editor, signed in as the seed's agent credential where the seed sets one;
- * a database named on the call is refused before that open (`packageDatabaseChoice`), since MCP opens no catalog
+ * a database named on the call is refused before that open (`packageDatabaseRefusal`), since MCP opens no catalog
  * session. A failure the package's open raised, and one a tree read of the package's session raised
  * (`recordingRaised`, `raisedByTreeRead`), is answered by the record (`packageFailureAnswer`), logged
  * once: behind the notice naming the package where its register row grants the package its own words, and in Studio's
@@ -98,7 +98,7 @@ import {
  * already started runs on. The open's scrub and the read-only metadata session's open each run through
  * `raceDeadline`; the session's open also hands the open the call's wait (`metadataTargetWithinCall`), so the host's
  * open releases the call at its deadline or when its request leaves. The database choice is made before
- * any open and calls no provider (`packageDatabaseChoice`). Each container listing, each relation kind's listing and
+ * any open and calls no provider (`packageDatabaseRefusal`). Each container listing, each relation kind's listing and
  * each table's description is a host core tree call on the call's tree (`mcpTargetTree`), under the
  * call's deadline and the request's signal; a read the call stopped waiting for that fails afterwards is logged under
  * `/api/mcp` by its action, kind and code.
@@ -464,7 +464,7 @@ type PackageCall =
   | { readonly call: "tree read"; readonly raised: ReadonlyMap<unknown, ObjectRead> };
 
 /**
- * The tree of a provider package's connection: the database choice made before any open (`packageDatabaseChoice`), the
+ * The tree of a provider package's connection: the database choice made before any open (`packageDatabaseRefusal`), the
  * record's read-only metadata session opened within the call (`metadataTargetWithinCall`), and its object tree within
  * the call (`mcpTargetTree`) over the session's tree recording what it raised, with whether `engine`'s declared object
  * model claims foreign keys. `failing` names the package's call a failure is answered by while each runs.
@@ -473,11 +473,12 @@ async function packageTree(
   engine: EngineRecord,
   args: InspectSchemaInput,
   call: McpToolCall,
-  connection: ManagedConnection,
+  connection: McpListedConnection,
   deadline: number,
   failing: { current?: PackageCall },
 ): Promise<CallTree> {
-  packageDatabaseChoice(args.database);
+  const databaseRefusal = packageDatabaseRefusal(args.database);
+  if (databaseRefusal !== null) throw new McpDatabaseChoiceError(databaseRefusal);
   failing.current = { call: "open" };
   const target = stepOf(await metadataTargetWithinCall(call, connection, deadline));
   const raised = new Map<unknown, ObjectRead>();
@@ -532,11 +533,11 @@ export async function inspectSchema(args: InspectSchemaInput, call: McpToolCall)
     return refuse("mcp_connections_unreadable", MCP_CONNECTIONS_UNREADABLE_TEXT);
   if (connection === null) return refuse("mcp_connection_not_visible", MCP_NOT_VISIBLE_TEXT);
 
-  const resolved: McpCallRecord = { ...record, connectionName: connection.seedId };
+  const resolved: McpCallRecord = { ...record, connectionName: mcpConnectionName(connection) };
   // Ahead of any acquisition and of the tableless check: a connection no MCP open can serve for this caller, one whose
   // type names no provider included, is refused with the sentence list_connections lists it with, so no provider is
   // built for an open that would be refused and no per-engine fact is read for a type that names no engine.
-  const unavailable = mcpConnectionUnavailable(call.context.caller, connection);
+  const unavailable = call.context.unavailable(connection);
   if (unavailable !== null)
     return recordOrRefuse(() => recordMcpDecision(resolved, "mcp_execution_failed")) ?? ownWordsError(unavailable);
   // Ahead of any acquisition too, so no provider is built or dialled for an engine with no table to list.

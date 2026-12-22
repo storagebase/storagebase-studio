@@ -69,7 +69,9 @@ mock.module("@/lib/auth", () => ({
 }));
 
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
-const { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE, unknownTypeSentence } = await import("@/lib/db/type-id");
+const { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE, unknownTypeSentence } = await import(
+  "@/lib/db/type-id-sentences"
+);
 
 const SENTENCE = "Valid connection configuration is required";
 const REFUSAL = { status: 400, body: { error: SENTENCE, code: "CONFIG_ERROR", statusCode: 400 } };
@@ -229,6 +231,7 @@ describe("POST /api/db/disconnect, where the record check does not reach", () =>
         role: "admin",
         username: "admin",
         idpSubject: "admin-subject",
+        idpIssuer: "https://idp.example.test",
       }));
       try {
         const { result, built } = await counted(() => answer("db/disconnect", { connection: record }));

@@ -26,10 +26,13 @@
 //   control            the published version again: its own connections open with no box and the same headers, else
 //                      the profile is at fault and the run stops;
 //   candidate          the packed candidate's first activation: the checks of `candidateVerdicts`, and the state
-//                      directory seed's walk;
+//                      directory seed's walk, after which the identity files that seed's provider generated in the
+//                      published version must be unchanged in the data directory under the extension's global storage,
+//                      which the published version's backend wrote them to and the candidate's reads
+//                      (`globalStorageDataDirectory`, `stateIdentityVerdict`, S1);
 //   candidate-again    a second start: the same checks;
 //   inherited-variable one more start with LIBREDB_BUNDLED_PROVIDERS_DIR in VS Code's environment (`inheritedVariableVerdicts`).
-// The provider state directory of the published version's folder (suspect S1) is recorded, not judged; the Results
+// The listings of the provider state directories, in the version folders and the global storage, are recorded; the Results
 // view's saved state is recorded as not exercised, since no published-version phase opens that view.
 // `node scripts/upgrade-check.mjs --published` only compares test/upgrade-from.json with the Marketplace's newest
 // release; `--from-vsix <file>` reads the published VSIX from a file instead of the Marketplace, by the same SHA-256.
@@ -48,6 +51,7 @@ import {
   KEYBINDINGS,
   ROW_LIMIT,
   SEED_TABLE,
+  STATE_DIRECTORY_IDENTITY,
   STATE_DIRECTORY_SEED,
   TABLE_SEED_KEY,
   WALKED_SEEDS,
@@ -484,6 +488,36 @@ export function unchangedFilesVerdict(before, after) {
   );
 }
 
+/**
+ * The backend's data directory of the extension `id` in the profile `dirs`: data under the extension's global storage,
+ * which VS Code names by the lower-case id. The host has forked its backend with it since #3439, so 0.6.0, the first
+ * published version with that change, and every later one write the state directory seed's identity there, and the
+ * extension folder's own data stays empty.
+ */
+export function globalStorageDataDirectory(dirs, id) {
+  return join(dirs.userData, "User", "globalStorage", id.toLowerCase(), "data");
+}
+
+/**
+ * S1: the candidate's data directory holds each of `files`, the identity files the state directory seed's provider
+ * generated in the published version (`STATE_DIRECTORY_IDENTITY` in test/upgrade/seeds.mjs), by SHA-256, so a server
+ * that trusted the published version's client certificate still trusts the candidate. `before` and `after` are
+ * `listing`s of the data directory before the update and after the candidate's test.
+ */
+export function stateIdentityVerdict(files, before, after) {
+  const check = "the state directory's identity files are kept";
+  const missing = files.filter((file) => before[file] === undefined);
+  if (missing.length > 0) return verdict(check, false, `the published version wrote no ${missing.join(", ")}`);
+  const changed = files.filter((file) => before[file] !== after[file]);
+  return verdict(
+    check,
+    changed.length === 0,
+    changed.length === 0
+      ? files.map((file) => `${file} ${before[file]}`).join("; ")
+      : changed.map((file) => `${file}: ${before[file]} before the update, ${after[file] ?? "absent"} now`).join("; "),
+  );
+}
+
 // The run itself, from here on: it needs a display, so the unit leg covers the helpers above only.
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -736,7 +770,11 @@ async function upgrade(fromVsix) {
       "keybindings.json": sha256(readFileSync(userFile("keybindings.json"))),
     });
     const before = userFiles();
-    report.recorded.stateDirectory = { beforeUpdate: listing(join(publishedFolder, "data")) };
+    const dataDirectory = globalStorageDataDirectory(dirs, id);
+    report.recorded.stateDirectory = {
+      beforeUpdate: listing(dataDirectory),
+      publishedFolderBeforeUpdate: listing(join(publishedFolder, "data")),
+    };
 
     // 8. The candidate, installed with the CLI into the same profile.
     install(candidate, version);
@@ -778,10 +816,19 @@ async function upgrade(fromVsix) {
     report.recorded.stateDirectory.afterCandidateTest = {
       published: listing(join(publishedFolder, "data")),
       candidate: listing(join(candidateFolder, "data")),
+      candidateGlobalStorage: listing(dataDirectory),
     };
     report.recorded.startToReadyMs = { candidate: startToReadyMs(first.log) };
     report.verdicts.push(
-      ...[...candidateVerdicts(first, expectations), unchangedFilesVerdict(before, userFiles())].map((each) => ({
+      ...[
+        ...candidateVerdicts(first, expectations),
+        unchangedFilesVerdict(before, userFiles()),
+        stateIdentityVerdict(
+          STATE_DIRECTORY_IDENTITY,
+          report.recorded.stateDirectory.beforeUpdate,
+          listing(dataDirectory),
+        ),
+      ].map((each) => ({
         phase: "candidate",
         ...each,
       })),

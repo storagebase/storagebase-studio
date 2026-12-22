@@ -110,10 +110,10 @@ describe("the manifest", () => {
     assert.equal(lock.packages[""].version, manifest.version);
   });
 
-  it("is on the release line: 0.4.x, an even minor, the release that opens every pure-JS engine", () => {
+  it("is on the release line: 0.6.x, an even minor, the release that serves the engines from provider packages", () => {
     const [major, minor] = triple(manifest.version);
     assert.equal(major, 0);
-    assert.equal(minor, 4);
+    assert.equal(minor, 6);
   });
 
   it("pins vscode-jsonrpc exactly, as the bundles' one runtime package", () => {
@@ -173,7 +173,7 @@ describe("the manifest", () => {
   it("lists 29 distinct enabled engines' labels as keywords, then SQL: the Marketplace takes at most 30", () => {
     // The keywords are search terms, kept by hand: the engines a person searches the Marketplace for, in no order the
     // connection picker states (its order is by display name, and would drop SQLite, SQL Server and Redis here).
-    // An engine of a provider package distribution/bundled-providers.json lists is published on every channel, named by
+    // An engine of a provider package distribution/bundled/package.json lists is published on every channel, named by
     // its manifest's displayName; the VSIX ships those packages in dist/providers, and the extension's backend admits
     // and serves them, enabling those the channel does not hold back.
     const labels = new Set(ENABLED.map((type) => (PUBLISHED.get(type) as EngineRecord).displayName));

@@ -4,9 +4,11 @@ import {
   PLAN_BY_REQUEST_REFUSAL,
   CONFIRMATION_REQUIRED_MESSAGE,
   CONFIRMATION_TYPED_MESSAGE,
+  gateHttpRun,
   gateRun,
   type RunGateRequest,
 } from "@/lib/api/run-confirmation";
+import { ASK_AS_RESULT, isRunConfirmationResult } from "@/lib/api/run-confirmation-result";
 import {
   forgetUsedRunConfirmations,
   runConfirmationIssuerForProcess,
@@ -42,7 +44,7 @@ import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import type { DatabaseConnection } from "@/lib/types";
-import { parseGrantRegister, type RegisterGrants } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterGrants } from "@/lib/grant-register";
 import type { StatementLanguageData } from "@libredb/provider-sdk/manifest";
 import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import { randomUUID } from "node:crypto";
@@ -824,33 +826,94 @@ describe("the gate on an engine a provider package serves", () => {
     }
   });
 
-  test("a package's explain claim is read both ways: an analyzed write and a planned write each ask, whatever it declares", async () => {
-    // Neither value of `explainExecutesWithAnalyze` asks about every statement the other asks about: true reads the
-    // write under EXPLAIN ANALYZE, false reads a plain EXPLAIN's text as it stands. So the gate asks where either asks.
-    for (const executes of [false, true]) {
-      const engine = declared((declaration) => {
-        const sqlText = declaration.sqlText as { grammar: { explainExecutesWithAnalyze: boolean } };
-        sqlText.grammar.explainExecutesWithAnalyze = executes;
-      });
-      for (const sql of [
-        "EXPLAIN ANALYZE DELETE FROM t",
-        "EXPLAIN (ANALYZE) DELETE FROM t",
-        "EXPLAIN UPDATE t SET x = 1",
-        "EXPLAIN WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
-      ]) {
-        expect([executes, sql, await gateRun(packageRequest({ engine, sql }), clock)]).toMatchObject([
-          executes,
-          sql,
-          { kind: "answer", status: 428 },
-        ]);
-      }
-      for (const sql of ["EXPLAIN ANALYZE SELECT 1", "EXPLAIN DELETE FROM t"]) {
-        expect([executes, sql, await gateRun(packageRequest({ engine, sql }), clock)]).toEqual([
-          executes,
-          sql,
-          { kind: "run", unconfirmed: false },
-        ]);
-      }
+  test("a package's explain claim is read as declared where its register row reviewed a grammar declaring that ANALYZE executes, as the legacy gate read it", async () => {
+    // The row reviews the grammar by its digest, which covers `explainExecutesWithAnalyze`, so a reviewed true is read
+    // as declared, as the legacy records read PostgreSQL's: a plain EXPLAIN of a write only plans and runs without
+    // asking, and an analyzed write still asks.
+    const executesUnderAnalyze = declared((declaration) => {
+      const sqlText = declaration.sqlText as { grammar: { explainExecutesWithAnalyze: boolean } };
+      sqlText.grammar.explainExecutesWithAnalyze = true;
+    });
+    expect([executesUnderAnalyze.grants.reviewedGrammar, executesUnderAnalyze.explainReading]).toEqual([
+      true,
+      "declared",
+    ]);
+    for (const sql of [
+      "EXPLAIN ANALYZE DELETE FROM t",
+      "EXPLAIN (ANALYZE) DELETE FROM t",
+      "EXPLAIN ANALYZE WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+    ]) {
+      expect([sql, await gateRun(packageRequest({ engine: executesUnderAnalyze, sql }), clock)]).toMatchObject([
+        sql,
+        { kind: "answer", status: 428 },
+      ]);
+    }
+    for (const sql of [
+      "EXPLAIN UPDATE t SET x = 1",
+      "EXPLAIN (ANALYZE false) UPDATE t SET x = 1",
+      "EXPLAIN ANALYZE SELECT 1",
+      "EXPLAIN DELETE FROM t",
+    ]) {
+      expect([sql, await gateRun(packageRequest({ engine: executesUnderAnalyze, sql }), clock)]).toEqual([
+        sql,
+        { kind: "run", unconfirmed: false },
+      ]);
+    }
+    const plansOnly = declared((declaration) => {
+      const sqlText = declaration.sqlText as { grammar: { explainExecutesWithAnalyze: boolean } };
+      sqlText.grammar.explainExecutesWithAnalyze = false;
+    });
+    // A reviewed false is still read both ways: an engine whose EXPLAIN ANALYZE does run the statement and that
+    // declares false (DuckDB deletes the rows of `EXPLAIN ANALYZE DELETE`) would otherwise run it unconfirmed.
+    expect([plansOnly.grants.reviewedGrammar, plansOnly.explainReading]).toEqual([true, "either"]);
+    for (const sql of ["EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN UPDATE t SET x = 1"]) {
+      expect([sql, await gateRun(packageRequest({ engine: plansOnly, sql }), clock)]).toMatchObject([
+        sql,
+        { kind: "answer", status: 428 },
+      ]);
+    }
+    expect(await gateRun(packageRequest({ engine: plansOnly, sql: "EXPLAIN ANALYZE SELECT 1" }), clock)).toEqual({
+      kind: "run",
+      unconfirmed: false,
+    });
+  });
+
+  test("the committed packages' explain claims: an analyzed write asks on DuckDB and MySQL, and a planned write runs on PostgreSQL", async () => {
+    const catalog = await servingCommittedPackagesWithFunctions(
+      "provider-duckdb",
+      "provider-mysql",
+      "provider-postgres",
+    );
+    const recordOf = (id: string) => {
+      const record = catalog.engines.get(id);
+      if (record === undefined) throw new Error(`the catalog serves no ${id}`);
+      return record;
+    };
+    const run = (id: string, sql: string) =>
+      gateRun(request({ connection: { ...orders, type: id } as DatabaseConnection, engine: recordOf(id), sql }), clock);
+    for (const id of ["duckdb", "mysql"]) {
+      // Each leaves the claim out or states it false, both read as false.
+      expect([id, recordOf(id).statementGrammar?.explainExecutesWithAnalyze === true]).toEqual([id, false]);
+      expect([id, recordOf(id).grants.reviewedGrammar, recordOf(id).explainReading]).toEqual([id, true, "either"]);
+      expect([id, await run(id, "EXPLAIN ANALYZE DELETE FROM t")]).toMatchObject([id, { kind: "answer", status: 428 }]);
+      expect([id, await run(id, "EXPLAIN SELECT 1")]).toEqual([id, { kind: "run", unconfirmed: false }]);
+    }
+    expect([recordOf("postgres").grants.reviewedGrammar, recordOf("postgres").explainReading]).toEqual([
+      true,
+      "declared",
+    ]);
+    expect(await run("postgres", "EXPLAIN ANALYZE DELETE FROM t")).toMatchObject({ kind: "answer", status: 428 });
+    for (const sql of ["EXPLAIN UPDATE t SET x = 1", "EXPLAIN (ANALYZE false) UPDATE t SET x = 1"]) {
+      expect([sql, await run("postgres", sql)]).toEqual([sql, { kind: "run", unconfirmed: false }]);
+    }
+  });
+
+  test("a package whose grammar no register row reviewed has its explain claim read both ways", () => {
+    for (const engine of [
+      packageEngine("acmegate"),
+      packageEngine("acmegate", undefined, { grammarSha256: grammarSha256({ planted: randomUUID() }) }),
+    ]) {
+      expect([engine.grants.reviewedGrammar, engine.explainReading]).toEqual([false, "either"]);
     }
   });
 
@@ -1026,5 +1089,162 @@ describe("one gate for every engine, reading the record's confirmation reader", 
     expect(await run(servedEngineRecord("libredb"), STAND_IN_TYPE, "FLUSHALL")).toBe(libredbVerdict);
     expect(await run(servedEngineRecord("libredb"), STAND_IN_TYPE, "FLUSHALL")).toBe("run");
     expect(error).not.toHaveBeenCalled();
+  });
+});
+
+describe("the run routes' gate: an ask answered as a result", () => {
+  const original = process.env.LIBREDB_RUN_CONFIRMATION;
+  let warn: ReturnType<typeof spyOn>;
+  let error: ReturnType<typeof spyOn>;
+
+  beforeEach(() => {
+    delete process.env.LIBREDB_RUN_CONFIRMATION;
+    forgetUsedRunConfirmations();
+    warn = spyOn(logger, "warn").mockImplementation(() => {});
+    error = spyOn(logger, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    warn.mockRestore();
+    error.mockRestore();
+    if (original === undefined) delete process.env.LIBREDB_RUN_CONFIRMATION;
+    else process.env.LIBREDB_RUN_CONFIRMATION = original;
+  });
+
+  /** The token of the result `gateHttpRun` answers to "ask-as-result". */
+  function resultTokenOf(decision: Awaited<ReturnType<typeof gateHttpRun>>): string {
+    if (decision.kind !== "answer" || !("outcome" in decision.body)) throw new Error("expected the result");
+    return decision.body.confirmation.token;
+  }
+
+  test("the value is the one the routes accept", () => {
+    expect(ASK_AS_RESULT).toBe("ask-as-result");
+  });
+
+  test("a confirmation result is read only with its outcome and a token to send back", () => {
+    const offer = { token: "t", typedConfirmation: null };
+    expect(isRunConfirmationResult({ outcome: "confirmation-required", message: "m", confirmation: offer })).toBe(true);
+    for (const body of [
+      { outcome: "confirmation-required", message: "m", confirmation: { token: null } },
+      { outcome: "confirmation-required", message: "m" },
+      { outcome: "confirmation-required", message: "m", confirmation: null },
+      { rows: [] },
+      null,
+      "confirmation-required",
+    ]) {
+      expect(isRunConfirmationResult(body)).toBe(false);
+    }
+  });
+
+  test.each(["advisory", "required"])(
+    "in %s, a write sent asking as a result is answered 200 with the offer and nothing runs",
+    async (mode) => {
+      process.env.LIBREDB_RUN_CONFIRMATION = mode;
+      expect(await gateHttpRun(request({ confirmation: ASK_AS_RESULT }), clock)).toEqual({
+        kind: "answer",
+        status: 200,
+        body: {
+          outcome: "confirmation-required",
+          message: CONFIRMATION_REQUIRED_MESSAGE,
+          confirmation: {
+            token: expect.any(String),
+            expiresAt: new Date(NOW + 300_000).toISOString(),
+            unreadable: false,
+            typedConfirmation: null,
+            classificationFailed: false,
+          },
+        },
+      });
+      expect(warn).not.toHaveBeenCalled();
+    },
+  );
+
+  test("the result's token runs the request once; a reused, a wrong and an expired token are still refused", async () => {
+    const token = resultTokenOf(await gateHttpRun(request({ confirmation: ASK_AS_RESULT }), clock));
+    const confirmed = request({ confirmation: { token } });
+    expect(await gateHttpRun(confirmed, clock)).toEqual({ kind: "run", unconfirmed: false });
+    expect(await gateHttpRun(confirmed, clock)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: "this confirmation has already been used", code: ApiErrorCode.CONFIRMATION_INVALID },
+    });
+    expect(await gateHttpRun(request({ confirmation: { token: crypto.randomUUID() } }), clock)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: "this confirmation could not be verified", code: ApiErrorCode.CONFIRMATION_INVALID },
+    });
+    const late = resultTokenOf(await gateHttpRun(request({ confirmation: ASK_AS_RESULT }), clock));
+    expect(await gateHttpRun(request({ confirmation: { token: late } }), () => NOW + 301_000)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: "this confirmation has expired", code: ApiErrorCode.CONFIRMATION_INVALID },
+    });
+    // Another statement is not confirmed by the token the result carried.
+    const other = resultTokenOf(await gateHttpRun(request({ confirmation: ASK_AS_RESULT }), clock));
+    expect(await gateHttpRun(request({ sql: "DELETE FROM u", confirmation: { token: other } }), clock)).toMatchObject({
+      kind: "answer",
+      status: 400,
+      body: { code: ApiErrorCode.CONFIRMATION_INVALID },
+    });
+  });
+
+  test("a production write's typed ask rides on the result", async () => {
+    const name = crypto.randomUUID();
+    const production = { ...orders, name, environment: "production" as const };
+    const decision = await gateHttpRun(request({ connection: production, confirmation: ASK_AS_RESULT }), clock);
+    expect(decision).toMatchObject({
+      kind: "answer",
+      status: 200,
+      body: {
+        outcome: "confirmation-required",
+        message: CONFIRMATION_TYPED_MESSAGE,
+        confirmation: { typedConfirmation: { type: "connection-name", expected: name, targets: [] } },
+      },
+    });
+    const token = resultTokenOf(decision);
+    expect(await gateHttpRun(request({ connection: production, confirmation: { token, typed: name } }), clock)).toEqual(
+      { kind: "run", unconfirmed: false },
+    );
+  });
+
+  test("a read asking as a result runs, and a refusal is the gate's 400", async () => {
+    expect(await gateHttpRun(request({ sql: "SELECT 1", confirmation: ASK_AS_RESULT }), clock)).toEqual({
+      kind: "run",
+      unconfirmed: false,
+    });
+    const nameless = { ...orders, name: "", environment: "production" as const };
+    expect(await gateHttpRun(request({ connection: nameless, confirmation: ASK_AS_RESULT }), clock)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: TYPED_NAME_MISSING_REFUSAL },
+    });
+  });
+
+  test("every other field keeps the gate's own answer: ask and a missing field in required are 428", async () => {
+    expect(await gateHttpRun(request({ confirmation: "ask" }), clock)).toMatchObject({
+      kind: "answer",
+      status: 428,
+      body: { error: CONFIRMATION_REQUIRED_MESSAGE, code: ApiErrorCode.CONFIRMATION_REQUIRED },
+    });
+    expect(await gateHttpRun(request(), clock)).toEqual({ kind: "run", unconfirmed: true });
+    process.env.LIBREDB_RUN_CONFIRMATION = "required";
+    expect(await gateHttpRun(request(), clock)).toMatchObject({
+      kind: "answer",
+      status: 428,
+      body: { code: ApiErrorCode.CONFIRMATION_REQUIRED },
+    });
+    expect(await gateHttpRun(request({ confirmation: { token: "x", extra: 1 } }), clock)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: CONFIRMATION_FIELD_MESSAGE },
+    });
+  });
+
+  test("gateRun, the VS Code child's gate, refuses the value as a malformed field", async () => {
+    expect(await gateRun(request({ route: "vscode/query/run", confirmation: ASK_AS_RESULT }), clock)).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: CONFIRMATION_FIELD_MESSAGE },
+    });
   });
 });

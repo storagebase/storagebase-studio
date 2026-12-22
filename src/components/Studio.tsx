@@ -18,6 +18,7 @@ import {
 } from "@/components/studio/index";
 import { cancelControlMode } from "@/components/studio/QueryToolbar";
 import { StudioModals } from "@/components/studio/StudioModals";
+import { StorageOwnerNotice } from "@/components/studio/StorageOwnerNotice";
 import { StudioOverlays } from "@/components/studio/StudioOverlays";
 import { AgentRail } from "@/components/agent/AgentRail";
 import { DatabaseConnection, type ColumnSchema, SavedQuery } from "@/lib/types";
@@ -69,7 +70,12 @@ import {
   type ServerRowActionWriter,
   useTabManager,
 } from "@/hooks/use-tab-manager";
-import { httpServerRequestWriter, httpServerRowActionWriter, httpSqlWriter } from "@/hooks/server-request";
+import {
+  httpServerRequestWriter,
+  httpServerRowActionWriter,
+  httpServerTestDataWriter,
+  httpSqlWriter,
+} from "@/hooks/server-request";
 import { useTabSummaries } from "@/hooks/use-tab-summaries";
 import { useTransactionControl } from "@/hooks/use-transaction-control";
 import { useQueryExecution } from "@/hooks/use-query-execution";
@@ -139,7 +145,14 @@ export default function Studio() {
   const { user, isAdmin, handleLogout } = useAuth();
 
   // 1.5. Storage sync (write-through cache for server mode)
-  const { isReady: storageReady, syncError: storageSyncError } = useStorageSync();
+  const {
+    isReady: storageReady,
+    syncError: storageSyncError,
+    hold: storageHold,
+    refusedKeys,
+    checkHold,
+    flush: flushStorage,
+  } = useStorageSync();
 
   // 2. Connection Manager + Provider Metadata
   const conn = useConnectionManager(storageReady);
@@ -199,6 +212,12 @@ export default function Studio() {
       return text;
     };
   }, [conn.activeConnection]);
+  // Generate Test Data's whole request on an engine whose package writes it, asked of this shell's route. The dialog
+  // draws its own refusal and opens no tab, so no apply guard stands between.
+  const writeTestDataRequest = useMemo(
+    () => (conn.activeConnection === null ? undefined : httpServerTestDataWriter(conn.activeConnection)),
+    [conn.activeConnection],
+  );
   const tabMgr = useTabManager({
     activeConnection: conn.activeConnection,
     metadata,
@@ -302,8 +321,8 @@ export default function Studio() {
    *   where the answer lands. `executeQuery` with an override never writes `query`, so nothing is
    *   put on the tab, and `BottomPanel` draws the result below the definition. Gating these would
    *   take away a working action because an unrelated tab happens to be open.
-   * - `QuerySafetyDialog`'s Proceed and the unlimited-rows dialog's Load All continue an execution
-   *   that is already under way, so they are reachable only through something already allowed.
+   * - `QuerySafetyDialog`'s Proceed continues an execution that is already under way, so it is
+   *   reachable only through something already allowed.
    * - the mobile header's `onClearQuery` writes the EMPTY string, which is the value a Source tab
    *   already holds: `openSourceTab` appends with `query: ""` and, with the entry points above
    *   closed, nothing can put a statement there. A gate here would be a line no mutation could
@@ -402,7 +421,7 @@ export default function Studio() {
     setApplyInFlight(inFlight);
   }, []);
 
-  const { addTab } = tabMgr;
+  const { addTab, openQueryTab } = tabMgr;
 
   /**
    * The one refusal both tab-opening gestures share while an apply is in flight (D82).
@@ -494,6 +513,18 @@ export default function Studio() {
     }
     addTab();
   }, [addTab, applyInFlight, refuseWhileApplying]);
+
+  /** Schema Diff's "Open in Editor" (#3592). It opens and activates a tab, so it is refused on the same rule. */
+  const openMigrationInEditor = useCallback(
+    (sql: string) => {
+      if (applyInFlight) {
+        refuseWhileApplying();
+        return;
+      }
+      openQueryTab(sql);
+    },
+    [openQueryTab, applyInFlight, refuseWhileApplying],
+  );
 
   // 5. Query Execution
   const queryExec = useQueryExecution({
@@ -607,7 +638,7 @@ export default function Studio() {
     } else {
       conn.setSchema([]);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.activeConnection]);
 
   // The tab type the active engine's catalog entry states, so a tab is typed before provider-meta answers.
@@ -617,7 +648,7 @@ export default function Studio() {
     tabMgr.setTabs((prev) =>
       prev.some((t) => t.type !== tabType) ? prev.map((t) => (t.type === tabType ? t : { ...t, type: tabType })) : prev,
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
   }, [conn.activeConnection?.id, tabType]);
 
   // === Modal state ===
@@ -632,6 +663,8 @@ export default function Studio() {
       // A new local connection must not be merged back into its source seed on reload.
       seedId: undefined,
       managed: false,
+      // A copy starts unexposed: exposing a connection to MCP is a deliberate act on that one connection.
+      mcp: undefined,
     });
     setIsConnectionModalOpen(true);
   }, []);
@@ -792,8 +825,9 @@ export default function Studio() {
             conn.activeConnection,
             conn.servedSeeds,
             declaredFieldNames(engineCatalog, conn.activeConnection.type),
+            conn.ownConnections,
           ),
-    [conn.activeConnection, conn.servedSeeds, engineCatalog],
+    [conn.activeConnection, conn.servedSeeds, engineCatalog, conn.ownConnections],
   );
 
   /*
@@ -940,8 +974,10 @@ export default function Studio() {
       path === null || metadata === null ? undefined : catalogOfPath(metadata.capabilities, path),
     [metadata],
   );
+  // Both dialogs stay open on a failure and show its message (#1396, #3316), so each is handed the failure channel.
   const runTestData = useCallback(
-    (sql: string) => executeQuery(sql, undefined, false, catalogField(catalogOfObject(testDataPath))),
+    (sql: string, onFailure?: (message: string) => void) =>
+      executeQuery(sql, undefined, false, { ...catalogField(catalogOfObject(testDataPath)), onFailure }),
     [executeQuery, catalogOfObject, testDataPath],
   );
   const runCreateTable = useCallback(
@@ -1455,6 +1491,7 @@ export default function Studio() {
       <AgentRail
         connectionId={agentConnectionId}
         connectionName={conn.activeConnection?.name ?? null}
+        flushStorage={flushStorage}
         catalog={conn.activeCatalog}
         sheetOpen={isAgentSheetOpen}
         onSheetOpenChange={setIsAgentSheetOpen}
@@ -1483,6 +1520,7 @@ export default function Studio() {
     [
       agentConnectionId,
       conn.activeConnection?.name,
+      flushStorage,
       conn.activeCatalog,
       conn.activeConnection?.type,
       isAgentSheetOpen,
@@ -1608,6 +1646,8 @@ export default function Studio() {
                 {STATEMENT_CAPTURE_NOTICE}
               </p>
             )}
+
+            <StorageOwnerNotice hold={storageHold} refusedKeys={refusedKeys} onCheck={checkHold} />
 
             {storageSyncError !== null && (
               <div
@@ -1891,6 +1931,7 @@ export default function Studio() {
                         onCopyResults={copyResults}
                         agentArtifact={agentArtifact.artifact}
                         onDismissAgentArtifact={agentArtifact.dismiss}
+                        onOpenMigrationInEditor={openMigrationInEditor}
                       />
                     </ResizablePanel>
                   </ResizablePanelGroup>
@@ -1969,9 +2010,7 @@ export default function Studio() {
         testDataPath={testDataPath}
         onCloseTestData={closeTestData}
         onExecuteTestData={runTestData}
-        unlimitedWarningOpen={queryExec.unlimitedWarningOpen}
-        onUnlimitedWarningChange={queryExec.setUnlimitedWarningOpen}
-        onLoadAll={queryExec.handleUnlimitedQuery}
+        writeTestDataRequest={writeTestDataRequest}
       />
 
       {/* The standalone-only overlays, in `StudioOverlays`, imported by this shell alone. */}
@@ -1984,6 +2023,7 @@ export default function Studio() {
         editingConnection={editingConnection}
         onCloseConnectionModal={closeConnectionModal}
         onConnectConnection={handleConnect}
+        ownConnections={conn.ownConnections}
         createTableModalOpen={isCreateTableModalOpen}
         createTableContainer={createTableContainer}
         onCloseCreateTable={closeCreateTable}

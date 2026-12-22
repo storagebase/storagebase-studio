@@ -17,7 +17,8 @@
   <a href="README_hi.md">हिन्दी</a> ·
   <a href="README_ko.md">한국어</a> ·
   <a href="README_pt.md">Português (Brasil)</a> ·
-  <a href="README_ru.md">Русский</a>
+  <a href="README_ru.md">Русский</a> ·
+  <a href="README_id.md">Bahasa Indonesia</a>
 </p>
 
 <p align="center">
@@ -57,6 +58,8 @@
   <a href="https://prometheus.io/docs/operating/integrations/#:~:text=LibreDB%20Studio">Prometheus</a>,
   <a href="https://docs.influxdata.com/influxdb/v2/tools/libredb-studio/">InfluxDB</a>,
   <a href="https://www.rabbitmq.com/client-libraries/devtools#:~:text=LibreDB%20Studio">RabbitMQ</a>,
+  <a href="https://docs.risingwave.com/integrations/visualization/libredb-studio">RisingWave</a>,
+  <a href="https://www.prisma.io/docs/guides/postgres/viewing-data#2e-connect-to-prisma-postgres-using-libredb-studio">Prisma Postgres</a>,
   <a href="https://cloudberry.apache.org/docs/ecosystem/sql-clients/libredb-studio/">Apache Cloudberry</a>,
   <a href="https://doris.apache.org/docs/4.x/connection-integration/data-integration/libredb-studio/">Apache Doris</a>,
   <a href="https://cwiki.apache.org/confluence/display/KAFKA/Ecosystem#:~:text=LibreDB%20Studio">Apache Kafka</a>,
@@ -137,7 +140,7 @@ LibreDB Studio goes the other way. It deploys next to the data: a container, a H
 
 Every engine comes from a provider package, and Studio itself holds no knowledge of any one of them.
 The same explorer, editor and results grid serve each engine, and ER diagrams, schema diff and monitoring appear wherever an engine has something to report.
-The engines, with each one's connection fields, TLS modes, tunnel support and tested versions, are the generated [provider list](docs/DATABASE_PROVIDERS.md); a developer who wants to add one starts from the [provider author's guide](packages/provider-sdk/README.md).
+The engines, with each one's connection fields, TLS modes, tunnel support and tested versions, are the generated [provider list](docs/DATABASE_PROVIDERS.md); a developer who wants to add one starts from the [provider author's guide](https://github.com/libredb/libredb-studio-plugins/blob/@libredb/provider-sdk@0.7.0/sdk/README.md).
 
 And nothing is held back. Single sign-on, ER diagrams, the AI features and the NoSQL engines all ship in the MIT build. MIT is not generosity here, it is a requirement of the architecture: you cannot place a per-seat licensed, feature-gated tool into every environment you own.
 
@@ -496,9 +499,10 @@ journalctl -u libredb-studio
   npm i @libredb/studio
   ```
 
-  **Install the database drivers yourself, and apply Studio's driver patches.**
-  The package keeps every driver external, so your application installs them, and your install does not carry the patches Studio applies to some of them.
-  Take the patch files from the repository's `patches/` directory at the release's tag and apply them with your package manager.
+  **The provider packages come with it.**
+  The package carries every bundled provider package under `dist/providers/`, each built in [libredb/libredb-studio-plugins](https://github.com/libredb/libredb-studio-plugins) with its database driver inside it and that repository's driver patches already applied, so your application installs no driver and applies no patch, with one platform limit.
+  The native addon of a driver that publishes one package per platform is carried for Linux x64, glibc and musl, only (`LIBRARY_INSTALL_TARGETS` in [`scripts/library-providers.ts`](scripts/library-providers.ts)).
+  On a macOS, Windows or Linux arm64 host the library still admits that package, and opening its engine fails with the package's own error naming the missing addon; installing a driver yourself does not change that.
 
   **Adopt Studio's security headers from your own Next.js config.** The `@libredb/studio/security`
   subpath publishes the header policy as pure data — `securityHeaders()` returns a plain
@@ -576,7 +580,7 @@ Sample tables: `app.customers`, `app.products`, `app.orders`, `app.order_items`,
 
 ## Testing
 
-Every change lands with its tests in the same pull request, and CI holds line coverage at 99% of the merged report and 90% of each workspace package and of `src/` (`bun run coverage:check`).
+Every change lands with its tests in the same pull request, and CI requires every line of `src/` to run, except a short, named list of lines no test can reach (`bun run coverage:check`).
 
 ### Quick Commands
 
@@ -609,10 +613,9 @@ bun run test:coverage
 
 | Layer | Directory | What it covers |
 |-------|-----------|----------------|
-| **Unit** | `tests/unit/` | Pure functions: SQL reading, connection strings, data masking, query limiter, schema diff, error classes, and the packaging and chart manifests |
+| **Unit** | `tests/unit/` | Pure functions: SQL reading, connection strings, data masking, query limiter, schema diff, error classes, the grant register, and the packaging and chart manifests; each provider package's tests live in [libredb/libredb-studio-plugins](https://github.com/libredb/libredb-studio-plugins) |
 | **API** | `tests/api/` | Route handlers: auth, query, transaction, maintenance, AI endpoints, middleware |
 | **Integration** | `tests/integration/` | The MCP server, seed, storage and packaging layers |
-| **Providers** | `packages/<name>/tests/` | Each provider package's own tests, one integration file per engine |
 | **Hooks** | `tests/hooks/` | React hooks: auth, connections, tabs, query execution, transactions, inline editing, monitoring |
 | **Security** | `tests/security/` | The posture `docs/SECURITY.md` claims: route exposure, headers, audit channels, credential handling |
 | **Evals** | `tests/evals/` | LLM prompt behaviour against recorded models |
@@ -621,7 +624,7 @@ bun run test:coverage
 
 ### Key Details
 
-- **Test runner**: [`tests/run-tests.ts`](tests/run-tests.ts) over `bun:test`. It discovers every `*.test.ts` and `*.test.tsx` file under `tests/` and under each workspace package's `tests/`, except their `live/` directories, so a new test file runs the moment it is added, and it runs each file in its own bun process, several at a time (one per CPU by default, `--jobs=N` to change it).
+- **Test runner**: [`tests/run-tests.ts`](tests/run-tests.ts) over `bun:test`. It discovers every `*.test.ts` and `*.test.tsx` file under `tests/`, except its `live/` directory, so a new test file runs the moment it is added, and it runs each file in its own bun process, several at a time (one per CPU by default, `--jobs=N` to change it).
 - **Why a process per file**: bun's `mock.module()` is process-wide with no undo, and whole-module mocks are the standard pattern in `tests/api/`, so files that share a process contaminate each other.
 - **One command everywhere**: the runner is TypeScript rather than shell so that the command a contributor is told to run works on Linux, macOS and Windows from the platform's own shell.
 - **E2E**: Playwright runs the full suite on Chromium and the `security-headers` spec on WebKit (`webkit-security`), against a production build (`bun run build && bun start`)
@@ -652,7 +655,7 @@ Deploy your own instance of LibreDB Studio with a single click on DigitalOcean, 
 >
 > **CapRover:** open your CapRover dashboard → **Apps → One-Click Apps/Databases**, search for **LibreDB Studio**, and deploy.
 >
-> **Koyeb:** set a strong `JWT_SECRET` (at least 32 characters — `openssl rand -base64 32`) and credentials before deploying (Koyeb cannot auto-generate secrets). The prefilled values are deliberately unusable: the secret is shorter than the 32-character minimum, so the app stops at boot and says so rather than running on a secret printed in this file. The button uses `STORAGE_PROVIDER=local` — connection metadata lives in the browser, which suits Koyeb's ephemeral filesystem. For persistence across redeploys, switch to `STORAGE_PROVIDER=postgres` and point `STORAGE_POSTGRES_URL` at a Koyeb managed Postgres or Neon database. The button also fills in `LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`, but an agent run starts only on a seed connection the server lists itself, so Start stays disabled on a connection created in the UI whatever `STORAGE_PROVIDER` is. See [`deploy/koyeb/`](deploy/koyeb/).
+> **Koyeb:** set a strong `JWT_SECRET` (at least 32 characters: `openssl rand -base64 32`) and credentials before deploying (Koyeb cannot auto-generate secrets). The prefilled values are deliberately unusable: the secret is shorter than the 32-character minimum, so the app stops at boot and says so rather than running on a secret printed in this file. The button uses `STORAGE_PROVIDER=local`: connection metadata lives in the browser, which suits Koyeb's ephemeral filesystem. For persistence across redeploys, switch to `STORAGE_PROVIDER=postgres` and point `STORAGE_POSTGRES_URL` at a Koyeb managed Postgres or Neon database. The button also fills in `LLM_PROVIDER`/`LLM_MODEL`/`LLM_API_KEY`, but an agent run starts on a seed connection, or on a connection created in the UI only once `STORAGE_PROVIDER` is `sqlite` or `postgres` and `LIBREDB_AI_ON_USER_CONNECTIONS=true` (see [`docs/AGENT.md`](docs/AGENT.md)), so under the button's `STORAGE_PROVIDER=local` Start stays disabled on a connection created in the UI. See [`deploy/koyeb/`](deploy/koyeb/).
 >
 > **Fly.io:** the repo ships a ready [`fly.toml`](fly.toml) — full steps (app name, volume, secrets) in [`docs/FLY.md`](docs/FLY.md).
 >
@@ -1063,7 +1066,7 @@ We welcome contributions from the community! Whether it's a bug fix, a new featu
 5. Open a Pull Request.
 
 Every change here lands with its tests in the same pull request, under the line coverage gate CI
-holds: 99% of the merged report, and 90% of each workspace package and of `src/`. Clearing that bar is worth something, so the people who have are named in
+holds: every line of `src/` runs, except a short, named list. Clearing that bar is worth something, so the people who have are named in
 [`CONTRIBUTORS.md`](CONTRIBUTORS.md) with a link to the change they made. Nothing on that page is
 counted — no merge totals, no line counts — and
 [`CONTRIBUTING.md`](CONTRIBUTING.md#the-contributor-ladder) says why. Start with a

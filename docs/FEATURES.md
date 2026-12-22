@@ -38,12 +38,13 @@ Which engines a feature reaches is the engine's own declaration: the generated [
 
 - **Data grid:** virtualized, so a large result scrolls smoothly; columns resize and sort, numbers sort as numbers.
 - **Row bounds and paging:** a read is bounded to a page, and the next page is offered only when the engine can fetch it and one exists.
-- **Load all:** up to 100,000 rows, after a warning.
+- **More than a page:** on engines that allow it, a statement that sets its own row limit can bring more than one page in one result.
 - **Cell selection and copy:** ranges, rows and columns are selected with mouse or keyboard and copied as text a spreadsheet pastes.
 - **Row detail:** a row opens in a side sheet.
 - **Column filters:** a text filter per column.
 - **Inline editing:** a cell is edited in place where the engine declares the row update it needs.
 - **Export:** CSV (comma, semicolon or tab), JSON, Markdown, HTML, SQL INSERT and CREATE TABLE, saved as a file or copied to the clipboard.
+- **Numbers in JSON cells:** an integer past 2^53 and a decimal of more digits than a double keeps are shown, copied and exported as the engine wrote them, where the engine's package sends the document's text. The JSON file and a row copied as JSON hold such an integer as a string and such a decimal rounded. So does a result too large to carry those texts: a query's then says so, an agent's does not.
 - **Graph view:** nodes and relationships a statement returns are drawn as a graph.
 - **Mobile view:** results as cards or a table on a phone.
 
@@ -70,7 +71,7 @@ Which engines a feature reaches is the engine's own declaration: the generated [
 
 ## Administration
 
-- **Admin dashboard:** Overview, Operations, Monitoring, Security, Accounts and Audit tabs, for the admin role only.
+- **Admin dashboard:** Overview, Operations, Monitoring, Security, Accounts, Audit and Provider packages tabs, for the admin role only; with OIDC sign-in and server storage a Storage owners tab decides whose the saved work of earlier versions is ([STORAGE.md](STORAGE.md#rows-filed-under-an-earlier-key)); with `LIBREDB_PROVIDER_INSTALL=store` the Provider packages tab installs provider packages from the verified catalog ([PROVIDER_HOST.md](PROVIDER_HOST.md)).
 - **Monitoring:** Overview, Performance, Queries, Sessions, Tables, Storage and Pool panels, each drawn where the engine reports it and named where it does not.
 - **Trends and thresholds:** live metric charts with healthy, warning and critical colours and a refresh interval from 5 to 60 seconds.
 - **Maintenance:** the maintenance operations the engine declares, each confirmed before it runs.

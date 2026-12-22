@@ -14,7 +14,6 @@ Any other request needs one of these:
   Without one an API request is answered 401 with the code `AUTH_REQUIRED`, and a page is redirected to the sign-in page.
 - An identity provider's access token as `Authorization: Bearer <token>`, on API routes only, while that channel is turned on ([OIDC.md](OIDC.md)).
 - For `/api/mcp` only, an MCP token a signed-in user minted at `/api/mcp/token`; no cookie is read on that path.
-- For `/api/agent/drive` only, a short-lived credential naming one agent run, minted by the server.
 
 The proxy is not the only check: every route that reaches a database or a model verifies the session again and applies its rate limit ([`src/lib/api/require-session.ts`](../src/lib/api/require-session.ts)).
 An administrator-only route answers a signed-in user without the `admin` role with 403 and the code `ADMIN_REQUIRED`.
@@ -33,7 +32,7 @@ An error is answered with a JSON body and the HTTP status:
 - `error` is always present; `code` is one of `ApiErrorCode` ([`src/lib/api/error-codes.ts`](../src/lib/api/error-codes.ts)) where the route names one.
 - `retryable: true` marks an error worth retrying as it is, such as a timeout or a lost connection.
 - A database error also carries `kind` and `outcome`, its error record: what kind of failure it was and whether the statement may have reached the database ([`src/lib/api/error-body.ts`](../src/lib/api/error-body.ts)).
-- `details` carries what a route adds, such as a statement error's position.
+- `details` carries what a route adds. Where the database refuses a request's one statement, `details.position` is where its engine places the fault in the request's `sql`: from 1, in UTF-16 code units, one past the last where the statement ends too early. It is left out where the engine's provider package states no place, where the engine's grant does not let Studio answer the engine's own words, and where the place is in text Studio added to the statement, such as its row limit. An engine counts a few faults in a text of its own, such as the definition of an index it rebuilds, and their place is answered as the engine gave it.
 
 | Status | Meaning |
 |---|---|
@@ -41,7 +40,7 @@ An error is answered with a JSON body and the HTTP status:
 | 401 | No session, or the database refused the credentials (`AUTH_ERROR`, sometimes with a `fixStatement`) |
 | 403 | Not allowed: the role, the origin, or the database's own permission |
 | 404 | No such route or record, or a feature this server has turned off |
-| 409 | The browser's workspace belongs to another account than the one signed in (`WORKSPACE_OWNER_MISMATCH`) |
+| 409 | The browser's workspace belongs to another account than the one signed in (`WORKSPACE_OWNER_MISMATCH`), a storage route has nothing to serve an OIDC user yet (`STORAGE_OWNER_PENDING`, `STORAGE_OWNER_ISSUER`, [STORAGE.md](STORAGE.md#oidc-users)), an `own:` connection holds a secret the server could not open, or a hand-over's `own:` connection was changed since its run started ([Naming a connection](#naming-a-connection)) |
 | 413 | The body is larger than the route reads |
 | 429 | Rate limited (`RATE_LIMITED`) |
 | 499 | The query was cancelled (`QUERY_CANCELLED`) |
@@ -49,9 +48,27 @@ An error is answered with a JSON body and the HTTP status:
 | 503 | The database, its package or a store Studio needs is unavailable |
 | 504 | A deadline passed (`TIMEOUT_ERROR`) |
 
+## Naming a connection
+
+A route that reaches a database takes the connection as an inline `connection` record or as a `connectionId`.
+A `connectionId` is `seed:<id>`, a connection from the operator's seed file ([SEED_CONNECTIONS.md](SEED_CONNECTIONS.md)), or `own:<id>`, the connection with that `id` in the signed-in user's own server storage.
+An inline record whose `id` is in either namespace is resolved by that id, and its own fields are ignored.
+
+An `own:` id is opened only from the caller's own storage row, while `GET /api/connections/policy` answers `ownConnections.available: true`:
+
+```json
+{ "customConnections": true, "ownConnections": { "available": false, "unmet": ["STORAGE_LOCAL", "SWITCH_OFF"] } }
+```
+
+`unmet` lists every condition that keeps it off, in this order: `GOVERNANCE_HOLD`, `ACCESS_REVIEW_HOLD`, `SIGN_IN_MODE_HOLD`, `CUSTOM_CONNECTIONS_OFF`, `STORAGE_LOCAL` and `SWITCH_OFF` (`LIBREDB_AI_ON_USER_CONNECTIONS` is off).
+While any is unmet an `own:` id is answered 403 `OWN_CONNECTIONS_UNAVAILABLE`, with a sentence for each condition.
+An empty id after `own:`, or one that starts with `seed:`, is answered 400; an id the caller has no connection under is answered 404 `CONNECTION_NOT_FOUND`, whoever else may hold it; a store that cannot be read is answered 503.
+A stored connection that breaks a rule, such as an agent credential its engine does not take, is answered 400 with what to change, and one with a secret the server could not open is answered 409 naming the field to enter again ([STORAGE.md](STORAGE.md#connections-the-server-opens-for-their-owner)).
+The hand-over of an agent run on an `own:` connection whose address, login or connection string changed since the run started is answered 409; a new run starts on the connection as it is now.
+
 ## Routes
 
-Access: **public** needs nothing, **session** needs a signed-in user, **admin** needs the `admin` role, **MCP token** and **drive credential** are the two machine credentials above.
+Access: **public** needs nothing, **session** needs a signed-in user, **admin** needs the `admin` role, **MCP token** is the machine credential above.
 
 | Path | Methods | Access | What it does |
 |---|---|---|---|
@@ -75,10 +92,17 @@ Access: **public** needs nothing, **session** needs a signed-in user, **admin** 
 | `/api/admin/discovery` | GET | admin | The status of each platform discovery source. |
 | `/api/admin/fleet-health` | POST | admin | Checks the health of many connections at once, up to a bound. |
 | `/api/admin/governance` | GET | admin | The governance status. |
+| `/api/admin/providers` | GET | admin | The provider packages the server's boot admitted or refused, named only by their lock entries, and the provider install screen's state ([PROVIDER_HOST.md](PROVIDER_HOST.md)). |
+| `/api/admin/providers/catalog` | GET | admin | The newest provider catalog the installer verified, each row with whether this Studio could install it, and each desired set package the catalog no longer lists. |
+| `/api/admin/providers/plans` | POST | admin | Plans one install, upgrade, removal or revert of the provider set and tries it in an installer child; the request waits for a catalog read and the trial, each bounded at 120 s, so a proxy in front must allow up to four minutes; a client that stops waiting ends the trial, since the server aborts the request's signal when its client disconnects (measured on the standalone server, Next.js 16.5.1 on Node.js 24), and a running trial is answered 409 `trial-cancelled` and not stored, while a trial that had already ended has stored its plan, which expires unapplied; a trial that left no report is answered 502 `trial-no-report` with `installerOutput`, the installer's last 20 stderr lines with server paths named and a URL's user and password redacted; an installer whose admission module is gone is answered 500 `installer-incomplete` before any child runs, as is the catalog. |
+| `/api/admin/providers/plans/[id]/apply` | POST | admin | Applies a plan as the next provider set version. |
+| `/api/admin/providers/packages/[name]` | DELETE | admin | Applies a removal plan, `?plan=<id>`, of one provider package. |
+| `/api/admin/providers/rollout` | GET | admin | The desired provider set version, each replica's report with its failed install, if any, and the set's history. |
 | `/api/admin/seed-sources` | GET | admin | The operator's seed sources and what each loaded ([SEED_CONNECTIONS.md](SEED_CONNECTIONS.md)). |
+| `/api/admin/storage-owners` | GET, POST | admin | Lists the storage rows an earlier release filed under an OIDC user's claims and who offered for them; approves, rejects or deletes them ([STORAGE.md](STORAGE.md#rows-filed-under-an-earlier-key)). |
 | `/api/engines` | GET | session | The engine catalog the browser reads: every engine the server serves, with its declared data. |
 | `/api/connections/managed` | GET | session | The connections the operator seeded that this user may use. |
-| `/api/connections/policy` | GET | session | What the server allows this user to do with connections. |
+| `/api/connections/policy` | GET | session | What the server allows this user to do with connections, with `ownConnections`, as above ([Naming a connection](#naming-a-connection)). |
 | `/api/connections/import` | POST | session | Reads connections from an imported file's text. |
 | `/api/connections/paste` | POST | session | Reads one connection from a pasted connection string. |
 | `/api/db/test-connection` | POST | session | Opens a connection once and reports whether it works. |
@@ -117,7 +141,6 @@ Access: **public** needs nothing, **session** needs a signed-in user, **admin** 
 | `/api/agent/runs/[runId]/stream` | GET | session | The run's timeline as newline-delimited JSON, until it ends. |
 | `/api/agent/runs/[runId]/artifacts/[correlationId]` | GET | session | The rows of one result the run cited. |
 | `/api/agent/runs/[runId]/handover` | POST | session | Runs the statement a run handed to the editor, read-only. |
-| `/api/agent/drive` | POST | drive credential | Picks up a run and drives it. |
 | `/api/mcp` | GET, POST, DELETE | MCP token | The MCP server, for a user's own MCP client. |
 | `/api/mcp/token` | GET, POST | session | Whether MCP is ready for this user; mints a token. |
 | `/api/storage/config` | GET | public | Which storage mode the server runs ([STORAGE.md](STORAGE.md)). |
@@ -169,3 +192,4 @@ Access: **public** needs nothing, **session** needs a signed-in user, **admin** 
 | `/api/sb/vault/secret/reveal` | POST | session | Reveals a fork Vault secret. |
 | `/api/sb/vault/secret/save` | POST | session | Saves a fork Vault secret. |
 | `/api/sb/vault/secret/write` | POST | session | Writes a fork Vault secret. |
+| `/api/storage/owner` | GET | session | Whether the user's earlier rows wait for an administrator ([STORAGE.md](STORAGE.md#8-api-routes)). |

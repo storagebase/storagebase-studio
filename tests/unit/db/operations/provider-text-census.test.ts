@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, sep } from "node:path";
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 
 /**
  * The one scrub of provider text, and who wrote a refusal, held by the syntax tree.
@@ -382,14 +382,11 @@ describe("who wrote a refusal", () => {
     }
   });
 
-  test("the core read path constructs no plain QueryError, and its row, byte and time refusals are Studio's own", () => {
+  test("the core read path constructs no plain QueryError, and its row and byte refusals are Studio's own", () => {
     const corePath = (file: { file: string }) => file.file === READ_ONLY_STATEMENT;
     expect(constructed("QueryError", corePath)).toEqual([]);
     expect(constructed("StudioRowBudgetRefusal", corePath)).toEqual([`${READ_ONLY_STATEMENT}: sharedRowRefusal`]);
     expect(constructed("StudioByteBudgetRefusal", corePath)).toEqual([`${READ_ONLY_STATEMENT}: sharedByteRefusal`]);
-    expect(constructed("StudioTimeBudgetRefusal", corePath)).toEqual([
-      `${READ_ONLY_STATEMENT}: withinStatementTimeout`,
-    ]);
   });
 
   test("the agent tool layer constructs a TimeoutError only as Studio's own", () => {
@@ -481,11 +478,9 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   // A provider package's own profile refusal sentence, recorded on the run's ending under its record's grant of its own
   // words (`packageRefusalSentence`), through core's scrub of the run's connection.
   [agent("runtime.ts"), "packageRefusalSentence", "scrubProviderText"],
-  [api("drive", "route.ts"), "driveFailure", "withholdProviderError"],
   [api("runs", "route.ts"), "POST", "connectionTextScrub"],
   [api("runs", "[runId]", "handover", "route.ts"), "POST", "connectionTextScrub"],
   [api("runs", "[runId]", "handover", "route.ts"), "POST", "withScrubbedWarnings"],
-  [join("src", "lib", "db", "operations", "read-only-statement.ts"), "logLateSettlement", "scrubProviderText"],
   [mcp("context.ts"), "mcpTextScrub", "connectionTextScrub"],
   [mcp("output.ts"), "engineMessage", "scrubProviderText"],
   [mcp("tools", "run-statement.ts"), "execute", "textScrub"],
@@ -604,6 +599,24 @@ const ENGINE_CATALOG_REFUSAL =
   "the server engine catalog's refusal of a connection's type, Studio's sentence naming only the operator's type and the closed refusal codes";
 
 /**
+ * The reason a listed connection's `unavailable` sentence is no provider text: `McpConnectionContext.unavailable`
+ * (src/lib/mcp/context.ts) answers a seed's sentence from src/lib/mcp/availability.ts, and a user's own connection's
+ * from the owner's sentences or the refusal the stored resolve's check wrote (#3632); no package's code runs to build
+ * one.
+ */
+const LISTED_UNAVAILABLE =
+  "Studio's sentence why no MCP open can serve a listed connection: a seed's from availability.ts, a user's own connection's from the owner's sentences or the stored resolve's refusal";
+
+/**
+ * The reason the refusal an MCP listing keeps for a user's own connection is no provider text: `ownTicked`
+ * (src/lib/mcp/context.ts) keeps only the documented refusals of the stored resolve's check (`checkOwnConnection`),
+ * a SeedConnectionError in Studio's words or the server engine catalog's refusal of the record's type, and rethrows
+ * any other error; the check runs no package's code.
+ */
+const OWN_CONNECTION_REFUSAL =
+  "the stored resolve's documented refusal of a user's own connection: Studio's SeedConnectionError sentence or the server engine catalog's refusal of its type";
+
+/**
  * The reason the value a provider package's entry threw at its import at boot is logged without the one scrub: the
  * scrub withholds the credentials of the connection a provider was handed, and at boot no connection exists and none
  * has reached a package, so there is nothing for it to withhold. The package runs in Studio's process with the
@@ -621,7 +634,6 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${providerHost("package-functions.ts")}: logFailure: logger.error(named)`]:
     "Studio's own names of a package function's failure, its request reader's among them: its engine, its slot and Studio's word for how it failed",
   [`${agent("model-tuning", "index.ts")}: readOperatorDocument: error.message`]: "an operator document's parse error",
-  [`${agent("capability-probe.ts")}: observeProbe: part.warnings`]: "the model SDK's warnings on a probe",
   [`${agent("inventory-objects.ts")}: unlistedInventoryReason: kinds[0].unavailable`]: SNAPSHOT_SENTENCE,
   [`${agent("inventory-objects.ts")}: unlistedInventoryReason: kind.unavailable`]: SNAPSHOT_SENTENCE,
   [`${agent("inventory-objects.ts")}: inventoryGaps: kind.unavailable`]: SNAPSHOT_SENTENCE,
@@ -632,12 +644,13 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${agent("languages", "declared-verifiers.ts")}: declaredGoalRule: shortfalls.unavailable`]:
     "a curated reading's declared shortfall id, its language data's under the register's review, never an engine's word",
   [`${agent("model-adapter.ts")}: createAgentModel: error.message`]: "an LLM provider configuration error",
+  [`${agent("model-adapter.ts")}: untakenEffortError: error.message`]: "the model SDK's request preparation failing",
   [`${agent("provider-registry.ts")}: openAIResponsesRequestWarnings: prepared.warnings`]: "the model SDK's warnings",
+  [`${agent("provider-registry.ts")}: openAIResponsesReasoningWarnings: prepared.warnings`]: "the model SDK's warnings",
   [`${agent("run-service.ts")}: releaseDrive: logger.error(error)`]: "the run ledger's own failure",
   [`${agent("run-service.ts")}: finalize: logger.error(error)`]: "the run ledger's own failure",
   [`${agent("investigation.ts")}: describeSettled: refusal.detail`]: "Studio's own not-sent and unavailable sentences",
   [`${agent("investigation.ts")}: takeTurn: error.message`]: "an LLM stream error",
-  [`${agent("investigation.ts")}: takeTurn: part.warnings`]: "the model SDK's warnings",
   [`${agent("capability-gate.ts")}: admitAgentModel: error.name`]: "an LLM probe error's class",
   [`${agent("runtime.ts")}: recordDriveFailure: logger.error(recordingError)`]: "the run ledger's own failure",
   [`${agent("tools.ts")}: readCatalog: outcome.refusal.message`]:
@@ -646,7 +659,6 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${agent("plan-draft-request-check.ts")}: planDraftRequestReader: refusal.message`]:
     "the language reader's own refusal, handed to the scrub its caller passes (recordPlanStatement's scrubProviderText)",
   [`${agent("workflow-classifier.ts")}: classifyAgentWorkflow: error.name`]: "an LLM error's class",
-  [`${agent("workflow-classifier.ts")}: classifyAgentWorkflow: result.warnings`]: "the model SDK's warnings",
   [`${agent("resume-sweep.ts")}: runResumeSweepOnce: logger.error(error)`]:
     "a drive's failure, which driveAgentRun already withheld",
   [`${mcp("output.ts")}: recordOrRefuse: logger.error(redactError(error))`]: "the audit sink's own failure",
@@ -667,9 +679,6 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${mcp("bearer.ts")}: authenticateMcpRequest: logger.error(redactError(error))`]: "the token store's own failure",
   [`${mcp("bearer.ts")}: auditMcpDenial: logger.error(auditError)`]: "the audit sink's own failure",
   [`${mcp("account-check.ts")}: mcpTokenOwnerAllowed: logger.error(error)`]: "the account store's own failure",
-  [`${api("drive", "route.ts")}: POST: logger.error(auditError)`]: "the audit sink's own failure",
-  [`${api("drive", "route.ts")}: POST: createErrorResponse(new RateLimitError(decision.retryAfterSeconds))`]:
-    "Studio's rate limit",
   [`${api("classify", "route.ts")}: POST: createErrorResponse(error)`]: "an LLM classification error",
   [`${api("runs", "route.ts")}: GET: createErrorResponse(error)`]: "the run ledger's own failure",
   [`${api("runs", "route.ts")}: POST: gate.refusal.message`]: "the capability gate's own refusal, Studio's",
@@ -710,10 +719,12 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
     "a batch read through the host core's tree call, whose sentences walkObjectInventory reads field by field under the record's grant of its words with providerSentence",
   [`${mcp("tools", "inspect-schema.ts")}: inspectTable: tree.describeObject`]:
     "a description of which inspectTable answers only the index sentence, through engineMessage, which scrubs it",
-  [`${childHandlers}: selectStatement: tree.describeObject`]:
-    "a description of which selectStatement reads only the columns, database content",
   [`${mcp("tools", "list-connections.ts")}: listed: refusal.message`]: ENGINE_CATALOG_REFUSAL,
   [`${mcp("availability.ts")}: mcpConnectionUnavailable: refusal.message`]: ENGINE_CATALOG_REFUSAL,
+  [`${mcp("context.ts")}: reachableTypes: this.unavailable`]: LISTED_UNAVAILABLE,
+  [`${mcp("context.ts")}: ownTicked: error.message`]: OWN_CONNECTION_REFUSAL,
+  [`${mcp("tools", "list-connections.ts")}: listed: context.unavailable`]: LISTED_UNAVAILABLE,
+  [`${mcp("tools", "run-statement.ts")}: runStatement: tool.context.unavailable`]: LISTED_UNAVAILABLE,
   [`${providerHost("boot.ts")}: refusedOf: refusal.name`]:
     "a refused package's name, the identifier the providers lock and admission record it by, never an error's name",
   [`${providerHost("composed-admission.ts")}: refusedOf: refusal.name`]:

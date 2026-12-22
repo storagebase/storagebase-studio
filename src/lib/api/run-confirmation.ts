@@ -30,6 +30,13 @@
  * | either | `{ "token" }` | the token is verified, then runs | typed asked: 428 with a new token; else the token is verified, then runs | 400 with the refusal |
  * | either | `{ "token", "typed" }` | 400, nothing typed is asked | typed asked and equal: the token is verified, then runs; else 400 | 400 with the refusal |
  *
+ * The run routes call it through `gateHttpRun`, which also accepts `"ask-as-result"` (`ASK_AS_RESULT`, in
+ * src/lib/api/run-confirmation-result.ts): asked exactly as `"ask"` is, it gets the 428's offer as a 200 result instead
+ * (`RunConfirmationResultBody`), because a browser logs every 4xx answer as a console error and a confirmed write must
+ * not read as one. Studio's editor sends it; `"ask"`, a missing field and a token keep their answers, so a caller
+ * written against the 428 reads what it always read. The VS Code backend child calls `gateRun` itself, which refuses
+ * the value as a malformed field.
+ *
  * The mode decides who is refused, never what the verdict says. The verdict reads the connection's environment: on
  * `production` every statement it asks about asks for the connection's name to be typed (FND-5 slice 6c), and advisory
  * mode spares no request there: leaving the field out is a client skip, so it is answered as `"ask"` is. The typed
@@ -40,7 +47,9 @@
  * statement (#201). A plan asked by request (`explain` `"by-request"`) sends the caller's statement itself, trusting the
  * engine's execute to plan it without running it, so it is classified, and in every mode and with any field it runs
  * only where the verdict is `run`: a statement the verdict confirms or refuses is answered 400 with
- * `PLAN_BY_REQUEST_REFUSAL`, no token is minted and nothing is sent.
+ * `PLAN_BY_REQUEST_REFUSAL`, no token is minted and nothing is sent. An engine that states it neither bills nor runs
+ * what it plans (`"by-request-unrun"`) is asked the plan of any statement, a write among them, as 1.3.0 asked it: what
+ * a DELETE would scan is what its author asks before running it.
  *
  * A reader that throws is the gate asking: the verdict is `confirm` with `classificationFailed`, asking for the
  * connection's name on a production connection (refused where it has none), and one error line names the route, the
@@ -48,6 +57,7 @@
  * engine's record read the statement.
  */
 import { ApiErrorCode } from "@/lib/api/error-codes";
+import { ASK_AS_RESULT, type RunConfirmationResultBody } from "@/lib/api/run-confirmation-result";
 import {
   mintRunConfirmation,
   type RunConfirmationBinding,
@@ -138,9 +148,10 @@ export interface RunGateRequest {
    * Whether the request asks for a plan rather than a run, and how: `false` for a run; `"built"` for a plan whose
    * statement the route builds from the submitted one with the engine's plan statement function, never running it, which is not
    * classified; `"by-request"` for a plan asked by sending the submitted statement itself with the execute request field
-   * `plan`, which runs only where the verdict is `run`.
+   * `plan`, which runs only where the verdict is `run`; `"by-request-unrun"` for the same request to an engine that
+   * states it neither bills nor runs what it plans (`PlanOffer.background`), which is not classified.
    */
-  readonly explain: false | "built" | "by-request";
+  readonly explain: false | "built" | "by-request" | "by-request-unrun";
 }
 
 /**
@@ -150,6 +161,11 @@ export interface RunGateRequest {
 export type RunGateDecision =
   | { readonly kind: "run"; readonly unconfirmed: boolean }
   | { readonly kind: "answer"; readonly status: number; readonly body: RunGateAnswerBody };
+
+/** What a run route does: `RunGateDecision`, or the 200 result of a request sent with `ASK_AS_RESULT`. */
+export type HttpRunGateDecision =
+  | RunGateDecision
+  | { readonly kind: "answer"; readonly status: 200; readonly body: RunConfirmationResultBody };
 
 type ConfirmationField =
   | { readonly kind: "absent" }
@@ -206,6 +222,30 @@ export async function gateRun(request: RunGateRequest, clock: () => number = Dat
 }
 
 /**
+ * `gateRun` for the HTTP run routes: a request whose `confirmation` is `ASK_AS_RESULT` is gated exactly as `"ask"` is,
+ * and where the gate asks, it gets the 428's sentence and offer as a 200 result. Every other request, and every other
+ * answer, is `gateRun`'s own.
+ */
+export async function gateHttpRun(
+  request: RunGateRequest,
+  clock: () => number = Date.now,
+): Promise<HttpRunGateDecision> {
+  if (request.confirmation !== ASK_AS_RESULT) return gateRun(request, clock);
+  const decision = await gateRun({ ...request, confirmation: "ask" }, clock);
+  // Only the 428 carries an offer.
+  if (decision.kind === "run" || decision.body.confirmation === undefined) return decision;
+  return {
+    kind: "answer",
+    status: 200,
+    body: {
+      outcome: "confirmation-required",
+      message: decision.body.error,
+      confirmation: decision.body.confirmation,
+    },
+  };
+}
+
+/**
  * The refusal of `request`'s statement by its engine's row where the row is read on the server only
  * (`refusesOnServer`, a row whose reader is its package's): the reader's sentence, or undefined to go on. Read before
  * the mode and the explain exemption, so no mode, field or token sends a statement the reader refuses.
@@ -224,7 +264,7 @@ async function gate(request: GateRequest, clock: () => number): Promise<RunGateD
     return { kind: "answer", status: 400, body: { error: refusal, code: ApiErrorCode.STATEMENT_REFUSED } };
   }
   const mode = runConfirmationMode();
-  if (request.explain === "built") return { kind: "run", unconfirmed: false };
+  if (request.explain === "built" || request.explain === "by-request-unrun") return { kind: "run", unconfirmed: false };
 
   const verdict = classify(request);
   if (request.explain === "by-request") {

@@ -26,6 +26,7 @@ With it set, Studio runs in governance mode, and the governance source is its on
 - [Heartbeat](#heartbeat)
 - [Versioning and upgrade order](#versioning-and-upgrade-order)
 - [Row admission and skip codes](#row-admission-and-skip-codes)
+- [Engine catalog](#engine-catalog)
 - [Runtime settings](#runtime-settings)
 - [Query events](#query-events)
 - [Sealed credentials: lsb1](#sealed-credentials-lsb1)
@@ -38,18 +39,18 @@ Studio publishes three files at every release tag, and a control plane pins all 
 | File | What it is |
 | --- | --- |
 | `docs/GOVERNANCE.md` | This document. |
-| `tests/fixtures/governance/contract-v1.json` | The manifest: every object with its columns, types, nullability, defaults, CHECKs and required grants, every statement Studio issues with sample parameters, the settings registry, the skip, envelope and API codes, the definition key allowlist with each key's value domain, and the heartbeat and readiness shapes as JSON Schema with an example each. |
+| `tests/fixtures/governance/contract-v1.json` | The manifest: every object with its columns, types, nullability, defaults, CHECKs and required grants, every statement Studio issues with sample parameters, the settings registry, the skip, envelope and API codes, the definition key allowlist with each key's value domain, the engine catalog with each engine's definition and credential keys, and the heartbeat and readiness shapes as JSON Schema with an example each. |
 | `tests/fixtures/governance/lsb1-vectors.json` | Test vectors for the `lsb1` envelope that seals each credential. |
 
 A control plane never edits a vendored file; it vendors a newer release instead.
-The manifest is generated from `src/lib/governance/contract.ts` and `src/lib/governance/settings-registry.ts` with `bun scripts/generate-governance-manifest.ts --write`, and Studio's unit tests fail when the checked-in file differs from what the code builds by a single byte.
+The manifest is generated from `src/lib/governance/contract.ts`, `src/lib/governance/settings-registry.ts` and the engine catalog of the bundled provider packages (`src/lib/governance/engine-catalog.ts`) with `bun scripts/generate-governance-manifest.ts --write`, and Studio's unit tests fail when the checked-in file differs from what the code builds by a single byte.
 
 With these files a control plane can:
 
 - check after its migrations that every object exists with the listed kind, columns, base types, nullability, CHECK value sets and grants;
 - run every listed statement as `libredb_studio` with its sample parameters;
 - generate its settings allowlist from the registry;
-- build its connection form from the definition allowlist, so Studio never skips a connection the control plane created;
+- build its connection form for each engine from that engine's entry in the [engine catalog](#engine-catalog), so Studio never skips a connection the control plane created;
 - reproduce every envelope of the vectors byte for byte with its own sealer.
 
 An installer pairs a control plane only with the Studio release whose files that control plane vendored.
@@ -94,7 +95,7 @@ Nothing in the governance source can switch it on or off.
 | `GOVERNANCE_POSTGRES_SCHEMA` | `bridge` | The schema of the contract, a lowercase identifier of at most 63 characters. |
 | `GOVERNANCE_REFRESH_MS` | `30000` | How often Studio reloads when no notification arrives, from 1000 to 600000 milliseconds. |
 | `GOVERNANCE_MAX_STALENESS_MS` | `120000` | How old the snapshot may grow while reloads fail, from `GOVERNANCE_REFRESH_MS` to 3600000 milliseconds. A refresh interval above 120000 needs this raised with it. |
-| `GOVERNANCE_ALLOWED_ENGINES` | none, so no row is admitted: a row that passes the checks before it is skipped as `ENGINE_NOT_ALLOWED` | The connection type ids Studio admits, separated by commas. |
+| `GOVERNANCE_ALLOWED_ENGINES` | none, required | The connection type ids Studio admits, separated by commas. A row of any other engine is skipped as `ENGINE_NOT_ALLOWED`. |
 | `GOVERNANCE_INSTANCE_ID` | none, required | This instance's id, as the next section describes. |
 | `GOVERNANCE_PRIVATE_KEYS_FILE` | none, required | The path of the keyring file that holds Studio's private keys, as [keyring](#keyring) describes. |
 
@@ -117,12 +118,12 @@ It prints one banner that names every variable to fix and never prints a secret,
 - `ADMIN_PASSWORD`, `USER_PASSWORD` or `LAUNCH_TOKEN_SECRET` is set.
 - `ALLOW_CUSTOM_CONNECTIONS` is set to anything but empty or a value that switches custom connections off: `false`, `0`, `off` or `no`.
 - A sample's switch, any variable of the form `<ENGINE>_EMBEDDED_SAMPLE` such as `LIBREDB_EMBEDDED_SAMPLE` or `SQLITE_EMBEDDED_SAMPLE`, is set to anything but empty or `false`; the check runs before any provider package is admitted, so it reads every variable of that form, a sample's of a provider package included.
-- `SEED_CONFIG_PATH`, `SEED_DISCOVERY_PATH` or `SEED_KUBERNETES_DISCOVERY_PATH` is set.
+- `SEED_CONFIG_PATH`, `SEED_DISCOVERY_PATH`, `SEED_KUBERNETES_DISCOVERY_PATH` or `OIDC_ROLE_PREFIX` is set.
 - A served provider package's metadata endpoint opt-in, the variable its manifest names at `runtime.metadataEndpoint.optInEnv`, is `true`, because the server's own identity would stand in for the credential a grant selects.
 - `LIBREDB_MCP_ENABLED` or `LIBREDB_AGENT_ENABLED` is set to anything but empty or a value that switches it off: `false`, `off` or `0`.
-- `GOVERNANCE_POSTGRES_URL`, `GOVERNANCE_INSTANCE_ID`, `GOVERNANCE_PRIVATE_KEYS_FILE` or `STORAGE_POSTGRES_SCHEMA` is missing.
+- `GOVERNANCE_POSTGRES_URL`, `GOVERNANCE_INSTANCE_ID`, `GOVERNANCE_PRIVATE_KEYS_FILE`, `GOVERNANCE_ALLOWED_ENGINES` or `STORAGE_POSTGRES_SCHEMA` is missing.
 - The keyring file does not load, for one of the reasons [keyring](#keyring) lists.
-- A variable of the table above has an invalid value, `GOVERNANCE_SOURCE` included, or `GOVERNANCE_ALLOWED_ENGINES` names an engine no admitted provider package serves, which the banner names in the sentence Studio refuses such a connection type with, such as `No provider for the connection type "postgress" is installed in this LibreDB Studio.`
+- A variable of the table above has an invalid value, `GOVERNANCE_SOURCE` included, or `GOVERNANCE_ALLOWED_ENGINES` names an engine no installed provider package names, which the banner names in the sentence Studio refuses such a connection type with, such as `No provider for the connection type "postgress" is installed in this LibreDB Studio.`
 
 ### What governance mode switches off
 
@@ -318,7 +319,7 @@ COMMIT;
 - The new snapshot replaces the old one at once.
   Opened credentials are cached by the SHA-256 of their envelope together with the additional authenticated data they opened under, and never logged.
 - On every reload Studio compares the effective grants with the previous snapshot and closes exactly the database sessions of the subject and connection pairs that lost access, a grant that expired since the previous reload included, or whose level or read or write envelope changed.
-  It rolls back an open transaction there first, as [Per-user providers](#per-user-providers) describes.
+  It closes them with no rollback step, as [Per-user providers](#per-user-providers) describes.
 - A load uses at most 4 pooled connections, a 5 second connect timeout, a 10 second statement timeout and a 20 second deadline for the whole load.
 
 ## Change notification
@@ -547,7 +548,7 @@ A control plane reads `bridge.studio_instance` to show its Studio instances:
 ## Versioning and upgrade order
 
 - `bridge.contract` keeps its shape forever.
-- Within a version the only changes allowed are nullable columns appended to a view with `CREATE OR REPLACE VIEW`, new engines, new allowlisted settings, new skip codes and new sources of rows with the same meaning.
+- Within a version the only changes allowed are nullable columns appended to a view with `CREATE OR REPLACE VIEW`, new engines, new definition and credential keys of an engine's catalog entry, new allowlisted settings, new skip codes and new sources of rows with the same meaning.
 - A new skip code can take over cases an older code covered, as `PROVIDER_UNKNOWN` took the engines that name no provider from `ENGINE_UNSUPPORTED`: the manifest of the release that first writes it lists it, the control plane vendors that release before Studio is upgraded, and an instance of an earlier release reports those rows under the older code until it is upgraded.
 - Anything else is a new version, published as `_v2` objects next to the `_v1` ones, with `bridge.contract` listing both.
 - Studio declares the versions it supports, `[1]` in this release, uses the highest version both sides have, and reports it in its heartbeat and in `GET /api/ready`.
@@ -561,11 +562,13 @@ A control plane reads `bridge.studio_instance` to show its Studio instances:
 Studio checks each `bridge.connections_v1` row in order and skips a row with a code instead of failing the whole snapshot:
 
 1. `connection_id` has the published format, and no id appears twice.
-2. The engine is served by an admitted provider package, opens no file on Studio's host and keeps no single handle per file (its record's `grants.opensLocalFile` and `grants.singleWriterFile`), and is in `GOVERNANCE_ALLOWED_ENGINES`, which lists none by default.
+2. The engine is served by an admitted provider package, opens no file on Studio's host and keeps no single handle per file (its record's `grants.opensLocalFile` and `grants.singleWriterFile`), and is in `GOVERNANCE_ALLOWED_ENGINES`.
 3. A definition of an engine that reaches the whole server when the field that selects its database is empty (its record's `grants.serverLevelAtAdmission`) is skipped without that field, because a server-level connection opens sessions to every database the credential can reach.
    Where the record names no such field, every row of the engine is skipped.
-4. The definition holds only keys of the allowlist below, each with a value in its domain.
-5. The read envelope opens, and the record merged from the row and the read credential passes Studio's own connection validation.
+4. The definition holds only definition keys of its engine's entry in the [engine catalog](#engine-catalog), each with a value in its domain.
+   Its `host`, required while the engine's form shows it, is a host in the form its entry's `host` rule names, the form every open of the engine already holds a host to, so no governed row leaves the address to a provider's own default or puts a user name, a path, a port, a query, a fragment or a second host into the address a provider builds from it.
+5. The read envelope opens, its credential holding only the plaintext keys and the credential keys of its engine's entry, and the record merged from the row and the read credential passes Studio's own connection validation.
+   That validation runs the `rules` the entry publishes for each key and the engine package's seed check, which is the package's own code and so is published nowhere: a row that keeps every published rule can still be skipped by it.
    A NULL `environment`, `group_name` or `color` becomes absent in that record.
    Values from the governance source are used as written: a `${NAME}` or Vault reference in them is never resolved.
 6. A write envelope, when the row has one, opens and its merged record passes the same validation.
@@ -573,7 +576,7 @@ Studio checks each `bridge.connections_v1` row in order and skips a row with a c
 
 A row reports only its first fault, checked in this order: the id, the engine, the definition, the read envelope with the record merged from it, then the write envelope with its record.
 Within the engine, one no admitted package serves is reported before one that opens a file on the host or keeps a single handle per file, and that before one outside `GOVERNANCE_ALLOWED_ENGINES`.
-Within the definition, a credential key is reported as `DEFINITION_HAS_SECRET` before any other key is checked.
+Within the definition, a credential key of [sealed credentials](#sealed-credentials-lsb1), `agentUser`, `agentPassword`, `sshTunnel`, `ssl.clientKey` or a credential key of the row's engine is reported as `DEFINITION_HAS_SECRET` before any other key is checked; any other key the engine's entry does not list, such as `ssl.clientCert`, `queryTimeout` or `readOnly`, is `DEFINITION_INVALID`.
 A skip at the write level, one that carries `"level": "write"`, is the only one whose row stays admitted, with read access only; every other skip leaves the row out.
 
 | Code | Meaning |
@@ -588,7 +591,7 @@ A skip at the write level, one that carries `"level": "write"`, is the only one 
 | `SERVER_LEVEL_NOT_ALLOWED` | A definition leaves empty the field that selects its engine's database, or its engine names no such field. |
 | `SETTING_INVALID` | A runtime setting's value is outside its key's domain, so Studio ignores it. |
 
-The definition key allowlist, with each key's value domain:
+The definition key allowlist of the first version 1 release, the manifest's `definitionAllowlist`, with each key's value domain:
 
 | Key | Values |
 | --- | --- |
@@ -605,7 +608,72 @@ The definition key allowlist, with each key's value domain:
 | `ssl.caCert` | a string, a PEM certificate |
 
 A dotted key is a key of a nested object, as in `{"ssl": {"mode": "verify-full"}}`.
-Every other key is refused: the credential keys of [sealed credentials](#sealed-credentials-lsb1), `agentUser`, `agentPassword`, `ssl.clientKey`, `ssl.clientCert`, `sshTunnel`, `queryTimeout`, `readOnly` and anything else.
+Each of these keys that an engine takes is a definition key of that engine's catalog entry with the same domain, except that `ssl.mode` takes only the engine's TLS modes, so a row admitted under this list stays admitted, except one that sets `ssl` for an engine with no TLS mode, which no connection of that engine could open; the list itself never grows.
+A definition never carries the credential keys of [sealed credentials](#sealed-credentials-lsb1), `agentUser`, `agentPassword`, `ssl.clientKey`, `ssl.clientCert`, `sshTunnel`, `queryTimeout` or `readOnly`, for any engine.
+
+## Engine catalog
+
+The manifest's `engines` lists, for each engine of the provider packages bundled with the release, what a control plane may write for a connection of it, by `id` in code unit order.
+An entry has these members:
+
+| Member | What it holds |
+| --- | --- |
+| `id`, `displayName` | The engine's id, the value of the `engine` column, and its name. |
+| `governable` | Whether Studio ever admits a row of the engine. |
+| `notGovernable` | Why not, in this order: `opensLocalFile` and `singleWriterFile` (step 2), and `serverLevelUnscoped` for an engine that names no field to scope its server (step 3); empty for a governable engine. |
+| `serverLevelField` | The definition key that must be set and not empty (step 3), or null. |
+| `tlsModes` | The values `ssl.mode` takes; empty where the engine's provider sets up its own TLS, and then the entry offers no `ssl` key and no client certificate. |
+| `definition` | The definition keys, each with its `path`, its value `domain` as JSON Schema, its `control`, and its `rules` where it has any. |
+| `credentials` | The credential keys an envelope of the engine may carry, each with its `key`, its `control`, and its `rules` where it has any. |
+
+An entry that is not governable has empty lists and a null `serverLevelField`.
+
+A `control` says how a connection form draws the key, as Studio's own connection dialog draws it.
+Its `kind` is one of `text`, `integer`, `checkbox`, `select`, `textarea`, `pem` or `secret`, and its `label` is the dialog's label.
+`choices` lists a select's values, each with its label, and the domain admits exactly those values.
+`default` is the value the engine reads when the key is absent, or its default port.
+`shownWhen`, as `{"field": "<key>", "equals": "<value>"}`, names the key and value under which the dialog shows the key; the engine reads the key only then.
+An absent controlling key reads as its `default`.
+
+A key's `rules` are the checks admission runs on its value beyond its domain, read from the engine's provider package, so a form that applies them never writes a row Studio skips for them.
+A key with no rule has no `rules` member.
+Except the `host` rule, each rule applies only while the key is shown, by its `shownWhen`, and is not checked while the key is hidden.
+
+| Rule | What a value must do |
+| --- | --- |
+| `required` | Be set: `nonEmpty` means present, not null and not empty text; `nonBlank`, used on a key Studio stores as a secret, also means not only whitespace, as ECMAScript's `String.prototype.trim` reads it. |
+| `format` | When set, match `pattern` with `flags`, as `new RegExp(pattern, flags).test(value)` reads it. |
+| `length` | When set, hold from `min` to `max` characters, counted in UTF-16 code units, as ECMAScript's `length` counts them. |
+| `host` | When present, be a host in the `form` its engine's open reads, whether shown or not. |
+
+A value that is not set is checked by `required` alone.
+A `format` and a `length` both apply, the format first.
+A `pattern` is an ECMAScript (ECMA-262) regular expression, its `flags` empty or `u`, as Studio compiles it, which writes `\/` for a `/` the package wrote bare.
+It anchors itself with `^` and `$` where it must match the whole value, since a match anywhere passes.
+A control plane in another language applies it with an ECMAScript-compatible engine: the bundled patterns use lookahead, lookbehind and, under `u`, Unicode property escapes such as `\p{Cc}`, which RE2 does not read.
+
+The `form` of a `host` rule is one of these:
+
+- `bare`: a host name, an IPv4 address or an IPv6 address.
+  A host name is 1 to 253 characters with an optional final `.`, its labels separated by `.`, each label 1 to 63 ASCII letters, digits, `_` and `-` that neither starts nor ends with `-`, and its last label neither all digits nor `0x` followed by hex digits.
+  An IPv4 address is four decimal numbers from 0 to 255 without leading zeros, separated by `.`.
+  An IPv6 address is written with or without brackets and without a zone.
+  One `/` at the end of a host is left off before it is read, so `db.example.com/` is the host `db.example.com`.
+- `endpoint`: a URL `<scheme>://<host>[:<port>][/<path>]` of printable ASCII, its scheme the `scheme` of one of `schemes`, its host as `bare` reads it, its port from 1 to 65535 or, left out, the scheme's `defaultPort`, which a scheme with no `defaultPort` requires; it carries no user name, query or fragment.
+- `reading`: a name of the engine's own, which Studio trims and lower-cases and reads with the first of `forms` whose `pattern` matches it: the host it names is the form's `host` template with the pattern's groups put in, as `String.prototype.replace` writes them, and must be a host name or address as `bare` reads it, except that no `/` is left off its end.
+  A text no form reads is skipped.
+
+`serverLevelField`, when set, is a key every row must carry, whether or not its `rules` say `required`.
+
+The entry is read from the engine's own provider package.
+A field the engine takes is a credential when it is a plaintext key of [sealed credentials](#sealed-credentials-lsb1) or a field Studio stores as a secret, and a definition key otherwise.
+`skipObjectScan` is a definition key of every governable engine.
+A field only Studio's operator sets, such as a path on Studio's host, is neither, so a governed row never names it.
+
+The catalog lists the engines of the bundled packages of the release.
+An engine Studio serves from a package installed from another source is admitted by that package's own record in the same way, and is not in the vendored manifest.
+A release that updates a bundled provider package can add a key, and the manifest of that release shows the change.
+One that removes a key, or turns a definition key into a credential, would skip rows a control plane already wrote, so it is a new contract version.
 
 ## Runtime settings
 
@@ -665,7 +733,7 @@ Studio records one query event per executed unit:
 | `transaction` | One per statement in an interactive transaction (`transaction_outcome` `open`), plus one when it ends: `committed`, `rolled-back`, `timed-out` or `unknown`. All rows of one transaction share `transaction_id`. |
 | `object-edit` | One per applied object edit, with `correlation_id` set to the edit plan's id and the statement the plan sends: its statements one per line, or its command line. The status is `success` when the edit applied, and `error` for any other outcome, with the engine's code when it refused the edit, and no code when that code holds a credential of the connection; an apply refused with `AUDIT_UNAVAILABLE` records one `refused` event instead. |
 | `maintenance` | One per administrator maintenance action, with status `error` when the action threw, the engine reported it did not run or Studio stopped waiting for it at its deadline, and `cancelled` when its request left before or while it ran. The statement is NULL, because the engine's provider builds it and Studio's route never sees its text; an action refused with `AUDIT_UNAVAILABLE` records one `refused` event instead. |
-| `profile` | One per data profile run (`POST /api/db/profile`), which reads aggregates of user data. Its statement is the profiled object's path as the route quotes it into its reads, such as `"public"."orders"`, or for MongoDB the JSON address of the collection, such as `{"database":"shop","collection":"items"}`; its `statement_type` is `SELECT` on every engine, and `row_count` is NULL. A profile whose request left while a read ran records `cancelled` with `QUERY_CANCELLED`, and one whose read passed its deadline, its statement timeout plus 10 s, records `error` with `TIMEOUT_ERROR`. |
+| `profile` | One per data profile run (`POST /api/db/profile`), which reads aggregates of user data. Its statement is the profiled object's path as the route quotes it into its reads, such as `"public"."orders"`, or, where the engine's package writes the read, the request it writes; its `statement_type` is `SELECT` on every engine, and `row_count` is NULL. A profile whose request left while a read ran records `cancelled` with `QUERY_CANCELLED`, and one whose read passed its deadline, its statement timeout plus 10 s, records `error` with `TIMEOUT_ERROR`. |
 | `key-scan` | One per page of a key scan (`POST /api/db/keys/scan`), which reads key names. Its statement is the page request, `SCAN <cursor> [MATCH <pattern>] COUNT <count>` on every engine that walks a key space, its `statement_type` is `OTHER`, and `row_count` is the number of keys the page returned. |
 
 A later version adds `agent`, `agent-handover` and `mcp` once the agent and MCP run under governance, and a control plane shows any source it does not know as it is.
@@ -744,15 +812,16 @@ Capture follows `queryLog.statementCapture`, which is `none` while the control p
 - The statement is the text the user submitted, never one Studio built around it, such as an `EXPLAIN` or an added row limit.
 - A statement is cut at `queryLog.maxStatementBytes` UTF-8 bytes on a character boundary, and `statement_truncated` is true when it was.
   The fingerprint is taken before the cut, so every run of one long statement shape shares it.
-- `redacted` reads a statement the way its engine reads it: SQL under the engine's own rules for literals and comments, a MongoDB command with its keys, operation, collection and database kept, and a Redis command with only its name kept.
-  A password written as a bare word after `IDENTIFIED BY` is replaced as well, and the statement of an engine Studio has no reader for is stored as a single `?`.
-- `full` keeps every other secret written into a statement, such as a Redis `AUTH` argument, and an error text that quotes a statement in the driver's own words can carry one, so choose it only where the statements themselves must be kept.
+- `redacted` reads a statement the way its engine's record grants: SQL under the engine's own rules for literals and comments, a command through the reader its provider package names, and a single `?` where the record grants no reader.
+  A password written as a bare word after `IDENTIFIED BY` is replaced as well.
+  An engine whose grammar no register row reviewed keeps no statement and no error text in any mode.
+- `full` keeps every other secret written into a statement, and an error text that quotes a statement in the driver's own words can carry one, so choose it only where the statements themselves must be kept.
 - On the `editor`, `multi-query`, `transaction`, `key-scan` and `profile` events, an error whose text holds a credential of the connection, in any form Studio derives from it, is stored as Studio's sentence naming the error's class, and its `error_code` is the error's API code rather than its SQLSTATE.
 - A refused request whose connection did not resolve, such as one for a connection the caller holds no grant on, stores no statement and no error text in any mode, because the engine that would read them is unknown.
-- In every mode `statement_type` is `SELECT`, `INSERT`, `UPDATE` or `DELETE` from the keyword that operates the statement, also behind a `WITH`, `DDL` for `CREATE`, `ALTER`, `DROP` and `TRUNCATE`, and `OTHER` for any other statement, for a unit without text and for every engine whose statements are not SQL.
+- In every mode `statement_type` is `SELECT`, `INSERT`, `UPDATE` or `DELETE` from the keyword that operates the statement, also behind a `WITH`, `DDL` for `CREATE`, `ALTER`, `DROP` and `TRUNCATE`, and `OTHER` for any other statement, for a unit without text and for every engine whose record does not grant that it reads SQL text.
   A `SELECT` behind a `WITH` whose CTE body writes takes the type of that write, so `WITH d AS (DELETE … RETURNING *) SELECT * FROM d` is `DELETE`, and a `MERGE` or `UPSERT` body is `OTHER`.
   A `profile` row is `SELECT` and a `key-scan` row `OTHER` on every engine, because their statement names what was read rather than being a statement the user wrote.
-- The statement of a `profile` or `key-scan` row is captured like any statement of its engine, so under `redacted` a quoted SQL name is kept while a Redis page request keeps only `SCAN` and one `?` per argument, and no cursor or pattern value reaches the row.
+- The statement of a `profile` or `key-scan` row is captured like any statement of its engine, under that engine's granted redaction, so under `redacted` a quoted SQL name is kept.
 - A request the admission gate refuses records one `refused` row with its route's source, the connection's engine and access level, and `error_code` `AUDIT_UNAVAILABLE`.
 - `explain` is `plan` for a plan request that only estimates and `analyze` for one that runs the statement.
 - `error_code` is the SQLSTATE, the driver's code or the API code of a refusal, cut to 64 characters, in every mode.
@@ -778,7 +847,7 @@ lsb1.<kid>.<base64url(enc)>.<base64url(ciphertext || tag)>
   Moving an envelope to another connection, level or engine, or changing the definition it was sealed for, makes it fail with `AUTH_FAILED`.
 - Definition values are limited to strings, booleans, null, integers within plus or minus 2^53, and objects and arrays of these.
   The contract version is not bound, so a new contract version does not invalidate stored envelopes.
-- The plaintext is a JSON object of at most 65536 UTF-8 bytes whose keys are a subset of `user`, `password`, `connectionString`, `privateKey`, `privateKeyPassphrase`, `apiKeyId`, `apiKeySecret`, `sslClientKey` and `sslClientCert`, all strings.
+- The plaintext is a JSON object of at most 65536 UTF-8 bytes whose keys are a subset of `user`, `password`, `connectionString`, `privateKey`, `privateKeyPassphrase`, `apiKeyId`, `apiKeySecret`, `sslClientKey` and `sslClientCert` together with the `credentials` keys of the binding's engine in the [engine catalog](#engine-catalog), all strings.
   Each level's envelope is a complete credential set, and Studio maps `sslClientKey` and `sslClientCert` into `ssl.clientKey` and `ssl.clientCert`.
 - Changing a connection's id, engine or definition therefore needs a newly sealed read credential, and a newly sealed write credential or its explicit removal.
   A governance source should enforce this with a trigger its runtime role cannot drop.
@@ -791,7 +860,7 @@ An envelope that does not open fails with one of these codes, and no message car
 | `UNKNOWN_KID` | No key in Studio's keyring has the envelope's key id. |
 | `AUTH_FAILED` | The envelope was sealed to another key or for another binding, or it was altered. |
 | `LOW_ORDER_POINT` | The ephemeral key gives an all-zero Diffie-Hellman result. |
-| `PLAINTEXT_INVALID` | The plaintext is not a JSON object of string credential keys within the size limit. |
+| `PLAINTEXT_INVALID` | The plaintext is not a JSON object of string credential keys of the binding's engine within the size limit. |
 
 The canary proves the seal before the first real credential is created: the control plane publishes, for each key id it seals to, the envelope of `{"user":"libredb-canary"}` sealed for connection `canary`, level `read`, engine `canary` and definition `{}`.
 Studio opens every canary on every load and reports `ok` or the failure code per key id in its heartbeat's `canary` column, so a wrong public key shows up at once.
@@ -816,8 +885,9 @@ Each vector records these fields:
 | `expected` | `ok` when Studio opens the envelope to `plaintext`, otherwise the code it fails with. |
 
 From a vector's `recipientPublicKey`, `binding`, `plaintext` and `ephemeralPrivateKey`, a control plane's sealer must produce its `envelope` byte for byte, and its key id, canonical JSON and additional authenticated data must equal `kid`, `definitionJcs` and `aadHex`.
-The positive vectors cover the canary, text beyond ASCII, the characters canonical JSON escapes, a nested `ssl` object with a PEM `caCert`, numbers and booleans, key order, the write level and all nine plaintext keys.
-The negative vectors cover every code above: `FORMAT` for base64url that is not the canonical encoding of its bytes and for padded standard base64, `UNKNOWN_KID`, `AUTH_FAILED` for a changed level, connection id, engine, host and TLS mode and for a flipped ciphertext bit, `LOW_ORDER_POINT` for two points of small order, and `PLAINTEXT_INVALID` for an unknown key and for a value that is not a string.
+The positive vectors cover the canary, text beyond ASCII, the characters canonical JSON escapes, a nested `ssl` object with a PEM `caCert`, numbers and booleans, key order, the write level, all nine plaintext keys and a credential key of the binding's engine.
+The negative vectors cover every code above: `FORMAT` for base64url that is not the canonical encoding of its bytes and for padded standard base64, `UNKNOWN_KID`, `AUTH_FAILED` for a changed level, connection id, engine, host and TLS mode and for a flipped ciphertext bit, `LOW_ORDER_POINT` for two points of small order, and `PLAINTEXT_INVALID` for an unknown key, for a credential key only another engine lists and for a value that is not a string.
+Each vector is opened with the `credentials` keys the manifest lists for the engine of its binding, and with none for an engine the manifest does not list, such as the canary's.
 An `lsb1` vector never changes; a change to one would be a new format, `lsb2`.
 
 ### Keyring

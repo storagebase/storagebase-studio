@@ -47,6 +47,8 @@
  * cancels, so the package's `console.cancel` is sent the run id `query` sent; `queryReadOnly` through `runReadOnlyExecute`; the tree reads through `objectTree`; `readObjectSource`
  * through `objectSource`; `scanKeysPage` through `keyScanPage`; `getHealth`, `getMonitoringData` and each panel
  * member through `providerMonitoring`; `runMaintenance` and `previewMaintenance` through `providerMaintenance`.
+ * `query` and `queryReadOnly` answer no text of a JSON document (`QueryResult.jsonTexts`): a host may mask or drop a cell
+ * of the rows it is answered, and the text is that cell as the engine sent it.
  * `getCapabilities` answers what `POST /api/db/provider-meta` answers: for the record before any open (`recordCapabilities`
  * of its declared model, calls and maintenance), and while a session is held, with that session's own run controls
  * (`sessionRunControls`), since its open may withdraw `console.cancel` or state that it runs on the host's thread; `getLabels` the record's declared labels, `engineUser` the engine user the
@@ -61,7 +63,7 @@
  *
  * An optional member of the published shape is present exactly where the session's declared calls offer its call:
  * `readObjectSource` where they offer `objects.source`, `scanKeysPage` `objects.keyScan`, `previewMaintenance`
- * `maintenance.preview`, `cancelQuery` `console.cancel`, so `supportsQueryCancel` (src/lib/db/query-cancel.ts) answers
+ * `maintenance.preview`, `cancelQuery` `console.cancel`, so a check for `cancelQuery` answers
  * what `getCapabilities` answers before an open (a held session whose open withdrew the cancel keeps the member, which
  * then refuses, while `getCapabilities` answers `supportsQueryCancel` false), `queryReadOnly` where the record offers `readOnlyStatements`, and `testConnectionWarnings`
  * where it offers `testCautions`. A required member whose call the session does not offer is refused before the
@@ -143,9 +145,11 @@
  * caller. `createDatabaseProvider`'s is in no cache, so no profile, owner removal or idle sweep applies to it. Nothing
  * in Studio's server imports this module.
  */
-import { deadlineSignal, type KeyScanRequest } from "@libredb/provider-sdk/calls";
+import type { KeyScanRequest } from "@libredb/provider-sdk/calls";
+import { callDeadline } from "@/lib/provider-host/core/call-deadline";
 import { callStudioVersion } from "@/lib/app-version";
 import { cancelEditorRun, runEditorQuery } from "@/lib/api/editor-query";
+import { withoutJsonTexts } from "@/lib/api/json-texts";
 import { type ObjectTree, objectTree } from "@/lib/api/object-tree";
 import { objectSource } from "@/lib/api/object-source";
 import {
@@ -155,7 +159,13 @@ import {
   keyScanLevelRefusal,
   keyScanPage,
 } from "@/lib/api/key-scan";
-import { isPackageFailure, type PackageCall, packageAnswers, packageFailureAnswer } from "@/lib/api/package-errors";
+import {
+  isPackageFailure,
+  type PackageCall,
+  packageAnswers,
+  packageFailureAnswer,
+  packageOpenFailureAnswer,
+} from "@/lib/api/package-errors";
 import { type ProviderMaintenance, providerMaintenance } from "@/lib/api/provider-maintenance";
 import { type ProviderMonitoring, providerMonitoring } from "@/lib/api/provider-monitoring";
 import { runReadOnlyExecute } from "@/lib/api/read-only-execute";
@@ -197,7 +207,6 @@ import {
 } from "@/lib/db/factory";
 import { assertOpenable, assertOpenableBeforeTunnel } from "@/lib/db/open-check";
 import type { QueryCancelProvider } from "@/lib/db/query-cancel";
-import { quoteTypeId } from "@/lib/db/type-id";
 import {
   providerSentence,
   type ProviderTextScrub,
@@ -211,9 +220,10 @@ import {
   scrubObjectDetail,
   scrubProviderWarnings,
   scrubSourceDocument,
+  withheldProviderError,
   withholdProviderError,
 } from "@/lib/db/operations/provider-text";
-import { declaredSessionModel, type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
+import { declaredKeyScan, declaredSessionModel, type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
 import type {
   DatabaseConnection,
   DatabaseProvider,
@@ -308,11 +318,11 @@ type Answered = (call: PackageCall, error: unknown, member: string) => unknown;
  */
 function answeredBy(engine: EngineRecord, scrub: ProviderTextScrub): Answered {
   return (call, error, member) => {
-    const answer = withholdProviderError(scrub, packageFailureAnswer(engine, call, error, scrub, route(member)));
-    if (call !== "open" || !isPackageFailure(error)) return answer;
-    if (!(answer instanceof Error)) {
-      throw new TypeError("The library answered a provider package's failed open with a value that is no Error.");
+    if (call !== "open" || !isPackageFailure(error)) {
+      return withholdProviderError(scrub, packageFailureAnswer(engine, call, error, scrub, route(member)));
     }
+    const opened = packageOpenFailureAnswer(engine, error, scrub, route(member));
+    const answer = withheldProviderError(scrub, opened) ?? opened;
     recordPackageOpenFailure(answer);
     return answer;
   };
@@ -403,7 +413,8 @@ function ownSessionHold(
   const open = async (stop: AbortSignal): Promise<void> => {
     const budget = packageConnectBudget(engine);
     const deadline = Date.now() + budget;
-    const signal = deadlineSignal(deadline, stop);
+    const opening = callDeadline(deadline, stop);
+    const { signal } = opening;
     let current: TargetEntry;
     try {
       const opened = await openEngineOnce(connection, engine, execution, { deadline, signal }, statementTimeoutMs);
@@ -413,6 +424,8 @@ function ownSessionHold(
       if (stop.aborted) throw notSent(new ConnectionError(OVERTAKEN_OPEN));
       if (signal.aborted) throw notSent(new StudioTimeoutRefusal(openDeadlineSentence(budget)));
       throw answered("open", error, "connect");
+    } finally {
+      opening.release();
     }
     if (stop.aborted) {
       await close(current);
@@ -687,6 +700,7 @@ function providerOver(
         const { body } = await runEditorQuery(entryConsoleTarget(entry(), connection), {
           statement: sql,
           options: {},
+          withoutJsonTexts: true,
           ...(params === undefined ? {} : { params }),
           ...(queryId === undefined ? {} : { queryId }),
           signal: NEVER_ABORTED,
@@ -727,7 +741,7 @@ function providerOver(
         const current = entry();
         if (!readOnlyStatementSession) throw notSent(new QueryError(NOT_READ_ONLY, undefined, statement));
         try {
-          return await runReadOnlyExecute(entryReadOnlyTarget(current, connection, scrub), {
+          const answer = await runReadOnlyExecute(entryReadOnlyTarget(current, connection, scrub), {
             type: engine.id,
             statement,
             budget,
@@ -735,6 +749,7 @@ function providerOver(
             caller: NEVER_ABORTED,
             route: route("queryReadOnly"),
           });
+          return withoutJsonTexts(answer);
         } catch (error) {
           throw withholdProviderError(scrub, error);
         }
@@ -786,13 +801,7 @@ function providerOver(
     }),
     ...(calls.objects.keyScan === "offered" && {
       scanKeysPage: async (options: KeyScanOptions): Promise<KeyScanPage> => {
-        // Admission requires a key scan shape of every engine whose package offers the key scan.
-        const shape = declaredSessionModel(engine)?.keyScan ?? null;
-        if (shape === null) {
-          throw new Error(
-            `The engine ${quoteTypeId(engine.id)} offers the key scan and its declaration states no key scan shape, which admission refuses: a host defect.`,
-          );
-        }
+        const shape = declaredKeyScan(engine);
         if (options.database !== undefined && shape.database !== "numbered") {
           throw notSent(new FacetNotOfferedError(KEY_SCAN_DATABASE_NOT_TAKEN, undefined, "objects", "keyScan"));
         }

@@ -19,8 +19,8 @@ mock.module("@/lib/api/require-session", () => ({
   guardRoute: async () => guardAnswer,
   adminRequiredResponse: () =>
     NextResponse.json({ error: "Unauthorized. Admin access required.", code: "ADMIN_REQUIRED" }, { status: 403 }),
-  auditRoleDenial: (opts: { route: string; user: string }) => {
-    roleDenials.push(`${opts.user}@${opts.route}`);
+  auditRoleDenial: (opts: { route: string; session: { role: string; username: string } }) => {
+    roleDenials.push(`${opts.session.username}@${opts.route}`);
   },
 }));
 
@@ -98,7 +98,8 @@ describe("POST /api/sb/admin/audit", () => {
   });
 
   test("refuses a non-admin session with the admin body, and records the denial", async () => {
-    guardAnswer = { session: { role: "user", username: "bob" } };
+    const nonAdminSession = { role: "user", username: "bob" };
+    guardAnswer = { session: nonAdminSession };
     const res = await POST(post({}));
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ error: "Unauthorized. Admin access required.", code: "ADMIN_REQUIRED" });

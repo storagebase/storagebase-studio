@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle, DrawerDescription } from "@/components/ui/drawer";
 import { Button } from "@/components/ui/button";
@@ -39,7 +39,7 @@ import {
   sslPanelOffered,
   type ConnectionField,
 } from "@/lib/db-ui-config";
-import { isBodyConnectionField, savedFieldValues } from "@/lib/db/connection-fields";
+import { type BodyFieldDescriptor, isBodyConnectionField, savedFieldValues } from "@/lib/db/connection-fields";
 import { connectionFormLayout, type DrawnField } from "@/lib/db/connection-field-layout";
 import { savedDeclaredValues } from "@/lib/db/connection-form";
 import {
@@ -49,7 +49,7 @@ import {
   describedByHint,
 } from "@/components/ConnectionFieldControl";
 import { motion, AnimatePresence } from "framer-motion";
-import { CONNECTION_FORM_DEFAULTS, useConnectionForm } from "@/hooks/use-connection-form";
+import { CONNECTION_FORM_DEFAULTS, type ConnectionForm, useConnectionForm } from "@/hooks/use-connection-form";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { WireCompatibilityHint } from "@/components/WireCompatibilityHint";
@@ -61,9 +61,6 @@ import type { EngineLocation } from "@libredb/provider-sdk/manifest";
 
 /** The heading of each location's group in the engine picker, where its declaration places an engine. */
 const LOCATION_HEADINGS: Readonly<Record<EngineLocation, string>> = { external: "External", embedded: "Embedded" };
-
-/** The connection form the dialog draws: the form hook's answer. */
-type ConnectionForm = ReturnType<typeof useConnectionForm>;
 
 /**
  * What each SSL mode actually does, in the panel where it is chosen.
@@ -151,6 +148,20 @@ export interface ConnectionModalProps {
   onReadConnectionPaste?: (type: string, text: string) => Promise<ServerPasteAnswer>;
 }
 
+/**
+ * The dialog's props in Studio's own pages: the published props and the AI access panel (#3632). The published
+ * `ConnectionModal` (src/workspace/library-components.tsx) declares `ConnectionModalProps` alone and hands no panel, so
+ * the package's declarations carry neither the member nor the form it is handed.
+ */
+export interface StudioConnectionModalProps extends ConnectionModalProps {
+  /**
+   * The AI access panel the standalone app draws for the chosen engine, handed the form and the connection being
+   * edited: drawn after the SSL / TLS and SSH panels, for every engine. Only the app's shell
+   * (src/components/studio/StudioOverlays.tsx) passes one.
+   */
+  aiAccessPanel?: (form: ConnectionForm, editConnection: DatabaseConnection | null) => ReactNode;
+}
+
 export function ConnectionModal({
   isOpen,
   onClose,
@@ -159,7 +170,8 @@ export function ConnectionModal({
   onTestConnection,
   onReadConnectionImport,
   onReadConnectionPaste,
-}: ConnectionModalProps) {
+  aiAccessPanel,
+}: StudioConnectionModalProps) {
   const isMobile = useIsMobile();
   const engineCatalog = useEngineCatalog();
   const form = useConnectionForm({
@@ -513,7 +525,9 @@ export function ConnectionModal({
             ))}
           </div>
 
-          {type !== null && <ChosenEngineForm type={type} form={form} />}
+          {type !== null && (
+            <ChosenEngineForm type={type} form={form} aiAccess={aiAccessPanel?.(form, editConnection ?? null)} />
+          )}
 
           {/*
             THE ANSWER COMES TO THE PRESS. This panel is the last child of the dialog's SCROLLING
@@ -712,17 +726,27 @@ export function ConnectionModal({
 
 /**
  * Everything of the connection dialog that reads the chosen engine: the wire-compatibility hint, the import panel, the
- * address and field body, Advanced, and the SSL / TLS and SSH panels. Drawn only once an engine is chosen, since a new
+ * address and field body, Advanced, the SSL / TLS and SSH panels, and the AI access panel a shell hands in. Drawn only once an engine is chosen, since a new
  * connection names none until the person chooses one; the dialog's footer
  * draws Test Connection and Establish Connection under the same condition.
  */
-function ChosenEngineForm({ type, form }: { readonly type: string; readonly form: ConnectionForm }) {
+function ChosenEngineForm({
+  type,
+  form,
+  aiAccess,
+}: {
+  readonly type: string;
+  readonly form: ConnectionForm;
+  /** The shell's AI access panel, drawn last for every engine; absent in the published library. */
+  readonly aiAccess: ReactNode;
+}) {
   const {
     host,
     setHost,
     takeHostAddress,
     settleHost,
     hostError,
+    hostHint,
     port,
     setPort,
     database,
@@ -818,11 +842,18 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
   const requiredProps = (field: ConnectionField) => (isRequired(field) ? { "aria-required": true as const } : {});
 
   /** One field the engine takes, drawn by its descriptor: a core field's, or one the engine declares for itself. */
-  const fieldControl = (field: DrawnField) => (
+  const fieldControl = ({
+    field,
+    descriptor,
+  }: {
+    readonly field: DrawnField;
+    readonly descriptor: BodyFieldDescriptor;
+  }) => (
     <ConnectionFieldControl
       key={field}
       config={uiConfig}
       field={field}
+      descriptor={descriptor}
       value={isBodyConnectionField(field) ? fieldValues[field] : (declaredValues[field] ?? "")}
       onChange={setFieldValue}
       credentialWarning={credentialWarning}
@@ -985,7 +1016,10 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
                           autoCapitalize="off"
                           aria-invalid={hostError === undefined ? undefined : true}
                           aria-describedby={
-                            [describedByHint(uiConfig, "host"), hostError === undefined ? undefined : HOST_ERROR_ID]
+                            [
+                              describedByHint(uiConfig, "host", hostHint),
+                              hostError === undefined ? undefined : HOST_ERROR_ID,
+                            ]
                               .filter((id) => id !== undefined)
                               .join(" ") || undefined
                           }
@@ -1021,7 +1055,7 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
                           {hostError}
                         </p>
                       )}
-                      <DeclaredFieldHint config={uiConfig} field="host" />
+                      <DeclaredFieldHint config={uiConfig} field="host" derived={hostHint} />
                       {takesPort && <DeclaredFieldHint config={uiConfig} field="port" />}
                     </div>
                   );
@@ -1038,7 +1072,7 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
                     />
                   );
                 }
-                return fieldControl(slot.field);
+                return fieldControl(slot);
               })}
             </>
           )}
@@ -1055,7 +1089,7 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
           >
             <Settings2 strokeWidth={1.5} className="w-3.5 h-3.5 text-hue-orange" />
             <span>Advanced</span>
-            {layout.advanced.some((field) => (declaredValues[field] ?? "") !== "") && (
+            {layout.advanced.some(({ field }) => (declaredValues[field] ?? "") !== "") && (
               <span className="ml-1 px-1.5 py-0.5 rounded text-[0.625rem] bg-hue-orange-tint/10 text-hue-orange border border-hue-orange-tint/20">
                 SET
               </span>
@@ -1375,6 +1409,8 @@ function ChosenEngineForm({ type, form }: { readonly type: string; readonly form
           )}
         </div>
       )}
+
+      {aiAccess}
     </>
   );
 }

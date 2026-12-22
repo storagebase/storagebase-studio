@@ -247,7 +247,6 @@ mock.module("lucide-react", () => {
 import { describe, test, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import path from "node:path";
 import { render as renderBare, cleanup, fireEvent, act, waitFor } from "@testing-library/react";
 import { QueryEditor } from "@/components/QueryEditor";
 import { ProviderUnavailableError } from "@/lib/db/errors";
@@ -265,9 +264,10 @@ import { sqlTextOf } from "@/lib/db/sql-grammar";
 import type { SchemaCompletionCache } from "@/lib/editor/sql-completions";
 import type { MaintenanceType } from "@/lib/db/types";
 import { UnknownProviderError } from "@/lib/db/errors";
-import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id";
+import { UNTYPED_CAPABILITIES_SENTENCE } from "@/lib/db/type-id-sentences";
 import { logger } from "@/lib/logger";
 import { OUTSIDE_THE_UNION, refusalOf, shapeOfRefusal } from "../helpers/outside-the-union";
+import { sdkFixtureFile } from "../helpers/sdk-files";
 
 // The library's build carries the packages the distribution lists, PostgreSQL's among them, so `LIBRARY_CATALOG` serves
 // their engines; the published component is imported after the mock and dynamically, for the reason
@@ -284,10 +284,7 @@ const { QueryEditor: PublishedQueryEditor } = await import("@/exports/components
  */
 const OTHER_LANGUAGE = "acme-commands" as "sql";
 
-const TOKENIZER_FIXTURE_FILE = path.join(
-  import.meta.dir,
-  "../../packages/provider-sdk/tests/fixtures/tokenizer/command-words.json",
-);
+const TOKENIZER_FIXTURE_FILE = sdkFixtureFile("tokenizer/command-words.json");
 
 // =============================================================================
 // QueryEditor Tests

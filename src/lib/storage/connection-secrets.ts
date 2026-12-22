@@ -2,7 +2,6 @@ import {
   isVersionOneEnvelope,
   isVersionTwoEnvelope,
   openSecret,
-  type RefusalReason,
   sealSecret,
   type StoredSecret,
   storedSecretRead,
@@ -18,7 +17,13 @@ import {
   walkSecretFields,
   withoutSecretPaths,
 } from "./secret-fields";
-import { ConnectionWriteRefused, type CredentialEnvelopeState } from "./types";
+import {
+  type ConnectionReadResult,
+  ConnectionWriteRefused,
+  type CredentialEnvelopeState,
+  type OmissionReason,
+  type OmittedSecret,
+} from "./types";
 import type { DatabaseConnection } from "@/lib/types";
 
 /**
@@ -67,27 +72,10 @@ import type { DatabaseConnection } from "@/lib/types";
  *   a value sealed for another place, another connection or an older copy of the list is never stored as its own
  *   ciphertext, and never opened.
  */
-export {
-  CONNECTION_FIELDS,
-  type FieldClass,
-  SECRET_FIELD_MAPS,
-  SSH_TUNNEL_FIELDS,
-  SSL_FIELDS,
-  withoutSecretFields,
-} from "./secret-fields";
-
-/** Why a secret value was not handed back: the store's read rule (`RefusalReason`), or one of the rules above. */
-export type OmissionReason = RefusalReason | "mixed" | "not-text" | "unbindable" | "engine-unserved";
+export { type FieldClass, SECRET_FIELD_MAPS } from "./secret-fields";
 
 /** The classes of a stored record's engine, by its `type`, or null where the server serves no record of it. */
 export type StoredFieldClassesOf = (type: unknown) => DeclaredFieldClasses | null;
-
-/** A secret value a read or a re-seal did not open, named by its connection's id and its field path. */
-export interface OmittedSecret {
-  id: unknown;
-  path: string;
-  reason: OmissionReason;
-}
 
 /** The connection's id as a report names it: as the store holds it, `null` when absent. */
 function idOf(connection: DatabaseConnection): unknown {
@@ -279,12 +267,6 @@ export function encryptConnections(
   });
 }
 
-export interface ConnectionReadResult {
-  connections: DatabaseConnection[];
-  /** Every secret that was not handed back, by connection and path. The caller reports them once, not per field. */
-  omitted: OmittedSecret[];
-}
-
 /**
  * Every read goes through this, for the row of `owner` and the store's envelope `state`
  * (`storedSecretRead`), under the rules above. A value that does not open is OMITTED and the record kept:
@@ -346,6 +328,49 @@ export function decryptConnections(
     ).connection;
   });
   return { connections: opened, omitted };
+}
+
+export type ConnectionRebindResult =
+  /** `omitted` are the values left out, none unless the caller asked to leave out what does not open. */
+  | { kind: "rebound"; connections: DatabaseConnection[]; omitted: OmittedSecret[] }
+  /** `unbindable` are list indexes of records with no binding; `omitted` the values of the others that stand in the way. */
+  | { kind: "refused"; unbindable: number[]; omitted: OmittedSecret[] };
+
+/**
+ * The list of `from`'s row as `to`'s row holds it: each secret opened as a read for `from` opens it, in the store's
+ * envelope `state`, and sealed for the same record under `to`. A read omits a value that does not open and keeps the
+ * record, so that its owner can enter it again; here one such value, or one record with no binding
+ * (`connectionBindingProblem`), refuses the whole list, so no credential is lost by a move.
+ *
+ * With `omitUnreadable`, an administrator's explicit choice, the values a read omits are left out as a read leaves them
+ * out, and named. What has no binding still refuses the list: a record that cannot be bound, and one whose engine this
+ * server does not serve, which a read hands back as stored instead of omitting anything.
+ */
+export function rebindConnections(
+  from: string,
+  to: string,
+  connections: DatabaseConnection[],
+  state: CredentialEnvelopeState,
+  classesOf: StoredFieldClassesOf,
+  omitUnreadable: boolean,
+): ConnectionRebindResult {
+  const classes = (connection: DatabaseConnection) => storedRecordClasses(connection, classesOf(connection.type));
+  const unbindable = connections.flatMap((connection, index) =>
+    isConnectionRecord(connection) && connectionBindingProblem(connection, classes(connection)) !== null ? [index] : [],
+  );
+  const bindable = connections.filter((_, index) => !unbindable.includes(index));
+  const read = decryptConnections(from, bindable, state, classesOf);
+  const inTheWay = read.omitted.filter(
+    ({ reason }) => !omitUnreadable || reason === "engine-unserved" || reason === "unbindable",
+  );
+  if (unbindable.length > 0 || inTheWay.length > 0) return { kind: "refused", unbindable, omitted: inTheWay };
+  const rebound = read.connections.map((connection) => {
+    if (!isConnectionRecord(connection)) return connection;
+    const binding = connectionBinding(to, connection, classes(connection));
+    return walkSecretFields(connection, (value, path) => sealSecret(value, binding.field(path)), classes(connection))
+      .connection;
+  });
+  return { kind: "rebound", connections: rebound, omitted: read.omitted };
 }
 
 /** How a value of an opaque record is stored, where retiring version 1 would change how its engine reads it. */

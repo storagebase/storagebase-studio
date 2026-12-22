@@ -48,7 +48,7 @@ import type { EndScopeRecord } from "@/lib/provider-host/core/console";
 import { createHostCore, type HostCore } from "@/lib/provider-host/core/host-core";
 import type { OpenWait } from "@/lib/provider-host/core/open-once";
 import { forgetHostCore, HostCoreBootOrderError, hostCore, installHostCore } from "@/lib/provider-host/instance";
-import type { DatabaseConnection } from "@/lib/types";
+import type { DatabaseConnection, JsonCellText } from "@/lib/types";
 
 // The script's end reads the process's host core (src/lib/provider-host/instance.ts), so this file composes its own.
 beforeAll(() => installHostCore(createHostCore(), "test"));
@@ -70,7 +70,7 @@ async function withCore<T>(core: HostCore, body: () => Promise<T>): Promise<T> {
 // ─── PostgreSQL's package, over this file's implementation ──────────────────
 /**
  * What a unit answers, in a compact form: its rows, each a record of its fields, under the fields in order, the
- * engine's own row count where it states one, its warnings and its declared column types.
+ * engine's own row count where it states one, its warnings, its declared column types and its documents' texts.
  */
 interface Answered {
   readonly rows?: readonly Record<string, unknown>[];
@@ -79,15 +79,19 @@ interface Answered {
   readonly executionTime?: number;
   readonly warnings?: readonly Warning[];
   readonly columnTypes?: Readonly<Record<string, string>>;
+  readonly jsonTexts?: readonly JsonCellText[];
   /** Each result a unit of several statements answers, in order, in place of the one its other members state. */
   readonly resultSets?: readonly Answered[];
 }
 
 /** One result of `answered`'s rows, each row's cells in the order of its fields. */
-function resultOf({ rows = [], fields = [], rowCount, columnTypes = {} }: Answered): ExecuteAnswer["results"][number] {
+function resultOf(answered: Answered): ExecuteAnswer["results"][number] {
+  const { rows = [], fields = [], rowCount, columnTypes = {}, jsonTexts } = answered;
   const cells = rows.map((row) => fields.map((field) => row[field]));
   let at = 0;
   return {
+    // The texts, only where the answer has them.
+    ...(jsonTexts === undefined ? {} : { jsonTexts }),
     columns: fields.map((name) => (columnTypes[name] === undefined ? { name } : { name, type: columnTypes[name] })),
     ...(rowCount === undefined ? {} : { rowCount }),
     next: (limit) => {
@@ -528,6 +532,34 @@ describe("POST /api/db/multi-query", () => {
 
     expect(data.warnings).toEqual([{ message: "second" }]);
     expect(data.columnTypes).toEqual({ total: "BIGINT" });
+  });
+
+  test("the main result carries the texts of the documents it shows, once, and no statement's entry carries any", async () => {
+    const textOf = (n: string) => [{ row: 0, column: 0, text: `{"n": ${n}}` }];
+    const documentOf = (n: string): Answered => ({ rows: [{ doc: { n } }], fields: ["doc"], jsonTexts: textOf(n) });
+    const run = async (sql: string) => {
+      const body = { connection: validConnection, sql };
+      const res = await POST(createMockRequest("/api/db/multi-query", { method: "POST", body }) as never);
+      return parseResponseJSON<{ jsonTexts?: unknown; statements: Array<{ jsonTexts?: unknown }> }>(res);
+    };
+
+    mockQuery.mockImplementationOnce(async () => documentOf("9007199254740993"));
+    mockQuery.mockImplementationOnce(async () => documentOf("9007199254740995"));
+    const both = await run("SELECT doc FROM a; SELECT doc FROM b");
+    expect(both.jsonTexts).toEqual(textOf("9007199254740995"));
+    expect(both.statements.map((statement) => "jsonTexts" in statement)).toEqual([false, false]);
+
+    // The last statement's rows are shown, so the texts of the first one's are no member of the main result.
+    mockQuery.mockImplementationOnce(async () => documentOf("9007199254740993"));
+    const first = await run("SELECT doc FROM a; SELECT id, name FROM b");
+    expect("jsonTexts" in first).toBe(false);
+
+    // A script that stops on an error shows the rows before it, and their texts.
+    mockQuery.mockImplementationOnce(async () => documentOf("9007199254740993"));
+    mockQuery.mockImplementationOnce(async () => {
+      throw new Error('relation "b" does not exist');
+    });
+    expect((await run("SELECT doc FROM a; SELECT doc FROM b")).jsonTexts).toEqual(textOf("9007199254740993"));
   });
 
   test("omits both channels when the engine reported neither", async () => {
@@ -1716,7 +1748,12 @@ const { logger } = await import("@/lib/logger");
  */
 describe("POST /api/db/multi-query: query events under governance", () => {
   const SUBJECT = "8d0f6a4e-2b1c-4f3a-9e7d-5c6b4a3f2e1d";
-  const governedSession = { role: "user", username: "alice@example.com", idpSubject: SUBJECT };
+  const governedSession = {
+    role: "user",
+    username: "alice@example.com",
+    idpSubject: SUBJECT,
+    idpIssuer: "https://idp.example.test",
+  };
   /** A governed record as `resolveServedConnection` hands it out under a read grant. */
   const governedConnection = {
     id: "seed:orders",
@@ -2042,6 +2079,26 @@ describe("POST /api/db/multi-query: the server's confirmation of a run", () => {
       expect(await parseResponseJSON(res)).toMatchObject({ code: "CONFIRMATION_REQUIRED" });
       nothingRan();
     });
+
+    test.each(["advisory", "required"])(
+      "a script that writes and asks as a result is answered 200 with the offer in %s mode, and its token runs it once",
+      async (mode) => {
+        process.env.LIBREDB_RUN_CONFIRMATION = mode;
+        const res = await run({ connection: validConnection, sql: SCRIPT, confirmation: "ask-as-result" });
+        expect(res.status).toBe(200);
+        const body = await parseResponseJSON<{ outcome: string; confirmation: { token: unknown } }>(res);
+        const { token } = body.confirmation;
+        expect(typeof token).toBe("string");
+        expect(body.outcome).toBe("confirmation-required");
+        nothingRan();
+        const confirmed = { connection: validConnection, sql: SCRIPT, confirmation: { token } };
+        expect((await run(confirmed)).status).toBe(200);
+        expect(mockQuery).toHaveBeenCalledTimes(2);
+        const again = await run(confirmed);
+        expect(again.status).toBe(400);
+        expect(await parseResponseJSON(again)).toMatchObject({ code: "CONFIRMATION_INVALID" });
+      },
+    );
 
     test("a malformed field is refused before anything is built", async () => {
       const res = await run({ connection: validConnection, sql: SCRIPT, confirmation: ["ask"] });

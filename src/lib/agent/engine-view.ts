@@ -2,8 +2,8 @@
  * What an agent run reads of its engine's declarations: the object model its grounding walks, the language its prose
  * names, and the noun its inventory rows go by, for any engine the server serves.
  *
- * What a provider package's engine states is its admitted declaration, read here from the record's package
- * (`servedPackage`), and the explain and foreign key answers the capabilities provider-meta composes for the browser
+ * What a provider package's engine states is its admitted declaration, read here from the record
+ * (`EngineRecord.declaration`), and the explain and foreign key answers the capabilities provider-meta composes for the browser
  * from the engine's record (`recordCapabilities` in src/lib/db/client-capabilities.ts), whose name guards it shares, so
  * the view and provider-meta give one answer for each. Every member of the view but one is one
  * `ProviderCapabilities` or `ProviderLabels` states, under the same type; the one is `addressSpelling`, which only a
@@ -20,6 +20,7 @@ import {
   type EngineDeclaration,
   type PresentationLabels,
 } from "@libredb/provider-sdk/manifest";
+import { admitted } from "@/lib/db/admitted";
 import { heldQueryLanguage, recordCapabilities } from "@/lib/db/client-capabilities";
 import type { ObjectModelView } from "@/lib/db/object-kinds";
 import { type EngineRecord, servedPackage } from "@/lib/db/server-catalog";
@@ -84,19 +85,12 @@ const OBJECT_NOUN: AgentEngineLabels = Object.freeze({ entityName: "Object", ent
  * the run's server pack instead, as its granted `writtenIn` (`planningEngine` in `investigation.ts`), and an engine
  * stating that language's data states no words among its SQL statement facts.
  *
- * @throws {Error} A host defect: when the record's package declares no engine of the record's id, when its query
+ * @throws {Error} A host defect: when its query
  * language is one Studio holds no tab type for, or when its model states more container levels than the tree draws, or when its model names an address name list its
  * completion table does not hold, each of which admission refuses.
  */
 export function agentEngineDeclarations(engine: EngineRecord): AgentEngineDeclarations {
-  const declaration: EngineDeclaration | undefined = servedPackage(engine).manifest.engines.find(
-    (declared) => declared.id === engine.id,
-  );
-  if (declaration === undefined) {
-    throw new Error(
-      `The provider package ${engine.source.name} serving the engine ${quoteTypeId(engine.id)} declares no engine of that id: a host defect.`,
-    );
-  }
+  const { declaration } = engine;
   const model = declaration.objects === undefined ? undefined : composeObjectModel(declaration.objects);
   const { supportsExplain, explainFormat, declaresForeignKeys } = recordCapabilities(
     engine,
@@ -127,16 +121,12 @@ function addressSpellingOf(engine: EngineRecord, declaration: EngineDeclaration)
   const name = declaration.objects?.addressNameList;
   if (name === undefined) return undefined;
   const table = declaration.editor.language.completionData;
-  const list =
-    table === undefined
-      ? undefined
-      : composeCompletionData(table).nameLists.find((candidate) => candidate.name === name);
-  if (list === undefined) {
-    throw new Error(
-      `The engine ${quoteTypeId(engine.id)} names the address name list "${name}", which its completion table does not hold and admission refuses: a host defect.`,
-    );
-  }
-  return list;
+  const lists = table === undefined ? [] : composeCompletionData(table).nameLists;
+  return admitted(
+    lists.find((candidate) => candidate.name === name),
+    "address-list-undeclared",
+    `The engine ${quoteTypeId(engine.id)}'s address name list ${JSON.stringify(name)}`,
+  );
 }
 
 /**

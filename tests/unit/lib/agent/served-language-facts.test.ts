@@ -16,8 +16,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import ts from "typescript";
-import { parseGrantRegister, type RegisterGrants, type RegisterRow } from "@libredb/grant-register";
+import ts from "@typescript/typescript6";
+import { parseGrantRegister, type RegisterGrants, type RegisterRow } from "@/lib/grant-register";
 import type { StatementLanguageData } from "@libredb/provider-sdk/manifest";
 import {
   AGENT_REQUIREMENT_ENGINES,
@@ -42,7 +42,7 @@ import { runHeaderRefusal } from "@/lib/agent/run-ledger-ids";
 import { AGENT_WORKFLOW_PRESENTS_ANSWER, type AgentRunWorkflowType } from "@/lib/agent/types";
 import { OPERATIONS_VARIANT } from "@/lib/agent/workflow-tool-sets";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import {
   AgentLanguageCatalogBootUnfinishedError,
   AgentLanguageCompositionOrderError,
@@ -288,11 +288,7 @@ describe("the server's client facts of a statement language", () => {
     // registry instead, which holds every language the installed catalog grants.
     const BROWSER_COMPOSITION: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
       "src/lib/agent/languages/client": new Set(["languageClientPack", "projectClientPacks"]),
-      "src/lib/agent/agent-manifest": new Set([
-        "AGENT_LANGUAGE_COPY",
-        "AGENT_WORKFLOW_VARIANTS",
-        "AGENT_PLAN_ESTIMATE_OPERATION",
-      ]),
+      "src/lib/agent/agent-manifest": new Set(["AGENT_PLAN_ESTIMATE_OPERATION"]),
     });
     // The modules of the browser's tier that read it (client-import-boundary.test.ts's entries), and the consent card,
     // which keys its hand-over chips by every module language through `projectClientPacks`.
@@ -360,10 +356,10 @@ describe("the server's client facts of a statement language", () => {
     const importers = [...new Set(reads.map((read) => read.slice(0, read.indexOf(":"))))].sort();
     expect(importers).toEqual(BROWSER_READERS);
 
-    // The guard finds a planted read: the copy table imported into the run loop.
+    // The guard finds a planted read: the plan-estimate table imported into the run loop.
     const investigation = "src/lib/agent/investigation.ts";
-    const planted = `import { AGENT_LANGUAGE_COPY } from "./agent-manifest";\n${readFileSync(path.join(ROOT, investigation), "utf8")}`;
-    expect(readsIn(investigation, planted)).toEqual([`${investigation}: AGENT_LANGUAGE_COPY`]);
+    const planted = `import { AGENT_PLAN_ESTIMATE_OPERATION } from "./agent-manifest";\n${readFileSync(path.join(ROOT, investigation), "utf8")}`;
+    expect(readsIn(investigation, planted)).toEqual([`${investigation}: AGENT_PLAN_ESTIMATE_OPERATION`]);
     expect(readsIn(investigation, `export * from "@/lib/agent/languages/client";\n`)).toEqual([
       `${investigation}: export *`,
     ]);

@@ -1,7 +1,6 @@
 import { REFUSED_LOOPBACK_PORT } from "@libredb/provider-sdk/testing";
 import { expect, type Locator, type Page, test } from "@playwright/test";
 import { ApiErrorCode } from "../src/lib/api/error-codes";
-import { plaintextSecretRefusal } from "../src/lib/db/http/endpoint";
 import { openConnectionDialog } from "./helpers/connection-dialog";
 
 /**
@@ -18,7 +17,7 @@ import { openConnectionDialog } from "./helpers/connection-dialog";
  * so each word it expects is a literal copied from the package, its source named beside it.
  */
 
-/** The engine's name and the dialog's words for its fields: packages/provider-spark/libredb-provider.json. */
+/** The engine's name and the dialog's words for its fields: libredb-studio-plugins/providers/spark/libredb-provider.json. */
 const SPARK_DIALOG = Object.freeze({
   label: "Apache Spark",
   hostHint:
@@ -27,14 +26,14 @@ const SPARK_DIALOG = Object.freeze({
   namespacePlaceholder: "catalog default",
 });
 
-/** The field refusals: `SPARK_FIELD_SENTENCES` in packages/provider-spark/src/connection-options.ts. */
+/** The field refusals: `SPARK_FIELD_SENTENCES` in libredb-studio-plugins/providers/spark/src/connection-options.ts. */
 const SPARK_FIELD_SENTENCES = Object.freeze({
   catalogFormat: "Catalog takes one catalog name without dots, as spark.sql.catalog.<name> names it. Nothing was sent.",
   namespaceFormat:
     "Namespace takes a Spark SQL namespace: parts joined by dots, each a letter or _ followed by letters, digits or _, or written in backticks with a backtick doubled; at most 8 parts. Nothing was sent.",
 });
 
-/** The failures: `SPARK_ERROR_SENTENCES` in packages/provider-spark/src/errors.ts. */
+/** The failures: `SPARK_ERROR_SENTENCES` in libredb-studio-plugins/providers/spark/src/errors.ts. */
 const SPARK_ERROR_SENTENCES = Object.freeze({
   notConnected: (host: string, port: number) =>
     `No Spark Connect server answered at ${host}:${port}. Start it with sbin/start-connect-server.sh, or check Host and Port (15002 by default).`,
@@ -162,14 +161,9 @@ test.describe("Apache Spark in the connection dialog", () => {
     await dialog.locator("#host").fill("spark.example.internal");
     await dialog.locator("#password").fill("e2e-test-value");
     await dialog.getByRole("button", { name: "Test Connection" }).click();
-    const sentence = plaintextSecretRefusal({
-      host: "spark.example.internal",
-      tunnelled: false,
-      tls: false,
-      hasSecret: true,
-      secretLabel: "token",
-    });
-    await expect(dialog.getByText(sentence ?? "")).toBeVisible({ timeout: 15000 });
+    const sentence =
+      "This connection would send its token without TLS to a host that is not this machine, where anyone on the path can read it. Choose an SSL mode under SSL / TLS, connect through an SSH tunnel, or, if authentication is off on this server, clear the token.";
+    await expect(dialog.getByText(sentence)).toBeVisible({ timeout: 15000 });
   });
 
   test("6. a port nothing listens on answers the not-connected sentence from the real route", async ({ page }) => {

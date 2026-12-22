@@ -25,10 +25,10 @@ import { composeDeclaredLanguages, declaredClientPack } from "@/lib/agent/langua
 import { composeDeclaredClientPack, offeredDeclaredReadings } from "@/lib/agent/languages/declared-client";
 import { composeDeclaredServerPack } from "@/lib/agent/languages/declared-server";
 import { composeDeclaredAdmission } from "@/lib/db/operations/declared-language-read";
-import { AGENT_EVIDENCE_EVENTS, AGENT_PACK_SHORTFALL_SENTENCES } from "@/lib/agent/languages/client";
+import { AGENT_PACK_SHORTFALL_SENTENCES } from "@/lib/agent/languages/client";
 import type { AgentDeclaredShortfall, AgentGoalShortfall } from "@/lib/agent/goal-verifier";
 import { languageToolArms } from "@/lib/agent/languages/index";
-import type { AgentLanguageClientPack, AgentPackEvidenceEvent, AgentPackShortfall } from "@/lib/agent/languages/pack";
+import type { AgentLanguageClientPack, AgentPackShortfall } from "@/lib/agent/languages/pack";
 import { LANGUAGE_READING_REFUSAL_TEXT } from "@/lib/agent/languages/refusals";
 import { SQL_STATEMENT_CARD } from "@/lib/agent/languages/sql/recommendation";
 import { LANGUAGE_BASE_DEFINITIONS, languageServer, workflowToolRules } from "@/lib/agent/languages/server";
@@ -38,7 +38,7 @@ import {
   AGENT_TOOL_DEFINITIONS,
   type AgentDeclaredToolName,
   type AgentToolName,
-  agentToolDefinition,
+  selectAgentTools,
 } from "@/lib/agent/tools";
 import type { AgentRunEvent, AgentRunWorkflowType } from "@/lib/agent/types";
 import { createCanonicalOperationRegistry, isStatementReadOperation } from "@/lib/db/operations/descriptors";
@@ -70,15 +70,17 @@ describe("the tools a run is offered", () => {
     for (const language of LANGUAGES) {
       const arms: Partial<Record<Exclude<AgentToolName, AgentDeclaredToolName>, { readonly inputSchema: unknown }>> =
         languageToolArms()[language];
-      for (const { workflow, variant } of variantsOf(language)) {
-        for (const tool of variant.tools) {
+      for (const { workflow } of variantsOf(language)) {
+        for (const { name: tool, inputSchema } of selectAgentTools({
+          mode: "agent",
+          workflowType: workflow,
+          statementLanguage: language,
+        })) {
           // A declared reading's tool has no arm: it is executed by declared-execution.ts.
           const arm = Object.hasOwn(arms, tool) ? arms[tool as keyof typeof arms] : undefined;
           if (arm === undefined) continue;
           checked += 1;
-          expect(arm.inputSchema, `${language} ${workflow} ${tool}`).toBe(
-            agentToolDefinition(language, workflow, tool).inputSchema,
-          );
+          expect(arm.inputSchema, `${language} ${workflow} ${tool}`).toBe(inputSchema);
         }
       }
     }
@@ -248,16 +250,12 @@ describe("the SDK's names of Studio's own agent", () => {
     );
     // Core keeps no list of its own event kinds or shortfalls at run time, only their unions: the unions are held
     // equal here at typecheck, and at run time each SDK name is none of a pack's and named once.
-    const eventKinds: SameNames<
-      (typeof AGENT_STUDIO_EVENT_KINDS)[number],
-      Exclude<AgentRunEvent["kind"], AgentPackEvidenceEvent["kind"]>
-    > = true;
+    const eventKinds: SameNames<(typeof AGENT_STUDIO_EVENT_KINDS)[number], AgentRunEvent["kind"]> = true;
     const shortfalls: SameNames<
       (typeof AGENT_STUDIO_SHORTFALLS)[number],
       Exclude<AgentGoalShortfall, AgentPackShortfall | AgentDeclaredShortfall>
     > = true;
     expect([eventKinds, shortfalls]).toEqual([true, true]);
-    for (const kind of AGENT_STUDIO_EVENT_KINDS) expect(Object.hasOwn(AGENT_EVIDENCE_EVENTS, kind), kind).toBe(false);
     for (const id of AGENT_STUDIO_SHORTFALLS) expect(Object.hasOwn(AGENT_PACK_SHORTFALL_SENTENCES, id), id).toBe(false);
     for (const list of [
       AGENT_STUDIO_TOOL_NAMES,

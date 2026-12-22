@@ -13,10 +13,8 @@ function statementReadsSql(type: string | undefined): boolean {
 
 /** The grammar the connection's statement reads under: the engine's own when it declares one, else the default. */
 function grammarFor(type: string | undefined): SqlGrammar {
-  if (type === undefined) return resolveSqlGrammar();
-  const engine = serverEngine(type);
-  if (engine.kind === "served") return engine.engine.statementGrammar ?? resolveSqlGrammar();
-  return resolveSqlGrammar();
+  const engine = type === undefined ? undefined : serverEngine(type);
+  return (engine?.kind === "served" ? engine.engine.statementGrammar : undefined) ?? resolveSqlGrammar();
 }
 
 /**

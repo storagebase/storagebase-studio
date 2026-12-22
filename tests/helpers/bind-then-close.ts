@@ -29,7 +29,7 @@
  * fixed port cannot stand in there, because the session must first reach a listener). Both forms are reviewed by
  * hand.
  */
-import ts from "typescript";
+import ts from "@typescript/typescript6";
 import { matchesAny } from "./repo-text-scope";
 
 export interface BindThenCloseFinding {
@@ -54,11 +54,16 @@ const SCRIPT_KINDS: Readonly<Record<string, ts.ScriptKind>> = {
   ".jsx": ts.ScriptKind.JSX,
 };
 
-/** The files the guard reads: code under the test directories of the repository, its packages and its extension. */
-export const inBindThenCloseScope = (() => {
-  const directories = matchesAny(["tests/**", "e2e/**", "packages/*/tests/**", "vscode-extension/test/**"]);
-  return (path: string): boolean => directories(path) && scriptKind(path) !== null;
-})();
+/**
+ * The files the guard reads: code under the test directories of the repository and of its extension. The SDK's and the
+ * provider packages' tests are the plugins repository's, whose own guard reads them.
+ */
+const SCOPE_DIRECTORIES = matchesAny(["tests/**", "e2e/**", "vscode-extension/test/**"]);
+
+/** Whether the guard reads `path`, a repository-relative path. */
+export function inBindThenCloseScope(path: string): boolean {
+  return SCOPE_DIRECTORIES(path) && scriptKind(path) !== null;
+}
 
 function scriptKind(path: string): ts.ScriptKind | null {
   const match = /\.[a-z]+$/.exec(path);

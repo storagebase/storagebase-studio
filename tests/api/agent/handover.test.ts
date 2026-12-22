@@ -22,6 +22,7 @@
  */
 
 import { describe, test, expect, mock, beforeEach, afterEach, spyOn, beforeAll, afterAll } from "bun:test";
+import { sessionPrincipal } from "@/lib/session-principal";
 import { randomUUID } from "node:crypto";
 import { configureAgentModel, restoreAgentModel } from "../../helpers/agent-model-env";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
@@ -54,6 +55,7 @@ import * as realAuth from "@/lib/auth";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
 import { servedResolveOver } from "../../helpers/served-resolve";
+import { connectionIdentity } from "@/lib/agent/context-snapshot";
 import {
   AGENT_PACKAGE_ENGINES,
   AGENT_PACKAGE_LANGUAGE,
@@ -70,7 +72,10 @@ afterAll(forgetHostCore);
 const ANSWER_SQL = "SELECT region, SUM(net_total) AS net_total FROM orders GROUP BY region";
 
 const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "user", username: "ada" }),
+  async (): Promise<{ role: string; username: string; idpSubject?: string; idpIssuer?: string } | null> => ({
+    role: "user",
+    username: "ada",
+  }),
 );
 
 function answerEvent(overrides: Record<string, unknown> = {}) {
@@ -90,14 +95,17 @@ function answerEvent(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function fakeRun(events: unknown[] = [answerEvent()]) {
+function fakeRun(
+  events: unknown[] = [answerEvent()],
+  actor: { sessionId: string; username?: string; role: string } = { sessionId: "ada", role: "user" },
+) {
   return {
     runId: "arun_1",
     mode: "agent",
     workflowType: "data-analysis",
     status: "succeeded",
     autoExecute: true,
-    actor: { sessionId: "ada", role: "user" },
+    actor,
     connectionId: "seed:sales",
     objective: "which region sells most",
     events: [{ kind: "run-started", atMs: 1, mode: "agent" }, ...events],
@@ -135,6 +143,18 @@ const mockResolveConnection = mock(
 // The factory's opener of a read-only statement session, recorded and handed on to the real one.
 const mockOpenStatements = mock(realFactory.getOrCreateReadOnlyStatementSession);
 
+// One stand-in class for every install, so a module that extends it at its first load (the run's connection identity
+// refusal) is still answered by the route as the refusal it is after a later install.
+class StandInSeedConnectionError extends Error {
+  constructor(
+    message: string,
+    public statusCode: number,
+  ) {
+    super(message);
+    this.name = "SeedConnectionError";
+  }
+}
+
 function installMocks(): void {
   mock.module("@/lib/auth", () => ({
     ...realAuth,
@@ -151,15 +171,7 @@ function installMocks(): void {
   }));
   mock.module("@/lib/seed/resolve-connection", () => ({
     resolveServedConnection: servedResolveOver(mockResolveConnection),
-    SeedConnectionError: class SeedConnectionError extends Error {
-      constructor(
-        message: string,
-        public statusCode: number,
-      ) {
-        super(message);
-        this.name = "SeedConnectionError";
-      }
-    },
+    SeedConnectionError: StandInSeedConnectionError,
   }));
   mock.module("@/lib/db/factory", () => ({ ...realFactory, getOrCreateReadOnlyStatementSession: mockOpenStatements }));
 }
@@ -167,6 +179,7 @@ function installMocks(): void {
 installMocks();
 
 const { POST } = await import("@/app/api/agent/runs/[runId]/handover/route");
+const { CONNECTION_CHANGED_MESSAGE } = await import("@/lib/agent/run-connection-identity");
 
 function params(runId = "arun_1") {
   return { params: Promise.resolve({ runId }) };
@@ -277,6 +290,33 @@ describe("POST /api/agent/runs/[runId]/handover", () => {
     const res = await POST(request(), params());
 
     expect(res.status).toBe(404);
+    expect(mockOpenStatements).not.toHaveBeenCalled();
+  });
+
+  test("the owner's subject replays it, and the connection is resolved under its display name and subject", async () => {
+    const identity = { username: "chef", idpSubject: "s-1", idpIssuer: "https://idp.example.test" };
+    const actor = { sessionId: sessionPrincipal(identity), username: "chef", role: "user" };
+    runs.set("arun_1", fakeRun([answerEvent()], actor));
+    mockGetSession.mockResolvedValue({ role: "user", ...identity });
+
+    await POST(request(), params());
+
+    expect(mockResolveConnection).toHaveBeenCalledWith({ connectionId: "seed:sales" }, { role: "user", ...identity });
+  });
+
+  test("hand-over of an own: run whose connection changed answers 409 and replays nothing", async () => {
+    const started = { id: "own:c1", name: "Mine", type: "libredb", host: "a.example", user: "reader" };
+    const fields = servedEngineRecord("libredb").connection.agentIdentityFields;
+    runs.set("arun_1", {
+      ...fakeRun(),
+      connectionId: "own:c1",
+      connectionIdentity: connectionIdentity(started as never, fields),
+    } as ReturnType<typeof fakeRun>);
+    mockResolveConnection.mockResolvedValueOnce({ ...started, host: "b.example" } as typeof SEED_CONNECTION);
+
+    const response = await POST(request(), params());
+
+    expect([response.status, (await response.json()).error]).toEqual([409, CONNECTION_CHANGED_MESSAGE]);
     expect(mockOpenStatements).not.toHaveBeenCalled();
   });
 

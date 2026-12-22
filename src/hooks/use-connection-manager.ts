@@ -27,8 +27,11 @@ import {
   connectionAllowed,
   connectionsUnderPolicy,
   CUSTOM_CONNECTIONS_ALLOWED,
+  OWN_CONNECTIONS_PENDING,
+  ownConnectionsKnownOf,
   readConnectionPolicy,
   type ConnectionPolicy,
+  type OwnConnectionsKnown,
 } from "@/lib/connection-policy";
 import {
   NO_SERVED_SEEDS,
@@ -193,6 +196,8 @@ export function useConnectionManager(storageReady = false) {
    * the user's storage, so they come back if the operator switches custom connections on again.
    */
   const [policy, setPolicy] = useState<ConnectionPolicy>(CUSTOM_CONNECTIONS_ALLOWED);
+  /** What the policy read said of the user's own connections: `pending` until the first read settles. */
+  const [ownConnections, setOwnConnections] = useState<OwnConnectionsKnown>(OWN_CONNECTIONS_PENDING);
   /**
    * Whether the managed route last answered 503 GOVERNANCE_UNAVAILABLE: under governance the server
    * could not serve the connections an administrator granted, which is an outage and never an empty
@@ -925,6 +930,7 @@ export function useConnectionManager(storageReady = false) {
       currentPolicy = await readConnectionPolicy();
       if (cancelled) return;
       setPolicy(currentPolicy);
+      setOwnConnections(ownConnectionsKnownOf(currentPolicy));
 
       // Fetch managed (seed) connections
       let managedMerged = false;
@@ -1044,6 +1050,11 @@ export function useConnectionManager(storageReady = false) {
     governance: policy.governance === true,
     /** What the query log records of each statement under governance; the editor says so when it is `full`. */
     statementCapture: policy.statementCapture,
+    /**
+     * Whether Agent, Plan and MCP may use a connection this user keeps in the server's storage, and what keeps
+     * them off: `pending` until the first policy read settles, `unread` when it could not be read.
+     */
+    ownConnections,
     /** Whether governance could not serve the granted connections at the last read; the refresh keeps trying. */
     connectionAccessUnavailable,
     /** The built-in samples whose copy failed, each with the reason the sidebar shows; never connections. */

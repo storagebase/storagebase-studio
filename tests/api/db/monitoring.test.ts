@@ -581,10 +581,11 @@ describe("POST /api/db/monitoring", () => {
       // A governed session always carries its identity provider subject, which names the owner of
       // the provider the request runs on (docs/GOVERNANCE.md#per-user-providers).
       mockGetSession.mockImplementation(
-        async (): Promise<{ role: string; username: string; idpSubject?: string } | null> => ({
+        async (): Promise<{ role: string; username: string; idpSubject?: string; idpIssuer?: string } | null> => ({
           role: "admin",
           username: "admin",
           idpSubject: "sub-admin",
+          idpIssuer: "https://idp.example.test",
         }),
       );
       const res = await POST(
@@ -673,7 +674,7 @@ describe("POST /api/db/monitoring: options that are not an object", () => {
 /**
  * What the monitoring route answered at the provider's members before it read the panels through monitoring.panel, which
  * the host core keeps. The route reads the declared panels through `readDeclaredPanels` over the host core's panel
- * calls, a failure of every panel mapped through `mapDatabaseError` for the provider's type, as
+ * calls, a failure of every panel mapped for the provider's type, as
  * the deleted base provider's monitoring read did, and never calls the provider's `getMonitoringData`. So each pin holds
  * the panel members' calls and answers.
  */

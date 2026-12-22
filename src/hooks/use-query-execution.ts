@@ -17,6 +17,7 @@ import { hasLoneCarriageReturnInLineComment, hasUnterminatedSpan } from "@/lib/s
 import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
 import { shouldRefreshSchema } from "@/lib/query-generators";
 import { ApiErrorCode } from "@/lib/api/error-codes";
+import { ASK_AS_RESULT, isConfirmationOutcome, isRunConfirmationResult } from "@/lib/api/run-confirmation-result";
 import { logger } from "@/lib/logger";
 import {
   CONFIRMATION_REFUSED_TITLE,
@@ -26,6 +27,7 @@ import {
 } from "@/lib/confirmation-connection";
 import { newLocalId } from "@/lib/ids";
 import { appendResultPage } from "@/lib/results/append-page";
+import { keepJsonTexts } from "@/lib/results/json-texts";
 import { classifySelectPrefix } from "@/lib/sql/select-prefix";
 import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
 import { sandboxRefusal } from "@/lib/editor/sandbox-refusal";
@@ -41,7 +43,6 @@ export interface QueryExecutionOptions {
   catalog?: string;
   limit?: number;
   offset?: number;
-  unlimited?: boolean;
   skipSafety?: boolean;
   /**
    * Values for the statement's positional placeholders, bound by the driver
@@ -58,18 +59,18 @@ export interface QueryExecutionOptions {
    * Not called for a run that did not fail, nor for one that did not fail AT ALL: a run handed to
    * the safety dialog (which runs it on Proceed, through `proceedSafetyCheck`), a cancel, or a run a
    * newer one superseded. Those resolve `false` with no message, and a caller that keeps a dialog
-   * open on a failure must tell them apart by that: the import dialog closes for them, so the
-   * statement the safety dialog runs is never offered a second time.
+   * open on a failure must tell them apart by that: the Import and Test Data dialogs close for them
+   * (#1396, #3316), so the statement the safety dialog runs is never offered a second time.
    */
   onFailure?: (message: string) => void;
   /**
-   * The confirmation token the server issued for this statement in a 428 answer, sent as the run's
-   * `confirmation` in place of `"ask"`. Set by
-   * `forceExecuteQuery`, from Proceed, when the safety dialog it answers was opened by the server's 428.
+   * The confirmation token the server issued for this statement in its confirmation result, sent as the run's
+   * `confirmation` in place of the ask. Set by
+   * `forceExecuteQuery`, from Proceed, when the safety dialog it answers was opened by the server's ask.
    */
   confirmationToken?: string;
   /**
-   * What the person typed in the safety dialog (FND-5 slice 6c). Sent beside the token where the server's 428 asks for
+   * What the person typed in the safety dialog (FND-5 slice 6c). Sent beside the token where the server's ask asks for
    * a typed value, so the run is confirmed without a second dialog. Set by `forceExecuteQuery` from Proceed; never
    * kept after the run.
    */
@@ -373,7 +374,7 @@ export function useQueryExecution({
     readonly raisedOn: RaisedOn | null;
   } | null>(null);
   /**
-   * The server's confirmation token for the statement the safety dialog shows, when the server opened it (a 428 for a
+   * The server's confirmation token for the statement the safety dialog shows, when the server opened it (an ask for a
    * statement the local gate let through), so Proceed sends that token. Cleared whenever the dialog's statement
    * changes or the dialog closes, so a token never outlives the dialog it was issued for.
    */
@@ -417,11 +418,6 @@ export function useQueryExecution({
       ),
     [openSafetyCheck, activeConnection],
   );
-  const [unlimitedWarningOpen, setUnlimitedWarningOpen] = useState(false);
-  const [pendingUnlimitedQuery, setPendingUnlimitedQuery] = useState<{
-    query: string;
-    tabId: string;
-  } | null>(null);
   const [historyKey, setHistoryKey] = useState(0);
   const [bottomPanelMode, setBottomPanelMode] = useState<BottomPanelMode>("results");
 
@@ -550,8 +546,9 @@ export function useQueryExecution({
       //
       // And skipped for an engine whose confirmation reader is its package's (`confirmationReadByServer`): that reader
       // runs on the server only, so this editor's copy of the row cannot tell what the statement runs and would ask
-      // about every one. The run below carries `confirmation: "ask"`, and the server's answer is the verdict: its 428
-      // opens the safety dialog (typed or not) and its 400 `STATEMENT_REFUSED` is shown as a refused statement.
+      // about every one. The run below asks the server (`ASK_AS_RESULT`), and the server's answer is the verdict: its
+      // confirmation result opens the safety dialog (typed or not) and its 400 `STATEMENT_REFUSED` is shown as a refused
+      // statement.
       const skipSafety = executionOptions?.skipSafety ?? false;
       if (
         !skipSafety &&
@@ -565,7 +562,7 @@ export function useQueryExecution({
       ) {
         // The dialog asks what the server's verdict asks, read with this editor's copy of the connection's environment
         // (FND-5 slice 6c), so a write on a production connection costs one dialog. Where the copy disagrees with the
-        // server, the server's 428 rules: it is answered inside the run below.
+        // server, the server's ask rules: it is answered inside the run below.
         openSafetyCheck({
           query: queryToExecute,
           typedConfirmation: typedConfirmationFor(activeConnection.name, activeConnection.environment),
@@ -575,7 +572,7 @@ export function useQueryExecution({
       }
 
       // Options extraction
-      const { limit = DEFAULT_QUERY_LIMIT, offset = 0, unlimited = false, params } = executionOptions || {};
+      const { limit = DEFAULT_QUERY_LIMIT, offset = 0, params } = executionOptions || {};
 
       // isLoadingMore flag
       const isLoadMore = offset > 0;
@@ -837,10 +834,11 @@ export function useQueryExecution({
         // The two routes that hand the provider the run's queryId: one statement, and a script,
         // whose route binds it to each unit in turn.
         run.serverCancellable = queryEndpoint !== "/api/db/transaction";
-        // The run's `confirmation`: every run that is not an explain
-        // asks the server, which answers 428 with a token where its gate asks about the statement; a token the server
-        // issued for this statement confirms it. An explain is not classified, so it carries none.
-        const sendRun = (confirmation: "ask" | { token: string; typed?: string } | undefined) =>
+        // The run's `confirmation`: every run that is not an explain asks the server (`ASK_AS_RESULT`), which answers
+        // 200 with a confirmation result carrying a token where its gate asks about the statement, never a 4xx that the
+        // browser would log as a console error; a token the server issued for this statement confirms it. An explain is
+        // not classified, so it carries none.
+        const sendRun = (confirmation: typeof ASK_AS_RESULT | { token: string; typed?: string } | undefined) =>
           appFetch(queryEndpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -851,13 +849,13 @@ export function useQueryExecution({
               // without values must stay a request without a `params` key (#290).
               ...(params && { params }),
               ...(useTransaction
-                ? { action: "query", sql: queryToExecute, options: { limit, offset, unlimited } }
+                ? { action: "query", sql: queryToExecute, options: { limit, offset } }
                 : {
                     // The user's own statement, always: an explain run asks for a
                     // plan of it with `explain`, and the connected provider builds
                     // the EXPLAIN on the server (#574).
                     sql: queryToExecute,
-                    options: isExplain ? {} : { limit, offset, unlimited },
+                    options: isExplain ? {} : { limit, offset },
                     ...(isExplain && { explain: { mode: "analyze" } }),
                     queryId,
                   }),
@@ -865,9 +863,9 @@ export function useQueryExecution({
             }),
             signal: abortController.signal,
           });
-        const confirmationToken = executionOptions?.confirmationToken;
+        const issued = executionOptions?.confirmationToken;
         const mainQueryPromise = sendRun(
-          isExplain ? undefined : confirmationToken === undefined ? "ask" : { token: confirmationToken },
+          isExplain ? undefined : issued === undefined ? ASK_AS_RESULT : { token: issued },
         );
 
         // Run EXPLAIN in background for non-explain queries (one SELECT only, see
@@ -913,8 +911,11 @@ export function useQueryExecution({
         }
 
         let response = await mainQueryPromise;
+        // A 2xx answer's body, read once: the run's own answer, or the server's confirmation result.
+        let answered = response.ok ? await response.json() : undefined;
 
-        // THE SERVER ASKS (428): its gate asks about a statement this run did not confirm with a token.
+        // THE SERVER ASKS: its gate asks about a statement this run did not confirm with a token, answered as a 200
+        // confirmation result to the ask.
         //
         // Where it asks for a typed value (a production connection's name, or a row's own ask; FND-5 slice 6c), the run
         // is sent once more with the token and what the person typed: the value Proceed handed this run, or else the
@@ -929,33 +930,39 @@ export function useQueryExecution({
         // left it to the server because the engine's reader is its package's, the safety dialog opens for it, and its
         // Proceed sends the token.
         //
-        // A 428 to a request that carried a token, or a second 428, is a failure below.
-        if (response.status === 428 && confirmationToken === undefined) {
-          const asked = await response.clone().json();
-          const token: unknown = asked?.confirmation?.token;
-          if (asked?.code === ApiErrorCode.CONFIRMATION_REQUIRED && typeof token === "string") {
-            const typedAsk: unknown = asked.confirmation.typedConfirmation;
-            if (typeof typedAsk === "object" && typedAsk !== null) {
-              const typed =
-                executionOptions?.typedConfirmation ?? (await awaitTypedConfirmation(typedAsk as TypedConfirmation));
-              if (abortController.signal.aborted) {
-                throw new DOMException("The run was stopped while it waited for its typed confirmation.", "AbortError");
-              }
-              if (typed === undefined) {
-                if (isPlaygroundRun) await rollBackSandboxRun();
-                commitToTab((t) => ({ ...t, isExecuting: false, isLoadingMore: false }));
-                return false;
-              }
-              response = await sendRun({ token, typed });
-            } else if (skipSafety || isLoadMore || playgroundMode) {
-              response = await sendRun({ token });
-            } else {
+        // An ask to a request that carried a token (a 428, or a confirmation result) is a failure below.
+        if (isRunConfirmationResult(answered) && issued === undefined) {
+          const { token, typedConfirmation: typedAsk } = answered.confirmation;
+          if (typedAsk !== null) {
+            const typed = executionOptions?.typedConfirmation ?? (await awaitTypedConfirmation(typedAsk));
+            if (abortController.signal.aborted) {
+              throw new DOMException("The run was stopped while it waited for its typed confirmation.", "AbortError");
+            }
+            if (typed === undefined) {
+              if (isPlaygroundRun) await rollBackSandboxRun();
               commitToTab((t) => ({ ...t, isExecuting: false, isLoadingMore: false }));
-              openSafetyCheck({ query: queryToExecute, typedConfirmation: null, raisedOn: raisedOn(activeConnection) });
-              serverConfirmationRef.current = { query: queryToExecute, token };
               return false;
             }
+            response = await sendRun({ token, typed });
+          } else if (skipSafety || isLoadMore || playgroundMode) {
+            response = await sendRun({ token });
+          } else {
+            commitToTab((t) => ({ ...t, isExecuting: false, isLoadingMore: false }));
+            openSafetyCheck({ query: queryToExecute, typedConfirmation: null, raisedOn: raisedOn(activeConnection) });
+            serverConfirmationRef.current = { query: queryToExecute, token };
+            return false;
           }
+          answered = response.ok ? await response.json() : undefined;
+        }
+        // The server answers a confirmation result only to the ask, so one here answers a run that sent its token, or
+        // carries no token to send back: the statement did not run, and the run ends as a failure with the server's
+        // sentence.
+        if (isConfirmationOutcome(answered)) {
+          throw new Error(
+            typeof answered.message === "string"
+              ? answered.message
+              : "The server asked for a confirmation it gave no token for.",
+          );
         }
 
         const endTime = Date.now();
@@ -1019,7 +1026,7 @@ export function useQueryExecution({
           throw new Error(errorMessage);
         }
 
-        const resultData = await response.json();
+        const resultData: typeof answered = keepJsonTexts(answered);
 
         // Only add to history for new queries (not load more)
         if (!isLoadMore) {
@@ -1332,8 +1339,8 @@ export function useQueryExecution({
 
   // Force execute (bypass safety check): unified via skipSafety flag. `typed` is what the person typed in the dialog,
   // where it asked for a value. A dialog a waiting run opened hands that run the value, and the run goes on; one the
-  // server's typed-less 428 opened hands its token on, so the run is sent confirmed; one this editor's own gate opened
-  // asks the server, which may answer 428 with a token that `executeQuery` then sends, with `typed` where it asks for it.
+  // server's typed-less ask opened hands its token on, so the run is sent confirmed; one this editor's own gate opened
+  // asks the server, which may answer with a token that `executeQuery` then sends, with `typed` where it asks for it.
   // It runs on the connection open now, whichever that is: the dialog's Proceed reaches it only through
   // `proceedSafetyCheck`, which first holds the connection to the one the statement was confirmed for.
   const forceExecuteQuery = useCallback(
@@ -1422,7 +1429,7 @@ export function useQueryExecution({
           throw new Error(payload.error || "The hand-over could not be run");
         }
 
-        const result = payload.result;
+        const result = keepJsonTexts(payload.result);
         storage.addToHistory({
           id: newLocalId(),
           connectionId: activeConnection.id,
@@ -1580,16 +1587,6 @@ export function useQueryExecution({
     });
   }, [currentTab, executeQuery]);
 
-  // Unlimited query handler
-  const handleUnlimitedQuery = useCallback(() => {
-    if (!pendingUnlimitedQuery) return;
-
-    executeQuery(pendingUnlimitedQuery.query, pendingUnlimitedQuery.tabId, false, { unlimited: true });
-
-    setUnlimitedWarningOpen(false);
-    setPendingUnlimitedQuery(null);
-  }, [pendingUnlimitedQuery, executeQuery]);
-
   // Listen for execute-query custom events (from command palette etc.)
   useEffect(() => {
     const handleExecuteQueryEvent = (e: Event) => {
@@ -1609,14 +1606,9 @@ export function useQueryExecution({
     executeHandedOverStatement,
     cancelQuery,
     handleLoadMore,
-    handleUnlimitedQuery,
     safetyCheckQuery: safetyCheck?.query ?? null,
     safetyCheckTypedConfirmation: safetyCheck?.typedConfirmation,
     setSafetyCheckQuery,
-    unlimitedWarningOpen,
-    setUnlimitedWarningOpen,
-    pendingUnlimitedQuery,
-    setPendingUnlimitedQuery,
     historyKey,
     bottomPanelMode,
     setBottomPanelMode,

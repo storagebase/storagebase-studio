@@ -1,7 +1,9 @@
-import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
 import { AuthConfigError } from "@/lib/auth-errors";
 import { SignJWT, decodeProtectedHeader, decodeJwt, jwtVerify } from "jose";
 import { derivedSigningKey, getJwtSecret } from "@/lib/config/auth-env";
+import { resetOriginCheckWarnings } from "@/lib/api/origin-check";
+import { logger } from "@/lib/logger";
 import { resetSecurityConfigWarnings } from "@/lib/security/config";
 
 // ─── Mock openid-client before importing oidc.ts ────────────────────────────
@@ -12,12 +14,12 @@ const mockCalculatePKCECodeChallenge = mock(async () => "mock-code-challenge");
 const mockRandomState = mock(() => "mock-state-value");
 const mockRandomNonce = mock(() => "mock-nonce-value");
 const mockBuildAuthorizationUrl = mock(
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  // oxlint-disable-next-line no-unused-vars
   (_config: unknown, _params: Record<string, string>) =>
     new URL("https://provider.com/authorize?state=mock-state-value"),
 );
 const mockBuildEndSessionUrl = mock(
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  // oxlint-disable-next-line no-unused-vars
   (_config: unknown, _params: Record<string, string>) => new URL("https://provider.com/logout"),
 );
 const mockClaims = mock(() => ({ sub: "user-123", email: "user@test.com" }) as Record<string, unknown> | undefined);
@@ -55,6 +57,7 @@ const {
   resetDiscoveryCache,
   getPublicOrigin,
   readOidcPublicOrigin,
+  resetOidcOriginWarnings,
 } = await import("@/lib/oidc");
 import type { OIDCState } from "@/lib/oidc";
 
@@ -1034,13 +1037,16 @@ describe("getPublicOrigin", () => {
   // The env-isolation pattern of tests/unit/lib/api/request-scheme.test.ts for the
   // same flag: snapshot and restore TRUST_PROXY_HEADERS around each case, and clear
   // readTrustProxyHeaders()'s warn-once latch so every case observes a fresh process.
-  const MUTATED = ["TRUST_PROXY_HEADERS"] as const;
+  const MUTATED = ["TRUST_PROXY_HEADERS", "ALLOWED_ORIGINS"] as const;
   const envSnapshot: Record<string, string | undefined> = {};
 
   beforeEach(() => {
     for (const key of MUTATED) envSnapshot[key] = process.env[key];
     delete process.env.TRUST_PROXY_HEADERS;
+    delete process.env.ALLOWED_ORIGINS;
     resetSecurityConfigWarnings();
+    resetOriginCheckWarnings();
+    resetOidcOriginWarnings?.();
   });
 
   afterEach(() => {
@@ -1050,6 +1056,8 @@ describe("getPublicOrigin", () => {
       else process.env[key] = value;
     }
     resetSecurityConfigWarnings();
+    resetOriginCheckWarnings();
+    resetOidcOriginWarnings?.();
   });
 
   const forwardedRequest = (headers: Record<string, string> = {}) =>
@@ -1182,6 +1190,71 @@ describe("getPublicOrigin", () => {
         }),
       ),
     ).toBe("http://studio.example:3000");
+  });
+
+  test("warns once when ALLOWED_ORIGINS is set and x-forwarded-host is neither listed nor equal to Host", () => {
+    process.env.ALLOWED_ORIGINS = "https://studio.example.com";
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const req = forwardedRequest({
+        host: "internal:3000",
+        "x-forwarded-host": "other.example.com",
+        "x-forwarded-proto": "https",
+      });
+      expect(getPublicOrigin(req)).toBe("https://other.example.com");
+      expect(getPublicOrigin(req)).toBe("https://other.example.com");
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("OIDC_PUBLIC_URL");
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("does not warn when x-forwarded-host is listed in ALLOWED_ORIGINS", () => {
+    process.env.ALLOWED_ORIGINS = "https://app.libredb.org";
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const req = forwardedRequest({
+        host: "internal:3000",
+        "x-forwarded-host": "App.LibreDB.org",
+        "x-forwarded-proto": "https",
+      });
+      expect(getPublicOrigin(req)).toBe("https://app.libredb.org");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("does not warn when x-forwarded-host equals Host", () => {
+    process.env.ALLOWED_ORIGINS = "https://extra.example.com";
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const req = forwardedRequest({
+        host: "Studio.Example.com",
+        "x-forwarded-host": "studio.example.com",
+        "x-forwarded-proto": "https",
+      });
+      expect(getPublicOrigin(req)).toBe("https://studio.example.com");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("does not warn when ALLOWED_ORIGINS is unset", () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    try {
+      const req = forwardedRequest({
+        host: "internal:3000",
+        "x-forwarded-host": "other.example.com",
+        "x-forwarded-proto": "https",
+      });
+      expect(getPublicOrigin(req)).toBe("https://other.example.com");
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

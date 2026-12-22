@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { parseGrantRegister, type RegisterRow } from "@libredb/grant-register";
+import { parseGrantRegister, type RegisterRow } from "@/lib/grant-register";
 import {
   composeStatementLanguageData,
   type ProviderManifest,
@@ -65,12 +65,16 @@ const { GET, dynamic } = await import("@/app/api/engines/route");
 
 /** The grants of an engine the browser reads. */
 const CLIENT_GRANT_KEYS = [
+  "agentCredential",
+  "agentCredentialRequired",
   "agentExecution",
   "agentReadings",
   "confirmExemptForms",
   "connectionFieldClasses",
   "decidesAlone",
+  "exposable",
   "maskingExemptColumns",
+  "readRootsRequired",
   "readsSqlText",
   "reviewedGrammar",
   "sshTunnel",
@@ -101,6 +105,7 @@ const FORBIDDEN_KEYS = [
   "readsTrustMaterial",
   "connectBudgetMs",
   "requestsStatementLanguage",
+  "reviewedStatementGrammar",
 ];
 
 beforeEach(() => {

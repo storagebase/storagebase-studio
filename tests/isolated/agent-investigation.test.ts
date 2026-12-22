@@ -1,9 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import type { RegisterGrants } from "@libredb/grant-register";
-import { createLocalWorld } from "@workflow/world-local";
+import type { RegisterGrants } from "@/lib/grant-register";
 import { streamText, tool } from "ai";
 import { persistedRunFacts } from "@/lib/agent/agent-manifest";
 import { unreadStopAsksFor } from "@/lib/agent/models";
@@ -84,6 +80,7 @@ import {
   walkedEngineSessions,
 } from "../helpers/walked-package-engine";
 import { workflowAvailability } from "../helpers/bundled-agent-registry";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../helpers/local-world";
 
 /**
  * The investigation workflow (#329 T7b): the loop that turns one objective into a
@@ -189,12 +186,8 @@ function queryResult(overrides: Partial<QueryResult> = {}): QueryResult {
   return { rows: [{ id: 1 }], fields: ["id"], rowCount: 1, executionTime: 9, ...overrides };
 }
 
-const dataDirs: string[] = [];
-
 function freshDataDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-investigation-"));
-  dataDirs.push(dir);
-  return dir;
+  return ledgerFolder("agent-investigation-");
 }
 
 /**
@@ -318,7 +311,7 @@ function boot(dataDir: string, options: BootOptions = {}): Boot {
       return open();
     };
 
-  const store = new AgentRunStore({ world: createLocalWorld({ dataDir, recoverActiveRuns: false }) });
+  const store = new AgentRunStore({ world: localWorldAt(dataDir) });
   const tracker = new ExecutionBudgetTracker();
   const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 32 });
   // The deadline's clock reads its start, and every later reading is that start
@@ -490,9 +483,9 @@ beforeEach(() => {
   forgetHeldSnapshots();
 });
 
-afterEach(() => {
+afterEach(async () => {
   consoleSpy.mockRestore();
-  for (const dir of dataDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 // ─── the whole arc ──────────────────────────────────────────────────────────
@@ -6141,6 +6134,35 @@ describe("a run that would report an answer it never presented", () => {
   });
 });
 
+describe("a statement argument the model sends as an object", () => {
+  test("is refused before the database is reached, drafts no statement, and says which field did not match", async () => {
+    // The step identity reads an object argument through the language's canonicalize, which reads text only: the
+    // object stays the step's input, and the tool's own schema refuses it.
+    const b = boot(freshDataDir());
+    const run = await startRun(b, "agent", "data-analysis", false);
+    const script = scriptedModel(
+      callsTool("run_read_query", { sql: { select: "id", from: "orders" }, rationale: "the question, as an object" }),
+      answersProse("done"),
+      answersProse("done"),
+    );
+
+    await runInvestigation(run.runId, {
+      service: b.service,
+      model: await modelOver(script.fetch),
+      resources: b.resources,
+    });
+
+    const events = await eventsOf(b.store, run.runId);
+    const kinds = events.map((event) => event.kind);
+    expect(kinds).toContain("tool-refused");
+    expect(kinds).not.toContain("statement-drafted");
+    expect(kinds).not.toContain("tool-completed");
+    const told = JSON.stringify(script.turns[1]?.body.messages ?? []);
+    expect(told).toContain("The arguments did not match the shape this tool declares, so nothing was done.");
+    expect(told).toContain("sql: expected string, received object");
+  });
+});
+
 describe("the handover an answer records comes from the run's own setting", () => {
   /** Presents whatever result this run has already read, as a table. */
   const presentsTheRead =
@@ -7160,7 +7182,7 @@ describe("an openai run speaks the Responses API, statelessly", () => {
     expect(second?.input).toContainEqual(expect.objectContaining({ type: "function_call_output", call_id: "call_1" }));
   });
 
-  test("an effort the model does not take fails the turn with the SDK's own reason, not a run at another effort", async () => {
+  test("an effort the model does not take fails the turn before it is sent, with the efforts the model takes", async () => {
     const b = boot(freshDataDir());
     const run = await startRun(b, "planning");
     const script = scriptedModel(() => responsesTextStream("```sqlite\nSELECT 1\n```"));
@@ -7171,19 +7193,20 @@ describe("an openai run speaks the Responses API, statelessly", () => {
       resources: b.resources,
     });
 
-    // Raised as the configuration error it is, which the drive reports; the answer the SDK got
-    // at its own default effort is never read.
+    // Raised as the configuration error it is, which the drive reports, and asked of the SDK's
+    // table offline: the SDK itself would send the effort and leave the refusal to OpenAI.
     await expect(drive).rejects.toThrow(
-      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): gpt-6.1-sol only supports the following reasoning efforts: low, medium, high, xhigh, max.',
+      'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai): the model takes the reasoning efforts low, medium, high, xhigh, max.',
     );
     await expect(drive).rejects.toBeInstanceOf(LLMConfigError);
-    expect(script.turns).toHaveLength(1);
+    expect(script.turns).toHaveLength(0);
   });
 
   test("with no explicit effort a profile's quiet switch still reaches the openai kind, and a drop is raised", async () => {
     // `gemma4:12b` is measured needing quiet on its agent turns. Served under the openai kind it
-    // is not a model the SDK knows to reason, so the SDK drops the field, and that is raised
-    // rather than the turn running with the thinking its profile was measured needing off.
+    // is not a model the SDK knows to reason, so the SDK would drop the field; that is raised
+    // before the turn is sent, rather than the turn running with the thinking its profile was
+    // measured needing off.
     const b = boot(freshDataDir());
     const run = await startRun(b, "agent");
     const script = scriptedModel(() => responsesTextStream("nothing to add"));
@@ -7194,8 +7217,8 @@ describe("an openai run speaks the Responses API, statelessly", () => {
       resources: b.resources,
     });
 
-    await expect(drive).rejects.toThrow("The reasoning effort this model's profile asks for was refused");
-    expect(script.turns[0]?.body.store).toBe(false);
+    await expect(drive).rejects.toThrow('The reasoning effort "none" this model\'s profile asks for was refused');
+    expect(script.turns).toHaveLength(0);
   });
 });
 

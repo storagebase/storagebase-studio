@@ -1,7 +1,7 @@
 /**
  * Studio's two digest modules, src/lib/db/grammar-digest.ts and src/lib/db/language-digest.ts, are the door the server
  * catalog's composer reads the grant register's digests through, and the SDK computes them
- * (packages/provider-sdk/src/manifest/digests.ts), so the key command, Studio and a package author's own script answer
+ * (libredb-studio-plugins/sdk/src/manifest/digests.ts), so the key command, Studio and a package author's own script answer
  * one digest from one function. Each name either module exports is the SDK's own value.
  */
 import { describe, expect, test } from "bun:test";
@@ -18,14 +18,7 @@ function sameAsSdk(module: Readonly<Record<string, unknown>>): { name: string; s
 
 describe("Studio's digest modules", () => {
   test("Studio's grammar and language digest modules re-export the SDK's functions", () => {
-    expect(sameAsSdk(grammarDigest)).toEqual([
-      { name: "canonicalGrammarText", same: true },
-      { name: "grammarSha256", same: true },
-    ]);
-    expect(sameAsSdk(languageDigest)).toEqual([
-      { name: "canonicalLanguageDataText", same: true },
-      { name: "engineLanguageSha256", same: true },
-      { name: "languageDataSha256", same: true },
-    ]);
+    expect(sameAsSdk(grammarDigest)).toEqual([{ name: "grammarSha256", same: true }]);
+    expect(sameAsSdk(languageDigest)).toEqual([{ name: "engineLanguageSha256", same: true }]);
   });
 });

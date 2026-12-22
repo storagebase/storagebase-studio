@@ -60,6 +60,7 @@ import { useDismissOnOutsideClick } from "@/hooks/use-dismiss-on-outside-click";
 import type { ProviderCapabilities } from "@/lib/db/types";
 import { splitMaskedColumns } from "@/lib/db/masking-exemption";
 import { binaryCellsAsHex, jsonText } from "@/lib/export/json";
+import { exactJson } from "@/lib/results/json-texts";
 
 export interface CellChange {
   rowIndex: number;
@@ -407,7 +408,10 @@ export function ResultsGridView({
         const value = row[col];
         const shown =
           maskPattern && value !== null && value !== undefined ? maskValueByPattern(value, maskPattern) : value;
-        if (!foldFilterCase(String(shown ?? "")).includes(folded)) return false;
+        if (foldFilterCase(String(shown ?? "")).includes(folded)) continue;
+        // An array is drawn with the engine's own digits where it arrived with them, which its elements may not hold.
+        const drawn = Array.isArray(shown) ? exactJson(shown) : undefined;
+        if (drawn === undefined || !foldFilterCase(drawn).includes(folded)) return false;
       }
       return true;
     });
@@ -1036,7 +1040,7 @@ export function ResultsGridView({
    * order on screen (#1491). Same row objects in the same order, so `row.index` and
    * `row.original` mean what they did.
    */
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- maskedSortFns is the invalidation key, not an input.
+  // oxlint-disable-next-line react-hooks/exhaustive-deps -- maskedSortFns is the invalidation key, not an input.
   const tableData = useMemo(() => filteredRows.slice(), [filteredRows, maskedSortFns]);
 
   const table = useTable({
@@ -1092,7 +1096,7 @@ export function ResultsGridView({
   // render, so naming it would clear the selection on every render.
   useEffect(() => {
     table.resetCellSelection(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the rows, sorting and visibility are the triggers; see above.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the rows, sorting and visibility are the triggers; see above.
   }, [tableData, sorting, columnVisibility]);
 
   /*

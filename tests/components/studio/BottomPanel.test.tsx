@@ -16,7 +16,7 @@ let capturedResultsGridProps: Record<string, unknown> = {};
 
 mock.module("@/components/results-grid/ResultsGridView", () => ({
   ResultsGridView: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedResultsGridProps = props;
     // The grid throwing while it builds its columns, the way TanStack Table's production
@@ -30,7 +30,7 @@ let capturedVisualExplainProps: Record<string, unknown> = {};
 
 mock.module("@/components/VisualExplain", () => ({
   VisualExplain: ({ onLoadQuery, ...rest }: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedVisualExplainProps = { onLoadQuery, ...rest };
     return React.createElement(
@@ -51,7 +51,7 @@ mock.module("@/components/VisualExplain", () => ({
 
 mock.module("@/components/QueryHistory", () => ({
   QueryHistory: ({ onSelectQuery }: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     return React.createElement(
       "div",
@@ -71,7 +71,7 @@ mock.module("@/components/QueryHistory", () => ({
 
 mock.module("@/components/SavedQueries", () => ({
   SavedQueries: ({ onSelectQuery }: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     return React.createElement(
       "div",
@@ -99,7 +99,7 @@ const dataChartsRenders: Record<string, unknown>[] = [];
 
 mock.module("@/components/DataCharts", () => ({
   DataCharts: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedDataChartsProps = props;
     dataChartsRenders.push(props);
@@ -111,7 +111,7 @@ let capturedPivotTableProps: Record<string, unknown> = {};
 
 mock.module("@/components/PivotTable", () => ({
   PivotTable: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedPivotTableProps = props;
     const onLoadQuery = props.onLoadQuery as ((query: string) => void) | undefined;
@@ -139,16 +139,19 @@ const TYPE_THROWS = "__type_throws__";
 
 mock.module("@/components/DatabaseDocs", () => ({
   DatabaseDocs: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     if (throwsOnSchema(props.schema) || props.databaseType === TYPE_THROWS) throw new Error("");
     return React.createElement("div", { "data-testid": "databasedocs" }, "DatabaseDocs");
   },
 }));
 
+let capturedSchemaDiffProps: Record<string, unknown> = {};
+
 mock.module("@/components/SchemaDiff", () => ({
   SchemaDiff: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    capturedSchemaDiffProps = props;
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     if (throwsOnSchema(props.schema) || (props.connection as { type?: string } | null)?.type === TYPE_THROWS) {
       throw new Error("");
@@ -167,7 +170,7 @@ let capturedGraphViewProps: Record<string, unknown> = {};
 
 mock.module("@/components/results-graph/GraphView", () => ({
   GraphView: (props: Record<string, unknown>) => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedGraphViewProps = props;
     return React.createElement("div", { "data-testid": "graphview" }, "GraphView");
@@ -889,6 +892,13 @@ describe("BottomPanel", () => {
     const props = createDefaultProps({ mode: "schemadiff" });
     const { queryByTestId } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
     expect(queryByTestId("schemadiff")).not.toBeNull();
+  });
+
+  test("Diff tab forwards onOpenMigrationInEditor to SchemaDiff as onOpenInEditor", () => {
+    const onOpenMigrationInEditor = mock(() => {});
+    const props = createDefaultProps({ mode: "schemadiff", onOpenMigrationInEditor });
+    render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+    expect(capturedSchemaDiffProps.onOpenInEditor).toBe(onOpenMigrationInEditor);
   });
 
   test('Explain tab renders VisualExplain when mode="explain" even with result=null (real explain-run shape)', () => {

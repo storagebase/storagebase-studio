@@ -38,13 +38,13 @@ import type {
   AgentCatalogRows,
   AgentCatalogSelector,
   AgentPlanEstimate,
-  AgentProfileComposition,
   AgentStatisticsReading,
   CatalogRows,
   ComposedKindResolver,
 } from "@libredb/provider-sdk/agent";
 import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import type { ProfileTypePattern, SqlDialect } from "@libredb/provider-sdk/manifest";
+import { admitted } from "@/lib/db/admitted";
 import { grantedDialect, grantedOverlay } from "@/lib/db/granted-dialect";
 import { type EngineRecord, servedEngineRecord, servedEngines } from "@/lib/db/server-catalog";
 import { callCaptureBuilder, callPackageFunction, readPackagePlanSummary } from "@/lib/provider-host/package-functions";
@@ -53,6 +53,7 @@ import type {
   AgentLanguageGrounding,
   AgentLanguageServerPack,
   AgentPlanReading,
+  AgentServerProfileComposition,
 } from "./languages/pack";
 
 /** Each package engine's composed dialect, by its record. */
@@ -127,12 +128,7 @@ export function servedPackageDialects(): readonly AgentEngineServerDialect[] {
  * `"unverified"`, and a reading that leaves `costed` out is uncosted.
  */
 function composedDialect(engine: EngineRecord, declared: SqlDialect): AgentEngineServerDialect {
-  const writing = engine.sqlWriting;
-  if (writing === null) {
-    throw new Error(
-      `packageServerDialect: the engine ${engine.id} states a dialect beside no SQL writing: a host defect`,
-    );
-  }
+  const writing = admitted(engine.sqlWriting, "agent-dialect-without-sql-writing", `The engine ${engine.id}'s dialect`);
   const quoteLiteral = writing.escapeLiteral;
   const compose = (kind: AgentCatalogKind) => (selector: AgentCatalogSelector) =>
     callPackageFunction(engine, COMPOSER_SLOTS[kind], [selector, quoteLiteral]);
@@ -177,10 +173,11 @@ function composedDialect(engine: EngineRecord, declared: SqlDialect): AgentEngin
       ? null
       : (profile.uncountableType ??
         absentReading("engines[].agent.overlay.dialect.profileComposition.uncountableType"));
-  const profileComposition: AgentProfileComposition | "unsupported" =
+  const profileComposition: AgentServerProfileComposition | "unsupported" =
     profile === null
       ? "unsupported"
       : Object.freeze({
+          quoteIdentifier: writing.quoteIdentifier,
           shapeTests: Object.freeze({
             email: (quoted: string, likePattern: string) =>
               callPackageFunction(engine, "/agent/overlay/dialect/profileComposition/shapeTests/email", [

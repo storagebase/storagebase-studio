@@ -1,7 +1,7 @@
 /**
  * The census of a statement language some engine declares as data: the declared request form, read by the one
  * engine-neutral admission, the SDK's (`admitDeclaredRequest` in
- * packages/provider-sdk/src/manifest/declared-request-form.ts), and the provider's own reader, which reads every
+ * libredb-studio-plugins/sdk/src/manifest/declared-request-form.ts), and the provider's own reader, which reads every
  * request before it sends anything, must answer every request of a corpus alike, admitted or refused with the same code
  * and the same sentence. The form is the agent's admission and the reader is the provider's, so a form that drifted
  * from its reader would tell the model one thing and the engine another; the census names every such request instead.
@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { AgentRequestForm, ComposedAgentRequestForm, StatementLanguageData } from "@libredb/provider-sdk/manifest";
 import { admitDeclaredRequest, type DeclaredRequestRefusal } from "@libredb/provider-sdk/manifest";
-import { providerPackageDirectories } from "../../scripts/workspace-packages.mjs";
+import { bundledPackages } from "../../scripts/bundled-set.mjs";
 
 /** What a provider's reader answers for one request: admitted, or refused with a code and a sentence. */
 export type ProviderReading =
@@ -25,13 +25,11 @@ export type ProviderReading =
 export type ProviderReader = (text: string) => ProviderReading;
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "../..");
-/** The manifest's file name at a provider package's root. */
-const MANIFEST_FILE = "libredb-provider.json";
 
 /** An engine's declared statement language data, and the provider package that states it. */
 export interface ShippedStatementLanguage {
   readonly engine: string;
-  /** The provider package's directory, repository-relative. */
+  /** The provider package's directory, relative to the root read and in POSIX form. */
   readonly directory: string;
   readonly data: NonNullable<StatementLanguageData>;
 }
@@ -41,21 +39,22 @@ type StatedEngine = { id: string; statementLanguageData?: StatementLanguageData 
 
 /**
  * The statement language data every engine under `root` states, the engines that leave it out passed over: every
- * provider package (`providerPackageDirectories`) in directory order, each engine of its `libredb-provider.json` in the
- * manifest's order. A language a package states is read the day the package lands.
+ * bundled provider package (`bundledPackages`, scripts/bundled-set.mjs) in the list's order, each engine of its
+ * `libredb-provider.json` in the manifest's order. A language a package states is read the day the package is listed.
  *
- * @throws {Error} Naming the directory, for a provider package without its manifest; naming the file, for a manifest
- * whose `engines` is not an array.
+ * @throws {Error} With the bundled set's refusal; naming the directory, for a provider package without its manifest;
+ * naming the file, for a manifest whose `engines` is not an array.
  */
 export function shippedStatementLanguages(root: string = REPOSITORY_ROOT): ShippedStatementLanguage[] {
-  const packages = providerPackageDirectories(root).map((directory: string) => {
-    const file = `${directory}/${MANIFEST_FILE}`;
-    if (!existsSync(path.join(root, file))) {
+  const packages = bundledPackages(root).map(({ directory: absolute, manifestFile }) => {
+    const directory = path.relative(root, absolute).split(path.sep).join("/");
+    const file = path.relative(root, manifestFile).split(path.sep).join("/");
+    if (!existsSync(manifestFile)) {
       throw new Error(
-        `The provider package ${directory} has no ${MANIFEST_FILE}: a provider package states its manifest at ${file}.`,
+        `The provider package ${directory} has no ${path.basename(manifestFile)}: a provider package states its manifest at ${file}.`,
       );
     }
-    const { engines } = JSON.parse(readFileSync(path.join(root, file), "utf8")) as { engines: unknown };
+    const { engines } = JSON.parse(readFileSync(manifestFile, "utf8")) as { engines: unknown };
     if (!Array.isArray(engines)) throw new Error(`${file} has no engines array, so its engines cannot be read.`);
     return { directory, engines: engines as StatedEngine[] };
   });

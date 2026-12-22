@@ -58,66 +58,6 @@ const sampleColumns: ColumnSchema[] = [
 // generateTableQuery
 // ============================================================================
 
-describe("generateTableQuery with a declared preview projection (#786)", () => {
-  // A projection shaped like Db2's, written here so the generator's rule is pinned on its own, on DuckDB's dialect
-  // since Db2's move into its provider package.
-  const projected = makeCaps({
-    defaultPort: 50000,
-    identifierQuoting: "double",
-    previewProjection: {
-      rules: [
-        { type: "^BIGINT$", expression: "VARCHAR({column})" },
-        { type: "^(CLOB|BLOB)\\(", expression: null },
-        { type: "^XML$", expression: null },
-      ],
-      omittedNote: "The driver cannot read these types.",
-      unprojectedNote: "The column list is not loaded, so every column is read as it is.",
-    },
-  });
-  const columns: ColumnSchema[] = [
-    { name: "ID", type: "INTEGER", nullable: false, isPrimary: true },
-    { name: "C_BIG", type: "BIGINT", nullable: true, isPrimary: false },
-    { name: "C_CLOB", type: "CLOB(1048576)", nullable: true, isPrimary: false },
-    { name: 'odd"name', type: "XML", nullable: true, isPrimary: false },
-  ];
-
-  test("names every column, reads each through its rule, and says which were left out", () => {
-    expect(generateTableQuery(["APP", "ALLTYPES"], generatorEngine("postgres"), projected, columns)).toBe(
-      '-- Not read by this preview: "C_CLOB" CLOB(1048576), "odd\\"name" XML. The driver cannot read these types.\n' +
-        'SELECT "ID", VARCHAR("C_BIG") AS "C_BIG" FROM "APP"."ALLTYPES";',
-    );
-  });
-
-  test("a table whose every column reads as it is carries no comment", () => {
-    expect(generateTableQuery(["APP", "T"], generatorEngine("postgres"), projected, [columns[0]])).toBe(
-      'SELECT "ID" FROM "APP"."T";',
-    );
-  });
-
-  test("with no column list it reads every column, under the unprojected note", () => {
-    expect(generateTableQuery(["APP", "T"], generatorEngine("postgres"), projected)).toBe(
-      '-- The column list is not loaded, so every column is read as it is.\nSELECT * FROM "APP"."T";',
-    );
-    expect(generateTableQuery(["APP", "T"], generatorEngine("postgres"), projected, [])).toBe(
-      '-- The column list is not loaded, so every column is read as it is.\nSELECT * FROM "APP"."T";',
-    );
-  });
-
-  // The list IS loaded here, so the unprojected note would be false, and `SELECT *` would read
-  // exactly the columns the declaration says the driver cannot. The comment is the whole preview.
-  test("a table whose every column is left out names them and reads nothing", () => {
-    expect(generateTableQuery(["APP", "T"], generatorEngine("postgres"), projected, [columns[2], columns[3]])).toBe(
-      '-- Not read by this preview: "C_CLOB" CLOB(1048576), "odd\\"name" XML. The driver cannot read these types.',
-    );
-  });
-
-  test("an engine that declares no projection still previews with SELECT *", () => {
-    expect(generateTableQuery(["users"], generatorEngine("postgres"), makeCaps(), columns)).toBe(
-      "SELECT * FROM users;",
-    );
-  });
-});
-
 describe("generateTableQuery", () => {
   test("SQL (postgres/mysql/sqlite) carries no row bound of its own", () => {
     // #816: the preview cap travels as the `limit` EXECUTION OPTION, not as text. A
@@ -173,7 +113,7 @@ describe("generateTableQuery", () => {
   });
 
   // The LibreDB dialect's tree click and Scan Keys are its provider package's request functions since its move (#3182):
-  // packages/provider-libredb's generators test holds them.
+  // @libredb/provider-libredb's generators test holds them.
 });
 
 // ============================================================================
@@ -215,7 +155,7 @@ describe("generateSelectQuery: no constant predicate (#1410)", () => {
 });
 
 // The LibreDB dialect's Generate Command cheatsheet is its provider package's request function since its move (#3182):
-// packages/provider-libredb's generators test holds it.
+// @libredb/provider-libredb's generators test holds it.
 
 // ============================================================================
 
@@ -372,7 +312,7 @@ describe('containerNameSpelling "engine"', () => {
     expect(quoteObjectPath(["lake", "c1", "t"], BACKTICK, spelled)).toBe("`lake`.`c1`.`t`");
   });
 
-  // The probe of `engines[].objects.containerNameSpelling` in the isolation ratchet's STAMPED_MEMBERS: its none, null,
+  // The probe of `engines[].objects.containerNameSpelling` in the stamped members of the contract ratchet (libredb/libredb-studio-plugins#21 item 2): its none, null,
   // is itself a reading (every segment a raw name), so Studio writes another address under it.
   test("a container the engine spells itself is written as its parts, and one with no spelling is quoted whole", () => {
     const unspelled = makeCaps({ identifierQuoting: "backtick-always", containerLevels: LEVELS });
@@ -945,16 +885,5 @@ describe("the generated statement addresses an object by its path", () => {
   });
 });
 
-// ============================================================================
-// The four branches that must NOT be qualified, one test each (#789, Task 30)
-// ============================================================================
-
-describe("the dialects that address one key or collection, not a qualified name", () => {
-  test("requestAddress refuses a language whose requests carry no address of their own", () => {
-    expect(() => generators.requestAddress(["public", "users"], makeCaps({ queryLanguage: "sql" }))).toThrow(
-      "the sql language writes no request address",
-    );
-  });
-
-  // LibreDB's bare key is its provider package's request function since its move (#3182).
-});
+// The dialects that address one key or collection, not a qualified name (#789), are each written by their provider
+// package's request function since LibreDB's move (#3182), so no case of them is held here.

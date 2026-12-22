@@ -13,8 +13,12 @@
  * The call is waited for with `awaitWithin` until the context's signal. An execute's run is the provider's execute,
  * then the first result pumped by the SDK's `pumpPage` within the limits `pumpLimits` sets from the answer, with a
  * turn of the event loop before every pull (`withTurns`) and under the page budget the calls are bound to
- * (`withLargePageSlot`), then every other result closed once. A `CallRefusalError` the pump throws is
- * answered as a record, `called` true. When the run sees the signal aborted after execute answered, it closes every
+ * (`withLargePageSlot`), then every other result closed once. A `CallRefusalError` the pump throws, or the provider's
+ * result source throws from its own copy of the SDK, is read by its record (`callRefusalRecord`) and answered as a
+ * refused record, `called` true, only where every refusal it holds is of a rule a page reading names
+ * (`PAGE_REFUSAL_RULES`); any other is thrown as it is, the package's own error, so no refusal a source throws after
+ * execute answered reads as a call refused before it was sent; a value whose record is malformed ends the call with the
+ * SDK's `TypeError` naming the member. When the run sees the signal aborted after execute answered, it closes every
  * source and pumps nothing. Every path that closes results, a refused answer's, an aborted run's and a page's other
  * results, closes them through `closeResults`: only an element of the list held as an object by its own data
  * descriptor is closed, walked by index up to the first hole, so an element that is an accessor is never read and one
@@ -62,7 +66,7 @@
  * A wait the signal ends answers a stop, the signal's reason by reference: a call is stopped exactly when its signal
  * aborted and the rejection is that signal's reason, so a provider that throws its own signal's reason is stopped too.
  * A stopped execute sends the run's cancel, when the session offers `console.cancel` and the request names a run, under
- * a cleanup context of its own (`cleanupContext`), and a cancel that fails or is cut reaches `ports.cancelFailed`. The
+ * a cleanup context of its own (`cleanupCallContext`), and a cancel that fails or is cut reaches `ports.cancelFailed`. The
  * run it stopped waiting for keeps its handler: a later failure reaches `ports.late` once, and a later answer has
  * already closed what it held and given back its slot. Every stop's record carries `settled`, which resolves once the
  * call it stopped waiting for has settled either way, so a caller can tell when that call can no longer change the
@@ -79,7 +83,6 @@ import {
   awaitWithin,
   type CallContext,
   type CallRefusal,
-  CallRefusalError,
   type CancelAnswer,
   type CancelRequest,
   checkCallStart,
@@ -93,13 +96,13 @@ import {
   checkReadOnlyRequest,
   checkTransactionAnswer,
   checkTransactionStatement,
-  cleanupContext,
   type EndScopeAnswer,
   type EndScopeRequest,
   type ExecuteAnswer,
   type ExecuteRequest,
   freezeContext,
   freezeData,
+  type JsonCellText,
   type LateOutcome,
   type Page,
   type PumpLimits,
@@ -111,8 +114,25 @@ import {
 } from "@libredb/provider-sdk/calls";
 import type { SessionState } from "@libredb/provider-sdk/errors";
 import type { ComposedCalls, MetadataOnlyOperation } from "@libredb/provider-sdk/manifest";
+import { cleanupCallContext } from "./call-deadline";
+import { callRefusalRecord } from "./call-refusal-record";
 import { type PageBudget, type PageHold, withLargePageSlot } from "./page-budget";
 import { withTurns } from "./turns";
+
+/**
+ * The rules a page reading refuses by: the call's signal and deadline (`checkCallStart`, before every pull), and the
+ * batch and row rules of the SDK's `pumpPage`.
+ */
+const PAGE_REFUSAL_RULES: readonly CallRefusal["rule"][] = Object.freeze([
+  "call-signal-aborted",
+  "call-deadline-passed",
+  "batch-malformed",
+  "batch-over-rows",
+  "batch-over-bytes",
+  "batch-empty-not-done",
+  "row-not-positional",
+  "row-over-page",
+]);
 
 /**
  * One session as the host core calls it: its calls, whether it is a read-only statement session, and its console
@@ -190,6 +210,13 @@ export interface PageRecord {
    * it: a row's own cell of the page whose value is `undefined` is then a member the row lacks.
    */
   readonly sparseRows?: true;
+  /**
+   * The texts the first result states of its cells that are JSON documents whose parse changed a number, row by row.
+   * Present where it states them, except on an answer held to a metadata-only operation, which may hold only values of
+   * its declared kinds. Each is made as the record's reader walks them, which it does at most once. One may be of a row
+   * past the page, and none is counted in the page's bytes.
+   */
+  readonly jsonTexts?: Iterable<JsonCellText>;
   readonly pageApplied: boolean;
   readonly boundApplied?: true;
   readonly executionTimeMs: number;
@@ -432,6 +459,23 @@ function checkedWarnings(warnings: readonly Warning[]): readonly Warning[] {
   return Object.freeze(rebuilt);
 }
 
+/** Whether `at` is a place counted from 0. */
+function isPlace(at: unknown): at is number {
+  return Number.isSafeInteger(at) && (at as number) >= 0;
+}
+
+/**
+ * The texts of `stated`, `jsonTexts` of the provider SDK's `ResultSource`, each rebuilt from its own three members as
+ * they are walked. `checkExecuteAnswer` holds the list to an own object that can be walked and reads none of its
+ * entries, so what is no text of a cell is left out here.
+ */
+function* cellTexts(stated: Iterable<unknown>): Generator<JsonCellText> {
+  for (const entry of stated) {
+    const { row, column, text } = (entry ?? {}) as Partial<Record<keyof JsonCellText, unknown>>;
+    if (isPlace(row) && isPlace(column) && typeof text === "string") yield { row, column, text };
+  }
+}
+
 /**
  * The run of an execute call: the provider's execute, its first result pumped under `budget`, every other result
  * closed. The slot the page takes is recorded in `hold`, and given back on every path that answers no page; the phase
@@ -480,6 +524,7 @@ async function runExecute(
   let page: Page;
   // The wrapped source is frozen, so the statement the record carries is the one the pump read.
   let sparseRows = false;
+  let jsonTexts: Iterable<JsonCellText> | undefined;
   enterPhase(progress, "page", ctx);
   try {
     if (first === undefined) page = EMPTY_PAGE;
@@ -487,19 +532,16 @@ async function runExecute(
       const pumped = withLargePageSlot(withTurns(first, ctx), budget, ctx, hold);
       sparseRows = pumped.sparseRows === true;
       page = await pumpPage(pumped, limits, ctx);
+      if (operation === undefined && first.jsonTexts !== undefined) jsonTexts = cellTexts(first.jsonTexts);
     }
   } catch (error) {
     releaseHold(hold);
     enterPhase(progress, "other-results", ctx);
     const closeErrors = await closeResults(sources, 1);
     if (closeErrors.length > 0) throw withCloseErrors(error, closeErrors);
-    if (!(error instanceof CallRefusalError)) throw error;
-    return {
-      kind: "refused",
-      called: true,
-      refusals: error.refusals,
-      ...(error.cause === undefined ? {} : { cause: error.cause }),
-    };
+    const refused = callRefusalRecord(error);
+    if (refused === undefined || !refused.refusals.every(({ rule }) => PAGE_REFUSAL_RULES.includes(rule))) throw error;
+    return { kind: "refused", called: true, ...refused };
   }
   if (operation !== undefined) {
     const cells = checkMetadataOnlyRows(operation, page.rows);
@@ -527,6 +569,7 @@ async function runExecute(
     resultCount: sources.length,
     ...(first?.rowCount === undefined ? {} : { rowCount: first.rowCount }),
     ...(sparseRows ? { sparseRows: true as const } : {}),
+    ...(jsonTexts === undefined ? {} : { jsonTexts }),
     pageApplied: answer.pageApplied,
     ...(answer.boundApplied === true ? { boundApplied: true as const } : {}),
     executionTimeMs: answer.executionTimeMs,
@@ -550,13 +593,16 @@ function cancelStoppedRun(
   ports: HostCallPorts,
 ): void {
   if (request.runId === undefined || checkConsoleFacet(session.calls, "cancel").length > 0) return;
-  const cleanup = freezeContext(cleanupContext(ctx.env, ctx.socketEgress, ctx.studioVersion));
+  const { context, release } = cleanupCallContext(ctx.env, ctx.socketEgress, ctx.studioVersion);
+  const cleanup = freezeContext(context);
   const cancelRequest = freezeData({ runId: request.runId });
   awaitWithin(
     startCall(() => sessionCancel(session, cancelRequest, cleanup)),
     cleanup.signal,
     lateFailure(cleanup, ports.cancelFailed),
-  ).catch(ports.cancelFailed);
+  )
+    .finally(release)
+    .catch(ports.cancelFailed);
 }
 
 /**

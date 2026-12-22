@@ -21,7 +21,7 @@ import type {
   ProviderLabels,
   TransactionProvider,
 } from "@/lib/db/types";
-import { DEFAULT_QUERY_TIMEOUT, isTransactionProvider } from "@/lib/db/types";
+import { DEFAULT_QUERY_TIMEOUT } from "@/lib/db/types";
 import type { PoolStats } from "@libredb/provider-sdk/calls";
 import type { QueryResult, DatabaseConnection } from "@/lib/types";
 import type {
@@ -221,15 +221,16 @@ export function createMockProvider(overrides: MockProviderOverrides = {}): Datab
  * A stated answer of the double's `query` as the contract's execute answer: each result set (`resultSets`, or the
  * answer itself where it states none) one result whose columns are its fields, with its declared column types, and
  * whose rows hold each row object's values in the order of the fields, as sparse rows, so a field a row object lacks is
- * a member the answered row lacks; its warnings and its time. It states no page applied: Studio pages the statement
- * where the record says Studio writes the bound, and the double answers the rows it is stated to answer. A stated
- * `pagination.wasLimited`, a bound the engine applied itself, is the answer's `boundApplied`.
+ * a member the answered row lacks; its documents' texts, its warnings and its time. It states no page applied: Studio
+ * pages the statement where the record says Studio writes the bound, and the double answers the rows it is stated to
+ * answer. A stated `pagination.wasLimited`, a bound the engine applied itself, is the answer's `boundApplied`.
  */
 function executeAnswerOf(result: QueryResult): ExecuteAnswer {
   const sets = result.resultSets ?? [result];
   return {
-    results: sets.map((set) =>
-      sparseRowsSource(
+    // oxlint-disable-next-line no-map-spread -- the SDK freezes each source it makes, so the texts go on a copy of it.
+    results: sets.map((set) => ({
+      ...sparseRowsSource(
         set.fields.map((name) => {
           const type = set.columnTypes?.[name];
           return type === undefined ? { name } : { name, type };
@@ -237,7 +238,9 @@ function executeAnswerOf(result: QueryResult): ExecuteAnswer {
         set.rows.map((row) => set.fields.map((name) => row[name])),
         set === result ? result.rowCount : set.rows.length,
       ),
-    ),
+      // The texts, only where the answer has them.
+      ...(set === result && result.jsonTexts !== undefined && { jsonTexts: result.jsonTexts }),
+    })),
     warnings: [...(result.warnings ?? [])],
     executionTimeMs: result.executionTime,
     pageApplied: false,
@@ -253,6 +256,17 @@ function poolReaderOf(provider: DatabaseProvider): (() => PoolStats | Promise<Po
 /** The double's `inventoryNeedsConfiguration`, where a test states one: `DatabaseProvider` does not declare it. */
 function configurationAskerOf(provider: DatabaseProvider): (() => Promise<string | undefined>) | undefined {
   return (provider as { inventoryNeedsConfiguration?: () => Promise<string | undefined> }).inventoryNeedsConfiguration;
+}
+
+/** Whether the double holds a transaction session: it states begin, commit and rollback. */
+function isTransactionProvider(provider: unknown): provider is TransactionProvider {
+  return (
+    typeof provider === "object" &&
+    provider !== null &&
+    "beginTransaction" in provider &&
+    "commitTransaction" in provider &&
+    "rollbackTransaction" in provider
+  );
 }
 
 /**
@@ -408,7 +422,7 @@ export function mockProviderImpl(provider: DatabaseProvider): ProviderImpl<Datab
 }
 
 /**
- * The catalog serving the committed package under packages/<directory> with its implementation `impl`, by default the
+ * The catalog serving the bundled package of the key `directory` with its implementation `impl`, by default the
  * double's (`mockProviderImpl`): the package's manifest, register row and record are the committed ones, and its
  * session is the double, opened through the real host core by the factory's package open.
  */
@@ -476,8 +490,8 @@ export function connectionOf(
 }
 
 /**
- * The sessions of `MockProviderSessions` of the engine `type` served by the committed package under
- * packages/<directory>: one catalog, whose implementation opens over the double the latest `entryOf` was handed, so
+ * The sessions of `MockProviderSessions` of the engine `type` served by the bundled package of the key
+ * `directory`: one catalog, whose implementation opens over the double the latest `entryOf` was handed, so
  * every later call of that session reads that double.
  */
 export async function mockProviderSessions(

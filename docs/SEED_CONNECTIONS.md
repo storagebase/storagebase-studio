@@ -118,6 +118,8 @@ Tests clear the cache, and every source's own state, with `resetCache()` from `@
 A seed connection may write the members every entry has, listed under [Field Reference](#field-reference), and the connection fields its engine's provider package declares.
 The connection fields of each bundled engine are the "Connection fields" row of [DATABASE_PROVIDERS.md](./DATABASE_PROVIDERS.md), and what each field means is stated by the provider package's own document.
 Any other key is refused when the file loads, and the whole file fails with `Seed connection "<id>": <key> is refused: the <type> engine's provider package declares no such connection field, so its provider would never read it. Remove <key> from this connection.`
+A key another engine's provider package states as one only seed entries of that engine carry (its manifest's `connection.seedOnly`) is refused instead with the sentence that package declares, after `Seed connection "<id>": `.
+That package's scope decides how often: once per such key present, or, where it declares the keys as a set, once for the set, at the first of its keys the entry writes.
 `connectionString` is refused the same way on an engine whose package does not declare it, except on an engine that accepts a connection string and opens a local file, where the string names that file.
 An entry is also held to its engine's field rules and to the choices its engine declares for a select field, as the connection dialog is, and a package may run a seed check of its own when the file loads.
 Each refusal names the connection and the field, and never the value.
@@ -214,7 +216,7 @@ An MCP client reaches a connection only when its entry says `mcp: true`, and onl
 The opt-in is per connection: `defaults.mcp` is refused, because a default would opt in every connection the file later gains.
 The built-in sample connections never carry it, so they are never visible to an MCP client.
 A value that is not a boolean fails the whole file, as any invalid field does: `GET /api/connections/managed` then answers 500 with its named reason, and every MCP tool answers that the connection configuration could not be read.
-With no seed file, or with no entry that opts in for the token's role, `list_connections` answers an empty list.
+With no seed file, or with no entry that opts in for the token's role, and none of the user's own connections ticked for MCP ([MCP.md](./MCP.md#a-users-own-connections)), `list_connections` answers an empty list.
 
 Whether MCP may use an engine is Studio's grant of its package's claim, the "Exposed to MCP clients" row of [DATABASE_PROVIDERS.md](./DATABASE_PROVIDERS.md).
 `mcp: true` on an engine Studio does not offer to MCP loads with the file, `list_connections` lists the connection as unavailable with the sentence `This connection is not available to MCP: LibreDB Studio does not offer its engine to MCP clients, so an operator removes mcp from this seed.`, and no MCP tool opens it.
@@ -228,7 +230,7 @@ The reads run on the package's two read-only sessions, the statement session and
 A connection without one runs its agent and MCP calls under its own login.
 So the agent can run as a least-privileged principal while the connection keeps a wider one, which is what an engine's read-only proof asks for (the provider package's own document says what its proof admits).
 
-Which fields a seed of an engine takes is Studio's grant of the engine's `connection.agentCredential` claim, the "Agent credential form" row of [DATABASE_PROVIDERS.md](./DATABASE_PROVIDERS.md):
+Which fields a seed of an engine takes is Studio's grant of the engine's `policy.agentCredentialForm` claim, the "Agent credential form" row of [DATABASE_PROVIDERS.md](./DATABASE_PROVIDERS.md):
 
 - `pair`: `agentUser` and `agentPassword` together.
 - `dedicated-user`: `agentUser` and `agentPassword` together, with an `agentUser` other than the connection's own `user`.
@@ -271,6 +273,8 @@ The load refuses, naming the connection and the field and never the value:
 A refused entry fails the whole file, as any invalid field does, so one such entry takes every connection of that file off the list until it is fixed.
 A reference is unknown at load, so a field written as one passes there, and the factory checks the resolved credential against the engine's form when the connection opens, before it connects.
 One limit of the resolved value: an `agentPassword` whose text before the first colon is `v` and digits, such as `v2:x`, is read as a storage envelope and refused at open with `AGENT_CREDENTIAL_UNRESOLVABLE` without being opened, because a value the server store sealed opens only in that store, for the record and field it was sealed for; the same text as `password` opens.
+
+A connection a user keeps in Studio's server storage takes the same form, set in the AI access panel of the standalone app's connection dialog, and is checked by the same rules when Agent, Plan or MCP opens it ([AGENT.md](./AGENT.md), [MCP.md](./MCP.md#a-users-own-connections)); the two rules about `managed` and `defaults` are the seed file's own.
 
 ### Read roots
 
@@ -605,7 +609,7 @@ The switch limits the connections Studio itself opens, not what a seeded engine 
 Switched off, every route that builds a database provider refuses a connection the request supplies, before any provider is built, with `403` and `{ "error": "Custom connections are disabled on this server", "code": "CUSTOM_CONNECTIONS_DISABLED", "statusCode": 403 }`.
 The code tells this refusal apart from the role check's, which is also a `403` and carries `AUTH_ERROR`.
 The refusal is made in the resolve every database route reads its connection through, `resolveServedConnection()` (`src/lib/seed/resolve-connection.ts`), and `POST /api/admin/fleet-health` resolves each item through `resolveServedConnection()` too and reports a refused one as that item's error.
-The agent runtime and the MCP endpoint only ever open a seed by its id, so nothing changes there.
+The agent runtime and MCP open a seed by its id, so nothing changes there for a seed; a connection a user keeps in server storage is not opened for Agent, Plan or MCP while custom connections are off ([MCP.md](./MCP.md#a-users-own-connections)).
 
 | Connection | With custom connections off |
 |------------|-----------------------------|
@@ -1101,8 +1105,8 @@ A role removed in the cluster does not wait for the export: with the access revi
 A namespace removed from `KUBERNETES_DISCOVERY_NAMESPACES`, which restarts the exporter, leaves the export at its next scan, and Studio withdraws its databases once the kubelet shows that export.
 The exporter's codes are `api_unreachable`, `credentials_unavailable`, `unauthorized`, `api_error` and `limit_exceeded`; a namespace it could not read carries `forbidden`, `crd_missing` or `limit_exceeded`.
 A row it refused carries one of the problems of [the checks](#the-kubernetes-exporter), and Studio skips it with a reason that names the Secret, the Service, the key, the user or the resource whose spec reserves the Secret's name, never a value.
-`crd_missing` in every namespace means a kind of `KUBERNETES_DISCOVERY_KINDS` whose operator is not installed; `service_forbidden` means the exporter's Role lacks `get` on Services, which earlier releases did not grant.
-An export of format version 1, written by an exporter from an image built from `main` before this change, is refused whole as `invalid_export`, so during an upgrade the discovered connections read as unavailable until the new exporter writes its first export.
+`crd_missing` in every namespace means a kind of `KUBERNETES_DISCOVERY_KINDS` whose operator is not installed; `service_forbidden` means the exporter's Role lacks `get` on Services.
+An export of any format version other than 2 is refused whole as `invalid_export`.
 A write the exporter cannot make, to an export Secret that is missing or that its Role may not update, writes nothing, so Studio reads the last export it wrote until that turns stale; the exporter logs each failed write.
 
 ### Kubernetes admin status
@@ -1385,6 +1389,7 @@ Discovered connections are validated one by one, and a bad one never fails the l
 - A denied lookup (connection exists but the caller's role isn't in `roles`) logs at `warn` level with `route`, `connectionId`, `user`, and `role`, before the 403 is returned.
 
 This is the standard application logger (`src/lib/logger.ts`), not a persisted audit-log entry: there is currently no dedicated `managed_connection` audit-ring-buffer event wired up for seed connections, despite that event type existing in `src/lib/audit.ts`'s `AuditEventType` union.
+Under governance or the Kubernetes access review, a refused lookup is answered 404 and recorded as a `permission_denied` audit event instead of the warning line.
 
 ---
 

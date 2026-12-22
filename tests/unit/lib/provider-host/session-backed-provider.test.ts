@@ -11,7 +11,7 @@
  * case reads the state the case before it left, in order. The planted packages are the session fixture's
  * (tests/helpers/package-session-fixture.ts), written into a scratch providers directory under the system's temporary
  * directory by its real path and admitted through boot admission, whose hooks each case sets. The census reads the
- * manifest of every package `distribution/bundled-providers.json` lists and pairs it with a recording implementation in
+ * manifest of every package `distribution/bundled/package.json` lists and pairs it with a recording implementation in
  * memory, so no engine is named here. The provider factory's caches are the process's too: each case removes what it
  * opened, and the census clears them before it installs its catalog. The SSH tunnel module is stood in for: a dial
  * answers a local end on the loopback address and records the far end, and each report to the tunnel pool is recorded,
@@ -27,7 +27,9 @@ import {
   type Column,
   KEY_SCAN_OPAQUE_CURSOR_MAX_LENGTH,
   type OpenContext,
+  PAGE_MAX_BYTES,
   type ProviderImpl,
+  rowsSource,
   type TreeRequest,
 } from "@libredb/provider-sdk/calls";
 import { providerError } from "@libredb/provider-sdk/errors";
@@ -79,10 +81,10 @@ import { forgetHostCore, HOST_CORE_KEY, HostCoreBootOrderError, installHostCore 
 import { PACKAGE_SENTENCE_WITHHELD } from "@/lib/db/operations/provider-text";
 import { manifestGrantRows } from "@/lib/provider-host/manifest-grants";
 import { packageConnectBudget } from "@/lib/provider-host/open-context";
-import { supportsQueryCancel } from "@/lib/db/query-cancel";
+import type { QueryCancelProvider } from "@/lib/db/query-cancel";
 import { rowsWithNonFiniteWords } from "@/lib/non-finite";
 import type { DatabaseConnection } from "@/lib/types";
-import { bundledProviderPackages } from "../../../../scripts/bundled-providers";
+import { bundledPackages } from "../../../../scripts/bundled-set.mjs";
 import {
   admittedFor,
   plantedPresentation,
@@ -105,6 +107,11 @@ import {
 import { removeScratch, scratchDirectory } from "../../../helpers/provider-artifacts";
 import { takeReservedScratch } from "../../../helpers/reserved-file-paths";
 import { withStudioVersion } from "../../../helpers/studio-version";
+
+/** Whether `provider` holds a `cancelQuery` member, as a provider that can cancel a running statement does. */
+function hasCancelQuery(provider: object): provider is QueryCancelProvider {
+  return typeof (provider as { cancelQuery?: unknown }).cancelQuery === "function";
+}
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..", "..");
 
@@ -181,6 +188,9 @@ const LEVELS = "acmesblevels";
 const ROOTED = "acmesbrooted";
 /** The full package with its key scan walking one numbered database by a glob pattern, counting the database. */
 const NUMBERED = "acmesbnumbered";
+/** The full package with its performance panel offered too, granted no words; and the same granted its words. */
+const PERFORMANCE = "acmesbperformance";
+const PERFORMANCE_WORDS = "acmesbperformancewords";
 /** A package whose engine takes an SSH tunnel, granted by its register row. */
 const TUNNEL = "acmesbtunnel";
 /** A package offering its Test Connection check, with a declared caution, its words granted. */
@@ -216,6 +226,19 @@ const offeringEverything = {
     presenting(PRESENTATION)(engine as never);
   },
 };
+
+/** The full package named `name`, serving `engine`, with its performance panel offered too. */
+function offeringPerformance(name: string, engine: string): SessionPackage {
+  return {
+    name,
+    engine,
+    ...offeringEverything,
+    edit: (declared: Record<string, Record<string, unknown>>) => {
+      offeringEverything.edit(declared);
+      (declared.facets.monitoring as Record<string, unknown>).performance = "offered";
+    },
+  };
+}
 
 /**
  * The far end of each dial of the stood-in tunnel module, each of its tunnels' closes, and each report to its pool (an
@@ -302,6 +325,8 @@ beforeAll(async () => {
         },
       },
       PAGED_PACKAGE,
+      offeringPerformance("@acme/provider-sb-performance", PERFORMANCE),
+      offeringPerformance("@acme/provider-sb-performancewords", PERFORMANCE_WORDS),
       {
         name: "@acme/provider-sb-checked",
         engine: CHECKED,
@@ -324,6 +349,8 @@ beforeAll(async () => {
     {
       [FULL]: { agentExecution: true, deniedFileAccessRefusal: null },
       [WORDS]: { agentExecution: true, ownWords: "scrubbed", deniedFileAccessRefusal: null },
+      [PERFORMANCE]: { deniedFileAccessRefusal: null },
+      [PERFORMANCE_WORDS]: { ownWords: "scrubbed", deniedFileAccessRefusal: null },
       [TUNNEL]: { sshTunnel: null, deniedFileAccessRefusal: null },
       [CHECKED]: { ownWords: "scrubbed", deniedFileAccessRefusal: null },
       [PAGED_PACKAGE.engine]: { grammarSha256: declaredGrammarSha256(PAGED_PACKAGE), deniedFileAccessRefusal: null },
@@ -1098,6 +1125,69 @@ describe("the published library's session-backed provider", () => {
     }
   });
 
+  test("query and queryReadOnly answer a package's documents without the texts it lists of them, so a host that rewrites a row sends none of the cell it replaced", async () => {
+    const jsonTexts = [{ row: 0, column: 0, text: '{"n": 9007199254740993}' }];
+    const rows = [[{ n: "9007199254740993" }]];
+    hooksFor(FULL, {
+      execute: () =>
+        Promise.resolve({
+          results: [{ ...source(rows, [{ name: "doc" }]), jsonTexts }],
+          warnings: [],
+          executionTimeMs: 3,
+          pageApplied: false,
+        }),
+    });
+    try {
+      const provider = await createDatabaseProvider(connectionOf(FULL));
+      await provider.connect();
+      const answered = await provider.query("SELECT 1");
+      expect(answered.rows).toEqual([{ doc: rows[0]?.[0] }]);
+      expect(Object.hasOwn(answered, "jsonTexts")).toBe(false);
+      await provider.disconnect();
+
+      const roles = { readOnly: true, sendsStatements: true };
+      const readOnly = await createDatabaseProvider(connectionOf(FULL, READ_ROOTS), {}, roles);
+      await readOnly.connect();
+      const budget = { statementTimeoutMs: 5_000, maxResultRows: 10, maxResultBytes: 1_000_000 };
+      const read = await readOnly.queryReadOnly?.("SELECT 1", budget);
+      expect(read?.rows).toEqual([{ doc: rows[0]?.[0] }]);
+      expect(Object.hasOwn(read ?? {}, "jsonTexts")).toBe(false);
+      await readOnly.disconnect();
+    } finally {
+      hooksFor(FULL);
+    }
+  });
+
+  test("query answers every row of a result whose documents' texts find no room beside it, with no word on them", async () => {
+    const s = "x".repeat(PAGE_MAX_BYTES / 5);
+    const rows = [1, 2, 3].map((id) => [{ id, n: "9007199254740993", s }]);
+    const jsonTexts = rows.map((_, row) => ({
+      row,
+      column: 0,
+      text: `{"id": ${row + 1}, "n": 9007199254740993, "s": "${s}"}`,
+    }));
+    hooksFor(FULL, {
+      execute: () =>
+        Promise.resolve({
+          results: [{ ...rowsSource([{ name: "doc" }], rows), jsonTexts }],
+          warnings: [],
+          executionTimeMs: 3,
+          pageApplied: false,
+        }),
+    });
+    try {
+      const provider = await createDatabaseProvider(connectionOf(FULL));
+      await provider.connect();
+      const answered = await provider.query("SELECT * FROM docs");
+      expect(answered.rows.map((row) => (row.doc as { id: number }).id)).toEqual([1, 2, 3]);
+      expect(Object.keys(answered)).not.toContain("jsonTexts");
+      expect(Object.keys(answered)).not.toContain("warnings");
+      await provider.disconnect();
+    } finally {
+      hooksFor(FULL);
+    }
+  });
+
   test("a provider built as a read-only statement session answers queryReadOnly on its own session, one built otherwise refuses it in the legacy words, and an engine that offers none has no such member", async () => {
     const seen = hooksFor(FULL);
     const budget = { statementTimeoutMs: 5_000, maxResultRows: 10, maxResultBytes: 1_000_000 };
@@ -1244,8 +1334,8 @@ describe("the published library's session-backed provider", () => {
     const connection = connectionOf(FULL);
     const provider = await createDatabaseProvider(connection);
     expect(provider.getCapabilities().supportsQueryCancel).toBe(true);
-    expect(supportsQueryCancel(provider)).toBe(true);
-    if (!supportsQueryCancel(provider)) throw new Error("the provider has no cancelQuery");
+    expect(hasCancelQuery(provider)).toBe(true);
+    if (!hasCancelQuery(provider)) throw new Error("the provider has no cancelQuery");
     await provider.connect();
 
     // The query blocks in the package's execute until the cancel reaches the package with the run id it was sent.
@@ -1278,7 +1368,7 @@ describe("the published library's session-backed provider", () => {
 
     // Before connect the cancel is refused as not connected, not-sent.
     const unconnected = await createDatabaseProvider(connectionOf(FULL));
-    if (!supportsQueryCancel(unconnected)) throw new Error("the provider has no cancelQuery");
+    if (!hasCancelQuery(unconnected)) throw new Error("the provider has no cancelQuery");
     const refused = await rejection(() => unconnected.cancelQuery(randomUUID()));
     expect(refused).toBeInstanceOf(DatabaseConfigError);
     expect(notSent(refused)).toBe(true);
@@ -1286,7 +1376,7 @@ describe("the published library's session-backed provider", () => {
     // A package that does not offer console.cancel: no member, and supportsQueryCancel false, as getCapabilities says.
     const bare = await createDatabaseProvider(connectionOf(BARE));
     expect(bare.getCapabilities().supportsQueryCancel).toBe(false);
-    expect(supportsQueryCancel(bare)).toBe(false);
+    expect(hasCancelQuery(bare)).toBe(false);
     expect((bare as { cancelQuery?: unknown }).cancelQuery).toBeUndefined();
   });
 
@@ -1305,7 +1395,7 @@ describe("the published library's session-backed provider", () => {
     await provider.connect();
     expect(provider.getCapabilities()).toMatchObject({ supportsQueryCancel: false, blocksServerWhileRunning: true });
     // The member stays, since the provider's shape is fixed when it is built from the record, which offers the cancel.
-    if (!supportsQueryCancel(provider)) throw new Error("the record offers console.cancel, so the member is present");
+    if (!hasCancelQuery(provider)) throw new Error("the record offers console.cancel, so the member is present");
     const refused = await rejection(() => provider.cancelQuery(randomUUID()));
     expect(refused).toBeInstanceOf(FacetNotOfferedError);
     expect((refused as FacetNotOfferedError).facet).toBe("console");
@@ -1603,6 +1693,113 @@ describe("the published library's session-backed provider", () => {
       warn.mockRestore();
     }
   });
+
+  test("getPerformanceMetrics answers the package's figures, and its advice for a low cache hit ratio under the record's grant of its words", async () => {
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      for (const engine of [PERFORMANCE, PERFORMANCE_WORDS]) {
+        const said = `raise the cache ${randomUUID()}`;
+        const answers = [
+          { cacheHitRatio: 97.5, queriesPerSecond: 12 },
+          { cacheHitRatio: 41, cacheHitAdvice: said },
+        ];
+        let asked = 0;
+        hooksFor(engine, { panel: () => Promise.resolve({ performance: answers[asked++] }) });
+        const provider = await createDatabaseProvider(connectionOf(engine));
+        await provider.connect();
+        // No advice: the figures as the package answered them.
+        expect(await provider.getPerformanceMetrics()).toEqual({ cacheHitRatio: 97.5, queriesPerSecond: 12 });
+        // Advice: the package's own sentence where its words are granted, Studio's where they are not.
+        const advised = await provider.getPerformanceMetrics();
+        await provider.disconnect();
+        expect(advised.cacheHitRatio).toBe(41);
+        expect(advised.cacheHitAdvice).toBe(engine === PERFORMANCE_WORDS ? said : PACKAGE_SENTENCE_WITHHELD);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("a read-only statement the package fails is answered as Studio's routes answer it, its credential withheld", async () => {
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    const budget = { statementTimeoutMs: 5_000, maxResultRows: 10, maxResultBytes: 1_000_000 };
+    try {
+      for (const engine of [FULL, WORDS]) {
+        const connection = connectionOf(engine, READ_ROOTS);
+        const password = connection.password as string;
+        hooksFor(engine, { execute: () => Promise.reject(new Error(`authentication failed for ${password}`)) });
+        const provider = await createDatabaseProvider(connection, {}, { readOnly: true, sendsStatements: true });
+        await provider.connect();
+        const failed = await rejection(() => provider.queryReadOnly?.("SELECT 1", budget));
+        await provider.disconnect();
+        expect(failed).toBeInstanceOf(DatabaseError);
+        expect(textsOf(failed)).not.toContain(password);
+        if (engine === FULL) expect((failed as Error).message).toContain("the server's log holds its words");
+      }
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  test("a session whose close fails is logged on disconnect by the close's outcome, kind and code, and the provider reads disconnected", async () => {
+    const secret = randomUUID();
+    hooksFor(FULL, { close: () => Promise.reject(new Error(secret)) });
+    const warned: unknown[][] = [];
+    const warn = spyOn(logger, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args);
+    });
+    try {
+      const provider = await createDatabaseProvider(connectionOf(FULL));
+      await provider.connect();
+      await provider.disconnect();
+      expect(provider.isConnected()).toBe(false);
+      const line = "The published library's session of a provider package did not close";
+      expect(warned.filter(([text]) => text === line)).toEqual([
+        [line, { route: "library/disconnect", close: "failed", kind: "internal", code: "INTERNAL_ERROR" }],
+      ]);
+      expect(JSON.stringify(warned)).not.toContain(secret);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("a disconnect that lands after the package answered its open, before the provider holds the session, closes that session and refuses connect not-sent", async () => {
+    const built: { provider?: DatabaseProvider } = {};
+    const closing = signal();
+    // The package's open answers a record whose prototype read runs its own code: Studio reads it after the open was
+    // answered, and the disconnect it starts lands there, between the answer and the provider holding the session.
+    const answer = new Proxy(
+      { handle: { session: randomUUID() }, engineUser: "reader" },
+      {
+        getPrototypeOf: () => {
+          void built.provider?.disconnect();
+          return Object.prototype;
+        },
+      },
+    );
+    const seen = hooksFor(FULL, {
+      open: () => Promise.resolve(answer),
+      close: () => {
+        closing.called();
+        return Promise.resolve();
+      },
+    });
+    const provider = await createDatabaseProvider(connectionOf(FULL));
+    built.provider = provider;
+
+    const overtaken = await rejection(() => provider.connect());
+
+    expect(overtaken).toBeInstanceOf(ConnectionError);
+    expect((overtaken as Error).message).toBe(
+      "The provider was disconnected while it was opening, so the session was closed and nothing was sent to the database. Connect again.",
+    );
+    expect(notSent(overtaken)).toBe(true);
+    await closing.reached;
+    expect(names(seen)).toEqual(["open", "close"]);
+    expect(provider.isConnected()).toBe(false);
+  });
 });
 
 /** A signal the test resolves: `reached` settles once `called` ran. */
@@ -1657,8 +1854,8 @@ describe("the published library's cached session-backed provider", () => {
     ] as const) {
       expect(first[member]).toBeDefined();
     }
-    expect(supportsQueryCancel(first)).toBe(true);
-    if (!supportsQueryCancel(first)) throw new Error("the provider has no cancelQuery");
+    expect(hasCancelQuery(first)).toBe(true);
+    if (!hasCancelQuery(first)) throw new Error("the provider has no cancelQuery");
     first.validate();
     await first.connect();
     expect(names(seen)).toEqual(["open"]);
@@ -2299,18 +2496,12 @@ type BundledPackage = ReturnType<typeof admittedFor>;
 async function overBundledEngines(
   each: (pkg: BundledPackage, declared: ProviderManifest["engines"][number], seen: string[]) => Promise<void>,
 ): Promise<void> {
-  const listed = bundledProviderPackages(REPOSITORY_ROOT);
-  if (!listed.ok) throw new Error(listed.refusal);
-  expect(listed.packages.length).toBeGreaterThan(0);
+  const bundled = bundledPackages(REPOSITORY_ROOT);
+  expect(bundled.length).toBeGreaterThan(0);
   const seen: string[] = [];
   let register = STUDIO_GRANT_REGISTER;
-  const admitted = listed.packages.map((directory) => {
-    const base = path.join(REPOSITORY_ROOT, ...directory.split("/"));
-    const { name, version } = JSON.parse(readFileSync(path.join(base, "package.json"), "utf8")) as {
-      name: string;
-      version: string;
-    };
-    const verdict = VALIDATOR.validate(JSON.parse(readFileSync(path.join(base, "libredb-provider.json"), "utf8")));
+  const admitted = bundled.map(({ name, version, manifestFile }) => {
+    const verdict = VALIDATOR.validate(JSON.parse(readFileSync(manifestFile, "utf8")));
     if (!verdict.admitted) throw new Error(`${name}'s manifest is refused`);
     // Each is a package the distribution ships, so a state directory its manifest states is granted.
     const pkg = admittedFor(name, verdict.manifest, { version, bundled: true });
@@ -2381,7 +2572,7 @@ function expectMembersOffered(
   expect(provider.previewMaintenance === undefined).toBe(calls.maintenance.preview !== "offered");
   expect(provider.queryReadOnly === undefined).toBe(!engine.offers.readOnlyStatements);
   expect(provider.testConnectionWarnings === undefined).toBe(!engine.offers.testCautions);
-  expect(supportsQueryCancel(provider)).toBe(calls.console.cancel === "offered");
+  expect(hasCancelQuery(provider)).toBe(calls.console.cancel === "offered");
 }
 
 /** Expects each member of connected `provider` of `declared` to reach the call its manifest offers, and only that. */
@@ -2478,12 +2669,8 @@ describe("the published library's host core", () => {
 
 /** The first engine of the first package the distribution bundles, which the census left installed. */
 function bundledEngineId(): string {
-  const listed = bundledProviderPackages(REPOSITORY_ROOT);
-  if (!listed.ok) throw new Error(listed.refusal);
-  const [first] = listed.packages;
+  const [first] = bundledPackages(REPOSITORY_ROOT);
   if (first === undefined) throw new Error("the distribution bundles no package");
-  const manifest = JSON.parse(
-    readFileSync(path.join(REPOSITORY_ROOT, ...first.split("/"), "libredb-provider.json"), "utf8"),
-  ) as ProviderManifest;
+  const manifest = JSON.parse(readFileSync(first.manifestFile, "utf8")) as ProviderManifest;
   return manifest.engines[0]?.id ?? "";
 }

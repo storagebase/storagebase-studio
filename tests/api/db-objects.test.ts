@@ -50,7 +50,7 @@ import { forgetHostCore, hostCore, installHostCore } from "@/lib/provider-host/i
 import type { SessionTarget, TreeTarget } from "@/lib/api/session-target";
 import type { ObjectsSession } from "@/lib/provider-host/core/objects";
 import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import type { EditAnswer, EditRequest, ProviderImpl } from "@libredb/provider-sdk/calls";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
 import { admittedFor, admittedManifest, type EditableEngine, packageRow } from "../helpers/package-catalog";
@@ -1127,9 +1127,9 @@ describe("POST /api/db/objects/describe", () => {
     // `hasColumns` declaration and never on the answer, so a caller that asks anyway must get an
     // answer it can render as "none" instead of the engine's-fault path. Two providers reach this
     // shape without touching the wire at all - oracle returns it for any kind whose role is not
-    // `relation` (`OracleSession.describeObject` in `packages/provider-oracle/src/session.ts`) and
+    // `relation` (`OracleSession.describeObject` in `libredb-studio-plugins/providers/oracle/src/session.ts`) and
     // mysql for any kind its own `hasColumns` predicate rejects (`MysqlSession.describeObject`
-    // in packages/provider-mysql/src/session.ts).
+    // in libredb-studio-plugins/providers/mysql/src/session.ts).
     const describeObject = mock(async () => emptyDetail(["app", "order_total(integer)"]));
     const functionKind: ObjectKindSpec = {
       id: "function",
@@ -1159,9 +1159,9 @@ describe("POST /api/db/objects/describe", () => {
   // An object dropped between the listing and the expand has TWO answers in the shipped fleet, and
   // the pair below is pinned so a later reader cannot assume either one is THE behaviour.
   // PostgreSQL checks for a zero-row catalog answer and raises `No detail row for ...`
-  // (its session's describe, packages/provider-postgres/src/session.ts); oracle, mysql and couchbase have no such check
+  // (its session's describe, libredb-studio-plugins/providers/postgres/src/session.ts); oracle, mysql and couchbase have no such check
   // and answer three empty arrays, couchbase because a rejected INFER is deliberately not an error
-  // (`inferColumns` in `packages/provider-couchbase/src/introspect.ts`). Both cases are driven
+  // (`inferColumns` in `libredb-studio-plugins/providers/couchbase/src/introspect.ts`). Both cases are driven
   // through DOUBLES over one missing path and are never asserted as a count of engines.
   const DROPPED_PATH = ["app", "orders_dropped"];
 
@@ -2770,14 +2770,20 @@ describe("POST /api/db/objects/source", () => {
     activeProvider = objectProvider({ objectKinds: [TABLE_KIND, FUNCTION_KIND], readObjectSource: read });
     const seen: { session: { calls: { objects: { source: string } } }; ctx: CallContext }[] = [];
     const caller = new AbortController();
+    const followed: boolean[] = [];
     const real = hostCore();
     forgetHostCore();
     installHostCore(
       {
         ...real,
-        sourceCall: (session, request, ctx, ports) => {
+        sourceCall: async (session, request, ctx, ports) => {
           seen.push({ session, ctx });
-          return real.sourceCall(session, request, ctx, ports);
+          const record = await real.sourceCall(session, request, ctx, ports);
+          // Read before the call's deadline is released (#3531): a request that leaves ends the call's wait.
+          followed.push(ctx.signal.aborted);
+          caller.abort(new DOMException("The request went away.", "AbortError"));
+          followed.push(ctx.signal.aborted);
+          return record;
         },
       },
       "test",
@@ -2802,9 +2808,7 @@ describe("POST /api/db/objects/source", () => {
     expect(seen[0]?.session.calls.objects.source).toBe("offered");
     expect(read).toHaveBeenCalledTimes(1);
     // The call's signal follows the request's: a request that leaves ends the wait.
-    expect(seen[0]?.ctx.signal.aborted).toBe(false);
-    caller.abort(new DOMException("The request went away.", "AbortError"));
-    expect(seen[0]?.ctx.signal.aborted).toBe(true);
+    expect(followed).toEqual([false, true]);
   });
 
   test("a source path deeper than the connection's object model admits is refused before any provider call, outcome not-sent, in Studio's words", async () => {

@@ -52,8 +52,7 @@ export const ENVIRONMENT_LABELS: Record<ConnectionEnvironment, string> = {
  * only way to reach a server whose certificate no public root signs, and a form that asks
  * for a file the user does not have is a connection they cannot complete. `verify-system` is
  * what a managed endpoint (Neon, Supabase, Atlas, RDS, Capella) can satisfy as pasted, which
- * is why it is the mode a boolean `?ssl=true` / `?tls=true` in a connection string maps onto
- * (see `readBooleanTLS` in src/lib/db/connection-string/shared.ts for the rule).
+ * is why it is the mode a boolean `?ssl=true` / `?tls=true` in a connection string maps onto.
  *
  * `verify-ca` checks the chain and `verify-full` also the server name. That split is honoured
  * where the driver exposes the name check on its own, and two shipped drivers do, one of them also for
@@ -157,12 +156,14 @@ export interface WithTunnelFarEnd {
 /**
  * Marks a connection of a seed file read in literal mode (SEED_LITERAL_VALUES on). That mode exists for a seed file a
  * platform writes from data its users control, so on such a row `managed: true` does not mean the server side wrote
- * the credential text, and the row is not server-written (`isServerWritten` in
- * `src/lib/db/auth/server-identity-gate.ts`): it never signs in with the server's own cloud identity.
+ * the credential text, and the row is not server-written: its open is never handed the metadata egress its package
+ * declares (`metadataEgressOf` in `src/lib/provider-host/open-context.ts`), so it never signs in with the server's own
+ * cloud identity.
  *
  * Set in one place, `projectOperatorEntries` in `src/lib/seed/index.ts`, beside `literal`; never on a discovered or
- * governed row, which carry `literal` too, nor on a built-in sample. Read by `isServerWritten`, and framed in the
- * provider cache key (`credentialDigest` in `src/lib/db/provider-cache-key.ts`).
+ * governed row, which carry `literal` too, nor on a built-in sample. Read by `metadataEgressOf`, handed to a package as
+ * `policy.literalSeedFile`, and framed in the provider cache key (`credentialDigest` in
+ * `src/lib/db/provider-cache-key.ts`).
  *
  * A symbol key on the footing of {@link TUNNEL_FAR_END}: `JSON.parse` never produces one, so no seed file, request
  * body or stored connection can carry it, `JSON.stringify` drops it from every response, and the three maps over
@@ -174,6 +175,26 @@ export const LITERAL_SEED_FILE: unique symbol = Symbol("libredb.literalSeedFile"
 /** Carries {@link LITERAL_SEED_FILE} alongside a connection, deliberately not a field of `DatabaseConnection`. */
 export interface WithLiteralSeedFile {
   readonly [LITERAL_SEED_FILE]?: true;
+}
+
+/**
+ * Marks a connection whose hosts the operator named: an entry of the operator's seed file, read outside literal mode.
+ * Its open reaches private hosts while `DB_HTTP_BLOCK_PRIVATE_HOSTS` is on (`packageOpenContext` in
+ * `src/lib/provider-host/open-context.ts`), because that guard keeps everyone else who names a host off the server's
+ * private network.
+ *
+ * A `seed:` id does not say it: a governed row, a discovered row and a row of a seed file read in literal mode carry one
+ * too, and a control plane, another app or a platform's users named their hosts. Set in one place,
+ * `projectOperatorEntries` in `src/lib/seed/index.ts`, so a row nobody marked stays guarded, and framed in the provider
+ * cache key (`credentialDigest` in `src/lib/db/provider-cache-key.ts`).
+ *
+ * A symbol key on the footing of {@link LITERAL_SEED_FILE}: no seed file, request body or stored connection carries it.
+ */
+export const OPERATOR_SEED: unique symbol = Symbol("libredb.operatorSeed");
+
+/** Carries {@link OPERATOR_SEED} alongside a connection, deliberately not a field of `DatabaseConnection`. */
+export interface WithOperatorSeed {
+  readonly [OPERATOR_SEED]?: true;
 }
 
 export interface DatabaseConnection {
@@ -296,6 +317,12 @@ export interface DatabaseConnection {
    * refuses a connection a caller supplies that carries it. The editor never reads it.
    */
   agentReadRoots?: readonly string[];
+  /**
+   * Exposed to MCP clients (#246): set by an operator on a seed connection, and ticked by a user on a connection of their
+   * own in its AI access, where the server lists it to that user's own MCP tokens alone (#3632). Absent is not exposed.
+   * Never carried by a duplicate or an import: exposing is a deliberate act on one connection.
+   */
+  mcp?: boolean;
 }
 
 export interface ForeignKeySchema {
@@ -516,6 +543,13 @@ export interface AgentChartSpec {
   readonly caption: string;
 }
 
+/** The text of one cell that is a JSON document, as the engine sent it: its row in `rows` and its column in `fields`. */
+export interface JsonCellText {
+  readonly row: number;
+  readonly column: number;
+  readonly text: string;
+}
+
 export interface QueryResult {
   rows: Record<string, unknown>[];
   /**
@@ -561,6 +595,17 @@ export interface QueryResult {
    * **Absent** when the result has no vector column, never an empty object.
    */
   vectorColumns?: Readonly<Record<string, VectorColumn>>;
+  /**
+   * The texts of the cells whose JSON document holds a number its parse changed: an integer past 2^53, which is its
+   * digits in a string there, or a number of more digits than a double keeps. A reader that writes such a document out
+   * writes its text. Each text holds the data of its cell and names it by its place in `rows`, so code that masks,
+   * drops or reorders cells of `rows`, or writes another value into one, must drop the texts too; the browser takes
+   * them off the result as it arrives (`keepJsonTexts` in `src/lib/results/json-texts.ts`).
+   *
+   * **Absent** where no cell has one, where the result is too large to carry them, and in every answer of the published
+   * library's providers; never an empty array.
+   */
+  jsonTexts?: readonly JsonCellText[];
   /**
    * Every result set the text produced, in order, when it produced MORE than one: a
    * batch sent as one request (#1312), or a procedure that returns several. `rows`, `fields`

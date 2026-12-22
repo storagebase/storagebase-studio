@@ -3,42 +3,22 @@
 # Optimized for Render, Railway, Fly.io, and Kubernetes
 # ==============================================================================
 
-# Every workspace package's package.json, and nothing else of the package, for
-# the deps stage's install: this stage copies packages/ and keeps the
-# package.json of each directory right under it, the root package.json's
-# workspaces glob, in a tree of its own, since a wildcard COPY flattens
-# directories; so no line here names a package. The install layer stays cached
-# while those files are the same bytes, since a COPY --from is keyed by the
-# checksum of the files it copies. Its base is the deps stage's, so one image
-# bump moves both.
-FROM oven/bun:1.4.4 AS workspace-manifests
-WORKDIR /usr/src/workspace
-COPY packages ./packages
-RUN mkdir manifests && for manifest in packages/*/package.json; do mkdir -p "manifests/$(dirname "$manifest")" && cp "$manifest" "manifests/$manifest"; done
-
 # Bun for fast dependency installation, Node.js for build
 # Bun's JIT compiler segfaults under QEMU emulation (ARM64 cross-build),
 # so we use Node.js for the Next.js build step.
-FROM oven/bun:1.4.4 AS deps
+FROM oven/bun:1.4.5 AS deps
 WORKDIR /usr/src/app
 RUN apt-get update && apt-get install -y python3 make g++ --no-install-recommends && rm -rf /var/lib/apt/lists/*
-# patches/ holds the driver patches package.json's patchedDependencies names; bun install applies
-# them and refuses to run without them (docs/TOOLCHAIN.md, "Patched dependencies").
-# bunfig.toml carries the hoisted linker, and every workspace package's package.json comes from the
-# workspace-manifests stage before the install; without either the install still exits 0, in another
-# layout or without the package (packages/README.md, "Docker").
 # The provider loader is a file: dependency, copied whole: without its directory the frozen install fails, and with only
 # its package.json the install exits 0 with no code (docs/TOOLCHAIN.md, "The provider loader").
 COPY src/lib/provider-loader/ ./src/lib/provider-loader/
-COPY package.json bun.lock bunfig.toml ./
-COPY patches ./patches
-COPY --from=workspace-manifests /usr/src/workspace/manifests/packages ./packages
+COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 # Studio's bundled providers directory (docs/DISTRIBUTION.md, "Bundled providers
-# directory"): the bundled step packs and locks the packages
-# distribution/bundled-providers.json lists. It runs under Bun on the deps
-# stage's workspace install, which only this stage has, so it gets a stage of
+# directory"): the bundled step installs and locks the packages
+# distribution/bundled/package.json lists. It runs under Bun on the deps
+# stage's dependency install, which only this stage has, so it gets a stage of
 # its own built on deps, and the builder below stays Node only. It writes into
 # an existing empty directory outside the source tree, as the step requires
 # (scripts/bundled-providers.ts); the runner copies that directory to
@@ -62,7 +42,7 @@ RUN set -eux; \
 # (lib/binding.js reads process.platform/arch and detects musl via
 # process.report), so neither the ABI nor the libc of the installing stage
 # constrains the stage that requires it.
-FROM node:26.14.0-trixie-slim AS builder
+FROM node:26.15.1-trixie-slim AS builder
 WORKDIR /usr/src/app
 COPY --from=deps /usr/src/app/node_modules ./node_modules
 COPY . .
@@ -85,13 +65,18 @@ ENV USER_PASSWORD=$USER_PASSWORD_BUILD
 RUN node scripts/copy-monaco.mjs && npx next build
 
 # The lock command's module, dist/providers-lock.mjs, which the runner copies
-# for the image's `libredb-studio providers lock` (scripts/build-lock-module.mjs).
-# dist/ is not in the build context, so it is built here from source.
+# for the image's `libredb-studio providers lock` (scripts/build-lock-module.mjs),
+# and the installer's module with its child admission, dist/providers-install.mjs
+# and dist/providers-admit.mjs, for `libredb-studio providers install`
+# (scripts/build-install-module.mjs, scripts/build-admit-module.mjs).
+# dist/ is not in the build context, so they are built here from source.
 RUN node scripts/build-lock-module.mjs
+RUN node scripts/build-admit-module.mjs
+RUN node scripts/build-install-module.mjs
 
 # Drop the repo-root extras Next's output file tracing copied into the payload
 # (issue #124). Tracing copies in the project files whose path matches a file
-# read of the server, so `.next/standalone` carries `src/`, `packages/`, `bin/`
+# read of the server, so `.next/standalone` carries `src/`, `bin/`
 # and other entries the prune names - and the runner below unpacks all of it
 # onto /app. Shipping application source in a
 # production image is a security property before it is a size one.
@@ -154,14 +139,13 @@ RUN set -eux; \
     test -f .next/standalone/server.js; \
     test -d .next/standalone/node_modules; \
     test ! -e .next/standalone/src; \
-    test ! -e .next/standalone/packages; \
     test ! -e .next/standalone/Dockerfile; \
     echo "--- native payload surviving the prune ---"; \
     find node_modules .next/standalone/node_modules \( -name '*.node' -o -name '*.so' -o -name '*.so.*' \) | sort | xargs -r ls -lh | awk '{print $5, $9}'
 
 # Production image - use Node.js slim for lower memory footprint
 # trixie-slim: glibc must match the stage where native modules were built (see builder).
-FROM node:26.14.0-trixie-slim AS runner
+FROM node:26.15.1-trixie-slim AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -169,7 +153,10 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 # Memory optimization for low-memory environments (Render free tier)
 # V8 heap limit to prevent OOM on 512MB instances
-ENV NODE_OPTIONS="--max-old-space-size=384"
+# --max-semi-space-size=8 caps the young generation, which V8 otherwise grows
+# to 64 MB of semi-space at boot and after request bursts and keeps resident:
+# the standalone server is ready at 191 MB instead of 243 MB (#3532).
+ENV NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=8"
 
 # glibc's own initial mmap threshold, 128 KiB, fixed for the server (mallopt(3),
 # M_MMAP_THRESHOLD): it switches off glibc's dynamic raise of the threshold,
@@ -226,12 +213,16 @@ COPY --from=builder /usr/src/app/THIRD_PARTY_NOTICES.txt ./THIRD_PARTY_NOTICES.t
 # are copied by name (keep scripts/build-standalone-payload.sh in sync).
 COPY --from=builder /usr/src/app/LICENSE /usr/src/app/README.md ./
 
-# Studio's bundled providers directory, packed and locked in the bundled-providers
+# Studio's bundled providers directory, installed and locked in the bundled-providers
 # stage above; LIBREDB_BUNDLED_PROVIDERS_DIR names it for the server, and the Helm
 # chart and the OpenShift operator inherit this ENV (docs/DISTRIBUTION.md,
 # "Bundled providers directory").
 COPY --from=bundled-providers /usr/src/bundled-providers ./providers
 ENV LIBREDB_BUNDLED_PROVIDERS_DIR=/app/providers
+# The provider installer module the runner copies below; the server's boot install
+# runs it as a child in provider install store mode (docs/DISTRIBUTION.md,
+# "Provider installer").
+ENV LIBREDB_PROVIDER_INSTALLER=/usr/local/lib/libredb-studio/providers-install.mjs
 
 # Every addon the bundled-providers stage kept for this platform loads under
 # this runtime, with the libraries it links from beside it: the load probe
@@ -290,11 +281,14 @@ COPY docker/discover.mjs /usr/local/lib/libredb-studio/discover.mjs
 # Secrets of the opted-in namespaces, so it is copied WITHOUT --chown as well:
 # no uid 1001 process may rewrite it.
 COPY docker/discover-kubernetes.mjs /usr/local/lib/libredb-studio/discover-kubernetes.mjs
-# The lock command (docs/DISTRIBUTION.md, "Docker"): the module the builder
-# built and the wrapper that runs only `providers lock`, linked onto PATH as
-# `libredb-studio`. Copied WITHOUT --chown: no uid 1001 process may rewrite
-# what an operator runs.
+# The providers commands (docs/DISTRIBUTION.md, "Docker"): the modules the
+# builder built, the installer's child admission beside the installer, and the
+# wrapper that runs only `providers lock` and `providers install`, linked onto
+# PATH as `libredb-studio`. Copied WITHOUT --chown: no uid 1001 process may
+# rewrite what an operator runs.
 COPY --from=builder /usr/src/app/dist/providers-lock.mjs /usr/local/lib/libredb-studio/providers-lock.mjs
+COPY --from=builder /usr/src/app/dist/providers-install.mjs /usr/local/lib/libredb-studio/providers-install.mjs
+COPY --from=builder /usr/src/app/dist/providers-admit.mjs /usr/local/lib/libredb-studio/providers-admit.mjs
 COPY docker/libredb-studio.mjs /usr/local/lib/libredb-studio/libredb-studio.mjs
 RUN chmod 755 /usr/local/lib/libredb-studio/libredb-studio.mjs && \
     ln -s /usr/local/lib/libredb-studio/libredb-studio.mjs /usr/local/bin/libredb-studio

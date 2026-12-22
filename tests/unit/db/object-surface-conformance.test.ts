@@ -1,8 +1,11 @@
 import { describe, test, expect } from "bun:test";
 import { QueryError } from "@/lib/db/errors";
 import { applySourceBound, sourceBoundTruncationReason } from "@libredb/provider-sdk/calls";
-import { callerBoundTruncationReason } from "@/lib/db/object-kinds";
-import { assertObjectSurface, SOURCE_PART_FALLBACK_LANGUAGE } from "../../helpers/object-surface-conformance";
+import {
+  assertObjectSurface,
+  callerBoundTruncationReason,
+  SOURCE_PART_FALLBACK_LANGUAGE,
+} from "../../helpers/object-surface-conformance";
 
 function fakeProvider(overrides: Record<string, any> = {}) {
   const base = {
@@ -1579,7 +1582,7 @@ describe("assertObjectSurface and the object source read", () => {
 
   // Fix round 1, finding 8, escalated to the orchestrator in the report and given a
   // diagnostic here so a wave-4 task meets a named gap rather than a puzzle. A kind that
-  // declares `hasSource` and whose count is the `{ unavailable }` arm (packages/provider-cassandra's src/objects.ts
+  // declares `hasSource` and whose count is the `{ unavailable }` arm (@libredb/provider-cassandra's src/objects.ts
   // answers it structurally) can be neither NAMED, which throws in the
   // count loop, nor OMITTED, which throws as unexercised, so the expectation is
   // unsatisfiable and the cheap repair under gate pressure is to drop the declaration.

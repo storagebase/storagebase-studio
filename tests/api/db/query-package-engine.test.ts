@@ -32,7 +32,7 @@ import { type EngineRecord, forgetServerCatalog, installServerCatalog } from "@/
 import { rowTextByteLimit } from "@/lib/db/statement-language-row";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
-import { languageDataSha256 } from "@/lib/db/language-digest";
+import { languageDataSha256 } from "@libredb/provider-sdk/digests";
 import { logger } from "@/lib/logger";
 import { resetCache } from "@/lib/seed";
 import { rowsWithNonFiniteWords } from "@/lib/non-finite";
@@ -162,6 +162,8 @@ const PLAN_NESTING = "acmeqplannesting";
 const PLAN_UNREVIEWED = "acmeqplanunreviewed";
 const PLAN_NOT_SQL = "acmeqplannotsql";
 const PLAN_REQUEST = "acmeqplanrequest";
+const PLAN_REQUEST_LANGUAGE = "acmeqplanlanguage";
+const PLAN_UNRUN = "acmeqplanunrun";
 const PLAN_UNHONOURED = "acmeqplanunhonoured";
 const PLAN_READ_ONLY = "acmeqplanreadonly";
 const PLAN_MEASURED = "acmeqplanmeasured";
@@ -280,6 +282,29 @@ const PLAN_REQUEST_PACKAGE: SessionPackage = {
   honours: ["plan"],
   edit: withPlanByRequest(),
 };
+/**
+ * A plan asked by request of an engine that states no SQL text, its statement language data reviewed by its row, which
+ * leaves the claim that Studio reads its text as SQL at the row's own true.
+ */
+const PLAN_REQUEST_LANGUAGE_PACKAGE: SessionPackage = {
+  name: "acme-q-planlanguage",
+  engine: PLAN_REQUEST_LANGUAGE,
+  honours: ["plan"],
+  edit: (engine) => {
+    NOSQL_PACKAGE.edit?.(engine);
+    withPlanByRequest()(engine);
+  },
+};
+/** A plan asked by request of an engine stating that it neither bills nor runs what it plans. */
+const PLAN_UNRUN_PACKAGE: SessionPackage = {
+  name: "acme-q-planunrun",
+  engine: PLAN_UNRUN,
+  honours: ["plan"],
+  edit: (engine) => {
+    withPlanByRequest()(engine);
+    (engine.editor as Record<string, unknown>).plan = { background: true };
+  },
+};
 /** A plan asked by request, on an engine whose execute does not honour plan. */
 const PLAN_UNHONOURED_PACKAGE: SessionPackage = {
   name: "acme-q-planunhonoured",
@@ -377,6 +402,8 @@ beforeAll(async () => {
       PLAN_UNREVIEWED_PACKAGE,
       PLAN_NOT_SQL_PACKAGE,
       PLAN_REQUEST_PACKAGE,
+      PLAN_REQUEST_LANGUAGE_PACKAGE,
+      PLAN_UNRUN_PACKAGE,
       PLAN_UNHONOURED_PACKAGE,
       PLAN_READ_ONLY_PACKAGE,
       PLAN_MEASURED_PACKAGE,
@@ -394,6 +421,8 @@ beforeAll(async () => {
         readsSqlText: false,
       },
       [PLAN_REQUEST]: { grammarSha256: declaredGrammarSha256(PLAN_REQUEST_PACKAGE) },
+      [PLAN_REQUEST_LANGUAGE]: { languageSha256: languageDataSha256(ACME_LANGUAGE_DATA) },
+      [PLAN_UNRUN]: { grammarSha256: declaredGrammarSha256(PLAN_UNRUN_PACKAGE) },
       [PLAN_UNHONOURED]: { grammarSha256: declaredGrammarSha256(PLAN_UNHONOURED_PACKAGE) },
       [PLAN_READ_ONLY]: { grammarSha256: declaredGrammarSha256(PLAN_READ_ONLY_PACKAGE) },
       [PLAN_MEASURED]: { grammarSha256: declaredGrammarSha256(PLAN_MEASURED_PACKAGE) },
@@ -650,6 +679,54 @@ describe("POST /api/db/query on an engine a provider package serves", () => {
     }
   });
 
+  test("a query answers the texts its package states of its JSON documents, and one whose package states none has no such key", async () => {
+    const jsonTexts = [{ row: 0, column: 0, text: '{"n": 9007199254740993}' }];
+    const documents = () =>
+      Promise.resolve({
+        results: [{ ...source([[{ n: "9007199254740993" }]], [{ name: "doc" }]), jsonTexts }],
+        warnings: [],
+        executionTimeMs: 3,
+        pageApplied: false,
+      });
+    try {
+      // The statement form, and the host-paged form on an engine whose record states paging.
+      for (const engine of [REVIEWED, HOST_PAGED]) {
+        hooksFor(engine, { execute: documents });
+        const { body } = await post({ connection: connectionOf(engine), sql: "SELECT doc FROM t" });
+        expect(body).toMatchObject({ rows: [{ doc: { n: "9007199254740993" } }], jsonTexts });
+      }
+      hooksFor(REVIEWED);
+      const none = await post({ connection: connectionOf(REVIEWED), sql: "SELECT 1" });
+      expect(Object.hasOwn(none.body, "jsonTexts")).toBe(false);
+    } finally {
+      hooksFor(REVIEWED);
+      hooksFor(HOST_PAGED);
+    }
+  });
+
+  test("a package that fails while Studio walks the JSON texts of its answer is answered as one whose execute fails", async () => {
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    try {
+      const jsonTexts = {
+        [Symbol.iterator](): never {
+          throw new Error("row 17 of hr.salaries");
+        },
+      };
+      const answered = { ...source([[1]], [{ name: "n" }]), jsonTexts };
+      const answer = { results: [answered], warnings: [], executionTimeMs: 3, pageApplied: false };
+      hooksFor(MAIN, { execute: () => Promise.resolve(answer) });
+      const failed = await post({ connection: connectionOf(MAIN), sql: "SELECT 1" });
+      expect([failed.status, failed.body.code, failed.body.error]).toEqual([
+        500,
+        "INTERNAL_ERROR",
+        "The provider package's execute failed (INTERNAL_ERROR); the server's log holds its words.",
+      ]);
+    } finally {
+      error.mockRestore();
+      hooksFor(MAIN);
+    }
+  });
+
   // The legacy halves of this case, of the console bound case's offers and of the events case, a legacy engine's run beside a
   // package engine's, left with LibreDB's move into its provider package (#3182): no legacy engine is left, so each
   // case holds the package engine's half (backlog PP398).
@@ -791,9 +868,10 @@ describe("POST /api/db/query on an engine a provider package serves", () => {
     expect(confirmed.status).toBe(200);
     expect(names(seen)).toEqual(["open", "execute"]);
 
-    // The minimal manifest declares that EXPLAIN never executes; the gate reads the claim both ways, so an analyzed
-    // write asks, and nothing is opened before the confirmation.
-    const analyzed = await post({ connection, sql: "EXPLAIN ANALYZE DELETE FROM t", confirmation: "ask" });
+    // The minimal manifest declares that EXPLAIN never executes, a claim its register row reviewed with the grammar, so
+    // the gate reads the EXPLAIN's text as it stands: the UPDATE … SET in it asks, and nothing is sent before the
+    // confirmation.
+    const analyzed = await post({ connection, sql: "EXPLAIN UPDATE t SET x = 1", confirmation: "ask" });
     expect(analyzed.status).toBe(428);
     expect(names(seen)).toEqual(["open", "execute"]);
 
@@ -920,7 +998,7 @@ describe("POST /api/db/query on an engine a provider package serves", () => {
     expect(executeRequests(seen)).toHaveLength(3);
   });
 
-  test("Load All on a host-paged package engine is one page of 100,000 rows", async () => {
+  test("an unbounded page (options.unlimited) on a host-paged package engine is one page of 100,000 rows", async () => {
     const seen = hostPagedHooks(3);
     const { status, body } = await post({
       connection: connectionOf(HOST_PAGED),
@@ -1907,7 +1985,7 @@ describe("POST /api/db/query asks a provider package's engine for a plan", () =>
       expect(names(seen)).toEqual([]);
     }
 
-    // A Load More and a Load All on the host-paged engine are still written by Studio: only a plan is composed.
+    // A Load More and an unbounded page on the host-paged engine are still written by Studio: only a plan is composed.
     const paged = hooksFor(PLAN_PAGED);
     await post({ connection: connectionOf(PLAN_PAGED), sql: "SELECT * FROM t", options: { limit: 2 } });
     await post({ connection: connectionOf(PLAN_PAGED), sql: "SELECT * FROM t", options: { unlimited: true } });
@@ -2008,6 +2086,21 @@ describe("POST /api/db/query asks a provider package's engine for a plan", () =>
     }
   });
 
+  test("an explain of an engine whose plan is asked by request and which states no SQL text is counted by no grammar and answered by its run gate", async () => {
+    // Its row leaves the claim that Studio reads its text as SQL at true, and it states no grammar to count a statement
+    // under, so its run gate asks about every statement: the explain is refused by name, nothing sent, never a 500.
+    const seen = hooksFor(PLAN_REQUEST_LANGUAGE);
+    for (const mode of ["estimate", "analyze"] as const) {
+      const { status, body } = await post({
+        connection: connectionOf(PLAN_REQUEST_LANGUAGE),
+        sql: "SELECT * FROM t; SELECT 2",
+        explain: { mode },
+      });
+      expect([mode, status, body.error]).toEqual([mode, 400, PLAN_BY_REQUEST_REFUSAL]);
+    }
+    expect(executeRequests(seen)).toEqual([]);
+  });
+
   test("a plan asked by request is sent only for a statement the run gate runs without asking, so a package that ignores plan never runs one it would confirm or refuse", async () => {
     // The planted package ignores plan: it records every statement it is sent as one it ran.
     const ran: string[] = [];
@@ -2048,6 +2141,23 @@ describe("POST /api/db/query asks a provider package's engine for a plan", () =>
     ).toBe(200);
     expect(ran).toEqual(["SELECT 1"]);
     hooksFor(PLAN_REQUEST);
+  });
+
+  test("an engine stating that it runs nothing it plans is asked the plan of a write too, with no confirmation", async () => {
+    for (const environment of [undefined, "production"]) {
+      const seen = hooksFor(PLAN_UNRUN);
+      const queryId = `q-${randomUUID()}`;
+      const { status } = await post({
+        connection: connectionOf(PLAN_UNRUN, environment === undefined ? {} : { environment }),
+        sql: "DELETE FROM t",
+        explain: { mode: "estimate" },
+        queryId,
+      });
+      expect([environment, status]).toEqual([environment, 200]);
+      expect(executeRequests(seen)).toEqual([
+        { statement: "DELETE FROM t", page: { unlimited: true }, runId: queryId, plan: true },
+      ]);
+    }
   });
 
   test("a package engine's plan request is refused by name where its record offers none", async () => {

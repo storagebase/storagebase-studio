@@ -56,7 +56,7 @@ export async function POST(req: NextRequest) {
 
     if (action === "create") {
       if (guard.session.role !== "admin") {
-        auditRoleDenial({ route: ROUTE, user: guard.session.username, request: req });
+        auditRoleDenial({ route: ROUTE, session: guard.session, request: req });
         return adminRequiredResponse();
       }
       const read = readResourceConnectionInput(body.connection);

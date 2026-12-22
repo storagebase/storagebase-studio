@@ -128,7 +128,7 @@ import {
   agentProviderOptions,
   agentSamplingFor,
   mapAgentModelError,
-  refusedEffortError,
+  untakenEffortError,
 } from "./model-adapter";
 import { modelToolSchema } from "./model-tool-schema";
 import {
@@ -141,6 +141,7 @@ import type { AgentSettledStepEvent } from "./run-store";
 import {
   type AgentToolContext,
   type AgentToolDefinition,
+  type AgentCoreToolName,
   type AgentToolName,
   type AgentTableProfileOutcome,
   type AgentToolOutcome,
@@ -159,7 +160,7 @@ import {
   presentableArtifact,
 } from "./tools";
 import { AGENT_EVIDENCE_CONTRACT, capturedSnapshot, citeSnapshot, handoverText } from "./tool-contracts";
-import { evidenceEventSpec, isPackEvidenceEvent, statementFamilyOf } from "./languages/client";
+import { statementFamilyOf } from "./languages/client";
 import { agentLanguagePack, type DeclaredReadingTool, declaredReadingTool } from "./languages/index";
 import type { ShortfallAdvice, ShortfallContext, ShortfallNotice } from "./languages/pack";
 import {
@@ -263,7 +264,7 @@ export type AgentInvestigationResult =
  * so a new database tool stops this file compiling until it names its handler. Adding a
  * tool means deciding, here, which side it is on.
  */
-type DatabaseToolName = Exclude<AgentToolName, LedgerOnlyToolName>;
+type DatabaseToolName = Exclude<AgentCoreToolName, LedgerOnlyToolName>;
 
 /**
  * Tools that do NOT go through `invokeDatabaseTool`.
@@ -799,25 +800,13 @@ const CORE_SHORTFALL_NOTICES: Readonly<Partial<Record<AgentGoalShortfall, Shortf
       narrow: false,
     };
   },
-  "no-plan-comparison": (_table, { plans, holdsCompare, noun }) => {
-    const latest = plans.at(-1);
-    if (latest !== undefined) {
-      // With a plan in hand the run is not missing the idea, it is one call short. Where it
-      // holds `compare_plans`, `compareBeforeReportNotice` says that better because it can name
-      // the ids. Saying "this run has inspected none" to a run that inspected two is worse than
-      // saying nothing, caught by the two gate evals that assert exactly that arc.
-      if (holdsCompare) return null;
-      // Where it does not, nothing else would speak: that notice is gated on the tool. The one
-      // route its verdict accepts is the index arm, so the sentence names it and the plan it
-      // holds, and narrows to it: `recommend_change` is the variant's `narrowedExtras`.
-      return {
-        said: [
-          "This workflow answers with an index recommended because of a plan, and this run holds a plan and has recommended nothing, so the report would be scored as having established nothing.",
-          `Your compose_report call was not run. Call recommend_change for an index citing artifact "${latest}", the plan whose access path it would change, and then call compose_report.`,
-        ].join(" "),
-        narrow: true,
-      };
-    }
+  "no-plan-comparison": (_table, { plans, noun }) => {
+    // With a plan in hand the run is not missing the idea, it is one call short, and
+    // `compareBeforeReportNotice` says that better because it can name the ids. Saying "this run
+    // has inspected none" to a run that inspected two is worse than saying nothing, caught by the
+    // two gate evals that assert exactly that arc. The one variant whose verdict is this shortfall
+    // holds `compare_plans`, so that notice always speaks for it.
+    if (plans.length > 0) return null;
     /*
       The largest shortfall that had no sentence at all. It blocks NINE cells across the
       measured models, five of them losing to nothing else, and `shortfallNotice` returned
@@ -840,11 +829,7 @@ const CORE_SHORTFALL_NOTICES: Readonly<Partial<Record<AgentGoalShortfall, Shortf
     return {
       said: [
         "This workflow is judged on plans: a report is scored on whether it shows HOW the engine reaches its rows, and this run has inspected none, so it would be scored as having established nothing.",
-        // The comparison route only where the run holds the tool (#350): a variant with no
-        // `compare_plans` is told the one route it has.
-        holdsCompare
-          ? `Your compose_report call was not run. Call inspect_plan on the ${noun} in question, then either recommend_change citing that plan's artifact id, or inspect_plan on a rewritten form and compare_plans on the two, and then call compose_report.`
-          : `Your compose_report call was not run. Call inspect_plan on the ${noun} in question, then recommend_change for an index citing that plan's artifact id, and then call compose_report.`,
+        `Your compose_report call was not run. Call inspect_plan on the ${noun} in question, then either recommend_change citing that plan's artifact id, or inspect_plan on a rewritten form and compare_plans on the two, and then call compose_report.`,
       ].join(" "),
       narrow: false,
     };
@@ -2061,22 +2046,17 @@ function describeSettled(event: AgentSettledStepEvent, toolName: string, connect
 }
 
 /**
- * A recommendation a resumed run already made, told apart by its `change`: first by the card the run's language
- * `language` declares, in the card's own words or in Studio's sentence for a card its provider package no longer
- * declares (`declaredCardPriorProgress`), then by Studio's own cards. Every name in it is the model's own argument to an
- * earlier call (a statement, a declared card's values), so none of it is database text.
+ * A recommendation a resumed run already made, told apart by its `change`: Studio's own cards by their words, which the
+ * provider SDK refuses to a declared card (`agent-card-change-studio`), and every other word by the card the run's
+ * language `language` declares, in the card's own words or in Studio's sentence for a card its provider package no
+ * longer declares (`declaredCardPriorProgress`). Every name in it is the model's own argument to an earlier call (a
+ * statement, a declared card's values), so none of it is database text.
  */
 function describePriorRecommendation(
   event: Extract<AgentRunEvent, { kind: "recommendation" }>,
   language: AgentStatementLanguageId | undefined,
 ): string {
-  const declared = declaredCardPriorProgress(language, event);
-  if (declared !== undefined) return declared;
-  if (!isStudioRecommendation(event)) {
-    throw new Error(
-      `A recommendation of the card ${JSON.stringify(event.change)} is read as no card of Studio's own and was not read as a declared one: a host defect.`,
-    );
-  }
+  if (!isStudioRecommendation(event)) return declaredCardPriorProgress(language, event);
   switch (event.change) {
     case "index":
     case "rewrite":
@@ -2147,12 +2127,10 @@ function describePriorProgress(record: AgentRunRecord, connection: EngineConnect
           },
         )}`,
       );
-    } else if (isPackEvidenceEvent(event)) {
-      // Durable and non-terminal like the profile above, so a resumed run is told in the words its pack declares.
-      lines.push(evidenceEventSpec(event).priorProgress(event));
     } else if (event.kind === "declared-evidence") {
-      // The same, for a provider package's curated reading: in its reading's words, read by the run's own language,
-      // or in Studio's sentence naming the stored spelling where the language no longer declares it.
+      // Durable and non-terminal like the profile above, for a provider package's curated reading: a resumed run is
+      // told in its reading's words, read by the run's own language, or in Studio's sentence naming the stored
+      // spelling where the language no longer declares it.
       lines.push(declaredPriorProgress(record.statementLanguage, event));
     } else if (event.kind === "recommendation") {
       lines.push(describePriorRecommendation(event, record.statementLanguage));
@@ -2652,6 +2630,10 @@ async function takeTurn(
   // its plan turn was not measured needing it while holding tools. See both fields in `profile.ts`.
   const quiet =
     mode === "agent" ? suppressesAgentReasoning(agentModel.modelId) : suppressesPlanReasoning(agentModel.modelId);
+  // Asked of the SDK's table before anything is sent: the SDK would send an effort a reasoning
+  // model does not take as it is, and drop one sent to a model that does not reason.
+  const untaken = await untakenEffortError(agentModel, quiet);
+  if (untaken !== undefined) throw untaken;
   const providerOptions = agentProviderOptions(agentModel, quiet);
   // The `openai` kind's SDK drops `temperature`/`topP` for reasoning models and logs a warning; a
   // call sends only what the SDK would keep, asked from its own offline `prepareRequest`. Every
@@ -2702,15 +2684,7 @@ async function takeTurn(
 
   try {
     for await (const part of stream.fullStream) {
-      if (part.type === "start-step") {
-        // The SDK drops an effort this model does not take and sends the turn at another one.
-        // Stopped here, before a word of that answer is read, and raised.
-        const refused = refusedEffortError(part.warnings, agentModel);
-        if (refused !== undefined) {
-          failure = refused;
-          break;
-        }
-      } else if (part.type === "text-delta") text += part.text;
+      if (part.type === "text-delta") text += part.text;
       else if (part.type === "tool-call") {
         toolCalls.push({ toolCallId: part.toolCallId, toolName: part.toolName, input: part.input });
       } else if (part.type === "finish-step" || part.type === "finish") {
@@ -4399,7 +4373,6 @@ export async function runInvestigation(
                 // Asked of the same function `present_answer` asks, so "presentable" cannot
                 // drift between the notice and the tool it points at.
                 holdsPresentable: presentableArtifact(sofar.events) !== undefined,
-                holdsCompare: holdsTool("compare_plans"),
                 noun: serverLanguageClientPack(statementFamilyOf(record.statementLanguage)).copy.noun,
               },
               record.statementLanguage,

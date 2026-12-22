@@ -211,7 +211,6 @@ const CLASSIFICATION = {
   supportsMultiRowInsert: declared(
     "the declared SQL statement facts' multi-row INSERT of false; absence reads as an INSERT taking several rows",
   ),
-  previewProjection: absent("a fact of the SQL Studio writes, which a package states none of"),
   previewTimeWindow: declared(
     "the declared SQL statement facts' preview window; absence reads as an unwindowed preview",
   ),
@@ -1141,32 +1140,6 @@ describe("record capabilities", () => {
     const threeLevels = { ...PLANTED_RICH_MODEL, containerLevels: [level, level, level] };
     expect(() => recordCapabilities(plain, composeObjectModel(threeLevels), plainSession)).toThrow(
       'The engine "acmecapsplain" declares 3 container levels, more than the 2 LibreDB Studio\'s object tree draws, which admission refuses: a host defect.',
-    );
-    // A stated Create Table form listing no column type, which admission refuses (minItems 1), is refused by name
-    // rather than answered as no form.
-    const forming = plantedSqlEngine({ edit: withWritingForms() });
-    const writing = forming.record.client.sqlWriting;
-    if (
-      writing === undefined ||
-      writing === null ||
-      writing === "standard" ||
-      writing.forms === undefined ||
-      writing.forms.createTable === undefined
-    ) {
-      throw new Error("the planted engine states a Create Table form");
-    }
-    const typeless: EngineRecord = {
-      ...forming.record,
-      client: {
-        ...forming.record.client,
-        sqlWriting: {
-          ...writing,
-          forms: { ...writing.forms, createTable: { ...writing.forms.createTable, types: [] as never } },
-        },
-      },
-    };
-    expect(() => recordCapabilities(typeless, null, servedPackage(typeless).session)).toThrow(
-      `The engine ${JSON.stringify(typeless.id)} declares a Create Table form listing no column type, which admission refuses: a host defect.`,
     );
   });
 

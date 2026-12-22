@@ -29,7 +29,7 @@ import {
 } from "@/lib/db/errors";
 import { ERROR_KINDS, type ErrorKind, providerError } from "@libredb/provider-sdk/errors";
 import { type AuditEvent, getServerAuditBuffer } from "@/lib/audit";
-import { measureResultBytes, rowBudgetSentence } from "@/lib/db/read-only-budget";
+import { rowBudgetSentence } from "@/lib/db/read-only-budget";
 import { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
 import {
@@ -607,7 +607,7 @@ describe("captureContextSnapshot — wide PostgreSQL catalogs (B52)", () => {
     // The byte budget is the backstop the row budget leaves behind: even a
     // 2,000-column table, aggregated into one JSON array, stays under the
     // 262_144-byte cap the read-only profile enforces.
-    expect(measureResultBytes(rows)).toBeLessThan(262_144);
+    expect(Buffer.byteLength(JSON.stringify(rows))).toBeLessThan(262_144);
 
     const h = harness("postgres", async (sql: string) =>
       sql.includes("information_schema.columns") ? result(rows) : result([]),
@@ -1275,6 +1275,20 @@ describe("captureContextSnapshot — an environment failure on the composed path
     } finally {
       logged.mockRestore();
     }
+  });
+
+  test("a fault of this server's own during the grounding read ends the capture by itself, never as an unreachable database", async () => {
+    // `environmentFailure` maps two classes and hands anything else back: a `TypeError` raised by Studio's own artifact
+    // store is this server's bug, not a property of the user's database, so the capture rethrows it unchanged rather
+    // than telling the run its database could not be reached.
+    const h = harness("postgres");
+    const fault = new TypeError(randomUUID());
+    const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 16 });
+    spyOn(artifacts, "get").mockImplementation(() => {
+      throw fault;
+    });
+
+    await expect(captureContextSnapshot({ ...h.context, artifacts })).rejects.toBe(fault);
   });
 });
 
@@ -3257,7 +3271,7 @@ describe("captureContextSnapshot — the kind, composed on the catalog path", ()
 
 // The mapping is the PROVIDER's, pinned to its source (#789 ruling 5a): PostgreSQL's catalog capture `kindWords` and
 // the CASE its own folder counts are taken from both live in its provider package since #3177, so the pin that they map
-// every relkind alike is the package's (packages/provider-postgres/tests/unit/overlay.test.ts, "the catalog capture's
+// every relkind alike is the package's (libredb-studio-plugins/providers/postgres/tests/unit/overlay.test.ts, "the catalog capture's
 // kind words map every relkind as the session's own counts map it"); no engine Studio serves states the pair in core.
 
 describe("an inventory that knows what its objects ARE", () => {

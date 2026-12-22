@@ -25,15 +25,15 @@ Standalone artifacts (tarballs, .deb/.rpm, Homebrew formula, snap) are published
 starting with the first release that includes the release-artifacts workflow - older releases
 have Docker images only.
 
-> **Runtime note:** every channel here runs the production server under Node (`node server.js`), including the Docker image: the default tag's runner stage is the official Node 26 `trixie-slim` image, the `-alpine` tag's is the official Node 26 `alpine3.23` image (each pinned to one Node 26 release by its Dockerfile's `FROM` line) and the `-alpine-slim` tag's is Alpine's own `nodejs` package (see [Image tag model](#image-tag-model)), and in all three `CMD` execs `node server.js`; Bun is only used to install dependencies and pack the bundled providers during the Docker build (see [Bundled providers directory](#bundled-providers-directory)) and for local development (`bun dev`).
+> **Runtime note:** every channel here runs the production server under Node (`node server.js`), including the Docker image: the default tag's runner stage is the official Node 26 `trixie-slim` image, the `-alpine` tag's is the official Node 26 `alpine3.25` image (each pinned to one Node 26 release by its Dockerfile's `FROM` line) and the `-alpine-slim` tag's is Alpine's own `nodejs` package (see [Image tag model](#image-tag-model)), and in all three `CMD` execs `node server.js`; Bun is only used to install dependencies and pack the bundled providers during the Docker build (see [Bundled providers directory](#bundled-providers-directory)) and for local development (`bun dev`).
 
 ## Zero-config first run
 
 Every channel works with no configuration, except the two catalog templates that collect
-credentials in their own install form (see the last bullet). When `JWT_SECRET` / `ADMIN_PASSWORD` are not set
-(and the auth provider is not OIDC), the server generates them on first start, persists them in
-`<data dir>/auth-bootstrap.json` (file mode 0600), and prints the admin password **once** to the
-server log:
+credentials in their own install form (see the last bullet). When `JWT_SECRET` is not set, and under local sign-in when `ADMIN_PASSWORD` is not set, the
+server generates the missing one on first start, persists it in
+`<data dir>/auth-bootstrap.json` (file mode 0600), and prints a generated admin password **once**
+to the server log:
 
 ```
 ============================================================
@@ -205,10 +205,10 @@ Before that line, Next.js 16.4 prints the error as thrown, with its stack.
 That order comes from where Next.js 16.4 registers its own handler, which Next.js does not document, so a later release may leave the stack out, while Studio's line and the exit code stay.
 Requests in flight on that process end without an answer.
 
-The line names the exit code, the error's class with its `code` when that is a string, and its message with those of an `AggregateError`'s inner errors, with credentials redacted:
+The line names the exit code, the error's class with its `code` when that is a string, its message with those of an `AggregateError`'s inner errors, with credentials redacted, and last the provider packages its stack runs through, or that none is in it:
 
 ```text
-[ERROR] [2026-11-20T16:34:36.188Z] {route=uncaught-exception} Uncaught exception, exiting with code 70: TypeError: connect failed for postgres://[REDACTED]@db.example:5432/app
+[ERROR] [2026-11-20T16:34:36.188Z] {route=uncaught-exception} Uncaught exception, exiting with code 70: TypeError: connect failed for postgres://[REDACTED]@db.example:5432/app; no provider package is in its stack
 ```
 
 Only Studio's line is redacted: the error Next.js prints before it is the error as thrown.
@@ -254,9 +254,9 @@ On SIGTERM or SIGINT exactly one handler ends the server, and which one is decid
 
 Set the variable in the environment that starts the server, never in a `.env` file.
 Next.js reads it before it loads `.env` files and Studio reads it after, so a value in `.env` would leave both handlers ending the process.
-The three images set `NEXT_MANUAL_SIG_HANDLE=true` from the first release after 1.3.0, so Studio's handler ends a container started from one.
+The three images set `NEXT_MANUAL_SIG_HANDLE=true` from 2.0.0, so Studio's handler ends a container started from one.
 A container started from such an image with the variable set to the empty string, `docker run -e NEXT_MANUAL_SIG_HANDLE= ...`, leaves the exit to Next.js's handler.
-The Helm chart and the OpenShift operator run that image, so they take the variable from it once their `appVersion` names such a release; the chart writes none itself yet, and writing it in that release's chart bump is GOV33 in the backlog.
+The Helm chart and the OpenShift operator run that image and take the variable from it; the chart writes none itself.
 Every launcher that starts the standalone server sets it too, where the server runs on Node.js:
 
 | Channel | What sets it | When |
@@ -330,7 +330,7 @@ Next.js's own handler ignores a repeated signal too, so under neither handler do
 | 1 | A boot check refused the configuration, an unsupported `NEXT_MANUAL_SIG_HANDLE` among them, `true` on Bun included |
 
 143 and 130 are 128 plus the signal's number, the codes Next.js's own handler exits with.
-A provider close fails when a shared provider's disconnect rejects, or when an owned provider's rollback or disconnect fails or passes its own deadline ([GOVERNANCE.md](GOVERNANCE.md#per-user-providers)); the end line's `cacheClosesFailed` counts it, and the error line before it names the providers.
+A provider close fails when a session's close fails or passes its 10 s deadline, or when an open still connecting has not ended by then, for an owned provider ([GOVERNANCE.md](GOVERNANCE.md#per-user-providers)) and a shared one alike; the end line's `cacheClosesFailed` counts it, and the error line before it names the providers.
 Query events are left unsent when the flush could not insert them, or when a request recorded them after the flush had ended.
 The flush runs only when the process recorded a query event before the shutdown hooks started, which is the signal where Next.js's handler owns the exit and the end of the drain where Studio's does; it sends the events recorded while it runs, and then closes the query event sink, which sends nothing after it.
 Under systemd (the .deb, .rpm, AUR and Snap services) an exit with 143 or 130 is recorded as a failed unit, and only 0 as a clean stop.
@@ -380,7 +380,7 @@ A built-in sample is declared by a bundled provider package, and its file is par
 So a channel that carries the bundled providers directory carries the samples, and no launcher sets anything else for them.
 A sample whose file is not where its package declares it is listed unavailable with its reason, and boot continues ([SEED_CONNECTIONS.md](SEED_CONNECTIONS.md#a-sample-that-could-not-be-created)).
 
-In a source checkout, `bun dev` and `bun start` run Next.js through `scripts/next-with-seed-assets.mjs`, which writes the bundled providers directory for the run and, under `bun start` when the launcher runs on Node.js and its caller set no value, sets `NEXT_MANUAL_SIG_HANDLE=true` ([Stopping the server](#stopping-the-server)).
+In a source checkout, `bun dev` and `bun start` run Next.js through `scripts/next-with-seed-assets.mjs`, which names the bundled providers directory it stages for the checkout's inputs and, under `bun start` when the launcher runs on Node.js and its caller set no value, sets `NEXT_MANUAL_SIG_HANDLE=true` ([Stopping the server](#stopping-the-server)).
 It learns whether a `.env` file sets one of the variables it reads from Next.js's own loader, `@next/env`, run on the working directory for that command, so a file Next.js does not load for it, or cannot read, sets nothing, and Next.js still reports a file it cannot read.
 The launcher reads each of those files once before Next.js does, so a `.env` that is a named pipe has to serve every read.
 An inspector set in `NODE_OPTIONS`, such as `--inspect` or `--inspect-brk`, is taken by the launcher, which starts first.
@@ -475,7 +475,7 @@ picks its own bind address at startup and prefers `::`, so it is reachable over 
 without a flag; add `-e HOSTNAME=0.0.0.0` to pin it to IPv4 - see
 [Network exposure](#network-exposure-bind-address).
 
-Every image carries the lock command for a providers directory as `libredb-studio`, which serves only `providers lock`:
+Every image carries the lock command for a providers directory as `libredb-studio`, which serves only `providers lock` and `providers install` ([PROVIDER_HOST.md](PROVIDER_HOST.md#from-the-npm-registry-verified)):
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" -v "<absolute directory>:/providers" \
@@ -494,7 +494,7 @@ Published by [`.github/workflows/docker-build-push.yml`](../.github/workflows/do
 | Tag | Published from | Mutability |
 |---|---|---|
 | `<version>` (e.g. `0.9.41`) | GitHub release (or manual dispatch) only | pinned, never overwritten by branch pushes |
-| `<version>` of a release candidate (e.g. `2.0.0-rc.1`) | GitHub release only | pinned like any version tag; no other tag moves to it |
+| `<version>` of a release candidate (e.g. `2.0.0-rc.1`) | GitHub release (or manual dispatch) only | pinned like any version tag; no other tag moves to it |
 | `latest` | GitHub release only | moves on each release, never to a release candidate |
 | `main` | every push to `main` (including PR merges) | moving pre-release tag |
 | `sha-<commit>` | every build | immutable |
@@ -511,8 +511,8 @@ for the same reason `latest` and `main` do.
 | Suffix | Dockerfile | Base | Bundled providers | Use |
 |---|---|---|---|---|
 | none | `Dockerfile` | official Node 26 image on `trixie-slim` (glibc) | all, with each package's glibc native files | the default; unchanged, and what every example in this repository pulls |
-| `-alpine` | `Dockerfile.alpine` | official Node 26 image on `alpine3.23` (musl) | all, with each package's musl native files | a much smaller OS attack surface: measured with Trivy 0.73.0 on 2026-09-15, the Debian base carries 3 CRITICAL / 52 HIGH OS findings that belong to the distro (the newest `node:26-trixie-slim` scores identically) against 0 / 2 for `node:26-alpine` |
-| `-alpine-slim` | `Dockerfile.alpine-slim` | `alpine:3.24` with Alpine's own `nodejs` package | all, without the native files of the packages its variant names | smallest; see the trade below |
+| `-alpine` | `Dockerfile.alpine` | official Node 26 image on `alpine3.25` (musl) | all, with each package's musl native files | a much smaller OS attack surface: measured with Trivy 0.73.0 on 2026-09-15, the Debian base carries 3 CRITICAL / 52 HIGH OS findings that belong to the distro (the newest `node:26-trixie-slim` scores identically) against 0 / 2 for `node:26-alpine` |
+| `-alpine-slim` | `Dockerfile.alpine-slim` | `alpine:3.25` with Alpine's own `nodejs` package | all, without the native files of the packages its variant names | smallest; see the trade below |
 
 The two official Node bases are pinned to one exact Node 26 release in each Dockerfile's `FROM` line, which a Dependabot base-image bump moves, so the table names only the major; the Dockerfile is the authority for the exact release.
 
@@ -523,9 +523,9 @@ Its Node version follows Alpine's package index rather than a Dependabot-tracked
 ships English-only ICU data - safe here because every server-side locale call in `src` passes
 `en-US` explicitly.
 
-Each channel keeps, of each bundled package, only the native files its manifest declares (`runtime.native`) for that channel's platform, so what an engine can do on a platform its package ships no native file for, such as musl or darwin-x64, is stated in the package's own document.
+Each channel keeps, of each bundled package, only the native files its manifest declares (`runtime.native`) for that channel's platforms, and the VS Code extension keeps none, so what an engine can do on a platform its package ships no native file for, such as musl or darwin-x64, is stated in the package's own document.
 
-**All three prune the payload.** Next's output file tracing copies into `.next/standalone` every project file whose path matches a file read of the server, such as `src/`, `packages/` and `tests/`, so every image used to unpack them onto `/app`. Each Dockerfile now runs `scripts/lib/prune-standalone-payload.sh` in its
+**All three prune the payload.** Next's output file tracing copies into `.next/standalone` every project file whose path matches a file read of the server, such as `src/` and `tests/`, so every image used to unpack them onto `/app`. Each Dockerfile now runs `scripts/lib/prune-standalone-payload.sh` in its
 builder stage - the same deny-list the release tarballs, `.deb`/`.rpm`, snap and the npx cache
 already share (#124) - so a new repo-root file leaves every artifact family through one edit.
 
@@ -845,7 +845,7 @@ tier in CI):
 | Node | Support |
 |---|---|
 | 24 LTS (recommended) | Everything works |
-| 25, 26+ | Everything works. The payload is built on Node 24, but its only native module (better-sqlite3) has shipped N-API prebuilds since v13, so one binary is valid across Node majors - `STORAGE_PROVIDER=sqlite` included. The `node26` leg of `scripts/engine-smoke.sh` asserts exactly this by running a Node-24-built payload on Node 26. |
+| 25, 26+ | Everything works. The payload is built on Node 24, but every native module it carries, Studio's storage addon better-sqlite3 and the addons the bundled provider packages declare, is a Node-API module, so one binary is valid across Node majors - `STORAGE_PROVIDER=sqlite` included. The `node26` leg of `scripts/engine-smoke.sh` asserts exactly this by running a Node-24-built payload on Node 26. |
 | < 24 | Below the `engines.node` floor. See the note below - these users are not refused, they are pinned. |
 
 > **Below the floor, npm pins rather than refuses.** `engines.node` does not produce an error for a
@@ -957,20 +957,27 @@ In a checkout of Studio, `bun run providers:lock -- --dir <absolute directory>` 
 
 Studio's bundled providers directory holds the provider packages a distribution ships, beside their lock, in the layout of an operator's providers directory.
 Each payload `scripts/build-standalone-payload.sh` builds holds it as `providers/`, beside `server.js`.
-Which packages it holds is the list [`distribution/bundled-providers.json`](../distribution/bundled-providers.json), a JSON object whose one key, `packages`, names provider packages of the repository by their directory, such as `packages/provider-<name>`, and the bundled lock holds one entry for each package it names.
-`scripts/bundled-providers.ts --out <absolute directory>` packs the listed packages with the pack step into an empty directory outside the repository and writes its lock with the lock command, so the bundled lock is written as an operator's is.
+Which packages it holds is the list [`distribution/bundled/package.json`](../distribution/bundled/package.json), whose `dependencies` name each published provider package by its npm name at an exact version, and the bundled lock holds one entry for each package it names.
+The list's lockfile, [`distribution/bundled/bun.lock`](../distribution/bundled/bun.lock), is written by `bun install` in that directory and never by hand.
+A new version reaches the list as a bump of its pin ([TOOLCHAIN.md](TOOLCHAIN.md#the-provider-sdk-and-the-bundled-set)).
+[`distribution/bundled-providers.json`](../distribution/bundled-providers.json) holds the variants alone, each naming by npm name the packages one image ships without their native files.
+`scripts/bundled-providers.ts --out <absolute directory>` runs `bun install --frozen-lockfile --ignore-scripts` of that lockfile in a temporary directory of its own, for the native targets its command line states, and refuses by name an installed tree that holds a listed package at another version, an unlisted provider package or any package no listed manifest declares as a native package.
+It copies each listed package and the native files its manifest declares into an empty directory outside the repository or inside its `node_modules/.cache/`, writes its lock with the lock command, so the bundled lock is written as an operator's is, and admits the directory with the server's own boot admission.
+Bun checks each tarball's integrity against the lockfile when it downloads it, not when it links one from its cache, so the integrity holds where the install starts from an empty cache, as in every image build and CI runner, and a developer's machine trusts its own cache.
+CI's `Engine Smoke - Build Payload` job runs `scripts/bundled-provenance.ts`, which installs the list for every target and refuses by name any package whose registry signature `npm audit signatures` does not verify and any provider package whose SLSA provenance does not name the release workflow of `libredb/libredb-studio-plugins`.
 The bundled lock carries no grant: a bundled package's grants are each engine's `grants` member in its own manifest, reviewed with the manifest's change, and Studio refuses a bundled lock whose entry holds one.
 The server reads the directory from `LIBREDB_BUNDLED_PROVIDERS_DIR`, which is Studio's own, set by a launcher, and not an operator setting.
 Every launcher sets it to its payload's `providers/` as an absolute path: `bin/studio.js` for npx, `/usr/bin/libredb-studio` of the .deb, .rpm and AUR packages, the Homebrew wrapper, the snap's launcher, `libredb-studio.exe` of the Windows zip that winget, Chocolatey and Scoop install, and the desktop shell that the AppImage, the GUI Debian package and FlatPark run.
 Each of them refuses a `LIBREDB_BUNDLED_PROVIDERS_DIR` set in the environment it starts in, the empty value included, by one sentence naming it, before a server starts: with exit code 1, and in the desktop shell's failure report.
-The three images pack and lock the listed packages in a build stage that has Bun, copy them to `/app/providers` and set `ENV LIBREDB_BUNDLED_PROVIDERS_DIR=/app/providers`, which the Helm chart and the OpenShift operator inherit.
+The three images install and lock the listed packages in a build stage that has Bun, copy them to `/app/providers` and set `ENV LIBREDB_BUNDLED_PROVIDERS_DIR=/app/providers`, which the Helm chart and the OpenShift operator inherit.
 A value given at run time, such as `docker run -e`, replaces the image's, so do not set it.
-In a checkout, `scripts/next-with-seed-assets.mjs` writes a directory of its own for every `bun dev` and `bun start` run under the system's temporary directory and removes it when the server exits (a server killed with SIGKILL leaves it there).
+In a checkout, `scripts/next-with-seed-assets.mjs` stages it once per digest of its inputs, the list, its lockfile, the variants file, the platform and the step's own source, in `node_modules/.cache/libredb-studio/bundled-providers/<digest>/`, and a later `bun dev` or `bun start` with the same inputs reuses it without running the step.
+Writing a new digest's directory removes the older ones of that checkout, so a server of the same checkout still running on an older one loses its directory.
 The payload builder's `--smoke` boot sets it too.
 The VS Code extension's VSIX holds it as `dist/providers/`, which the extension's build writes with the same step (`vscode-extension/scripts/bundled-providers.mjs`), so the extension's build needs Bun on PATH.
 The extension host is that channel's launcher: it forks its backend with `LIBREDB_BUNDLED_PROVIDERS_DIR` set to that directory and refuses a value set in VS Code's own environment, in any letter case, as a failed start.
 The backend admits the bundled directory alone before it answers any request, and reads no operator directory.
-A `server.js` that no launcher starts, such as the standalone tarball extracted and run by hand, reads no bundled providers directory unless whoever starts it sets the variable, for example from the extracted directory: `LIBREDB_BUNDLED_PROVIDERS_DIR="$PWD/providers" node server.js`.
+A `server.js` that no launcher starts, such as the standalone tarball extracted and run by hand, stops at boot with exit 1 while neither providers directory is set, so whoever starts it sets the variable, for example from the extracted directory: `LIBREDB_BUNDLED_PROVIDERS_DIR="$PWD/providers" node server.js`.
 In a checkout, a `LIBREDB_BUNDLED_PROVIDERS_DIR` set in the shell or in a `.env` file Next.js loads stops `bun dev` and `bun start` with exit 1, naming where it is set, and `bun dev` and `bun start` need Bun on PATH to write the directory.
 At boot the bundled directory's packages are admitted before the operator's (`LIBREDB_PROVIDERS_DIR`), each directory's in package-name order, under the same admission and catalog rules.
 A package of the operator's directory that serves an engine a bundled package serves, or that has a bundled package's name, is refused as `PROVIDER_ID_COLLISION`, naming the bundled package, so an operator cannot replace a shipped engine or package.
@@ -978,6 +985,17 @@ A bundled directory that is set but missing, or whose lock cannot be read, stops
 A bundled package's built-in sample, which its manifest's `sample` member declares, is a file of its artifact that the package's own build writes, with its attribution beside it, so it travels in every channel that carries the directory: the payload's `providers/`, the images' `/app/providers`, the published library's `dist/providers` and the VSIX's `dist/providers`, none of which names it.
 The lock's digest covers it as it covers every file of the artifact.
 Only a server seeds it, after boot admitted its package ([SEED_CONNECTIONS.md](SEED_CONNECTIONS.md#a-sample-a-provider-package-declares)); the published library and the VS Code extension seed no sample.
+
+### Provider installer
+
+In provider install store mode the server installs the stored provider set at boot by running Studio's installer module as a child ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)), and `LIBREDB_PROVIDER_INSTALLER` names that module.
+It is Studio's own, set by a launcher, and not an operator setting.
+The three images set `ENV LIBREDB_PROVIDER_INSTALLER=/usr/local/lib/libredb-studio/providers-install.mjs`, the module they already carry for `libredb-studio providers install`.
+`bin/studio.js` sets it to its package's `dist/providers-install.mjs`, and `scripts/next-with-seed-assets.mjs` to the checkout's `dist/providers-install.mjs`, which `node scripts/build-install-module.mjs` writes.
+The installer runs `providers-admit.mjs` beside it as its child admission, which `node scripts/build-admit-module.mjs` writes; every image and the npm package carry both, and store mode refuses to start with an installer that has no admission module beside it.
+Each of the two refuses a value set in the environment it starts in, and the checkout's launcher one set in a `.env` file Next.js loads, by one sentence naming it, with exit code 1.
+The payloads of the desktop, Windows and Linux packages carry no installer and their launchers set nothing, so store mode does not start there.
+The module runs as a program, `node providers-install.mjs install <arguments>` or `catalog <arguments>`, as well as being imported by the image's `libredb-studio` wrapper and `bin/studio.js`.
 
 ### Launcher provenance check
 
@@ -1169,7 +1187,7 @@ sudo snap logs libredb-studio   # first run prints the generated admin password 
   (`/var/snap/libredb-studio/current`).
 - The snap is **strictly confined** with only the `network` / `network-bind` interfaces: TCP
   database connections are the supported path; unix-socket connections to databases on the
-  host (e.g. `/var/run/postgresql/`) are not supported.
+  host are not supported.
 - The `.snap` file is also attached to each GitHub release for offline installs
   (`sudo snap install --dangerous libredb-studio_<version>_amd64.snap`).
 - A release is published to the Snap Store's `stable` and `candidate` channels, a release candidate to `candidate` only.
@@ -1424,16 +1442,12 @@ downloads that exact release asset at install time and unpacks it inside the san
 accept AppImages at all - its runtime has no libfuse.
 
 The Flatpak sandbox has network access and no filesystem access. Databases reachable over TCP -
-including a database on the host at `127.0.0.1` - work out of the box; opening local SQLite files
-or connecting through a Unix socket needs an explicit grant, the same trade-off the strictly
-confined Snap makes:
+including a database on the host at `127.0.0.1` - work out of the box; opening a database file
+on the host needs an explicit filesystem grant, the same trade-off the strictly confined Snap
+makes:
 
 ```bash
-# Local Postgres over its unix socket
-flatpak override --user --filesystem=/run/postgresql:ro org.libredb.Studio
-# Local MySQL/MariaDB over its unix socket
-flatpak override --user --filesystem=/var/run/mysqld:ro org.libredb.Studio
-# A directory of SQLite database files
+# A directory of database files
 flatpak override --user --filesystem=~/databases org.libredb.Studio
 # Revert every override
 flatpak override --user --reset org.libredb.Studio
@@ -1604,8 +1618,8 @@ hand against the portal - the drift table cannot do it, and a pin that guessed w
 no pin.
 
 **The Marketplace version is its own number.** Google requires the chart and the image tags of a
-Terraform Kubernetes app to share a MAJOR.MINOR, which the repo's chart version (`0.1.x`) and the
-application version (`0.14.x`) do not. The published copy is therefore packaged with a version of
+Terraform Kubernetes app to share a MAJOR.MINOR, which the repo's chart version and the
+application version do not. The published copy is therefore packaged with a version of
 its own - `helm package --version <n> --app-version <n>` at submission time, leaving the repo's
 chart untouched. The listing currently reads **0.10**, so a Marketplace version is not comparable
 with a release tag and must not be read as one.
@@ -1643,7 +1657,7 @@ The extension's version is the `version` of [`vscode-extension/package.json`](..
 The Marketplace takes `major.minor.patch` only, with a pre-release as a flag rather than a suffix, and recommends an odd minor for pre-releases.
 So every 0.1.x is a pre-release, 0.1.0 included, and the first release is 0.2.0.
 A later pre-release takes the next odd minor, 0.3.x, and stays above the release users have, so only those who chose pre-releases get it.
-`vscode-extension/test/unit/manifest.test.ts` holds the version to the 0.4.x line, the release after 0.2.x that opens every pure-JS engine, so a version that leaves it changes that case in the same PR, and `test/unit/readme.test.ts` holds the README to calling itself a pre-release exactly on an odd minor.
+`vscode-extension/test/unit/manifest.test.ts` holds the version to the 0.6.x line, the release after 0.4.x that serves the engines from LibreDB Studio's provider packages, so a version that leaves it changes that case in the same PR, and `test/unit/readme.test.ts` holds the README to calling itself a pre-release exactly on an odd minor.
 
 ### Cutting a version
 
@@ -1659,14 +1673,14 @@ A later pre-release takes the next odd minor, 0.3.x, and stays above the release
 ### What the release workflow does today
 
 [`vscode-extension-release.yml`](../.github/workflows/vscode-extension-release.yml) runs on a pushed `vscode-extension-*` tag.
-Its `verify` job runs `vscode-extension/scripts/release-tag.mjs`, which refuses a tag that is not `vscode-extension-` plus the manifest's `version`, and refuses a tag whose commit is not on `main`.
-Its `gates` job then calls [`vscode-extension.yml`](../.github/workflows/vscode-extension.yml), the same reusable workflow every push to `main` runs, with its smoke on macOS as well as Windows, which uploads the tested VSIX as the `vscode-extension-vsix` workflow artifact and the packaged build's `dist/*.js.map` as `vscode-extension-sourcemaps`.
+Its `verify` job runs `vscode-extension/scripts/release-tag.mjs`, which refuses a tag that is not `vscode-extension-` plus the manifest's `version`, and then refuses a tag whose commit is not on `main`.
+Its `gates` job then calls [`vscode-extension.yml`](../.github/workflows/vscode-extension.yml), the same reusable workflow every push to `main` runs, with its smoke on Windows as on `main`, which uploads the tested VSIX as the `vscode-extension-vsix` workflow artifact and the packaged build's `dist/*.js.map` as `vscode-extension-sourcemaps`.
 Its `publish` job then uploads that same VSIX with `npm run publish:marketplace` ([`vscode-extension/scripts/publish.mjs`](../vscode-extension/scripts/publish.mjs)), which runs `vsce publish --oidc --packagePath <file>`, plus `--pre-release` on an odd minor; nothing is rebuilt.
 It runs in the `vscode-marketplace` GitHub environment, which only `vscode-extension-*` tags can deploy to, and waits for no approval, like the product's automated channels: pushing the tag publishes the version, and only members with push access can push one.
 Its only credential is the job's GitHub OIDC token (`id-token: write`), which vsce trades for a short-lived Marketplace token against the trusted publisher configured on the `libredb` publisher; no Marketplace token is stored in the repository.
 `tests/unit/vscode-extension-workflow.test.ts` holds the job to that shape: after `gates`, the tested artifact, that environment, no stored secret, no Open VSX.
 No GitHub Release is created.
-`npm-publish.yml`, `docker-build-push.yml` and `aws-ami-build.yml` run on every `release: published` and skip only the chart's `libredb-studio-` prefix, so a GitHub Release for the extension would start a product publish and, while the `aws-marketplace` channel is live, an AMI build from the root `package.json` version.
+`npm-publish.yml`, `docker-build-push.yml` and `aws-ami-build.yml` run on every `release: published` and skip only the chart's `libredb-studio-` prefix, so a GitHub Release for the extension would start a product publish and an AMI run, which fails where the tag differs from the root `package.json` version.
 `operator-release.yml` runs on it too, but already skips a tag that is not an app semver.
 
 ### What the publish job relies on outside the repository
@@ -1702,6 +1716,7 @@ The listing's text and images come from the packed `README.md`; the management p
 - The environment's required reviewers were removed on 31 October 2026, after 0.4.1: the reviewers were the same members who can push a tag, so the approval added a second click rather than a second person, and no other automated channel has one.
 - 0.4.1 was the first version the publish job uploaded, on 30 October 2026 (UTC), from the `vscode-extension-0.4.1` tag on `main` at 0b97ace52 (run 41137115534); the Marketplace's Trusted Publishing page showed the policy as used by that run, and `code --install-extension libredb.libredb-studio` installed 0.4.1 in a fresh profile.
 - The tag namespace is `vscode-extension-<version>`, as in "Cutting a version" above and `CLAUDE.md`'s "Tag namespace" paragraph.
+- The listing tells what a version changed in the README's "What is new in <major>.<minor>" section, since no changelog ships; `vscode-extension/test/unit/readme.test.ts` holds its heading to the manifest's version, decided for 0.6.0.
 
 ### Still open
 
@@ -1717,8 +1732,10 @@ A pin that reads the listing's version against `vscode-extension/package.json` w
 
 ## Maintainer notes
 
-Release publishing is driven by two workflows, both triggered on `release: published` (plus
-`workflow_dispatch`):
+Release publishing starts at [`release-artifacts.yml`](../.github/workflows/release-artifacts.yml),
+which runs on a pushed product tag (plus `workflow_dispatch`), publishes the GitHub release as its
+last step and then dispatches the npm, image and operator workflows on the tag, since a release
+published under `GITHUB_TOKEN` triggers no workflow:
 
 - [`docker-build-push.yml`](../.github/workflows/docker-build-push.yml) - GHCR image
   (version + `latest` tags) and the Docker Hub mirror.
@@ -1731,7 +1748,7 @@ Release publishing is driven by two workflows, both triggered on `release: publi
   [`packaging/winget/`](../packaging/winget) rendered by
   [`scripts/render-windows-packaging.mjs`](../scripts/render-windows-packaging.mjs)).
 - The npm package (`@libredb/studio`, which carries the npx launcher `bin/studio.js`) is
-  published by the separate npm-publish workflow, also on `release: published`.
+  published by the separate npm-publish workflow, which `release-artifacts.yml` dispatches.
 
 ### Embedded-sample channel E2E
 
@@ -1771,6 +1788,32 @@ macOS, missing artifact) and prints a summary. Where each channel runs in CI:
 
 The samples are files of bundled provider packages ([Built-in sample assets](#built-in-sample-assets)), so each channel serves them from its bundled providers directory.
 The tarball channel, which has no launcher, sets `LIBREDB_BUNDLED_PROVIDERS_DIR` to the extracted `providers/` itself, as a user running `server.js` directly would ([Bundled providers directory](#bundled-providers-directory)); every other channel runs on the value its launcher or image sets, and a launcher that sets a wrong one, or none, fails its channel.
+
+### Rehearsing a release before the tag
+
+`release-artifacts.yml` refuses every commit but its tag, and its snap job publishes to the store before the release itself is published, so a package leg that fails only at the tag costs a patch version.
+These rehearsals run the same legs on the candidate commit first, and none of them publishes anything.
+The release skill, [`.claude/skills/cut-release/SKILL.md`](../.claude/skills/cut-release/SKILL.md), gives the commands for the workflows and the upgrade in its Phase 2.
+
+| Rehearsal | What it covers before the tag |
+|---|---|
+| [`package-rehearsal.yml`](../.github/workflows/package-rehearsal.yml) | The release's package jobs: both Linux tarballs, `.deb` and `.rpm`, the desktop AppImage and `.deb`, the snap, the Windows zip and the SBOM |
+| `package-rehearsal.yml`, its `chart` job | The chart installed with the image its `image_tag` input names, where the release installs `appVersion` |
+| [`payload-rehearsal.yml`](../.github/workflows/payload-rehearsal.yml) | The payload on all four tarball targets and the Windows zip, with the release's native file load checks |
+| [`flatpak-smoke.yml`](../.github/workflows/flatpak-smoke.yml) | The desktop AppImage and the Flatpak repacked from it |
+| [`npm-publish.yml`](../.github/workflows/npm-publish.yml) with `dry_run=true` | The npm package's validation and `npm publish --dry-run` under the release track's dist-tag |
+| [`azure-marketplace-package.yml`](../.github/workflows/azure-marketplace-package.yml) | The Azure Marketplace package pinned to the candidate image's `sha-<short sha>` tag |
+| The version bump in a worktree that is never pushed | `package.json`, `bun run chart:bump`, `make -C operator bundle` and the skill's validation list, then the packed npm launcher installed into a scratch prefix and started |
+| The candidate image, one container at a time | Each distinct deploy template contract of the image channels: environment, port, volume, health path and command |
+| `node scripts/operator-catalog-submission.mjs decide` | Whether each operator catalog takes the bundle, and which bundle it replaces |
+| [`tests/live/upgrade-from-release-live.ts`](../tests/live/upgrade-from-release-live.ts) | The upgrade from the previous release's data directory, below |
+
+The upgrade harness starts the previous release's payload on an empty data directory and seeds it through that server's own routes, then starts the candidate payload on the same directory and checks what it reads.
+Nothing may be dropped, every secret must read back, accounts keep their roles and factors, and the credential envelope moves as documented.
+It runs once per store, SQLite and PostgreSQL, and once per key source: `JWT_SECRET`, the zero-config bootstrap file, and a dedicated `STORAGE_ENCRYPTION_KEY`.
+Its docblock lists its variables; it is not part of `bun run test`.
+
+A red rehearsal is fixed before the tag, or the owner accepts it.
 
 ### First-release validation runbook
 
@@ -2104,7 +2147,7 @@ that skipped silently must not read as "could not measure".
 | `ghcr-tag-digest` | `docker-ghcr` | that the digest `:latest` resolves to equals the released version tag's (anonymous pull token - no secret, works from a fork) |
 | `dockerhub-tag-digest` | `docker-hub-mirror` | the same digest equality on the mirror; an absent version tag is how an expired `DOCKER_HUB_TOKEN` (whose push step skips silently) becomes visible |
 | `snap-store-channel` | `snap` | the `stable` version of every listed architecture, each as its own source, so one lagging build is drift rather than a pass; `edge` may legitimately differ and is ignored |
-| `github-dir-max-version` | `winget`, `operatorhub-community` | the highest version each named catalog directory enumerates, because none of them publishes a floating "latest" document. Every entry under `pin.urls` is measured as its own source, so the two operator catalogs (operatorhub.io and the OpenShift console, bumped by separate upstream PRs) report separately and a lagging one is drift rather than a pass |
+| `github-dir-max-version` | `winget`, `operatorhub-community`, `okxlin-appstore` | the highest version each named catalog directory enumerates, because none of them publishes a floating "latest" document. Every entry under `pin.urls` is measured as its own source, so the two operator catalogs (operatorhub.io and the OpenShift console, bumped by separate upstream PRs) report separately and a lagging one is drift rather than a pass |
 
 Because a probe resolves versions in code, a channel measured this way needs no `extract`. A
 probe that reports several sources (Snap's architectures) reuses the same rule as a multi-file

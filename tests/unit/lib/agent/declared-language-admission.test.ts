@@ -1,6 +1,6 @@
 /**
  * A statement language an engine declares as data is admitted by its declared request form
- * (packages/provider-sdk/src/manifest/declared-request-form.ts), and the form and the provider's own reader answer
+ * (libredb-studio-plugins/sdk/src/manifest/declared-request-form.ts), and the form and the provider's own reader answer
  * every request alike (tests/helpers/declared-language-census.ts). Where the form names its package's reader, the
  * request the form admits is then read by that reader (`composeDeclaredAdmission`), the same one admission for the
  * read descriptor and the server pack, and the reader is bound only for a language its engine's grant reviewed.
@@ -13,7 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import type { ProviderFunction, RequestReading } from "@libredb/provider-sdk/calls";
 import type {
   AgentRequestObjectForm,

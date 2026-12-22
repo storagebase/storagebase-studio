@@ -17,7 +17,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentToolContext } from "@/lib/agent/tools";
-import type { McpStatementInput } from "@/lib/mcp/tools/run-statement";
 import type { ProviderCapabilities, ReadOnlyStatementBudget } from "@/lib/db/types";
 import type { DatabaseConnection, QueryResult } from "@/lib/types";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
@@ -49,7 +48,6 @@ const { workflowAvailability } = await import("../helpers/bundled-agent-registry
 const { servedAvailabilityTables } = await import("@/lib/agent/languages/server");
 const { clearProviderCache, getOrCreateReadOnlyStatementSession } = await import("@/lib/db/factory");
 const { ExecutionProfileError } = await import("@/lib/db/errors");
-const { runReadOnlyReading } = await import("@/lib/db/operations/read-only-statement");
 const { runReadOnlyExecute } = await import("@/lib/api/read-only-execute");
 const { runReadQueryTool } = await import("@/lib/agent/tools");
 const { AGENT_WORKFLOW_BUDGETS } = await import("@/lib/agent/execution-policy");
@@ -61,7 +59,7 @@ const { createCanonicalOperationRegistry } = await import("@/lib/db/operations/d
 const { createTargetScope } = await import("@/lib/db/operations/policy");
 const { TABLE_LABELS } = await import("../fixtures/provider-labels");
 const { mcpStatementSurface, mcpStatementArm, mcpStatementToolFor } = await import("@/lib/mcp/tools/statement-arms");
-const { runStatement } = await import("@/lib/mcp/tools/run-statement");
+const { runArmStatement } = await import("../helpers/run-arm-statement");
 const { McpConnectionContext } = await import("@/lib/mcp/context");
 const { getServerAuditBuffer } = await import("@/lib/audit");
 const { pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } = await import("../helpers/mcp-fixtures");
@@ -163,7 +161,7 @@ describe("an engine the review record does not list, though its provider impleme
     }
   });
 
-  test("a statement and a reading on the narrowed engine through the core read path are refused by name, and the session is never read", async () => {
+  test("a statement on the narrowed engine through the core read path is refused by name, and the session is never read", async () => {
     // A target any read of which throws: the refusal comes before the session is touched.
     const untouched = new Proxy(
       {},
@@ -173,8 +171,6 @@ describe("an engine the review record does not list, though its provider impleme
         },
       },
     ) as never;
-    const read = mock(async () => answer());
-
     expectNotReviewed(
       await settled(
         runReadOnlyExecute(untouched, {
@@ -187,21 +183,6 @@ describe("an engine the review record does not list, though its provider impleme
       ),
       NARROWED,
     );
-    expectNotReviewed(
-      await settled(
-        runReadOnlyReading({
-          type: NARROWED,
-          scrub: { type: NARROWED, forms: [] },
-          statement: "catalog",
-          budget,
-          read,
-          servedRows: (result) => result.rows,
-          maxRows: budget.maxResultRows,
-        }),
-      ),
-      NARROWED,
-    );
-    expect(read).not.toHaveBeenCalled();
     // The control of a reviewed engine on a legacy provider target left with PostgreSQL's and DuckDB's moves, and the
     // legacy provider target went in M18a (#3204).
   });
@@ -265,9 +246,9 @@ describe("an engine the review record does not list, though its provider impleme
     const arm = mcpStatementArm("run_read_query");
     const statementTarget = spyOn(McpConnectionContext.prototype, "statementTarget");
     try {
-      const result = await runStatement(
+      const result = await runArmStatement(
         arm,
-        arm.inputSchema.parse({ connection_id: "seed:shop", sql: "SELECT 1" }) as McpStatementInput,
+        { connection_id: "seed:shop", sql: "SELECT 1" },
         {
           context: new McpConnectionContext({ username: "alice", role: "admin" }),
           signal: new AbortController().signal,

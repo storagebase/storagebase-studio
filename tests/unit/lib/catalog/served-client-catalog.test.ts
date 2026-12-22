@@ -12,7 +12,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
 import { engineServerDialect } from "@/lib/agent/package-dialect";
 import { MODULE_CLIENT_PACKS } from "@/lib/agent/languages/client";
@@ -28,7 +28,7 @@ import {
   servedClientCatalog,
 } from "@/lib/catalog/served-client-catalog";
 import { canonicalJsonText } from "@/lib/db/canonical-json";
-import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
+import { type ReviewedGrammarGrant, STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
 import {
   beginServerCatalogBoot,
@@ -64,12 +64,16 @@ const SHOWCASE_ORDER = readShowcaseOrder(
 
 /** The grants of an engine the browser reads, each Studio's grant from the engine's record. */
 const CLIENT_GRANT_KEYS = [
+  "agentCredential",
+  "agentCredentialRequired",
   "agentExecution",
   "agentReadings",
   "confirmExemptForms",
   "connectionFieldClasses",
   "decidesAlone",
+  "exposable",
   "maskingExemptColumns",
+  "readRootsRequired",
   "readsSqlText",
   "reviewedGrammar",
   "sshTunnel",
@@ -80,6 +84,18 @@ const CLIENT_GRANT_KEYS = [
 afterEach(() => {
   forgetServerCatalog();
 });
+
+/**
+ * The reviewed grammar grant of `engine` flipped: none where its row reviewed its grammar, and its own statement grammar
+ * granted as reviewed where none did.
+ *
+ * @throws {Error} Naming the engine, for an engine whose grammar no row reviewed that states no grammar to grant.
+ */
+function flippedReview(engine: EngineRecord): ReviewedGrammarGrant {
+  if (engine.grants.reviewedGrammar) return { reviewedGrammar: false, reviewedStatementGrammar: null };
+  if (engine.statementGrammar === null) throw new Error(`${engine.id} states no grammar to grant as reviewed`);
+  return { reviewedGrammar: true, reviewedStatementGrammar: engine.statementGrammar };
+}
 
 describe("served client catalog", () => {
   test("the client catalog of a crafted catalog takes each record's client facts by reference and its grants member by member", () => {
@@ -102,7 +118,7 @@ describe("served client catalog", () => {
         agentExecution: !engine.grants.agentExecution,
         decidesAlone: !engine.grants.decidesAlone,
         readsSqlText: !engine.grants.readsSqlText,
-        reviewedGrammar: !engine.grants.reviewedGrammar,
+        ...flippedReview(engine),
         confirmExemptForms: Object.freeze([Object.freeze(["ACMECRAFTED", "FORM"])]),
       }),
     }));

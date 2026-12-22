@@ -21,7 +21,9 @@ import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import type {
   AgentCredential,
   ConnectionDialog,
+  ConnectionStringReaderPaste,
   ConnectionStringUrlForm,
+  ConnectionStringUrlFormPaste,
   ConnectionStringUrlScheme,
   CredentialWarning,
   DeclaredConnectionField,
@@ -137,16 +139,21 @@ export function composeConnection(connection: ConnectionSource): ComposedConnect
  * dialog's labels, hints, placeholders and choices, none where the dialog keeps its own word or the engine
  * takes no field that needs one; the dialog's field conditions (`shownWhen`) and absent values, none where the dialog
  * draws every field; the dialog's order, none where it keeps the engine's own; the Host URI schemes, none where the
- * Host box accepts no URI; the import, null where the dialog offers none; the field rules, none where the dialog
+ * Host box accepts no URI; the host reading, null where the host is a bare host name; the import, null where the
+ * dialog offers none; the field rules, none where the dialog
  * checks no field, each with its required sentence, its format and its length range, null where a blank field passes
  * or the field has none; and the defaults, the port and the host each null where the dialog fills in none. A dialog or
  * a defaults record the declaration leaves out whole is composed as one that states none of its members.
  */
 export interface ComposedFormEntry
-  extends Omit<ConnectionFormEntry, "defaults" | "dialog" | "hostUriSchemes" | "import" | "fieldRules"> {
+  extends Omit<
+    ConnectionFormEntry,
+    "defaults" | "dialog" | "hostUriSchemes" | "hostReading" | "import" | "fieldRules"
+  > {
   readonly defaults: ComposedConnectionDefaults;
   readonly dialog: Required<ConnectionDialog>;
   readonly hostUriSchemes: NonNullable<ConnectionFormEntry["hostUriSchemes"]>;
+  readonly hostReading: NonNullable<ConnectionFormEntry["hostReading"]> | null;
   readonly import: NonNullable<ConnectionFormEntry["import"]> | null;
   readonly fieldRules: readonly ComposedFieldRule[];
 }
@@ -186,6 +193,8 @@ export function composeFormEntry(entry: ConnectionFormEntry): ComposedFormEntry 
       absentValues: dialog?.absentValues ?? absentReading("engines[].connection.dialog.absentValues"),
     }),
     hostUriSchemes: entry.hostUriSchemes ?? absentReading("engines[].connection.hostUriSchemes"),
+    // An object member, as the host endpoint is: its absence is its one spelling of none, which no table row restates.
+    hostReading: entry.hostReading ?? null,
     import: entry.import ?? absentReading("engines[].connection.import"),
     fieldRules: Object.freeze(
       (entry.fieldRules ?? absentReading("engines[].connection.fieldRules")).map(
@@ -218,15 +227,22 @@ export interface ComposedUrlForm
   readonly queryParameter: string | null;
 }
 
-/**
- * A declared paste with its reader, null where the paste states a URL form, its catch-all flag, false where the paste
- * claims no generic transport scheme, and its URL form composed (`ComposedUrlForm`).
- */
-export interface ComposedPaste extends Omit<DeclaredPaste, "reader" | "catchAll" | "urlForm"> {
-  readonly reader: NonNullable<DeclaredPaste["reader"]> | null;
+/** A declared paste a named reader reads, with its catch-all flag composed, false where it claims no generic transport scheme. */
+export interface ComposedReaderPaste extends Omit<ConnectionStringReaderPaste, "catchAll"> {
   readonly catchAll: boolean;
-  readonly urlForm?: ComposedUrlForm;
 }
+
+/**
+ * A declared paste Studio's own URL reader reads by its URL form, with its catch-all flag, false where it claims no
+ * generic transport scheme, and its URL form composed (`ComposedUrlForm`).
+ */
+export interface ComposedUrlFormPaste extends Omit<ConnectionStringUrlFormPaste, "catchAll" | "urlForm"> {
+  readonly catchAll: boolean;
+  readonly urlForm: ComposedUrlForm;
+}
+
+/** A declared paste composed by its branch: a named reader's, or a URL form's (`"urlForm" in paste`). */
+export type ComposedPaste = ComposedReaderPaste | ComposedUrlFormPaste;
 
 /** `form`, a URL form a paste states, with each fact it may leave out composed at its none. Frozen. */
 function composeUrlForm(form: ConnectionStringUrlForm): ComposedUrlForm {
@@ -246,13 +262,9 @@ function composeUrlForm(form: ConnectionStringUrlForm): ComposedUrlForm {
 
 /** `paste`, a paste an engine declares, with each fact it may leave out composed at its none. Frozen. */
 function composePaste(paste: DeclaredPaste): ComposedPaste {
-  const { reader, catchAll, urlForm, ...stated } = paste;
-  return Object.freeze({
-    ...stated,
-    reader: reader ?? absentReading("engines[].connection.connectionString.paste.reader"),
-    catchAll: catchAll ?? absentReading("engines[].connection.connectionString.paste.catchAll"),
-    ...(urlForm === undefined ? {} : { urlForm: composeUrlForm(urlForm) }),
-  });
+  const catchAll = paste.catchAll ?? absentReading("engines[].connection.connectionString.paste.catchAll");
+  if ("urlForm" in paste) return Object.freeze({ ...paste, catchAll, urlForm: composeUrlForm(paste.urlForm) });
+  return Object.freeze({ ...paste, catchAll });
 }
 
 /**

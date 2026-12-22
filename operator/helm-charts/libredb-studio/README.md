@@ -41,7 +41,7 @@ helm install libredb libredb/libredb-studio \
 
 ```bash
 helm install libredb oci://ghcr.io/libredb/charts/libredb-studio \
-  --version 0.1.124 \
+  --version 0.1.136 \
   --set secrets.jwtSecret=$(openssl rand -base64 32) \
   --set secrets.adminPassword=MyAdmin123
 ```
@@ -176,9 +176,8 @@ asked for can never keep the pod from starting. `values.schema.json` applies the
 does, base32 and at least the 128 bits RFC 4226 requires, so a bad secret fails at install time
 rather than at the login screen.
 
-Under `authProvider=oidc` the login page shows no password form and MFA belongs to the identity
-provider - but `POST /api/auth/login` stays reachable whenever `secrets.adminPassword` is also set,
-and this guards that route in every mode. Full setup, enrolment and recovery:
+Under `authProvider=oidc` the identity provider is the only sign-in and MFA belongs to it: `POST /api/auth/login` refuses every password before reading one, and `secrets.adminPassword` is ignored.
+Full setup, enrolment and recovery:
 [`docs/MFA.md`](https://github.com/libredb/libredb-studio/blob/main/docs/MFA.md).
 
 ## OIDC SSO
@@ -195,6 +194,8 @@ helm install libredb libredb/libredb-studio \
 `secrets.adminPassword` is not part of an OIDC install: the issuer authenticates every user, and the app still signs its own session cookie with `secrets.jwtSecret`. Strict mode (`config.authBootstrap=off`) therefore requires only the JWT secret here.
 
 The optional single sign-on settings have typed values, each written only when set: `config.oidcUserRoles` (`OIDC_USER_ROLES`), `config.oidcPrompt` (`OIDC_PROMPT`, such as `omit` for silent single sign-on), `config.oidcAutoRedirect` and `config.oidcLogoutHint` (`true` writes the variable), and `config.sessionTtlSeconds` (`AUTH_SESSION_TTL_SECONDS`, 300 to 86400).
+
+Behind a reverse proxy or TLS terminator, set `config.oidcPublicUrl` (`OIDC_PUBLIC_URL`) to the URL people open Studio at, with `config.basePath` as its path, so the sign-in callback and logout return URL do not depend on forwarded headers ([docs/REVERSE_PROXY.md](https://github.com/libredb/libredb-studio/blob/main/docs/REVERSE_PROXY.md)).
 
 ### Rancher Manager as the identity provider
 
@@ -311,6 +312,7 @@ Until `governance.enabled` is true the chart writes no `GOVERNANCE_*` variable.
 authProvider: oidc
 governance:
   enabled: true
+  allowedEngines: postgres,mysql
 config:
   authBootstrap: "off"
   oidcIssuer: https://auth.example.com/realms/libredb
@@ -334,7 +336,10 @@ The readiness probe moves to `/api/ready`, which answers 503 until the first sna
 The instance id that Studio reports in its heartbeat (`GOVERNANCE_INSTANCE_ID`) is `governance.instanceId`, or the chart's fullname when it is empty, so a rollout updates the same heartbeat row.
 With more than one replica every pod reports its own name instead, and a set `governance.instanceId` fails the render.
 
-The render fails, naming the value to fix, for every combination Studio would refuse to start with: `authProvider` other than `oidc`, an empty `config.oidcRoleClaim`, `config.oidcUserRoles` or `config.storagePostgresSchema`, a governance URL or keyring with neither an inline value nor `secrets.existingSecret`, `seedConnections.enabled`, `config.allowCustomConnections=true`, `mcp.enabled` or `agent.enabled=true`, a set `secrets.adminPassword` or `secrets.userPassword`, or an `extraEnv` entry named `GOVERNANCE_*`.
+`governance.allowedEngines` names the connection type ids this install governs, separated by commas.
+It has no default: Studio skips a row of an engine the list does not name, so an empty list fails the render instead of hiding every connection.
+
+The render fails, naming the value to fix, for every combination Studio would refuse to start with: `authProvider` other than `oidc`, an empty `config.oidcRoleClaim`, `config.oidcUserRoles`, `config.storagePostgresSchema` or `governance.allowedEngines`, a governance URL or keyring with neither an inline value nor `secrets.existingSecret`, `seedConnections.enabled`, `config.allowCustomConnections=true`, `mcp.enabled` or `agent.enabled=true`, a set `secrets.adminPassword` or `secrets.userPassword`, or an `extraEnv` entry named `GOVERNANCE_*`.
 Under governance the chart also writes no `ADMIN_PASSWORD`, `USER_EMAIL` or `USER_PASSWORD` from `secrets.existingSecret`.
 More than one replica, or `autoscaling.enabled`, renders only with `stickySessions.enabled=true`, which records that cookie affinity is configured at the ingress, because Studio keeps transactions, rate limits and per-user providers in process memory.
 The chart renders no affinity annotation itself.
@@ -518,6 +523,13 @@ so they count only when `secrets.llmApiKey` is also set.
 
 Turning the agent on, its two modes and their workflows, what bounds a run, the run ledger and every agent variable are in [docs/AGENT.md](https://github.com/libredb/libredb-studio/blob/main/docs/AGENT.md).
 
+### A user's own connections
+
+By default the agent and MCP read only seed connections.
+`config.aiOnUserConnections=true` lets them read a connection a signed-in user keeps in Studio's server storage, each user reaching only their own, which the user sets up in the connection dialog's AI access panel.
+It needs `config.storageProvider` `sqlite` or `postgres` and custom connections on (`config.allowCustomConnections`), and it adds reach only: the agent still needs a model and MCP still needs `mcp.enabled`.
+The connection dialog, the agent rail and `/settings/mcp` name each condition that is not met; [docs/MCP.md](https://github.com/libredb/libredb-studio/blob/main/docs/MCP.md#a-users-own-connections) has the details.
+
 ### Giving the agent a model it has never measured
 
 The image carries a document recording what specific models were measured under — how long one of
@@ -562,6 +574,54 @@ kubectl rollout restart deployment/libredb-libredb-studio
 An `extraEnv` entry whose name the chart also writes renders a second entry of that name after the chart's, and Kubernetes uses the last one.
 Helm 3, Helm 4 with `--server-side=false` and the OLM operator apply it that way.
 Helm 4 installs and upgrades with server-side apply by default, and the API server refuses a container `env` with a repeated name (`duplicate entries for key [name="..."]`), so with Helm 4 pass `--server-side=false` when `extraEnv` overrides one of the chart's variables, or set the chart's own value where one exists.
+
+## Provider packages from the registry
+
+`providers.install` runs Studio's own `libredb-studio providers install` in an init container at every pod start, which installs a provider set, verified, from the npm registry into an emptyDir that Studio reads read-only ([installing a package](https://github.com/libredb/libredb-studio/blob/main/docs/PROVIDER_HOST.md#installing-a-package)):
+
+```yaml
+image:
+  tag: "<a release after 2.0.0>"
+providers:
+  install:
+    enabled: true
+    set:
+      schema: libredb.provider-set/1
+      catalog:
+        version: "<catalog version>"
+        integrity: "sha512-..."
+      packages:
+        - name: "@libredb/provider-<name>"
+          version: "<exact version>"
+          integrity: "sha512-..."
+```
+
+The pods need `https://registry.npmjs.org` on every start: while it is unreachable the init container exits 3 and the new pod does not start, and there is no cached fallback.
+Init container limits, the NetworkPolicy and the outage behaviour: [HELM_CHART.md](https://github.com/libredb/libredb-studio/blob/main/docs/HELM_CHART.md#16-provider-install).
+
+## Provider install screen
+
+`providers.screen` lets a Studio admin install provider packages from the npm registry on the admin screen: the server keeps the provider set in its store, and every pod start installs it into an emptyDir at `/providers`, running the installer inside Studio's container ([installing from the admin screen](https://github.com/libredb/libredb-studio/blob/main/docs/PROVIDER_HOST.md#installing-from-the-admin-screen)).
+It needs a server store and a pod the install fits in, and the render fails, naming the value, without them:
+
+```yaml
+image:
+  tag: "<a release after 2.0.0>"
+config:
+  storageProvider: postgres
+resources:
+  limits:
+    memory: 1088Mi
+startupProbe:
+  failureThreshold: 90
+providers:
+  screen:
+    enabled: true
+```
+
+An applied change reaches each pod at its next start, and the chart restarts nothing: run `kubectl rollout restart deployment/<release>-libredb-studio` once the screen asks for a restart.
+Every pod start reads `https://registry.npmjs.org`; while it is unreachable the pod still starts and serves its bundled packages only, and the admin screen names the failed install.
+The memory and startup floors, the restart cost and the outage behaviour: [HELM_CHART.md](https://github.com/libredb/libredb-studio/blob/main/docs/HELM_CHART.md#17-provider-install-screen).
 
 ## Production Setup (Ingress + HA)
 
@@ -820,6 +880,12 @@ helm upgrade libredb libredb/libredb-studio
 > The rollout used to keep the old pod until the new one was ready, which never happens when the new pod cannot mount a ReadWriteOnce volume attached to another node, so such an upgrade failed once `helm --wait` gave up.
 > Expect a short outage while the new pod starts; a release with more than one replica rolls as before.
 
+> **Upgrading from Studio 1.x with `config.storageProvider=postgres`:** stop Studio first, with one replica too.
+> Without a volume claim the rollout starts the new pod before it stops the old one, and Studio 1.x cannot read a credential that 2.x saved: a save through the old pod then drops the stored password for good.
+> Back up the database, run `kubectl scale deployment <name> --replicas=0`, wait until no Studio pod is left, then run `helm upgrade`, which starts `replicaCount` pods again; with autoscaling, scale the Deployment back yourself.
+> `helm rollback` to a 1.x chart after the first save loses passwords the same way, so restore the backup instead.
+> [Upgrading to envelope v2](https://github.com/libredb/libredb-studio/blob/main/docs/STORAGE.md#upgrading-to-envelope-v2) has every step.
+
 ## Uninstalling
 
 ```bash
@@ -836,6 +902,8 @@ helm uninstall libredb
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `replicaCount` | Number of replicas | `1` |
+| `resources` | The server container's requests and limits | requests `100m` CPU and `384Mi` memory, limit `512Mi` memory |
+| `maxOldSpaceSizeMiB` | V8's old-space limit in MiB, written into `NODE_OPTIONS` beside the fixed `--max-semi-space-size=8`; set it together with `resources.limits.memory` from the [heap limit table](https://github.com/libredb/libredb-studio/blob/main/docs/HELM_CHART.md#15-heap-limit), since the chart computes nothing from the limit | `384` |
 | `image.repository` | Container image | `ghcr.io/libredb/libredb-studio` |
 | `image.tag` | Image tag | `""` (Chart appVersion) |
 | `image.pullPolicy` | Pull policy | `IfNotPresent` |
@@ -854,6 +922,8 @@ helm uninstall libredb
 | `config.bindAddress` | Container bind address (`HOSTNAME`): empty lets the image resolve one, preferring a verified dual-stack `::`; `::` forces it; `0.0.0.0` pins IPv4 | `""` |
 | `config.storageProvider` | Storage: local, sqlite, postgres | `local` |
 | `config.storagePostgresSchema` | Schema of the PostgreSQL storage tables (`STORAGE_POSTGRES_SCHEMA`); empty writes nothing. Studio never creates it. Required under governance | `""` |
+| `config.aiOnUserConnections` | `true` writes `LIBREDB_AI_ON_USER_CONNECTIONS=true`, so Agent, Plan and MCP may use a connection a user keeps in server storage, each user reaching only their own; needs `config.storageProvider` `sqlite` or `postgres` and custom connections on, and application image 2.5.0 or later ([A user's own connections](#a-users-own-connections)) | `false` |
+| `config.oidcPublicUrl` | Browser-facing URL with `config.basePath` as its path (`OIDC_PUBLIC_URL`), written only under `authProvider=oidc`; empty writes nothing and the origin comes from the request | `""` |
 | `config.oidcUserRoles` | Role values that make a user (`OIDC_USER_ROLES`); empty writes nothing. Required under governance | `""` |
 | `config.oidcPrompt` | Prompt sent on sign-in (`OIDC_PROMPT`): `login`, `omit`, `consent` or `select_account`; empty writes nothing | `""` |
 | `config.oidcAutoRedirect` | `true` writes `OIDC_AUTO_REDIRECT=true`, sending a signed-out visitor of `/login` to the identity provider | `false` |
@@ -864,7 +934,7 @@ helm uninstall libredb
 | `governance.instanceId` | Heartbeat instance id; empty uses the chart's fullname with one replica and each pod's name with more | `""` |
 | `governance.refreshMs` | `GOVERNANCE_REFRESH_MS`, 1000 to 600000; unset keeps the app's 30000 | unset |
 | `governance.maxStalenessMs` | `GOVERNANCE_MAX_STALENESS_MS`, up to 3600000; unset keeps the app's 120000 | unset |
-| `governance.allowedEngines` | `GOVERNANCE_ALLOWED_ENGINES`, comma-separated type ids; empty keeps the app's default list | `""` |
+| `governance.allowedEngines` | `GOVERNANCE_ALLOWED_ENGINES`, the comma-separated connection type ids Studio admits. Required under governance | `""` |
 | `secrets.governancePostgresUrl` | Governance source URL, stored in the chart's Secret under `governance-postgres-url` | `""` |
 | `secrets.governancePrivateKeys` | Keyring document, stored in the chart's Secret under `governance-private-keys` and mounted as a file | `""` |
 | `stickySessions.enabled` | Records that cookie affinity is configured at the ingress; under governance, more than one replica or autoscaling renders only with it. Renders nothing itself | `false` |
@@ -878,6 +948,14 @@ helm uninstall libredb
 | `mcp.url` | The address MCP clients use, which every token is bound to: an absolute http(s) URL ending in `/api/mcp`, with `config.basePath` when one is set | `""` |
 | `mcp.tokenLabel` | Any non-empty value; changing it revokes every MCP token at once, which is the only revocation | `""` |
 | `mcp.tokenTtlDays` | Days a minted MCP token stays valid, 1 to 365 | `30` |
+| `providers.install.enabled` | Install `providers.install.set` from the npm registry in the init container `install-providers` at every pod start, and point `LIBREDB_PROVIDERS_DIR` at it ([Provider packages from the registry](#provider-packages-from-the-registry)). Needs an image after 2.0.0 | `false` |
+| `providers.install.set` | The provider set, a `libredb.provider-set/1` document; the render fails when it names no package | `{}` |
+| `providers.install.grants` | The operator's grant rows, passed as `--grants`; empty grants nothing | `[]` |
+| `providers.install.sizeLimit` | Size limit of the emptyDir the set is installed into | `128Mi` |
+| `providers.install.resources` | The init container's requests and limits; a set above 38 packages needs a measured raise | requests `100m` CPU and `320Mi` memory, limit `640Mi` memory |
+| `providers.screen.enabled` | Install provider packages from the admin screen: `LIBREDB_PROVIDER_INSTALL=store`, the set kept in the server store and installed into an emptyDir at every pod start ([Provider install screen](#provider-install-screen)). Needs sqlite or postgres storage, an image after 2.0.0, a memory limit of at least `1088Mi` and a startup budget of at least 180 s; refuses `providers.install` and governance | `false` |
+| `providers.screen.directory.sizeLimit` | Size limit of the emptyDir at `/providers`, which holds the installed set, a plan's trial install and a catalog read | `64Mi` |
+| `providers.screen.grants` | The operator's grant rows, mounted from their own ConfigMap as `LIBREDB_PROVIDER_GRANTS_FILE`; the screen never writes grants, and empty grants nothing | `[]` |
 | `persistence.enabled` | Enable PVC | `false` |
 | `persistence.size` | PVC size | `1Gi` |
 | `persistence.emptyDirSizeLimit` | Cap the `/app/data` emptyDir used when persistence is off (e.g. `512Mi`); empty means unlimited | `""` |
@@ -976,7 +1054,7 @@ A typical OpenShift install, with the Route, the cluster's trusted CA bundle and
 
 ```bash
 helm install studio libredb/libredb-studio \
-  --version 0.1.124 \
+  --version 0.1.136 \
   --set openshiftRoute.enabled=true \
   --set openshift.trustedCABundle.enabled=true \
   --set openshift.topology.partOf=libredb \
@@ -1017,7 +1095,7 @@ openshift:
 ```
 
 ```bash
-helm install studio libredb/libredb-studio --version 0.1.124 --namespace data -f openshift-values.yaml
+helm install studio libredb/libredb-studio --version 0.1.136 --namespace data -f openshift-values.yaml
 ```
 
 The chart annotates the ServiceAccount with `serviceaccounts.openshift.io/oauth-redirectreference.first`, naming the Route, and `serviceaccounts.openshift.io/oauth-redirecturi.first`, the callback path under `config.basePath`, so the OAuth server accepts that one callback.

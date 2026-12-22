@@ -14,7 +14,15 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { MISSING_POSIX_FILE_MODES, describeIf, missingPosixShell, posixShell } from "../../helpers/posix-tools";
+import { logAdmitted } from "@/lib/provider-host/admission-log";
+import {
+  MISSING_POSIX_FILE_MODES,
+  describeIf,
+  describeIfPosixShell,
+  missingPosixShell,
+  posixShell,
+} from "../../helpers/posix-tools";
+import { BUNDLED_LIST, BUNDLED_VARIANTS, bundledList } from "../../../scripts/bundled-set.mjs";
 
 const ROOT = join(import.meta.dir, "../../..");
 const SCRIPT = join(ROOT, "scripts/lib/read-idle-memory.sh");
@@ -299,6 +307,30 @@ function mebibytesToKib(quantity: unknown): number {
 }
 
 describe("the engine smoke", () => {
+  test("expects each bundled package's admission line as the server's logger writes it", () => {
+    // The smoke runs on main only, so a change to the line that its expectation missed turned main red (#3562).
+    const lines: string[] = [];
+    const info = console.info;
+    console.info = (line: string) => lines.push(line);
+    try {
+      logAdmitted("provider-boot", { name: "@libredb/provider-acme", version: "1.2.3" }, ["acme", "acmecloud"], {
+        directory: "bundled",
+        source: "local",
+      });
+    } finally {
+      console.info = info;
+    }
+    const written = (lines[0] ?? "").slice((lines[0] ?? "").indexOf("package="));
+    const text = readFileSync(join(ROOT, "scripts/engine-smoke.sh"), "utf8");
+    const template = /`\$\{e\.name\} \$\{e\.version\}\\t(package=[^`]*)`/.exec(text)?.[1];
+    const expected = template
+      ?.replaceAll("${e.name}", "@libredb/provider-acme")
+      .replaceAll("${e.version}", "1.2.3")
+      .replaceAll('${e.engines.join(",")}', "acme,acmecloud")
+      .replaceAll("${e.source}", "local");
+    expect(expected).toBe(written);
+  });
+
   test("reads the idle memory after the admission check and before the first login", () => {
     const text = readFileSync(join(ROOT, "scripts/engine-smoke.sh"), "utf8");
     const call = '"$ROOT_DIR/scripts/lib/read-idle-memory.sh" "$PORT"';
@@ -322,6 +354,64 @@ describe("the engine smoke", () => {
     );
     expect(steps).toHaveLength(1);
     expect(steps[0].env?.BOOT_BUDGET_KIB).toBe(String(Math.floor(0.9 * kib)));
+  });
+
+  describeIfPosixShell("bash", "the count of the bundled packages the providers lock is held to", () => {
+    /** The script's one line that sets LIST_COUNT, run by bash under `root` as its ROOT_DIR. */
+    const listCount = (root: string) => {
+      const script = readFileSync(join(ROOT, "scripts/engine-smoke.sh"), "utf8");
+      const lines = script.split("\n").filter((line) => line.startsWith("LIST_COUNT="));
+      expect(lines).toHaveLength(1);
+      return Bun.spawnSync([SHELL as string, "-c", `set -euo pipefail; ${lines[0]}; printf '%s' "$LIST_COUNT"`], {
+        env: { ...process.env, ROOT_DIR: root },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    };
+
+    test("is the count of the bundled list's entries in the repository", () => {
+      const result = listCount(ROOT);
+      const listed = bundledList(ROOT);
+      expect(listed.ok).toBe(true);
+      expect([result.exitCode, result.stdout.toString()]).toEqual([
+        0,
+        String(listed.ok ? listed.packages.length : Number.NaN),
+      ]);
+    });
+
+    /** A root holding the list module and a list stating `dependencies`, with no bundled install. */
+    const plantedList = (dependencies: Record<string, string>): string => {
+      const root = mkdtempSync(join(tmpdir(), "engine-smoke-list-"));
+      mkdirSync(join(root, "scripts"));
+      writeFileSync(join(root, "scripts", "bundled-set.mjs"), readFileSync(join(ROOT, "scripts", "bundled-set.mjs")));
+      mkdirSync(join(root, "distribution", "bundled"), { recursive: true });
+      writeFileSync(join(root, BUNDLED_LIST), JSON.stringify({ private: true, dependencies }));
+      writeFileSync(join(root, BUNDLED_VARIANTS), JSON.stringify({ variants: {} }));
+      return root;
+    };
+
+    test("counts the list's entries without the bundled install, which the job does not run", () => {
+      const root = plantedList({ "@libredb/provider-absent": "1.0.0", "@libredb/provider-other": "2.0.0" });
+      try {
+        const result = listCount(root);
+        expect([result.exitCode, result.stdout.toString()]).toEqual([0, "2"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test("fails on the list's refusal, never counting the list's entries as written", () => {
+      const root = plantedList({ "@libredb/provider-ranged": "^1.0.0" });
+      try {
+        const result = listCount(root);
+        expect(result.exitCode).not.toBe(0);
+        expect(result.stderr.toString()).toContain(
+          'the entry "@libredb/provider-ranged" states the version "^1.0.0", which is not an exact version',
+        );
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("drives a db2 connection through the server and expects a network failure", () => {

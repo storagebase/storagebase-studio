@@ -23,7 +23,6 @@ import {
   NO_TRANSACTION_OPENED,
   ProviderTextWithheldError,
 } from "@/lib/db/errors";
-import { mapDatabaseError } from "@/lib/db/map-database-error";
 import { markNotSent, waitedSeconds } from "@/lib/db/errors";
 import { EXECUTE_SLACK_MS, queryTimeoutError } from "@/lib/api/editor-query";
 import type { ExecuteRequest } from "@libredb/provider-sdk/calls";
@@ -77,7 +76,7 @@ const mockNonTxProvider = createMockProvider();
 const mockGetOrCreateProvider = mock<(...args: unknown[]) => Promise<never>>(async () => mockTxProvider as never);
 
 /** A session as `getSession` answers it; under governance it carries the identity provider subject too. */
-type MockSession = { role: string; username: string; idpSubject?: string };
+type MockSession = { role: string; username: string; idpSubject?: string; idpIssuer?: string };
 
 const mockGetSession = mock(async (): Promise<MockSession | null> => ({ role: "admin", username: "admin" }));
 
@@ -355,9 +354,10 @@ describe("POST /api/db/transaction", () => {
     expect(data.error).toContain("Authentication required");
   });
 
-  test("without governance a transaction records no query event and arms no timer", async () => {
+  test("without governance a transaction records no query event and leaves no timer armed once its actions answered", async () => {
     recordedEvents.length = 0;
     const timers = spyOn(globalThis, "setTimeout");
+    const clears = spyOn(globalThis, "clearTimeout");
     try {
       for (const body of [
         { action: "begin" },
@@ -376,9 +376,12 @@ describe("POST /api/db/transaction", () => {
         expect(res.status).toBe(200);
       }
       expect(recordedEvents).toEqual([]);
-      expect(timers).not.toHaveBeenCalled();
+      // Each call's deadline is a timer released once the call settled (#3531); no other timer is armed.
+      const cleared = new Set<unknown>(clears.mock.calls.map(([timer]) => timer));
+      expect(timers.mock.results.filter(({ value }) => !cleared.has(value))).toEqual([]);
     } finally {
       timers.mockRestore();
+      clears.mockRestore();
     }
   });
 
@@ -650,6 +653,59 @@ describe("POST /api/db/transaction", () => {
       expect(data.rowCount).toBe(0);
     });
 
+    test("a statement alone and a script's main result carry the texts of their documents, and no statement's entry carries any", async () => {
+      const textOf = (n: string) => [{ row: 0, column: 0, text: `{"n": ${n}}` }];
+      const answers = (...numbers: string[]) => {
+        for (const n of numbers) {
+          const answer = {
+            rows: [{ doc: { n } }],
+            fields: ["doc"],
+            rowCount: 1,
+            executionTime: 1,
+            jsonTexts: textOf(n),
+          };
+          mockTxProvider.queryInTransaction.mockImplementationOnce(async () => answer as never);
+        }
+      };
+      type Texts = { jsonTexts?: unknown; statements: { jsonTexts?: unknown }[] };
+
+      answers("9007199254740993");
+      const single = (await run("SELECT doc FROM a")).data as unknown as Texts;
+      expect(single.jsonTexts).toEqual(textOf("9007199254740993"));
+
+      answers("9007199254740993", "9007199254740995");
+      const both = (await run("SELECT doc FROM a; SELECT doc FROM b")).data as unknown as Texts;
+      expect(both.jsonTexts).toEqual(textOf("9007199254740995"));
+      expect(both.statements.map((statement) => "jsonTexts" in statement)).toEqual([false, false]);
+
+      answers("9007199254740993");
+      const first = (await run("SELECT doc FROM a; SELECT id FROM b")).data as unknown as Texts;
+      expect("jsonTexts" in first).toBe(false);
+    });
+
+    test("a script's result too large to carry its documents' texts says so, and a result beside it says nothing", async () => {
+      // Two documents whose rows and texts are each 18 MB, over the 32 MiB a result may take.
+      const documents = ["9007199254740993", "9007199254740995"].map((n) => ({ n, s: "x".repeat(9_000_000) }));
+      const updated = { rows: [], fields: [], rowCount: 1, executionTime: 1 };
+      mockTxProvider.queryInTransaction.mockImplementationOnce(async () => updated);
+      mockTxProvider.queryInTransaction.mockImplementationOnce(
+        async () =>
+          ({
+            rows: documents.map((doc) => ({ doc })),
+            fields: ["doc"],
+            rowCount: 2,
+            executionTime: 1,
+            jsonTexts: documents.map(({ n, s }, row) => ({ row, column: 0, text: `{"n": ${n}, "s": "${s}"}` })),
+          }) as never,
+      );
+      const { data } = await run("UPDATE a SET id = 1; SELECT doc FROM a");
+      const said = [{ message: expect.stringContaining("too large to carry the engine's own text") }];
+      expect(data.rows).toHaveLength(2);
+      expect(data).toMatchObject({ warnings: said, statements: [{ status: "success" }, { warnings: said }] });
+      expect(data.statements.map((statement) => "warnings" in statement)).toEqual([false, true]);
+      expect("jsonTexts" in data || data.statements.some((statement) => "jsonTexts" in statement)).toBe(false);
+    });
+
     test("stops at the first failure and names it", async () => {
       mockTxProvider.queryInTransaction.mockImplementationOnce(async () => {
         throw new Error("Duplicate entry '1' for key 'PRIMARY'");
@@ -801,6 +857,27 @@ describe("POST /api/db/transaction", () => {
     );
     expect((await send("relation users does not exist")).error).toBe("relation users does not exist");
   });
+
+  test.each([
+    ["a statement", { sql: "SELECT nocol FROM users" }],
+    ["one with blank lines and a comment around it", { sql: "\n\n  SELECT nocol FROM users; -- note" }],
+    ["one after a comment that ends in a terminator", { sql: "/* note */;\n SELECT nocol FROM users" }],
+    ["one with bound values", { sql: "\n SELECT nocol FROM users WHERE id = $1", params: [1] }],
+  ])(
+    "%s that fails inside the transaction answers the fault's position in the request's own text",
+    async (_what, body) => {
+      (mockTxProvider.queryInTransaction as ReturnType<typeof mock>).mockImplementationOnce(async (sent: string) => {
+        throw providerError("query", { message: "the engine's words", position: sent.indexOf("nocol") + 1 });
+      });
+      const req = createMockRequest("/api/db/transaction", {
+        method: "POST",
+        body: { connection: validConnection, action: "query", ...body },
+      });
+      const data = await parseResponseJSON<{ error: string; details?: unknown }>(await POST(req as never));
+
+      expect([data.error, data.details]).toEqual(["the engine's words", { position: body.sql.indexOf("nocol") + 1 }]);
+    },
+  );
 
   test("query action with sql returns result with pagination", async () => {
     const req = createMockRequest("/api/db/transaction", {
@@ -1179,6 +1256,30 @@ describe("POST /api/db/transaction", () => {
     expect(mockTxProvider.rollbackTransaction).not.toHaveBeenCalled();
   });
 
+  test("a session that shares the owner's display name under another subject does not own the transaction", async () => {
+    openableProvider();
+    const as = (idpSubject: string, username = "chef") =>
+      mockGetSession.mockImplementation(async () => ({
+        role: "user",
+        username,
+        idpSubject,
+        idpIssuer: "https://idp.example.test",
+      }));
+
+    as("s-1");
+    expect((await call("principal-tx", { action: "begin" })).status).toBe(200);
+
+    as("s-2");
+    const refused = await call("principal-tx", { action: "rollback" });
+    expect(refused.status).toBe(409);
+    expect((await parseResponseJSON<{ code: string }>(refused)).code).toBe("TRANSACTION_NOT_OWNED");
+    expect(mockTxProvider.rollbackTransaction).not.toHaveBeenCalled();
+
+    // The subject keeps it when its display name changes.
+    as("s-1", "chef.renamed");
+    expect((await call("principal-tx", { action: "rollback" })).status).toBe(200);
+  });
+
   test("a second session cannot begin, query or commit on another session's transaction", async () => {
     openableProvider();
 
@@ -1511,6 +1612,158 @@ describe("POST /api/db/transaction", () => {
       expect(failed).toEqual({ status: 503, code: "CONNECTION_ERROR", kind: "connection", outcome: "unknown" });
       // The provider still holds the transaction, so the record follows it.
       expect(await heldForAnother("e23-socket-lost")).toEqual({ status: 409, code: "TRANSACTION_NOT_OWNED" });
+    });
+  });
+
+  describe("a statement, COMMIT or ROLLBACK that fails answers whether the transaction is still open", () => {
+    const refusal = 'insert or update on table "child" violates foreign key constraint "child_parent_fkey"';
+    const failing = [
+      ["statement", "query", mockTxProvider.queryInTransaction],
+      ["COMMIT", "commit", mockTxProvider.commitTransaction],
+      ["ROLLBACK", "rollback", mockTxProvider.rollbackTransaction],
+    ] as const;
+
+    /** Opens a transaction on `connectionId` and answers the provider's own end of it, with no call of Studio's. */
+    async function begun(connectionId: string) {
+      const provider = openableProvider();
+      asSession("alice");
+      expect((await call(connectionId, { action: "begin" })).status).toBe(200);
+      return provider;
+    }
+
+    /** What an error answer says of the failure and of the transaction. */
+    async function saidOf(response: Response) {
+      const body = await parseResponseJSON<{ code?: string; error?: string; inTransaction?: boolean | null }>(response);
+      return {
+        status: response.status,
+        code: body.code,
+        error: body.error,
+        inTransaction: body.inTransaction,
+      };
+    }
+
+    for (const [name, action, method] of failing) {
+      const request = { action, ...(action === "query" ? { sql: "COMMIT" } : {}) };
+
+      test(`a ${name} that fails and ends the transaction answers inTransaction false`, async () => {
+        const provider = await begun(`open-after-${action}-ended`);
+        // PostgreSQL ends a transaction whose COMMIT it refuses, as for a deferred constraint.
+        method.mockImplementationOnce(async () => {
+          provider.expire();
+          throw new QueryError(refusal, "postgres");
+        });
+
+        expect(await saidOf(await call(`open-after-${action}-ended`, request))).toEqual({
+          status: 400,
+          code: "QUERY_ERROR",
+          error: refusal,
+          inTransaction: false,
+        });
+      });
+
+      test(`a ${name} that fails and leaves the transaction open answers inTransaction true`, async () => {
+        await begun(`open-after-${action}-open`);
+        method.mockImplementationOnce(async () => {
+          throw new QueryError(refusal, "postgres");
+        });
+
+        expect(await saidOf(await call(`open-after-${action}-open`, request))).toEqual({
+          status: 400,
+          code: "QUERY_ERROR",
+          error: refusal,
+          inTransaction: true,
+        });
+      });
+
+      test(`a ${name} that fails and leaves a state Studio cannot read answers inTransaction null`, async () => {
+        const provider = await begun(`open-after-${action}-unread`);
+        method.mockImplementationOnce(async () => {
+          provider.expire();
+          mockTxProvider.isInTransaction.mockImplementationOnce(() => {
+            throw new DatabaseError("The session state could not be read", "postgres");
+          });
+          throw new QueryError(refusal, "postgres");
+        });
+
+        expect(await saidOf(await call(`open-after-${action}-unread`, request))).toEqual({
+          status: 400,
+          code: "QUERY_ERROR",
+          error: refusal,
+          inTransaction: null,
+        });
+      });
+    }
+
+    test("a COMMIT that ends the transaction with a failure that is no database error answers it on the 500 too", async () => {
+      const provider = await begun("open-after-internal");
+      mockTxProvider.commitTransaction.mockImplementationOnce(async () => {
+        provider.expire();
+        throw new TypeError("Cannot read properties of undefined (reading 'command')");
+      });
+
+      const said = await saidOf(await call("open-after-internal", { action: "commit" }));
+
+      expect([said.status, said.inTransaction]).toEqual([500, false]);
+    });
+
+    test("a COMMIT that ends a transaction whose owner's lease has lapsed answers inTransaction false too", async () => {
+      const provider = await begun("open-after-lapsed");
+      // A session without an idle timer of its own still holds the transaction when the five-minute lease lapses.
+      const realNow = Date.now;
+      Date.now = () => realNow() + 6 * 60 * 1000;
+      try {
+        mockTxProvider.commitTransaction.mockImplementationOnce(async () => {
+          expect(transactionOwner(transactionKey("open-after-lapsed"))).toBeNull();
+          provider.expire();
+          throw new QueryError(refusal, "postgres");
+        });
+
+        expect(await saidOf(await call("open-after-lapsed", { action: "commit" }))).toEqual({
+          status: 400,
+          code: "QUERY_ERROR",
+          error: refusal,
+          inTransaction: false,
+        });
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    test("a COMMIT Studio stopped waiting for, and one it never sent, answer inTransaction null", async () => {
+      await begun("open-after-no-answer");
+      const commitAnswered = (record: Awaited<ReturnType<HostCore["transactionCall"]>>) =>
+        withCore(
+          (real) => ({
+            ...real,
+            transactionCall: async (session, request, ctx, ports) =>
+              request.action === "commit" ? record : real.transactionCall(session, request, ctx, ports),
+          }),
+          async () => saidOf(await call("open-after-no-answer", { action: "commit" })),
+        );
+
+      const stopped = await commitAnswered({ kind: "stopped", reason: deadlineReason(), settled: Promise.resolve() });
+      const notSent = await commitAnswered({
+        kind: "refused",
+        called: false,
+        refusals: [{ rule: "call-deadline-passed", pointer: "/deadline" }],
+      });
+
+      for (const said of [stopped, notSent]) {
+        expect([said.status, said.code, said.inTransaction]).toEqual([504, "TIMEOUT_ERROR", null]);
+      }
+    });
+
+    test("a refusal before any statement is sent says nothing of the transaction", async () => {
+      await begun("open-after-refused");
+      mockTxProvider.beginTransaction.mockImplementationOnce(async () => {
+        throw new QueryError("Transaction already active", "postgres");
+      });
+
+      const begin = await saidOf(await call("open-after-refused", { action: "begin" }));
+      const unnamed = await saidOf(await call("open-after-refused", { action: "query" }));
+
+      expect([begin.status, begin.inTransaction]).toEqual([400, undefined]);
+      expect([unnamed.status, unnamed.inTransaction]).toEqual([400, undefined]);
     });
   });
 
@@ -2210,7 +2463,8 @@ describe("POST /api/db/transaction under governance", () => {
   }
 
   function as(username: string, idpSubject: string) {
-    mockGetSession.mockImplementation(async () => ({ role: "user", username, idpSubject }));
+    const idpIssuer = "https://idp.example.test";
+    mockGetSession.mockImplementation(async () => ({ role: "user", username, idpSubject, idpIssuer }));
   }
 
   /** `user` is the database user of the credential the caller's grant level resolves, absent for the tests above. */
@@ -2768,11 +3022,9 @@ describe("POST /api/db/transaction under governance", () => {
     // A deferred unique constraint fails the COMMIT, which PostgreSQL answers by ending the transaction.
     provider?.commitTransaction.mockImplementationOnce(async () => {
       await provider.rollbackTransaction();
-      throw mapDatabaseError(
-        Object.assign(new Error("duplicate key value violates unique constraint"), { code: "23505" }),
-        "postgres",
-        "COMMIT",
-      );
+      throw Object.assign(new QueryError("duplicate key value violates unique constraint", "postgres", "COMMIT"), {
+        sqlstate: "23505",
+      });
     });
     expect((await send({ action: "commit" })).status).toBe(400);
 
@@ -3720,6 +3972,27 @@ describe("POST /api/db/transaction: the server's confirmation of a run", () => {
         expect(res.status).toBe(428);
         expect(await parseResponseJSON(res)).toMatchObject({ code: "CONFIRMATION_REQUIRED" });
         nothingRan();
+      },
+    );
+
+    test.each(["advisory", "required"])(
+      "a write that asks as a result is answered 200 with the offer in %s mode, before any provider, and its token runs it once",
+      async (mode) => {
+        process.env.LIBREDB_RUN_CONFIRMATION = mode;
+        const sent = { connection: validConnection, action: "query", sql: "DELETE FROM t" };
+        const res = await run({ ...sent, confirmation: "ask-as-result" });
+        expect(res.status).toBe(200);
+        const body = await parseResponseJSON<{ outcome: string; confirmation: { token: unknown } }>(res);
+        const { token } = body.confirmation;
+        expect(typeof token).toBe("string");
+        expect(body.outcome).toBe("confirmation-required");
+        nothingRan();
+        const confirmed = { ...sent, confirmation: { token } };
+        expect((await run(confirmed)).status).toBe(200);
+        expect(mockTxProvider.queryInTransaction).toHaveBeenCalledTimes(1);
+        const again = await run(confirmed);
+        expect(again.status).toBe(400);
+        expect(await parseResponseJSON(again)).toMatchObject({ code: "CONFIRMATION_INVALID" });
       },
     );
 

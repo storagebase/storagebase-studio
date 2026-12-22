@@ -59,7 +59,7 @@ describe("the lock command's module", () => {
   test("the built lock module imports only node: built-ins, bundles acorn alone and names no engine id, and a planted module naming one is named", async () => {
     const text = fs.readFileSync(built.outfile, "utf8");
     const { specifiers, computed } = moduleSpecifiers(text, "providers-lock.mjs");
-    expect(computed).toBe(0);
+    expect(computed).toEqual([]);
     expect([...new Set(specifiers)].sort()).toEqual(["node:crypto", "node:fs", "node:path"]);
     expect(built.imports).toEqual(["node:crypto", "node:fs", "node:path"]);
     const packages = built.inputs.filter((input) => input.includes("node_modules"));
@@ -82,11 +82,11 @@ describe("the lock command's module", () => {
   });
 
   test("the lock module bundles the grant row schema and reader and never the committed register", () => {
-    const register = built.inputs.filter((input) => input.startsWith("packages/grant-register/"));
-    expect(register).toContain("packages/grant-register/src/parse.ts");
-    expect(register).toContain("packages/grant-register/src/register.schema.json");
-    expect(register).not.toContain("packages/grant-register/src/register.json");
-    expect(register).not.toContain("packages/grant-register/src/index.ts");
+    const register = built.inputs.filter((input) => input.startsWith("src/lib/grant-register/"));
+    expect(register).toContain("src/lib/grant-register/parse.ts");
+    expect(register).toContain("src/lib/grant-register/register.schema.json");
+    expect(register).not.toContain("src/lib/grant-register/register.json");
+    expect(register).not.toContain("src/lib/grant-register/index.ts");
   });
 
   test("the built lock module begins with acorn's license text as the installed package states it", () => {
@@ -233,14 +233,18 @@ describe("the lock command's module", () => {
     expect(fs.existsSync(lockFile)).toBe(false);
   });
 
-  test("build:lib writes the lock module after tsup and the theme copy", () => {
+  test("build:lib writes the lock module after tsup, the declarations and the theme copy, then the installer's two modules", () => {
     const manifest = JSON.parse(fs.readFileSync(path.join(REPOSITORY_ROOT, "package.json"), "utf8"));
-    // The library's stage step runs before tsup, and its place step last (scripts/library-providers.ts).
+    // The library's stage step runs before tsup, and its place step last (scripts/library-providers.ts). The installer
+    // runs its child admission from beside itself, so the package carries both (scripts/build-install-module.mjs).
     expect(manifest.scripts["build:lib"].split(" && ")).toEqual([
       "bun scripts/library-providers.ts stage",
       "tsup",
+      "bun scripts/build-lib-declarations.ts",
       "node scripts/copy-theme.mjs",
       "node scripts/build-lock-module.mjs",
+      "node scripts/build-admit-module.mjs",
+      "node scripts/build-install-module.mjs",
       "bun scripts/library-providers.ts place",
     ]);
   });

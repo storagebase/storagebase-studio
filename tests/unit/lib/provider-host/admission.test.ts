@@ -5,8 +5,8 @@
  * manifest it declared and pass the SDK's check, and only then is Studio's own record of it answered, which
  * `registerAdmission` registers through the loader's `registerAdmitted` once boot's set rules keep it.
  *
- * Every fixture is written by the test into a scratch directory under the system's temporary directory, never under
- * packages/. Each case uses package names and engine ids of its own, because the loader's registry has no reset; this
+ * Every fixture is written by the test into a scratch directory under the system's temporary directory, never in the
+ * repository. Each case uses package names and engine ids of its own, because the loader's registry has no reset; this
  * file runs in its own process (tests/run-tests.ts). A refused case whose package must not run proves it with a
  * sentinel: the entry, or a module it plants, writes a file synchronously at its top level, and the file must not
  * exist. No planted module can hang (each only writes a file), and the deadline case is settled by the loader's own
@@ -32,11 +32,11 @@ import {
 import { STUDIO_HELD_NAMES } from "@/lib/db/studio-held-names";
 import {
   admitPackage,
-  HOST_CONTRACT,
   hostManifestValidator,
   type PackageAdmission,
   registerAdmission,
 } from "@/lib/provider-host/admission";
+import { HOST_CONTRACT } from "@/lib/provider-host/admission-record";
 import { MANIFEST_FILE_NAME, walkArtifact } from "@/lib/provider-host/provider-artifact";
 import {
   LOADER_REFUSAL_REASONS,
@@ -56,18 +56,16 @@ import {
 } from "../../../helpers/provider-artifacts";
 import { valueImportClosure } from "../../../helpers/value-import-closure";
 import { withSqlWritingFacts } from "../../../helpers/package-catalog";
+import { sdkFixtureFile, sdkSchemaFile } from "../../../helpers/sdk-files";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..", "..");
-const SCHEMA_FILE = path.join(REPOSITORY_ROOT, "packages/provider-sdk/src/manifest/manifest.schema.json");
-const MINIMAL_MANIFEST_FILE = path.join(REPOSITORY_ROOT, "packages/provider-sdk/tests/fixtures/minimal-manifest.json");
+const SCHEMA_FILE = sdkSchemaFile();
+const MINIMAL_MANIFEST_FILE = sdkFixtureFile("minimal-manifest.json");
 const SCHEMA_BYTES = fs.readFileSync(SCHEMA_FILE);
 const VALIDATOR = hostManifestValidator(SCHEMA_BYTES);
 const DEADLINE_MS = 10_000;
 /** The SDK's tokenizer fixture: a command language's tokenizer stated as data. */
-const TOKENIZER_FIXTURE_FILE = path.join(
-  REPOSITORY_ROOT,
-  "packages/provider-sdk/tests/fixtures/tokenizer/command-words.json",
-);
+const TOKENIZER_FIXTURE_FILE = sdkFixtureFile("tokenizer/command-words.json");
 
 /** A console stated as data: one read route under `/`, of the dialect's least bounds. */
 const STATED_CONSOLE = {

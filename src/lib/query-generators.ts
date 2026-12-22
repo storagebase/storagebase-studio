@@ -5,9 +5,8 @@ import {
   GeneratorRefusedError,
   languageGeneratorRefusal,
   languageGenerators,
-  languageWriters,
 } from "@/lib/db/query-generators";
-import { commentName, objectSegment } from "@/lib/db/query-generators/shared";
+import { objectSegment } from "@/lib/db/query-generators/shared";
 import type { GeneratorEngine, GeneratorScope } from "@/lib/db/query-generators/types";
 import { offersCountQuery, type PreviewTimeWindow, type ProviderCapabilities } from "@/lib/db/types";
 import type { ColumnSchema } from "@/lib/types";
@@ -15,7 +14,7 @@ import { sqlTextOf } from "@/lib/db/sql-grammar";
 import { readSqlSpan, type SqlGrammar } from "@libredb/provider-sdk/sql";
 
 export { escapeGlob, objectSegment } from "@/lib/db/query-generators/shared";
-export type { DialectGenerators, GeneratorEngine, GeneratorScope } from "@/lib/db/query-generators/types";
+export type { GeneratorEngine, GeneratorScope } from "@/lib/db/query-generators/types";
 
 /**
  * The query generators, the engine-agnostic dispatcher: what a tree click runs, what Generate Query and Generate Count
@@ -37,7 +36,6 @@ export type { DialectGenerators, GeneratorEngine, GeneratorScope } from "@/lib/d
  * never here, and so are the tree click and Generate Query of an engine whose SQL statement facts name request
  * functions: a caller asks `requestWrittenOnServer` or `requestFunctionNamed` first, and these
  * raise a plain `Error` for such an engine, a caller's defect, from `dialectGeneratorsOf` or `refuseServerWrittenSql`.
- * `requestAddress` reads only a language row, so it takes no engine.
  * The declared `defaultPort` is never read. Nothing here names an engine;
  * `tests/unit/lib/query-generators-isolation.test.ts` holds that.
  */
@@ -113,9 +111,8 @@ const DECLARED_QUOTING: Record<
 /**
  * Why Studio offers no generated statement for `engine`'s objects, or null where it writes them: null with no engine or
  * no capabilities (no connection, or a declaration not yet answered, where no generator reads a row); where the engine's
- * entry states a dialect, `dialectGeneratorRefusal`'s answer for it; null for a language whose row of Studio's writes
- * text (`languageWriters`), whose generators never read an SQL form; otherwise `languageGeneratorRefusal`'s sentence for
- * a stated language other than SQL whose text no row of Studio's writes, and null for SQL, whose shared forms Studio
+ * entry states a dialect, `dialectGeneratorRefusal`'s answer for it; otherwise `languageGeneratorRefusal`'s sentence for
+ * a stated language other than SQL, whose text Studio does not write, and null for SQL, whose shared forms Studio
  * writes. Pure:
  * the row menus draw Generate Query and Generate Count Query disabled with the sentence, and a generator call it
  * answers a sentence for raises `GeneratorRefusedError`.
@@ -126,7 +123,6 @@ export function generatorRefusalFor(
 ): string | null {
   if (engine === null || capabilities === undefined) return null;
   if (engine.client.editor.dialect !== null) return dialectGeneratorRefusal(engine);
-  if (languageWriters(capabilities) !== undefined) return null;
   return languageGeneratorRefusal(capabilities);
 }
 
@@ -527,21 +523,12 @@ export function generateTableQuery(
   // Refuses an empty address before any row spells it.
   objectSegment(path);
   refuseServerWrittenSql(engine);
-  // The engine's query dialect, from its catalog entry, BEFORE its language's row below.
+  // The engine's query dialect, from its catalog entry, before the language is asked.
   const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
   if (dialect !== undefined) return dialect.table(path, columns, scope);
-  // A language an engine writes its own text in, from its `LANGUAGE_GENERATORS` record.
-  const language = languageWriters(capabilities);
-  if (language !== undefined) return language.table(path, columns, capabilities);
   refuseUnwrittenLanguage(capabilities);
   const grammar = nameGrammar(engine);
   const table = quotePath(path, capabilities, false, grammar);
-  // An engine whose driver misreads some column types declares how its preview reads each one
-  // (#786), so the preview names its columns rather than asking for `*`.
-  const projection = capabilities.previewProjection;
-  if (projection !== undefined) {
-    return projectedPreview(table, projection, columns ?? [], capabilities, grammar);
-  }
   // An engine whose preview reads a recent window, newest first (spec 6.6, I20).
   const window = capabilities.previewTimeWindow;
   if (window !== undefined) return windowedPreview(table, window, capabilities, grammar);
@@ -590,50 +577,6 @@ function windowExamples(
 }
 
 /**
- * A preview that names its columns and reads each through the declared projection (#786).
- *
- * The first rule whose `type` matches a column's declared type decides how it is read: through
- * its expression, aliased back to the column's own name so the grid's header does not change, or
- * not at all, in which case the column is named in a comment above the statement. Names in the
- * comment are JSON-quoted, as `commentName` quotes them, so no name can end the comment.
- *
- * With no column list loaded, the preview reads `*` under the declaration's own note: there is
- * no list to project, and saying so beats a statement that pretends to have one. With a list
- * whose every column is left out, the comment naming them is the whole preview: `*` would read
- * exactly the columns the declaration says cannot be read.
- */
-function projectedPreview(
-  table: string,
-  projection: NonNullable<ProviderCapabilities["previewProjection"]>,
-  columns: readonly ColumnSchema[],
-  capabilities: ProviderCapabilities,
-  grammar: SqlGrammar | null,
-): string {
-  const rules = projection.rules.map((rule) => ({ pattern: new RegExp(rule.type), expression: rule.expression }));
-  const read: string[] = [];
-  const omitted: string[] = [];
-  for (const column of columns) {
-    const rule = rules.find((candidate) => candidate.pattern.test(column.type));
-    const quoted = quoteName(column.name, capabilities, false, grammar);
-    if (rule === undefined) {
-      read.push(quoted);
-    } else if (rule.expression === null) {
-      omitted.push(`${commentName(column.name)} ${column.type.replace(/[\r\n]/g, " ")}`);
-    } else {
-      read.push(`${rule.expression.replaceAll("{column}", quoted)} AS ${quoted}`);
-    }
-  }
-  if (columns.length === 0) {
-    return `-- ${projection.unprojectedNote}\nSELECT * FROM ${table}${terminator(capabilities)}`;
-  }
-  const comment = `-- Not read by this preview: ${omitted.join(", ")}. ${projection.omittedNote}`;
-  if (read.length === 0) return comment;
-  const statement = `SELECT ${read.join(", ")} FROM ${table}${terminator(capabilities)}`;
-  if (omitted.length === 0) return statement;
-  return `${comment}\n${statement}`;
-}
-
-/**
  * The statement behind "Generate Query", which is written into a tab and NOT run.
  *
  * Takes the object's PATH for the same reason `generateTableQuery` does, and the two stay
@@ -664,12 +607,9 @@ export function generateSelectQuery(
   // Refuses an empty address before any row spells it.
   objectSegment(path);
   refuseServerWrittenSql(engine);
-  // The engine's query dialect, from its catalog entry, BEFORE its language's row below.
+  // The engine's query dialect, from its catalog entry, before the language is asked.
   const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
   if (dialect !== undefined) return dialect.select(path, columns, scope);
-  // A language an engine writes its own text in, from its `LANGUAGE_GENERATORS` record.
-  const language = languageWriters(capabilities);
-  if (language !== undefined) return language.select(path, columns, capabilities);
   refuseUnwrittenLanguage(capabilities);
   const grammar = nameGrammar(engine);
   const table = quotePath(path, capabilities, false, grammar);
@@ -701,9 +641,10 @@ export function generateSelectQuery(
 /**
  * Prepare an editable count statement, without a row limit or any execution (#702). Whether a count is offered is the
  * engine's dialect row as its catalog entry states it (`offersCountQuery`); with no engine (no connection) the
- * language alone decides. The count of the dialect the engine's entry states (`dialectGeneratorsOf`) comes before its
- * language's, as the other two generators' do, and a language other than SQL that writes no count is refused with
- * `languageGeneratorRefusal`'s sentence where it answers one, never written as SQL.
+ * language alone decides. No dialect row writes a count here: a row stating request templates is offered none, so the
+ * read of the engine's dialect (`dialectGeneratorsOf`) answers nothing and only raises, for a row whose count its
+ * package writes on Studio's server (a caller's defect) and for a row stating neither templates nor functions (its
+ * refusal). A language other than SQL is refused with `languageGeneratorRefusal`'s sentence, never written as SQL.
  */
 export function generateCountQuery(
   path: readonly string[],
@@ -711,41 +652,13 @@ export function generateCountQuery(
   capabilities: ProviderCapabilities,
 ): string | null {
   if (!offersCountQuery(capabilities, engine === undefined ? null : engine.client.editor.dialect)) return null;
-  // Refuses an empty address before any dialect or language spells it.
+  // Refuses an empty address before anything spells it.
   objectSegment(path);
-  const dialect = engine === undefined ? undefined : dialectGeneratorsOf(engine);
-  if (dialect !== undefined) {
-    const count = dialect.count;
-    if (count === undefined) {
-      throw new Error(
-        `the ${engine?.client.editor.queryDialect} dialect offers Generate Count Query and writes no count statement`,
-      );
-    }
-    return count(path);
-  }
-  // A language that writes its own count, from its `LANGUAGE_GENERATORS` record.
-  const languageCount = languageWriters(capabilities)?.count;
-  if (languageCount !== undefined) return languageCount(path, capabilities);
+  if (engine !== undefined) dialectGeneratorsOf(engine);
   refuseUnwrittenLanguage(capabilities);
   // An SQL engine whose count is not `COUNT(*)` states it in its statement facts.
   const countExpression = capabilities.countExpression ?? "COUNT(*)";
   return `SELECT ${countExpression} AS row_count\nFROM ${quotePath(path, capabilities, false, nameGrammar(engine))}${terminator(capabilities)}`;
-}
-
-/**
- * The address a request carries for the object at `path`, from the row of the language the declaration names: what a
- * request written outside the generators puts beside its operation.
- * Raises for a language whose requests carry no address of their own, rather than writing a request to nowhere.
- */
-export function requestAddress(
-  path: readonly string[],
-  capabilities: ProviderCapabilities,
-): Readonly<Record<string, unknown>> {
-  const address = languageGenerators(capabilities)?.address;
-  if (address === undefined) {
-    throw new Error(`the ${capabilities.queryLanguage} language writes no request address`);
-  }
-  return address(path, capabilities);
 }
 
 export function shouldRefreshSchema(query: string, schemaRefreshPattern: string): boolean {

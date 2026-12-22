@@ -159,8 +159,10 @@ describe("openProfileReads: the composed reads", () => {
     expect(Reflect.ownKeys(execute?.ctx ?? {}).sort()).toEqual(["deadline", "env", "signal", "socketEgress"]);
     expect(execute?.ctx.deadline).toBe(start + STATEMENT_TIMEOUT_MS + EXECUTE_SLACK_MS);
     expect(execute?.ctx.signal.aborted).toBe(false);
+    // The read's deadline was released once it settled (#3531): a request that leaves afterwards ends nothing, and one
+    // that leaves while the read runs is "a composed read whose request leaves answers the cancel at once".
     caller.abort();
-    expect(execute?.ctx.signal.aborted).toBe(true);
+    expect(execute?.ctx.signal.aborted).toBe(false);
   });
 
   test("each composed read takes a deadline of its own from its start", async () => {
@@ -284,6 +286,30 @@ describe("openProfileReads: the composed reads", () => {
     expect(errorOutcome(refused)).toBe("unknown");
   });
 
+  test("a composed read whose page the host cut by bytes answers no figure, its refusal handed to the request's answer", async () => {
+    // Three rows of 12 MiB each: every row fits a page, and together they pass the page's 32 MiB.
+    const rows = Array.from({ length: 3 }, (_, index) => ({ wide: `${index}`.repeat(12 * 1024 * 1024) }));
+    const { provider } = providerOf(async () => resultOf(rows));
+    const answered: unknown[] = [];
+    const reads = openProfileReads(await sessions.console(provider), {
+      caller: new AbortController().signal,
+      route: ROUTE,
+      scrub: SCRUB,
+      answer: (error) => {
+        answered.push(error);
+        return error;
+      },
+    });
+
+    const refused = await failure(() => reads.composed("SELECT wide FROM t"));
+
+    expect(refused).toBeInstanceOf(StudioByteBudgetRefusal);
+    expect((refused as Error).message).toBe(
+      "The data profile's read answered more than the 33554432 bytes one page of a result may hold, so Studio answers no figure from it.",
+    );
+    expect(answered).toEqual([refused]);
+  });
+
   test("a composed read passes the provider's error as the same object", async () => {
     const thrown = new Error(marker());
     const { provider } = providerOf(async () => {
@@ -345,8 +371,9 @@ describe("openProfileReads: the sample", () => {
     expect(Reflect.ownKeys(execute?.request ?? {}).sort()).toEqual(["page", "statement"]);
     expect(Reflect.ownKeys(execute?.ctx ?? {}).sort()).toEqual(["deadline", "env", "signal", "socketEgress"]);
     expect(execute?.ctx.deadline).toBe(start + STATEMENT_TIMEOUT_MS + EXECUTE_SLACK_MS);
+    // Released once the read settled (#3531), so a request that leaves afterwards ends nothing.
     caller.abort();
-    expect(execute?.ctx.signal.aborted).toBe(true);
+    expect(execute?.ctx.signal.aborted).toBe(false);
     expect(prepareQuery).not.toHaveBeenCalled();
     expect(query.mock.calls[0]?.[0]).toBe(`${statement} LIMIT 6`);
     expect(rows).toEqual(six.slice(0, 5));

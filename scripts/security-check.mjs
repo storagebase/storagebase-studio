@@ -10,10 +10,12 @@
  *
  * Eight checks, each of which a deliberate sabotage turns red:
  *
- *   1. RESOLVE  every markdown link in "Enforced in" and "Verified by" points at a real file
- *   2. RUN      every linked path under tests/, packages/<package>/tests/ or e2e/ is actually executed by a runner
+ *   1. RESOLVE  every markdown link in "Enforced in" and "Verified by" points at a real file, or at a file of the
+ *               plugins repository's SDK at a release tag of the SDK (`PLUGINS_SDK_EVIDENCE`); any other absolute URL is refused
+ *   2. RUN      every linked path under tests/ or e2e/ is actually executed by a runner
  *   3. PROVE    every "Verified by" link is itself a test - a source file or a policy document
- *               does not count, no matter how real it is (0.4 and 0.5 shipped this exact gap)
+ *               does not count, no matter how real it is (0.4 and 0.5 shipped this exact gap); a pinned link to the
+ *               plugins repository's SDK counts only under its sdk/tests/
  *   4. ACCOUNT  every tests/security/*.test.ts(x) file is named by at least one row
  *   5. CLAIM    Status is from a closed set, and a claim of Implemented/Partial links a verifier
  *   6. COVER    the row IDs are exactly the programme's controls (a zero-row parse fails here)
@@ -34,6 +36,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { bundledPackages } from "./bundled-set.mjs";
 
 const POSTURE = "docs/SECURITY.md";
 const TEST_RUNNER = "tests/run-tests.ts";
@@ -41,9 +44,7 @@ const PLAYWRIGHT_CONFIG = "playwright.config.ts";
 const SECURITY_TEST_DIR = "tests/security";
 const ENGINE_DECLARATIONS = "src/lib/db/engine-declarations";
 const LEGACY_PROVIDERS = "src/lib/db/providers";
-const PACKAGES = "packages";
-const PROVIDER_MANIFEST = "libredb-provider.json";
-const GRANT_REGISTER = "packages/grant-register/src/register.json";
+const GRANT_REGISTER = "src/lib/grant-register/register.json";
 
 /** The header that identifies the control table, matched structurally rather than by heading text. */
 const CONTROL_HEADER = ["ID", "Control", "Status", "Enforced in", "Verified by"];
@@ -80,6 +81,9 @@ export const PROGRAMME_CONTROL_IDS = [
   "1.11",
   "1.12",
   "1.13",
+  "1.14",
+  "1.15",
+  "1.16",
   "2.1",
   "2.2",
   "2.3",
@@ -147,43 +151,32 @@ const isObject = (value) => typeof value === "object" && value !== null && !Arra
  * Which paths of this repository are an engine's own, read from the repository's own data at run
  * time, so this script names no engine:
  *
- * - `engineIds`: the basename of every engine declaration (`src/lib/db/engine-declarations/<id>.json`)
- *   and every `engines[].id` of every provider manifest (`packages/<dir>/libredb-provider.json`);
- * - `providerPackages`: every `packages/<dir>` that holds a provider manifest (the SDK and the grant
- *   register hold none, so they are Studio's);
+ * - `engineIds`: every `engines[].id` of the manifest of every package the bundled set lists, read through
+ *   `bundledPackages` (scripts/bundled-set.mjs), the one reader of the bundled list;
  * - `legacyDirectories`: every directory `src/lib/db/providers/<family>/<name>/`, whose name is not
  *   always an engine id;
  * - `singleEngineLanguages`: every `grants.statementLanguage` the grant register grants to exactly
  *   one engine.
  *
- * A directory or file that does not exist reads as empty, which is where the provider isolation ends:
- * no declarations, no legacy providers, no register. A manifest or register that exists but does not
- * have the shape read here is refused with an Error naming the file, so the check never passes on
- * data it could not read.
+ * A bundled list the bundled set refuses is thrown with its refusal, and a manifest that is not JSON
+ * or has no `engines` array of string ids is refused with an Error naming the file, so the engine ids
+ * are never read as empty. The legacy provider directories and the register read as empty where they
+ * do not exist. A register that exists but does not have the shape read here is refused with an Error
+ * naming the file, so the check never passes on data it could not read.
  */
 export function readEngineLayout(root) {
   const engineIds = new Set();
-  const providerPackages = new Set();
   const legacyDirectories = new Set();
   const singleEngineLanguages = new Set();
 
-  const declarations = path.join(root, ENGINE_DECLARATIONS);
-  if (fs.existsSync(declarations)) {
-    for (const name of fs.readdirSync(declarations)) {
-      if (name.endsWith(".json")) engineIds.add(name.slice(0, -".json".length));
-    }
-  }
-
-  for (const dir of directoriesIn(path.join(root, PACKAGES)).sort()) {
-    const file = `${PACKAGES}/${dir}/${PROVIDER_MANIFEST}`;
-    if (!fs.existsSync(path.join(root, file))) continue;
+  for (const { manifestFile } of bundledPackages(root)) {
+    const file = path.relative(root, manifestFile).split(path.sep).join("/");
     const manifest = readLayoutJson(root, file);
     const engines = isObject(manifest) ? manifest.engines : undefined;
     if (!Array.isArray(engines) || !engines.every((engine) => isObject(engine) && typeof engine.id === "string")) {
-      throw new Error(`${file}: expected an object whose engines is an array of objects with a string id`);
+      throw new Error(`${file}: expected an engines array whose every entry has a string id`);
     }
-    providerPackages.add(dir);
-    for (const engine of engines) engineIds.add(engine.id);
+    for (const { id } of engines) engineIds.add(id);
   }
 
   for (const family of directoriesIn(path.join(root, LEGACY_PROVIDERS))) {
@@ -214,7 +207,7 @@ export function readEngineLayout(root) {
     for (const [language, engines] of speakers) if (engines.size === 1) singleEngineLanguages.add(language);
   }
 
-  return { engineIds, providerPackages, legacyDirectories, singleEngineLanguages };
+  return { engineIds, legacyDirectories, singleEngineLanguages };
 }
 
 /**
@@ -222,7 +215,6 @@ export function readEngineLayout(root) {
  * over the layout `readEngineLayout` reads:
  *
  * - a legacy provider's file: `src/lib/db/providers`;
- * - a provider package's file: `packages/<dir>` where `<dir>` holds a provider manifest;
  * - an engine declaration: `src/lib/db/engine-declarations`;
  * - an engine's agent overlay: `src/lib/agent/languages/<language>/engines`;
  * - a module of a statement language one engine alone speaks: `src/lib/languages/<language>`,
@@ -237,8 +229,6 @@ export function readEngineLayout(root) {
 export function engineOwner(target, layout) {
   const within = (dir) => target === dir || target.startsWith(`${dir}/`);
   if (within(LEGACY_PROVIDERS)) return "a legacy provider's file";
-  const pkg = /^packages\/([^/]+)(\/|$)/.exec(target);
-  if (pkg && layout.providerPackages.has(pkg[1])) return "a provider package's file";
   if (within(ENGINE_DECLARATIONS)) return "an engine declaration";
   if (/^src\/lib\/agent\/languages\/[^/]+\/engines(\/|$)/.test(target)) return "an engine's agent overlay";
   const language =
@@ -379,6 +369,29 @@ export function linkTargets(cell) {
 }
 
 /**
+ * A file of the provider SDK in the plugins repository at a release tag of the SDK, `@libredb/provider-sdk@<version>`:
+ * the one absolute URL a control row may link as evidence, since the SDK's source and tests live there and Studio
+ * installs the package it publishes. A branch name, a commit, another package's tag, another repository, another host
+ * or another top directory of that repository is refused. That the version is the one Studio pins is held for every
+ * tracked file by tests/unit/plugins-repository-links.test.ts.
+ */
+export const PLUGINS_SDK_EVIDENCE =
+  /^https:\/\/github\.com\/libredb\/libredb-studio-plugins\/blob\/@libredb\/provider-sdk@[0-9A-Za-z.+-]+\/sdk\/[^\s#?]+$/;
+
+/** An SDK file at a release tag that is one of the SDK's tests, the only such link a "Verified by" cell counts as a verifier. */
+const PLUGINS_SDK_TEST =
+  /^https:\/\/github\.com\/libredb\/libredb-studio-plugins\/blob\/@libredb\/provider-sdk@[0-9A-Za-z.+-]+\/sdk\/tests\//;
+
+/** Every absolute URL a markdown link in a cell names, its fragment dropped. */
+function linkUrls(cell) {
+  const urls = [];
+  for (const match of cell.matchAll(/\]\(([^)]+)\)/g)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(match[1])) urls.push(match[1].replace(/#.*$/, ""));
+  }
+  return urls;
+}
+
+/**
  * Whether a linked path is actually executed by one of this repository's three runners.
  *
  * This is the check existence cannot make. A file renamed to *.disabled exists. A test moved from
@@ -392,9 +405,7 @@ export function linkTargets(cell) {
  * claim a "Verified by" cell makes.
  */
 export function isExecuted(target, { discoveredTests, playwrightConfig, requireTest = false }) {
-  // A workspace package's tests/ directory is a test path too: the runner runs every packages/*/tests file.
-  const testPath = target.startsWith("tests/") || /^packages\/[^/]+\/tests\//.test(target);
-  if (!testPath && !target.startsWith("e2e/")) {
+  if (!target.startsWith("tests/") && !target.startsWith("e2e/")) {
     return requireTest ? { executed: false, reason: "not a test" } : { executed: true, reason: "not a test path" };
   }
   if (target.startsWith("e2e/")) {
@@ -435,7 +446,28 @@ export function checkPosture({ posture, discoveredTests, playwrightConfig, exist
     }
 
     const verifiers = linkTargets(verified);
-    if (verifiers.length === 0 && (status === "Implemented" || status === "Partial")) {
+    let pinnedVerifiers = 0;
+    for (const [cell, text] of [
+      ["Enforced in", enforced],
+      ["Verified by", verified],
+    ]) {
+      for (const url of linkUrls(text)) {
+        if (!PLUGINS_SDK_EVIDENCE.test(url)) {
+          violations.push(
+            `${POSTURE}: control ${id} links ${url} in its ${cell} cell, an absolute URL that is not a file under sdk/ of the plugins repository at a release tag of the SDK (\`@libredb/provider-sdk@<version>\`)`,
+          );
+        } else if (cell === "Verified by") {
+          // PROVE for a pinned link: as a local "Verified by" link must be a test, a pinned one must be the SDK's.
+          if (PLUGINS_SDK_TEST.test(url)) pinnedVerifiers += 1;
+          else {
+            violations.push(
+              `${POSTURE}: control ${id} links ${url} in its Verified by cell, which is never executed (not a test of the plugins repository's SDK, under sdk/tests/)`,
+            );
+          }
+        }
+      }
+    }
+    if (verifiers.length + pinnedVerifiers === 0 && (status === "Implemented" || status === "Partial")) {
       violations.push(`${POSTURE}: control ${id} claims '${status}' but links nothing that verifies it`);
     }
 

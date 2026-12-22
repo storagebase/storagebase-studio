@@ -16,11 +16,10 @@
  * directory and a scripted model. Paths are built with `path.join` and no file mode, link or line ending is read, so
  * every platform takes the same steps; no case awaits a timer; every password and marker is generated at run time.
  */
+import { providerError } from "@libredb/provider-sdk/errors";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { ConnectionError } from "@/lib/db/errors";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type { AgentReadingRequest, OpenContext } from "@libredb/provider-sdk/calls";
 import {
   type AgentCuratedReading,
@@ -28,7 +27,6 @@ import {
   composeStatementLanguageData,
   type StatementLanguageData,
 } from "@libredb/provider-sdk/manifest";
-import { createLocalWorld } from "@workflow/world-local";
 import { persistedRunFacts, workflowAvailability } from "@/lib/agent/agent-manifest";
 import { forgetHeldSnapshots } from "@/lib/agent/context-snapshot";
 import { AgentRunDeadline } from "@/lib/agent/deadline";
@@ -38,14 +36,20 @@ import { verifyRunGoal } from "@/lib/agent/goal-verifier";
 import { runInvestigation } from "@/lib/agent/investigation";
 import { declaredAgentLanguages } from "@/lib/agent/languages/declared-client";
 import { declaredReadingTool } from "@/lib/agent/languages/declared-execution";
-import { composeDeclaredReadings } from "@/lib/agent/languages/declared-readings";
+import { composeDeclaredReadings, declaredShortfallNotice } from "@/lib/agent/languages/declared-readings";
+import { fillAgentText } from "@/lib/agent/languages/declared-words";
 import { composeDeclaredGoalRules } from "@/lib/agent/languages/declared-verifiers";
 import { servedAvailabilityTables, servedClientPacks } from "@/lib/agent/languages/server";
 import { AgentRepairLedger } from "@/lib/agent/repair-ledger";
 import { AgentRunService } from "@/lib/agent/run-service";
 import { AgentRunStore } from "@/lib/agent/run-store";
 import { agentToolDefinition, selectAgentTools, type AgentToolContext } from "@/lib/agent/tools";
-import type { AgentArtifactReference, AgentRunEvent, AgentRunWorkflowType } from "@/lib/agent/types";
+import type {
+  AgentArtifactReference,
+  AgentDeclaredEvidenceKind,
+  AgentRunEvent,
+  AgentRunWorkflowType,
+} from "@/lib/agent/types";
 import { UNTRUSTED_CONTENT_END } from "@/lib/agent/untrusted-content";
 import { agentEngineDeclarations } from "@/lib/agent/engine-view";
 import { resolveAgentAvailability } from "@/lib/agent/config";
@@ -72,6 +76,7 @@ import {
   type Turn,
 } from "../../../isolated/fixtures/agent-scripted-model";
 import { chatToolCallStream } from "../../../isolated/fixtures/agent-transport";
+import { ledgerFolder, localWorldAt, releaseLedgerFolders } from "../../../helpers/local-world";
 
 beforeAll(() => installHostCore(createHostCore(), "test"));
 afterAll(forgetHostCore);
@@ -158,7 +163,6 @@ const rowOf = (engine: string, data: NonNullable<StatementLanguageData>) => ({
 });
 
 const providers = scratchDirectory("studio-declared-execution-");
-const dataDirs: string[] = [];
 beforeAll(async () => {
   await admitSessionPackages(
     providers,
@@ -177,7 +181,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await clearProviderCache();
   removeScratch(providers);
-  for (const dir of dataDirs) fs.rmSync(dir, { recursive: true, force: true });
+  expect(await releaseLedgerFolders()).toEqual([]);
 });
 
 /** What the package was called with in one case. */
@@ -275,15 +279,17 @@ function sampleTool(language: string) {
   return tool;
 }
 
-/** One drive of a run of the reading's workflow on `ENGINE` with `turns`: its events and the turns the model was sent. */
-async function drive(turns: readonly ScriptedTurn[]) {
+/**
+ * One drive of a run of the reading's workflow on `ENGINE` with `turns`: its events and the turns the model was sent.
+ * A run given `prior` events holds them on its ledger before the drive starts, as a resumed run does.
+ */
+async function drive(turns: readonly ScriptedTurn[], prior: readonly AgentRunEvent[] = []) {
   forgetHeldSnapshots();
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "declared-execution-"));
-  dataDirs.push(dataDir);
+  const dataDir = ledgerFolder("declared-execution-");
   const record = servedEngineRecord(ENGINE);
   const connection = connectionOf(ENGINE);
   const { capabilities, labels } = agentEngineDeclarations(record);
-  const store = new AgentRunStore({ world: createLocalWorld({ dataDir, recoverActiveRuns: false }) });
+  const store = new AgentRunStore({ world: localWorldAt(dataDir) });
   const tracker = new ExecutionBudgetTracker();
   const artifacts = new ExecutionArtifactStore<QueryResult>({ ttlMs: 60_000, maxArtifacts: 16 });
   const service = new AgentRunService({ store, resources: { tracker, artifacts } });
@@ -297,6 +303,9 @@ async function drive(turns: readonly ScriptedTurn[]) {
     connectionId: connection.id,
     objective: "How healthy are the widgets of space w1?",
   });
+  if (prior.length > 0) await service.markRunning(run.runId);
+  // oxlint-disable-next-line no-await-in-loop -- a ledger is appended to one event after the one before.
+  for (const event of prior) await store.appendEvent(run.runId, event);
   const script = scriptedModel(...turns, answersProse("No report."), answersProse("No report."));
   await runInvestigation(run.runId, {
     service,
@@ -470,6 +479,25 @@ describe("a package engine's declared curated reading", () => {
     expect(events.some((event) => event.kind === "tool-refused")).toBe(true);
   });
 
+  test("a reading whose read-only session the package fails to open ends as the package's open failure, quoting none of its words", async () => {
+    const words = randomUUID();
+    setHooks(ENGINE, { open: () => Promise.reject(new Error(words)), close: () => Promise.resolve() });
+    const { context } = await contextOf(ENGINE, LANGUAGE);
+    let thrown: unknown;
+    try {
+      await sampleTool(LANGUAGE).run(context, { space: "w1" });
+    } catch (caught) {
+      thrown = caught;
+    }
+
+    // A failure before the statement left is the drive's to answer, as every grounding read's is: the open's answer.
+    expect(thrown).toBeInstanceOf(ConnectionError);
+    expect((thrown as Error).message).toBe(
+      "The provider package's open failed (INTERNAL_ERROR); the server's log holds its words.",
+    );
+    expect((thrown as Error).message).not.toContain(words);
+  });
+
   test("the reading is made only on the engine's read-only statement session", async () => {
     const seen = hooksOf(ENGINE, () => rowsAnswer(1));
     const { context } = await contextOf(ENGINE, LANGUAGE);
@@ -587,6 +615,99 @@ describe("a package engine's declared curated reading", () => {
     expect(offeredIn(turns[12]).sort()).toEqual(["compose_report", "sample_widgets"]);
     expect(offeredIn(turns[13]).sort()).toEqual(["compose_report", "sample_widgets"]);
     expect(offeredIn(turns[14])).toEqual(["compose_report"]);
+  });
+
+  test("a held report is told the reading's own notice for a shortfall the reading states, and none for one it does not", () => {
+    const none = READING.goal.shortfalls.none;
+    if (none === undefined) throw new Error("the planted reading states no notice for a run that took no reading");
+    expect(declaredShortfallNotice(LANGUAGE, none.id)).toBe(fillAgentText(none.notice, {}));
+    // No reading of the language states this shortfall, so the drive falls to Studio's own notice for it.
+    expect(declaredShortfallNotice(LANGUAGE, "no-plan-comparison")).toBeUndefined();
+  });
+
+  test("a reading called again with the same values is answered as already made and read once, and one outside its schema records no declared event", async () => {
+    const seen = hooksOf(ENGINE, () => rowsAnswer(2));
+    const { events, turns } = await drive([
+      callsTool("sample_widgets", { space: "w1" }),
+      callsTool("sample_widgets", { space: "w1" }),
+      callsTool("sample_widgets", { space: "Bad_Label" }),
+      answersProse("Nothing more."),
+    ]);
+
+    expect(seen.readings).toHaveLength(1);
+    expect(events.filter((event) => event.kind === "declared-evidence")).toHaveLength(1);
+    const told = turns.map((turn) => {
+      const last = ((turn.body.messages ?? []) as unknown[]).at(-1) as { role?: string; content?: string } | undefined;
+      return last?.role === "tool" ? (last.content ?? "") : "";
+    });
+    expect(told[2]).toStartWith("This exact call was already made in this run. Step ");
+    expect(told[3]).toStartWith("The arguments did not match the shape this tool declares, so nothing was done.");
+  });
+
+  test("a resumed run is told each declared event its ledger holds in the reading's own words", async () => {
+    hooksOf(ENGINE, () => rowsAnswer(1));
+    const { turns } = await drive(
+      [answersProse("Nothing more.")],
+      [
+        {
+          kind: "declared-evidence",
+          atMs: 1,
+          event: "sampler-offline" as AgentDeclaredEvidenceKind,
+          values: { space: "w9" },
+        },
+      ],
+    );
+
+    const told = JSON.stringify(turns[0]?.body.messages ?? []);
+    expect(told).toContain("No sampler answers in space w9.");
+  });
+
+  test("a reading its ledger holds as invoked and never settled is not read again, and the run is told it is indeterminate", async () => {
+    // The step a call of these values is: what a first drive invoked it as.
+    hooksOf(ENGINE, () => rowsAnswer(1));
+    const first = await drive([callsTool("sample_widgets", { space: "w1" }), answersProse("Nothing more.")]);
+    const invoked = first.events.find((event) => event.kind === "tool-invoked");
+    if (invoked?.kind !== "tool-invoked") throw new Error("the first drive invoked no reading");
+
+    // A drive that died after invoking it: the ledger holds the invocation and no settlement.
+    const seen = hooksOf(ENGINE, () => rowsAnswer(1));
+    const { events, turns } = await drive(
+      [callsTool("sample_widgets", { space: "w1" }), answersProse("Nothing more.")],
+      [{ ...invoked, atMs: 1 }],
+    );
+
+    expect(seen.readings).toEqual([]);
+    expect(events.filter((event) => event.kind === "declared-evidence")).toEqual([]);
+    // The call's own answer, the last message the next turn was sent.
+    const messages = (turns[1]?.body.messages ?? []) as { role?: string; content?: string }[];
+    expect(messages.at(-1)).toMatchObject({
+      role: "tool",
+      content: `Step ${invoked.stepId} (sample_widgets) was started before this run was interrupted and its outcome was never recorded, so whether it reached the database cannot be known. It will not be repeated. Draft a different call if you still need what it would have produced.`,
+    });
+  });
+
+  test("a reading past the run's repair attempts is not read, told the budget is spent, and writes no declared event", async () => {
+    // Each failed reading is a database error, which costs one repair attempt.
+    const seen = hooksOf(ENGINE, () => {
+      throw providerError("query", { message: "the sampler table is locked" });
+    });
+    const { events, turns } = await drive([
+      callsTool("sample_widgets", { space: "w1" }),
+      callsTool("sample_widgets", { space: "w2" }),
+      callsTool("sample_widgets", { space: "w3" }),
+      callsTool("sample_widgets", { space: "w4" }),
+      answersProse("Nothing more."),
+    ]);
+
+    expect(seen.readings.map((request) => request.input)).toEqual([{ space: "w1" }, { space: "w2" }, { space: "w3" }]);
+    expect(events.filter((event) => event.kind === "tool-refused")).toHaveLength(4);
+    expect(events.filter((event) => event.kind === "declared-evidence")).toEqual([]);
+    const messages = (turns[4]?.body.messages ?? []) as { role?: string; content?: string }[];
+    expect(messages.at(-1)).toMatchObject({
+      role: "tool",
+      content:
+        "This run has used all of its repair attempts. Stop drafting statements and report what has been established.",
+    });
   });
 
   test("two inputs differing in case are two reads", async () => {

@@ -74,13 +74,27 @@ export interface ParsedQueryInfo {
   hasSubquery: boolean;
 }
 
-export interface LimitedQueryResult {
-  sql: string;
-  wasLimited: boolean;
-  originalLimit?: number;
-  appliedLimit: number;
-  appliedOffset: number;
-}
+/**
+ * What the limiter wrote: the statement as written where it added no bound, or with the bound it inserted, and where in
+ * `sql` that clause starts (`boundAt`), so a reader rewriting the clause need not search for it.
+ */
+export type LimitedQueryResult =
+  | {
+      sql: string;
+      wasLimited: false;
+      originalLimit?: number;
+      appliedLimit: number;
+      appliedOffset: number;
+    }
+  | {
+      sql: string;
+      wasLimited: true;
+      /** The index in `sql` of the `LIMIT` clause the limiter inserted. */
+      boundAt: number;
+      originalLimit?: number;
+      appliedLimit: number;
+      appliedOffset: number;
+    };
 
 // ============================================================================
 // Query Analysis
@@ -155,7 +169,7 @@ function hasRepeatedCodeWord(sql: string, word: string, from: number, grammar: S
   return findCodeWord(sql, word, first.end, grammar) !== null;
 }
 
-/** The most trailing clauses one statement's run is stripped of; a longer run is refused (`applyQueryLimit`). */
+/** The most trailing clauses one statement's run is stripped of; a longer run is refused (`applyLimitUnderGrammar`). */
 const MAX_TRAILING_CLAUSES = 64;
 
 const anchoredClauses = new WeakMap<RegExp, RegExp>();
@@ -270,7 +284,7 @@ class NonCodeRuns {
  * the same clause twice in a chain (`FOR SHARE OF t1 FOR UPDATE OF
  * t2`, #1981), so the loop runs until a pass strips nothing, or until it has
  * stripped `MAX_TRAILING_CLAUSES` clauses: `exhausted` then says the run went on,
- * and `applyQueryLimit` refuses the statement rather than write the bound inside
+ * and `applyLimitUnderGrammar` refuses the statement rather than write the bound inside
  * it. Each pass reads the whole body, so the cap is what keeps a chain of clauses
  * linear in the statement's length.
  *
@@ -282,7 +296,7 @@ class NonCodeRuns {
  * The clause patterns match from `\s+`, which also takes the NEWLINE that closes
  * a `--` or `//` comment, so the body left behind can end inside one: a comment
  * the writer put between the code and the clause. That body is cut at its code
- * end - the same reading `applyQueryLimit` gives the statement's own trailing
+ * end - the same reading `applyLimitUnderGrammar` gives the statement's own trailing
  * trivia - so the comment is returned between the code and the clause rather
  * than swallowing the bound that is about to be written into it, and the
  * end-anchored probes read code only: `-- LIMIT 5\nALLOW FILTERING` is not a
@@ -395,7 +409,7 @@ export function analyzeUnderGrammar(sql: string, grammar: SqlGrammar): ParsedQue
   // `LIMIT 10 -- note` read as unbounded while `-- LIMIT 10` read as bounded.
   //
   // Only the END is read here. Whether that end may be CUT is a separate answer
-  // and belongs to `applyQueryLimit` and to the providers that append their own
+  // and belongs to `applyLimitUnderGrammar` and to the providers that append their own
   // clause. Where the cut is refused this end is the terminator strip, which is
   // what these probes read before the reader existed, so none of them answers
   // differently than it used to.
@@ -438,7 +452,7 @@ export function analyzeUnderGrammar(sql: string, grammar: SqlGrammar): ParsedQue
   // dialect disagreement rather than a defect. What is written inside such a run is
   // unknowable, so the three body probes keep the whole-text reading they had here
   // instead: declining to SEE a bound is the direction that costs rows, and
-  // `applyQueryLimit` refuses to rewrite such a statement anyway (`readStatementEnd`
+  // `applyLimitUnderGrammar` refuses to rewrite such a statement anyway (`readStatementEnd`
   // reports it unrewritable), so the fallback can only widen what is REPORTED and
   // can never place a bound.
   const unresolved = hasUnterminatedSpan(fromKeyword, grammar);
@@ -607,8 +621,8 @@ export function isRowBound(value: unknown): value is number {
 }
 
 /**
- * Throws the `QueryError` a `limit` or an `offset` that is not a row bound (`isRowBound`) gets. `applyQueryLimit`
- * calls it before anything else, and so does every `prepareQuery` that pages without `applyQueryLimit`.
+ * Throws the `QueryError` a `limit` or an `offset` that is not a row bound (`isRowBound`) gets. `applyLimitUnderGrammar`
+ * calls it before anything else, and so does every `prepareQuery` that pages without `applyLimitUnderGrammar`.
  */
 export function assertRowBounds(limit: unknown, offset: unknown, type?: string): void {
   if (!isRowBound(limit)) throw new QueryError("The row limit must be a non-negative integer", type);
@@ -616,25 +630,13 @@ export function assertRowBounds(limit: unknown, offset: unknown, type?: string):
 }
 
 /**
- * Adds a LIMIT to a SELECT statement, or updates the LIMIT it already has, under the no-connection grammar
- * (`resolveSqlGrammar`); `applyLimitUnderGrammar` writes it under an engine record's grammar.
+ * Adds a LIMIT to a SELECT statement, or updates the LIMIT it already has, written under `grammar`, for a reader
+ * holding an engine record's grammar: the host's page writer (src/lib/db/host-paging.ts). Its `QueryError` names no
+ * engine type.
  *
  * `limit` and `offset` must each be a row bound (`isRowBound`): any other value throws a `QueryError`
  * (`assertRowBounds`) before anything else is done. A caller holding a request's page options checks them first, as
  * the routes do with `pageOptionError`.
- */
-export function applyQueryLimit(
-  sql: string,
-  limit: number,
-  offset: number = 0,
-  options: Partial<QueryLimitOptions> = {},
-): LimitedQueryResult {
-  return limitUnderGrammar(sql, limit, offset, resolveSqlGrammar(), options);
-}
-
-/**
- * What `applyQueryLimit` answers, written under `grammar` itself, for a reader holding an engine record's grammar: the
- * host's page writer (src/lib/db/host-paging.ts). Its `QueryError` names no engine type.
  */
 export function applyLimitUnderGrammar(
   sql: string,
@@ -646,7 +648,7 @@ export function applyLimitUnderGrammar(
   return limitUnderGrammar(sql, limit, offset, grammar, options);
 }
 
-/** The body of `applyQueryLimit` and `applyLimitUnderGrammar`; its `QueryError` names no engine type. */
+/** The body of `applyLimitUnderGrammar`; its `QueryError` names no engine type. */
 function limitUnderGrammar(
   sql: string,
   limit: number,
@@ -746,26 +748,11 @@ function limitUnderGrammar(
   return {
     sql: `${statement} ${limitClause}${midTrivia}${clauseRun}${trailing}`,
     wasLimited: true,
+    boundAt: statement.length + 1,
     originalLimit: info.existingLimit,
     appliedLimit: limit,
     appliedOffset: offset,
   };
-}
-
-/**
- * Quickly checks whether the statement has a LIMIT.
- */
-export function hasQueryLimit(sql: string): boolean {
-  const info = analyzeQuery(sql);
-  return info.hasLimit;
-}
-
-/**
- * Checks whether the statement is a SELECT, read under the no-connection grammar, as `analyzeQuery` reads it.
- */
-export function isSelectQuery(sql: string): boolean {
-  const info = analyzeQuery(sql);
-  return info.type === "SELECT";
 }
 
 // ============================================================================
@@ -781,17 +768,42 @@ export function appendedBoundNote(addition: string): string {
 }
 
 /**
- * The text `sent` carries that `written` does not: what lies between their longest common prefix and suffix,
- * trimmed. The limiter only ever inserts one clause (`LIMIT n [OFFSET m]` at the end, or `TOP n` where a dialect
- * writes it), so this is that clause; empty when nothing was added.
+ * The clause the limiter added to `written` in `sent`: where it starts there, from 0, and its text, opening with the
+ * blank the limiter puts before it. Undefined where nothing was added, and where `sent` is not `written` with one
+ * clause in it.
+ *
+ * The limiter drops the blank space around a statement (`limitUnderGrammar`). What follows its clause may open as the
+ * clause does, with a blank or with its first letters (`LOCK IN SHARE MODE` after `LIMIT 501`), so the clause starts at
+ * the last blank up to which the two texts agree, and the rest must agree too.
  */
-function addedText(written: string, sent: string): string {
-  let prefix = 0;
-  while (prefix < written.length && prefix < sent.length && written[prefix] === sent[prefix]) prefix++;
-  let suffix = 0;
-  const room = Math.min(written.length, sent.length) - prefix;
-  while (suffix < room && written[written.length - 1 - suffix] === sent[sent.length - 1 - suffix]) suffix++;
-  return sent.slice(prefix, sent.length - suffix).trim();
+function addedClause(written: string, sent: string): { start: number; text: string } | undefined {
+  const own = written.trim();
+  let same = 0;
+  while (same < own.length && own[same] === sent[same]) same++;
+  const start = sent.lastIndexOf(" ", same);
+  const end = start + sent.length - own.length;
+  if (start < 0 || end <= start || sent.slice(end) !== own.slice(start)) return undefined;
+  return { start, text: sent.slice(start, end) };
+}
+
+/**
+ * The place in `written` of `position`, a place in `sent`, where `sent` is `written` with one text of Studio's added:
+ * before it, as a plan statement adds its `EXPLAIN`, or inside or after it, as the limiter adds its clause
+ * (`addedClause`). Both count from 1, and the end of a text is the place after its last character. Undefined for a
+ * place in the added text, which is none of the writer's, for one beyond the end of `sent`, and where `sent` is no such
+ * text.
+ */
+export function writtenPosition(position: number, written: string, sent: string): number | undefined {
+  if (position > sent.length + 1) return undefined;
+  if (sent.endsWith(written)) {
+    const own = position - (sent.length - written.length);
+    return own > 0 ? own : undefined;
+  }
+  const clause = addedClause(written, sent);
+  if (clause === undefined) return undefined;
+  const leading = written.length - written.trimStart().length;
+  if (position <= clause.start) return leading + position;
+  return position > clause.start + clause.text.length ? leading + position - clause.text.length : undefined;
 }
 
 /**
@@ -822,24 +834,10 @@ function pointsAt(message: string, token: string): boolean {
  * the note, or when it is not a syntax error that points at one of the addition's words or numbers (`pointsAt`).
  */
 export function appendedBoundNoteOf(message: string, written: string, sent: string): string | undefined {
-  const addition = addedText(written, sent);
-  if (addition === "") return undefined;
+  const addition = addedClause(written, sent.trim())?.text.trim();
+  if (addition === undefined) return undefined;
   const note = appendedBoundNote(addition);
   if (message.includes(note)) return undefined;
   const tokens = addition.match(/[A-Za-z_]+|\d+/g) ?? [];
   return tokens.some((token) => pointsAt(message, token)) ? note : undefined;
-}
-
-/**
- * Adds `appendedBoundNote` to an engine error that points into the bound Studio added to the user's statement, so a
- * syntax error "at position 35 unexpected '501'" or "near LIMIT" is not read as a fault in text the user never
- * wrote. The error is the same object, its class and category kept, with the note after its message, once. It is
- * left alone when it is not an `Error`, and where `appendedBoundNoteOf` answers no note. A provider package's error
- * is never written to: its note is `notePackageBound`'s (src/lib/api/package-errors.ts).
- */
-export function noteAppendedBound(error: unknown, written: string, sent: string): unknown {
-  if (!(error instanceof Error)) return error;
-  const note = appendedBoundNoteOf(error.message, written, sent);
-  if (note !== undefined) error.message = `${error.message} ${note}`;
-  return error;
 }

@@ -93,6 +93,8 @@ import {
   toResponseError,
 } from "../../src/backend/handlers";
 import { ConnectionRegistry } from "../../src/backend/registry";
+// Types only, so this leg loads no Bun-only helper (tests/helpers/grant-change.ts).
+import type { GrantChange } from "../../../tests/helpers/grant-change";
 import {
   type BackendErrorData,
   EXIT_NOTIFICATION,
@@ -105,6 +107,7 @@ import { committedPackageCatalog, opensFile, PACKAGE_ENGINE, plantedPackageCatal
 import {
   PLANTED_CELL_COLUMNS,
   PLANTED_CELL_INSTANT,
+  PLANTED_CELL_TEXTS,
   PLANTED_CELLS_STATEMENT,
   PLANTED_CONTAINER,
   PLANTED_FAILURE_CUES,
@@ -1397,10 +1400,22 @@ describe("a provider package's engine", () => {
   }
 
   /** `record` with `grants` merged over its own. */
-  const granting = (grants: Partial<EngineRecord["grants"]>) => (record: EngineRecord) => ({
+  const granting = (grants: GrantChange) => (record: EngineRecord) => ({
     ...record,
     grants: Object.freeze({ ...record.grants, ...grants }),
   });
+
+  /**
+   * `record` with `grants` merged over its own and its own statement grammar granted as reviewed.
+   *
+   * @throws {Error} Naming the engine, for a record that states no grammar to grant as reviewed.
+   */
+  const grantingReviewed =
+    (grants: GrantChange = {}) =>
+    (record: EngineRecord) => {
+      if (record.statementGrammar === null) throw new Error(`${record.id} states no grammar to grant as reviewed`);
+      return granting({ ...grants, reviewedGrammar: true, reviewedStatementGrammar: record.statementGrammar })(record);
+    };
 
   /**
    * The handlers over the real factory, every factory call recorded as `[method, ...args]` in `calls`, with `over`
@@ -1505,7 +1520,7 @@ describe("a provider package's engine", () => {
     assert.equal(engine.grants.reviewedGrammar, false);
     assert.ok(engine.statementGrammar);
     // Where a register row reviewed it, the answer is the lexical facts of the record's own grammar.
-    const reviewed = { ...engine, grants: { ...engine.grants, reviewedGrammar: true } };
+    const reviewed = grantingReviewed()(engine);
     assert.deepEqual(openAnswerSpanGrammar(reviewed), spanGrammarOf(engine.statementGrammar));
   });
 
@@ -1646,6 +1661,7 @@ describe("a provider package's engine", () => {
       idle,
     );
     assert.deepEqual(page.fields, [...PLANTED_CELL_COLUMNS]);
+    assert.deepEqual(page.jsonTexts, [...PLANTED_CELL_TEXTS]);
     // The JSON-RPC text the child writes: each cell as a legacy provider's row of the same data is written, a blob as
     // the Buffer's JSON, a non-finite number as its word, a 64-bit integer as its digits and an instant as its ISO text.
     const blob = '{"type":"Buffer","data":[222,173,190,239]}';
@@ -1891,11 +1907,6 @@ describe("a provider package's engine", () => {
         () => handlers.describeObject({ connectionId, path: [PLANTED_CONTAINER, "thing"], kind: "item" }, idle),
         () => handlers.runQuery({ connectionId, queryId: "q-open", statement: "SELECT 1" }, idle),
         () => handlers.cancelQuery({ connectionId, queryId: "q-open" }, idle),
-        () =>
-          handlers.selectStatement(
-            { connectionId, object: { path: [PLANTED_CONTAINER, "thing"], name: "thing", kind: "item" } },
-            idle,
-          ),
         () => handlers.runTarget({ connectionId, text: "SELECT 1", selection: { start: 0, end: 0 }, cursor: 0 }),
       ];
       for (const call of calls) {
@@ -1951,7 +1962,7 @@ describe("a provider package's engine", () => {
   describe("the confirmation gate on query/run (FND-5 6e)", () => {
     // A copy of the hooked engine's record whose grants say a row reviewed its grammar, so the gate reads a read as a
     // read and asks only about a write, as it does for a shipped engine with a register row.
-    servesRecord(hooked.engine, granting({ reviewedGrammar: true }));
+    servesRecord(hooked.engine, grantingReviewed());
     const READ = "SELECT 1";
     const WRITE = "DELETE FROM t";
     const run = (connectionId: string, statement: string = READ) => ({ ...RUN, connectionId, statement });
@@ -2187,7 +2198,7 @@ describe("a provider package's engine", () => {
   describe("query/target", () => {
     // A copy of the hooked engine's record whose grants say a row reviewed its grammar, as the gate's cases run under,
     // so the gate offers a confirmation only for a write.
-    servesRecord(hooked.engine, granting({ reviewedGrammar: true }));
+    servesRecord(hooked.engine, grantingReviewed());
     const TEXT = "select 1;\nselect 2;";
     const NONE = { start: 0, end: 0 };
     const target = (
@@ -2275,7 +2286,7 @@ describe("a provider package's engine", () => {
     it("answers the whole text with no range in an editor language other than sql, whatever the cursor", async () => {
       // The engine that speaks json keeps its SQL text, so its record holds a grammar; its copy's grants say a row
       // reviewed it, so the gate reads the text and asks nothing of a read.
-      await withRecord(speaking.engine, granting({ reviewedGrammar: true }), async () => {
+      await withRecord(speaking.engine, grantingReviewed(), async () => {
         const { handlers } = await on("t-json", plantedWire("t-json", speaking.engine));
         const text = "get user:1 and more";
         assert.deepEqual(await target(handlers, "t-json", text, 0), { statement: text, confirmation: null });
@@ -2568,7 +2579,7 @@ describe("a provider package's engine", () => {
   describe("query/run", () => {
     // A copy of the hooked engine's record whose grants say a row reviewed its grammar, so a read runs with no
     // confirmation, as the gate's cases run under.
-    servesRecord(hooked.engine, granting({ reviewedGrammar: true }));
+    servesRecord(hooked.engine, grantingReviewed());
     const run = (connectionId: string) => ({ ...RUN, connectionId });
 
     /** The handlers after an open of a hooked connection of `id`, or of `connection`, with the hook calls cleared. */
@@ -3140,7 +3151,7 @@ describe("a provider package's engine", () => {
     it("connection/open answers the engine's span grammar from its served record", async () => {
       // A copy whose grants say a row reviewed the grammar its manifest declares, as a shipped engine's register row
       // does, so the open answer carries that grammar's lexical facts.
-      await withRecord(hooked.engine, granting({ reviewedGrammar: true }), async () => {
+      await withRecord(hooked.engine, grantingReviewed(), async () => {
         const { handlers } = recordedHandlers();
         const { description } = await handlers.openConnection({
           connection: plantedWire("o-span", hooked.engine),
@@ -3977,21 +3988,13 @@ describe("a provider package's engine", () => {
       }
     }
 
-    it("answers the generator's statement and describes nothing where no previewProjection is declared", async () => {
+    it("answers the generator's statement and makes no call to the connection", async () => {
       const expected = generated(THING.path);
       assert.ok("statement" in expected, JSON.stringify(expected));
       const { handlers } = await openedOn("s-statement");
       assert.deepEqual(await handlers.selectStatement({ connectionId: "s-statement", object: THING }, idle), expected);
-      // The record states no previewProjection, so no tree read was made for the object's columns.
-      assert.deepEqual(
-        hookCalls.filter(([hook]) => hook === "tree"),
-        [],
-      );
+      assert.deepEqual(hookCalls, []);
     });
-
-    // The legacy cases "describes the object's columns where a previewProjection is declared on a kind with columns"
-    // and "the columns are read through the host core's tree call, under the request's cancellation" stay deleted: no
-    // package record states a previewProjection (`recordCapabilities` composes none), so that read is never made.
 
     it("answers the generator's own sentence as INTERNAL_ERROR when it refuses the path", async () => {
       const expected = generated([]);
@@ -4045,7 +4048,7 @@ describe("a provider package's engine", () => {
     // A copy of the hooked engine's record whose grants give the package its own words, scrubbed, and say a row
     // reviewed its grammar: the words reach the client where the scrub leaves them, and a read runs with no
     // confirmation.
-    servesRecord(hooked.engine, granting({ ownWords: "scrubbed", reviewedGrammar: true }));
+    servesRecord(hooked.engine, grantingReviewed({ ownWords: "scrubbed" }));
     const THING = { path: [PLANTED_CONTAINER, "thing"], name: "thing", kind: "item" };
 
     /**
@@ -4160,18 +4163,6 @@ describe("a provider package's engine", () => {
         handlers.cancelQuery({ connectionId: "x-cancel", queryId: "q-1" }, idle),
         connection.password,
         new PermissionDeniedError("permission denied"),
-      );
-    });
-
-    it("objects/selectStatement answers a provider error that holds the connection's credential withheld, with its own status and code", async () => {
-      // The package's only call a tree click makes where the record states no previewProjection is the open of its
-      // metadata session, so the record is stored as a past open stored it and that open fails.
-      const { handlers, connection } = storedHolding("x-select");
-      hooks({ open: raising("authentication", connection.password) });
-      await withheldAnswer(
-        handlers.selectStatement({ connectionId: "x-select", object: THING }, idle),
-        connection.password,
-        new AuthenticationError("password authentication failed"),
       );
     });
 

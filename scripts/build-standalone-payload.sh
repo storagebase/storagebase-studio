@@ -21,8 +21,8 @@
 #                                      (scripts/generate-elkjs-notice.mjs)
 #   - providers/                    -> Studio's bundled providers directory:
 #                                      the packages
-#                                      distribution/bundled-providers.json
-#                                      lists, packed and locked by
+#                                      distribution/bundled/package.json
+#                                      lists, installed and locked by
 #                                      scripts/bundled-providers.ts (read at
 #                                      runtime from
 #                                      LIBREDB_BUNDLED_PROVIDERS_DIR), with
@@ -137,12 +137,10 @@ export JWT_SECRET="${JWT_SECRET:-build-time-placeholder-secret-32ch}"
 export ADMIN_PASSWORD="${ADMIN_PASSWORD:-build}"
 export USER_PASSWORD="${USER_PASSWORD:-build}"
 echo "==> Building standalone server (version ${VERSION}, ${OS}-${ARCH})"
-# next build type-checks the whole tree, and on a fresh checkout that outgrows the default heap of
-# the smaller release runners: the 0.18.0 tag stopped on macos-14 and macos-15-intel with "JavaScript
-# heap out of memory" at about 2 GB, and on 2026-12-08 the Linux runner's build outgrew 6 GB. Raised for
-# the build only (tests/unit/ci-node-heap.test.ts says why 8 GB); the smoke test below starts the server
-# with the defaults a user gets.
-NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=8192" NEXT_TELEMETRY_DISABLED=1 DOCKER_BUILD=true bun run build
+# next build runs on Node's default heap: TypeScript 7's type check is a native process, and the build's
+# own Node.js processes completed under a 768 MiB heap (tests/unit/ci-node-heap.test.ts has the
+# measurement). The smoke test below starts the server with the same defaults a user gets.
+NEXT_TELEMETRY_DISABLED=1 DOCKER_BUILD=true bun run build
 
 if [ ! -f .next/standalone/server.js ]; then
   echo "Standalone output missing (.next/standalone/server.js) - is DOCKER_BUILD=true wired in next.config.ts?" >&2
@@ -157,7 +155,7 @@ mkdir -p "$PAYLOAD_DIR"
 
 cp -R .next/standalone/. "$PAYLOAD_DIR/"
 # Output file tracing copies into .next/standalone the project files whose
-# path matches a file read of the server (src/, packages/, bin/ and the other
+# path matches a file read of the server (src/, bin/ and the other
 # entries scripts/lib/prune-standalone-payload.sh names, issue #124): the
 # prune removes those it lists, and the root check before packing stops the
 # build on anything else.
@@ -223,7 +221,7 @@ cp THIRD_PARTY_NOTICES.txt "$PAYLOAD_DIR/THIRD_PARTY_NOTICES.txt"
 cp LICENSE README.md "$PAYLOAD_DIR/"
 
 # Studio's bundled providers directory (providers/): the provider packages
-# distribution/bundled-providers.json lists, packed and locked by the bundled
+# distribution/bundled/package.json lists, installed and locked by the bundled
 # step straight into the payload, which is staged outside the checkout as the
 # pack step requires (docs/DISTRIBUTION.md, "Bundled providers directory").
 # The server reads it from LIBREDB_BUNDLED_PROVIDERS_DIR, which the launcher

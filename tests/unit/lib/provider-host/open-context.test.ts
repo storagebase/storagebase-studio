@@ -13,13 +13,14 @@
  * (tests/helpers/reserved-file-paths.ts), so the reserved storage case reaches the same step on every platform and
  * nothing of the checkout is read as reserved. No file mode, link or line ending is relied on.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, mock, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import * as dns from "node:dns";
 import type { LookupAddress } from "node:dns";
 import type { LookupFunction } from "node:net";
-import { parseGrantRegister } from "@libredb/grant-register";
+import { parseGrantRegister } from "@/lib/grant-register";
 import { DEFAULT_CONNECT_BUDGET_MS, type SocketEgress, UndeclaredEnvironmentError } from "@libredb/provider-sdk/calls";
 import type { ProviderManifest } from "@libredb/provider-sdk/manifest";
 import { READ_ROOTS_REQUIRED_SENTENCE } from "@/lib/db/compatibility";
@@ -41,7 +42,7 @@ import {
 } from "@/lib/provider-host/open-context";
 import { LAUNCH_DIRECTORY_VARIABLE } from "@/lib/provider-host/launch-directory";
 import { recordedSocketEgressRefusal } from "@/lib/provider-host/socket-egress-refusals";
-import { LITERAL_SEED_FILE, TUNNEL_FAR_END } from "@/lib/types";
+import { LITERAL_SEED_FILE, OPERATOR_SEED, TUNNEL_FAR_END } from "@/lib/types";
 import { setEgressFlag } from "../../../helpers/egress-flag";
 import {
   admittedFor,
@@ -63,6 +64,21 @@ import { takeReservedScratch } from "../../../helpers/reserved-file-paths";
 import { nonEmptySubjects } from "../../../helpers/served-subjects";
 import { shippedEngines } from "../../../helpers/shipped-engines";
 import { withStudioVersion } from "../../../helpers/studio-version";
+
+/** A name that answers the instance metadata address, so the answer never depends on a platform's resolver. */
+const METADATA_NAME = "metadata.acme.example";
+const realDns = { ...dns };
+mock.module("node:dns", () => ({
+  ...realDns,
+  lookup(
+    hostname: string,
+    options: dns.LookupAllOptions,
+    callback: (error: NodeJS.ErrnoException | null, addresses: LookupAddress[]) => void,
+  ) {
+    if (hostname === METADATA_NAME) callback(null, [{ address: "169.254.169.254", family: 4 }]);
+    else realDns.lookup(hostname, options, callback);
+  },
+}));
 
 const scratch = takeReservedScratch("libredb-open-context-");
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..", "..");
@@ -202,7 +218,7 @@ describe("the open context of a provider package's engine", () => {
     expect(Object.hasOwn(granted, "tls")).toBe(false);
   });
 
-  test("a bare host ending in one / is handed without it, as the open check read it, and an endpoint URL host is handed as written", () => {
+  test("a bare host ending in one / is handed without it, as the open check read it, and a host an engine reads itself is handed as written", () => {
     const handed = (engine: EngineRecord, host: string) =>
       packageOpenContext({
         connection: connectionOf(engine, { host }),
@@ -214,8 +230,10 @@ describe("the open context of a provider package's engine", () => {
     expect(handed(narrow, "127.0.0.1/")).toBe("127.0.0.1");
     expect(handed(narrow, "db.local")).toBe("db.local");
     expect(handed(narrow, "/")).toBe("/");
-    const opcua = committedPackageEngine("provider-opcua", "opcua").record;
-    expect(handed(opcua, "opc.tcp://127.0.0.1:4840/")).toBe("opc.tcp://127.0.0.1:4840/");
+    const snowflake = committedPackageEngine("provider-snowflake", "snowflake").record;
+    expect(handed(snowflake, "https://myorg-myacct.snowflakecomputing.com/")).toBe(
+      "https://myorg-myacct.snowflakecomputing.com/",
+    );
   });
 
   test("the open context carries Studio's version where the build reports one, read when it is built, and no key where it reports none", async () => {
@@ -251,6 +269,20 @@ describe("the open context of a provider package's engine", () => {
 
     expect(named.statementTimeoutMs).toBe(statementTimeoutMs);
     expect(Object.hasOwn(unnamed, "statementTimeoutMs")).toBe(false);
+  });
+
+  test("the open context states the query timeout an operator set on the connection, and no key where none is set", () => {
+    const contextOf = (overrides: Record<string, unknown>) =>
+      packageOpenContext({
+        connection: connectionOf(plain, overrides),
+        engine: plain,
+        execution: {},
+        deadline: Date.now() + 60_000,
+        signal,
+        statementTimeoutMs: 60_000,
+      });
+    expect(contextOf({ queryTimeout: 20_000 }).operatorQueryTimeoutMs).toBe(20_000);
+    expect(Object.hasOwn(contextOf({}), "operatorQueryTimeoutMs")).toBe(false);
   });
 
   test("a field value outside the contract's value forms is refused by field, never by value", () => {
@@ -347,7 +379,7 @@ describe("the open context of a provider package's engine", () => {
     expect(errorOutcome(error)).toBe("not-sent");
   });
 
-  // The probe of `engines[].connection.tls.modes` in the isolation ratchet's STAMPED_MEMBERS: its none, an empty list,
+  // The probe of `engines[].connection.tls.modes` in the stamped members of the contract ratchet (libredb/libredb-studio-plugins#21 item 2): its none, an empty list,
   // is a statement that the engine takes no TLS, while the reading natural to a member left out is every mode.
   test("an engine that lists no TLS mode is refused every ssl a connection sets, and one that lists the mode is handed it", () => {
     const noTls = engineOf("acmeocnotls", (engine) => {
@@ -655,6 +687,47 @@ describe("the seed id a package's open is handed", () => {
 });
 
 describe("the socket egress service of a package's open", () => {
+  test("an entry of the operator's seed file is handed a decision that reaches private hosts; a seed id alone is not", async () => {
+    setEgressFlag("true");
+    const open = (fields: object) =>
+      packageOpenContext({
+        connection: { ...connectionOf(plain), id: "seed:acme", seedId: "acme", managed: true, ...fields },
+        engine: plain,
+        execution: {},
+        deadline: Date.now() + 1000,
+        signal,
+      });
+    const seeded = open({ [OPERATOR_SEED]: true });
+    const service = seeded.socketEgress as SocketEgress;
+    expect(seeded.egress).toEqual({ blocksPrivateHosts: false, source: "set" });
+    expect(typeof service.lookup("10.0.0.1")).toBe("function");
+    const loopback = await answerOf(service.lookup("localhost"), "localhost");
+    expect(loopback.error).toBeNull();
+    // The addresses no connection reaches stay refused for the operator's entry too, in every form.
+    for (const host of [
+      "169.254.169.254",
+      "::ffff:169.254.169.254",
+      "[::ffff:a9fe:a9fe]",
+      "64:ff9b::a9fe:a9fe",
+      "fd00:ec2::254",
+      "fe80::1",
+      "::1%lo",
+    ]) {
+      expect((thrownAt(service, host) as Error).message).toBe(LINK_LOCAL_HOST);
+    }
+    // A name that resolves to one is refused at its answer.
+    const named = await answerOf(service.lookup(METADATA_NAME), METADATA_NAME);
+    expect((named.error as Error).message).toBe(LINK_LOCAL_HOST);
+    expect(named.addresses).toEqual([]);
+
+    // A row others wrote carries the id and no mark, as a discovered or governed one does, and so does an inline record.
+    for (const fields of [{}, { literal: true }, { [LITERAL_SEED_FILE]: true }, { id: "user-conn" }]) {
+      const guarded = open(fields);
+      expect(guarded.egress).toEqual({ blocksPrivateHosts: true, source: "set" });
+      expect((thrownAt(guarded.socketEgress as SocketEgress, "10.0.0.1") as Error).message).toBe(BLOCKED_HOST);
+    }
+  });
+
   test("the open context carries a socket egress service built from the process's egress decision, which refuses as core's not-sent configuration error", async () => {
     const openUnder = (flag: string | undefined) => {
       setEgressFlag(flag);
@@ -984,7 +1057,7 @@ describe("the local file a package's open is handed", () => {
     });
   };
 
-  // The probe of `engines[].connection.opensLocalFile` in the isolation ratchet's STAMPED_MEMBERS: at its none, false,
+  // The probe of `engines[].connection.opensLocalFile` in the stamped members of the contract ratchet (libredb/libredb-studio-plugins#21 item 2): at its none, false,
   // under a row that grants no local file, the reserved-path refusal is skipped and the name is handed on as a field.
   test("a database path that names Studio's storage is refused for an engine granted a local file, and handed on for one that is not", () => {
     const declaring = admittedFor("acme-ocdeclfile", admittedManifest("acmeocdeclfile", opensLocalFile));

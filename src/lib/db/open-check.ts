@@ -22,10 +22,10 @@
  * 5. the execution context is plain data (`assertExecutionContextIsPlainData`);
  * 6. an owner without a whole pool size (`assertOwnerPoolHonoured`);
  * 7. a denied file-access posture where `grants.deniedFileAccessRefusal` refuses one;
- * 8. the SSH tunnel: for a record whose `offers.sshTunnel` is true, core's decision with the record's `grants.sshTunnel`
+ * 8. the SSH tunnel: for a record whose `grants.sshTunnel` is null, the grant taking a tunnel, core's decision
  *    (`assertProviderTunnel` in ./tunnel-decision), a tunnel that is on required to have been opened to connect, and
  *    its far end, before it is opened, held to the host form rule and to the egress policy's always-on link-local
- *    refusal; for a record that offers none, a tunnel that is on is refused with
+ *    refusal; for a record whose grant takes none, a tunnel that is on is refused with
  *    the sentence its `grants.sshTunnel` holds (the declaration's refusal, its grant row's, or
  *    `UNGRANTED_SSH_TUNNEL_SENTENCE` in ./claim-grants), and one that is off must hold its `host` and `username` as
  *    text, which the cache key's route frames;
@@ -44,8 +44,11 @@
  *     bare host is read by `validateBareHost` (./http/endpoint), which leaves one `/` at its end off and refuses before
  *     the form rule a host holding `@` with its own sentence, which says the user name and password belong in their
  *     own fields and never repeats the value, and a host holding a scheme or a port with the sentence that says where
- *     they go; for a record whose host is an endpoint URL (`connection.hostEndpoint`), the host is read by
- *     `hostEndpointOf` (./host-endpoint) instead, which refuses a text that is no endpoint URL of a scheme it lists with the SDK's own
+ *     they go; for a record whose host is a name of the engine's own (`connection.hostReading`), the host is read by
+ *     `readHostName` (./connection-field-rules) and the host a form reads held to the host rule, while a text no form
+ *     reads is left to the package, whose own open refuses it with the reading's sentence; for
+ *     a record whose host is an endpoint URL (`connection.hostEndpoint`), the host is read by `hostEndpointOf`
+ *     (./host-endpoint) instead, which refuses a text that is no endpoint URL of a scheme it lists with the SDK's own
  *     sentence and holds the URL's host and port to the same two rules. With a tunnel on, step 8's tunnel decision
  *     holds the far end, the endpoint URL's host or the connection's `host`, to the host rule first, so a malformed one
  *     is refused there, before steps 12 and 13.
@@ -59,7 +62,7 @@
  *
  * Wording reads the record's offers: the read-only and owner-pool sentences name a provider package's engine or
  * session, the tunnel refusal reads
- * `offers.sshTunnel` and `grants.sshTunnel`, and the host file refusal follows `offers.hostFiles`. Every refusal `assertOpenable` throws is marked not-sent:
+ * `grants.sshTunnel`, and the host file refusal follows `offers.hostFiles`. Every refusal `assertOpenable` throws is marked not-sent:
  * nothing was opened. So is every refusal `assertOpenableBeforeTunnel` throws, run before a package session's cache key
  * and tunnel by its two callers, `openPackageEntry` in ./factory and the session's `validate` in
  * src/lib/provider-host/session-backed-provider.ts. The step functions it exports run outside this module in Test
@@ -79,11 +82,11 @@
  * directory refused by name too (`packageStateDirectory` in ./provider-files).
  */
 import { storageLocation } from "@/lib/data-dir";
-import { requiredSecretOf } from "./connection-field-rules";
+import { type HostReading, readHostName, requiredSecretOf } from "./connection-field-rules";
 import { egressDecision } from "./egress-decision";
 import { enabledProviderTypes } from "./enabled-providers";
 import { DatabaseConfigError, markNotSent } from "./errors";
-import { validateBareHost, validatePort } from "./http/endpoint";
+import { validateBareHost, validateHost, validatePort } from "./http/endpoint";
 import { hostEndpointOf } from "./host-endpoint";
 import { assertConnectionIsPlainData, assertExecutionContextIsPlainData } from "./provider-connection";
 import type { EngineConnection, EngineRecord } from "./server-catalog";
@@ -191,15 +194,14 @@ function assertFileAccessPostureHonoured(engine: EngineRecord, execution: Provid
 }
 
 /**
- * The tunnel step (8 in the module's docblock): the record's tunnel offer decides which refusal applies, and
- * `requireOpened` whether a tunnel that is on must have been opened.
- *
- * @throws {Error} A host defect, for a record that offers no tunnel while its grant takes one: the composer offers a
- *   package's engine a tunnel exactly where its grant takes one, so no sentence is
- *   answered for it.
+ * The tunnel step (8 in the module's docblock): the record's tunnel grant decides which refusal applies, and
+ * `requireOpened` whether a tunnel that is on must have been opened. The grant is read rather than
+ * `offers.sshTunnel`, which the composer sets exactly where the grant takes a tunnel (`grants.sshTunnel` null), so
+ * one fact is read once and the refusal's sentence comes with it.
  */
 function assertTunnelOffered(engine: EngineRecord, connection: EngineConnection, requireOpened: boolean): void {
-  if (engine.offers.sshTunnel) {
+  const sentence = engine.grants.sshTunnel;
+  if (sentence === null) {
     assertProviderTunnel(connection, engine, requireOpened);
     return;
   }
@@ -207,15 +209,7 @@ function assertTunnelOffered(engine: EngineRecord, connection: EngineConnection,
   if (tunnel === undefined || tunnel === null) return;
   // The tunnel is plain data (step 4), so its fields are read as they stand.
   const { enabled, host, username } = tunnel as Readonly<Record<string, unknown>>;
-  if (enabled !== false && enabled !== null && enabled !== undefined) {
-    const sentence = engine.grants.sshTunnel;
-    if (sentence === null) {
-      throw new Error(
-        `The engine record of ${JSON.stringify(engine.id)} offers no SSH tunnel while its grant takes one: a host defect.`,
-      );
-    }
-    throw refusal(sentence);
-  }
+  if (enabled !== false && enabled !== null && enabled !== undefined) throw refusal(sentence);
   // A tunnel that is off still has its route framed into the key (`tunnelRoute`), which reads both as text.
   if (typeof host !== "string" || typeof username !== "string") {
     throw refusal("The connection's sshTunnel.host and sshTunnel.username must be text; nothing was sent.");
@@ -238,23 +232,51 @@ function assertHostFilesOffered(engine: EngineRecord, connection: EngineConnecti
 }
 
 /**
+ * The host step's reading of a host the record states as a name of its own under `reading` (`connection.hostReading`,
+ * read by `readHostName` in ./connection-field-rules): the host a form reads is held to the host form rule, and a text
+ * no form reads is left to the package, whose own open refuses it not-sent, so a refusal of such a text is the
+ * package's own, as the library load check (scripts/check-lib-load.mjs) proves of a host no form reads. A host that
+ * is no text is held to the host form rule as it is.
+ */
+function validateReadHost(reading: HostReading, host: unknown): void {
+  if (typeof host !== "string") {
+    validateHost(host);
+    return;
+  }
+  const name = readHostName(reading, host);
+  if (name !== null) validateHost(name);
+}
+
+/**
+ * The host rule of the host and port step (14 in the module's docblock) for `engine`'s `host`: an endpoint URL read by
+ * `hostEndpointOf` where the record states a host endpoint, a name of the engine's own read by `validateReadHost` where
+ * it states a host reading, and a bare host read by `validateBareHost` otherwise. Governance admission reads it too
+ * (src/lib/governance/admission.ts), so a governed row whose host no open would take is skipped rather than served.
+ *
+ * @throws {DatabaseConfigError} With core's sentence, naming no provider and never the value.
+ */
+export function assertHostRule(engine: EngineRecord, host: unknown): void {
+  const reading = engine.connection.hostReading;
+  if (engine.connection.hostEndpoint !== null) hostEndpointOf(engine, host);
+  else if (reading !== null) validateReadHost(reading, host);
+  else validateBareHost(engine.connection, host);
+}
+
+/**
  * The host and port step (14 in the module's docblock): a `host` and then
  * a `port` its connection fields name, whose own value is neither undefined nor null, the values a package's open
  * context hands on, held to the form rules core's own HTTP endpoint applies: a bare host by `validateBareHost`
  * (./http/endpoint), which leaves one `/` at its end off, refuses a host holding `@` with the userinfo sentence and one
  * holding a scheme or a port with the sentence that says where they go; a host stated as an endpoint URL read by
  * `hostEndpointOf` (./host-endpoint), whose reader refuses userinfo with its own sentence and holds the URL's host and
- * port to the same rules. Their `DatabaseConfigError` is thrown as it is, with core's sentence and no provider, which is
+ * port to the same rules; and a host stated as a name of the engine's own read by its declared host reading
+ * (`validateReadHost`). Their `DatabaseConfigError` is thrown as it is, with core's sentence and no provider, which is
  * what a package record's refusal names.
  */
 function assertHostAndPort(engine: EngineRecord, connection: EngineConnection): void {
   const fields: readonly string[] = engine.connection.fields;
-  const hostRule =
-    engine.connection.hostEndpoint !== null
-      ? (host: unknown) => hostEndpointOf(engine, host)
-      : (host: unknown) => validateBareHost(engine.connection, host);
   for (const [field, validate] of [
-    ["host", hostRule],
+    ["host", (host: unknown) => assertHostRule(engine, host)],
     ["port", validatePort],
   ] as const) {
     if (!fields.includes(field) || !Object.hasOwn(connection, field)) continue;

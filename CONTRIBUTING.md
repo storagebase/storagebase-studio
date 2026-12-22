@@ -32,6 +32,8 @@ What we ask is that you used the product, reproduced the problem yourself, and s
 
 ### Reporting Bugs
 
+An issue about one database's provider package, its driver, its connection fields or what it reads from that engine, belongs in [libredb/libredb-studio-plugins](https://github.com/libredb/libredb-studio-plugins/issues/new), where the package's code and tests live; an issue about Studio itself belongs here.
+
 Before creating bug reports, please check the existing issues to avoid duplicates. When you create a bug report, include as many details as possible:
 
 - **Use a clear and descriptive title**
@@ -56,10 +58,10 @@ Feature suggestions are welcome! Please provide:
    Hacktoberfest, does not count.
 2. **Fork the repository** and create your branch from `main`.
 3. **Write the failing test first, then the fix.** Every change that adds or alters executable
-   lines lands with its tests in the same PR. The CI gate is line coverage, 99% of the merged report
-   and 90% of each workspace package and of `src/` (`scripts/check-coverage.mjs` fails the required
-   `Unit & Integration Tests` job under either floor), so a
-   PR without tests cannot merge no matter how small the change.
+   lines lands with its tests in the same PR. The CI gate is line coverage: every line of `src/`
+   runs, except the blocks `scripts/coverage-accepted-lines.json` names, each with its reason,
+   and `scripts/check-coverage.mjs` fails the required `Unit & Integration Tests` job on any other,
+   so a PR without tests cannot merge no matter how small the change.
 4. **Run the checks locally when your environment supports them.** They mirror the required CI checks:
 
    ```bash
@@ -69,7 +71,7 @@ Feature suggestions are welcome! Please provide:
      && bun run security:check && bun run test && bun run build
    ```
 
-   `bun run typecheck`, `bun run build` and the ESLint step of `bun run lint` give Node an 8 GB heap themselves, because a first run without the incremental cache outgrows the default of about 4 GB, so you do not need to set `NODE_OPTIONS`.
+   Neither `bun run build` nor `bun run typecheck` needs `NODE_OPTIONS`: the type check is TypeScript 7's native `tsc`, and the build runs on Node's default heap.
 
    **CI is the merge gate.** If you cannot run a command locally, list that command and the reason
    under a `Testing` heading in your PR body; submit the PR, and a maintainer will approve the fork's
@@ -83,18 +85,16 @@ Feature suggestions are welcome! Please provide:
    Always `bun run test`, never bare `bun test` over a directory: the runner gives each test file its
    own bun process, and `bun test tests/api` puts them all in one, where one file's `mock.module()`
    becomes every file's. To run a single file, name it: `bun tests/run-tests.ts tests/unit/x.test.ts`.
-   `bun run test:coverage && bun run coverage:check` names the floor that failed and prints its uncovered `file:line` ranges.
+   `bun run test:coverage && bun run coverage:check` prints each line that does not run and is not on the accepted list, as `file:line` ranges.
    `bun tests/run-tests.ts --jobs=N` lowers the concurrency, which by default is one job per available CPU: that follows CPU affinity and a cgroup CPU limit, but no memory limit, and a job peaks at roughly 60 to 340 MiB.
    Use it in a memory-limited container that has no CPU limit, and when a file comes back as killed by SIGKILL from outside the runner, which on Linux is usually the OOM killer.
    A flag meant for `bun test` goes past a `--` the runner can see, which means invoking the runner directly with a selector first: `bun tests/run-tests.ts tests/unit -- --bail`.
    `bun run test -- --bail` does not work, because `bun run` removes the first `--` before the script sees it, and bun removes one that sits straight after the script path too.
-5. **Keep the provider triad.** Each engine a provider package declares has its code under
-   `packages/provider-<name>/src/` and its tests in
-   `packages/provider-<name>/tests/integration/<type-id>-provider.test.ts`, and the two change
-   together in the same PR; `tests/unit/db/provider-triad.test.ts` holds it.
+5. **A provider change goes to the plugins repository.** The provider SDK and each provider package, its code and its tests, live in [libredb/libredb-studio-plugins](https://github.com/libredb/libredb-studio-plugins), so a provider change is a pull request there.
+   It reaches Studio when it is released there: a Studio pull request then bumps the exact pin, the SDK in `package.json` or the package in `distribution/bundled/package.json`, rewrites that pin's lockfile, runs `bun run bundled:install`, `bun run bundled:review` and `bun run providers:docs`, and commits what they rewrite, as [docs/TOOLCHAIN.md, "The provider SDK and the bundled set"](docs/TOOLCHAIN.md#the-provider-sdk-and-the-bundled-set) lists.
 6. **Localized READMEs are guarded.** `README_es.md`, `README_hi.md`, `README_ja.md`, `README_pt.md`, `README_ru.md`, `README_ur.md`, and `README_zh.md` must quote
    `README.md`'s install commands verbatim; `bun run readme:check` enforces it. Their engine list is a generated block:
-   run `bun run providers:docs` after a manifest or `distribution/bundled-providers.json` changes, and `bun run providers:docs:check` fails until you do.
+   run `bun run providers:docs` after the bundled list, `distribution/bundled/package.json`, changes, and `bun run providers:docs:check` fails until you do.
 7. **Follow the coding style**, write clear commit messages, and update documentation with the code.
 
 ### Keeping your branch current
@@ -194,8 +194,8 @@ maintainers and written down where you can read them and disagree.
   pull request is read as a review rather than a comment. Nothing to apply for and nothing to reach;
   we put you here, and the reason is written beside your name.
 - **Area owner** — you own one area: a database provider, or a subsystem such as the Helm chart or
-  the SQL editor. For a provider that means the triad the repository is built on: the package's code
-  under `packages/provider-<name>/src/` and its tests move together, and a change to your area is
+  the SQL editor. For a provider that means its package in libredb/libredb-studio-plugins, where its
+  code and its tests change together in one pull request, and a change to your area is
   reviewed with you. Offered by
   the maintainers, and offered to people who have already been answering questions about that area.
 - **Maintainer** — carries the project: the releases, the review, and the decisions nobody else can
@@ -222,7 +222,7 @@ honest about being one.
 
 Open the repository in GitHub Codespaces, or use **Dev Containers: Reopen in Container** in VS Code
 with Docker running. [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) provides
-Node.js 24, Bun 1.4.4 and Helm 4.1.3, matching the required Node version and the Bun/Helm versions
+Node.js 24, Bun 1.4.5 and Helm 4.1.3, matching the required Node version and the Bun/Helm versions
 used by CI, plus 7-Zip for the packaging tests. The first creation installs the locked JavaScript
 dependencies and builds the chart's PostgreSQL dependency, so it needs access to the npm registry
 and the chart registries.
@@ -241,7 +241,7 @@ The suite runs on Linux, macOS and Windows, from whichever shell the platform gi
 
 | Tool | Version | Needed for |
 | --- | --- | --- |
-| [Bun](https://bun.sh/) | 1.4.4, the `packageManager` pin | Installing, the dev server, the build, and the test runner itself |
+| [Bun](https://bun.sh/) | 1.4.5, the `packageManager` pin | Installing, the dev server, the build, and the test runner itself |
 | [Node.js](https://nodejs.org/) | 24+, the `engines` floor | The `scripts/*.mjs` gates, including `merge-lcov.mjs` and `check-coverage.mjs` |
 | Git | any | Cloning, and on Windows it is also where the POSIX tools below come from |
 | [Helm](https://helm.sh/) | 4.1.3, the version CI runs | Optional locally: the chart tests, see below |
@@ -287,8 +287,9 @@ You do not need a `.env` file or a `data/` directory to run the tests.
 git clone https://github.com/YOUR_USERNAME/libredb-studio.git
 cd libredb-studio
 
-# Install dependencies
+# Install dependencies, then the bundled provider packages the tests and the dev server read
 bun install
+bun run bundled:install
 
 # Install the VS Code extension's packages, which bun run knip reads
 (cd vscode-extension && npm ci --ignore-scripts)
@@ -387,13 +388,13 @@ bun dev                  # development server (Turbopack)
 bun run build            # production build
 bun start                # production server
 bun run format           # Biome formatter check (format:fix to write)
-bun run lint             # oxlint, then ESLint 9
+bun run lint             # oxlint, then its type-aware run
 bun run typecheck        # TypeScript strict
 bun run knip             # unused files, exports and dependencies (run npm ci in vscode-extension/ first)
 bun run test             # every test file, one bun process each; never bare `bun test`. Without Helm the chart tests are listed as not run, see Prerequisites
 bun run test:unit        # one layer; also test:api, test:integration, test:hooks, test:security, test:evals, test:components
 bun run test:coverage    # coverage report (merged lcov)
-bun run coverage:check   # enforce the line coverage floors on the merged lcov
+bun run coverage:check   # every line of src/ runs, except the accepted list's
 bun run readme:check     # localized README drift guard
 bun run providers:docs:check  # generated provider list and README engine blocks
 bun run chart:check      # Helm chart version sync guard
