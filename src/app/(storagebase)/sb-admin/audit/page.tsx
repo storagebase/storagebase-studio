@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { getSession } from "@/lib/auth";
 import { AuditPage } from "@/components/storagebase/admin/AuditPage";
 
@@ -27,7 +28,12 @@ export default async function SbAdminAuditPage() {
   }
   return (
     <div className="mx-auto max-w-7xl px-4 sm:px-6 py-6" data-testid="sb-admin-audit">
-      <h1 className="text-lg font-semibold text-fg-primary mb-4">StorageBase audit trail</h1>
+      <div className="flex items-center justify-between gap-4 mb-4">
+        <h1 className="text-lg font-semibold text-fg-primary">StorageBase audit trail</h1>
+        <Link href="/sb-admin/settings" className="text-xs text-hue-blue-alt hover:underline">
+          Feature flags
+        </Link>
+      </div>
       <AuditPage />
     </div>
   );

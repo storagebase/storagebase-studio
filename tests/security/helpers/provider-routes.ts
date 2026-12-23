@@ -178,6 +178,12 @@ export const PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY: Readonly<Record<string, 
   // (route-auth census) and gates its own permission level.
   "sb/admin/audit":
     "the fork's audit search page: an admin-only query over the fork's own audit store, with no database connection to resolve",
+  "sb/admin/feature-flags":
+    "the fork's admin feature-flag switches: reads and writes the fork-owned flags record, with no database connection to resolve",
+  "sb/audit/export-copy":
+    "the fork's browser export/copy audit report: records a fork audit event after checking the admin flag, with no database connection to resolve",
+  "sb/feature-flags":
+    "the fork's effective feature-flag read for the browser shell: reads the fork-owned flags record, with no database connection to resolve",
   "sb/blob/delete": "fork blob delete: resolves a fork resource connection, never an upstream DB one",
   "sb/blob/download": "fork blob download: resolves a fork resource connection, never an upstream DB one",
   "sb/blob/meta": "fork blob metadata: resolves a fork resource connection, never an upstream DB one",

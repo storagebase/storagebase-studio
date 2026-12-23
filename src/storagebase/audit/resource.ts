@@ -5,6 +5,7 @@ import { recordStoragebaseAuditEvent } from "./sink";
 import type { StoragebaseAuditCounts, StoragebaseAuditEventInput } from "./types";
 import {
   ResourceConflictError,
+  ResourceFeatureDisabledError,
   ResourceInvalidRequestError,
   ResourceNotFoundError,
   ResourceOperationUnsupportedError,
@@ -58,10 +59,12 @@ type ResourceAuditReason =
   | "resource_not_found"
   | "resource_conflict"
   | "resource_invalid_request"
+  | "resource_feature_disabled"
   | "resource_failed";
 
 function reasonForResourceError(error: unknown): ResourceAuditReason {
   if (error instanceof ResourceOperationUnsupportedError) return "resource_unsupported";
+  if (error instanceof ResourceFeatureDisabledError) return "resource_feature_disabled";
   if (error instanceof ResourceNotFoundError) return "resource_not_found";
   if (error instanceof ResourceConflictError) return "resource_conflict";
   if (error instanceof ResourceInvalidRequestError || error instanceof ResourceRouteError) {

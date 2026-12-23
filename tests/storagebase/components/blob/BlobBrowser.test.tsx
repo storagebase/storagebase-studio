@@ -4,6 +4,10 @@ import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { mockGlobalFetch, restoreGlobalFetch } from "../../../helpers/mock-fetch";
 import { hasResourceViewer } from "@/components/storagebase/resources/viewer-registry";
+import {
+  resetStoragebaseFeatureFlagsForTests,
+  setStoragebaseFeatureFlagsForTests,
+} from "@/storagebase/features/client";
 import type { ResourceConnection, ResourceNode } from "@/storagebase/resources/types";
 
 /**
@@ -96,11 +100,13 @@ describe("BlobBrowser", () => {
   beforeEach(() => {
     props.onChanged.mockClear();
     props.onClose.mockClear();
+    resetStoragebaseFeatureFlagsForTests();
     restoreGlobalFetch();
   });
 
   afterEach(() => {
     cleanup();
+    resetStoragebaseFeatureFlagsForTests();
   });
 
   test("registers itself for azure-blob through the family barrel", async () => {
@@ -445,6 +451,26 @@ describe("BlobBrowser", () => {
       expect(screen.getByTestId("blob-browser-preview")).toBeDefined();
     });
     expect(screen.getByText("…truncated")).toBeDefined();
+  });
+
+  test("the download control is withheld while the installed shell has the export flag OFF", async () => {
+    mockRoutes();
+    const { BlobBrowser } = await import("@/components/storagebase/resources/blob/BlobBrowser");
+    resetStoragebaseFeatureFlagsForTests();
+    setStoragebaseFeatureFlagsForTests({ export: false, copy: false });
+    cleanup();
+    const { unmount } = render(<BlobBrowser {...props} node={objectNode} readOnly />);
+    await waitFor(() => {
+      expect(screen.getByTestId("blob-browser-preview")).toBeDefined();
+    });
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    unmount();
+    setStoragebaseFeatureFlagsForTests({ export: true, copy: false });
+    render(<BlobBrowser {...props} node={objectNode} readOnly />);
+    await waitFor(() => {
+      expect(screen.getByTestId("blob-browser-preview")).toBeDefined();
+    });
+    expect(screen.getByRole("button", { name: "Download" })).toBeDefined();
   });
 
   test("read-only lists and previews, downloads, and offers no upload or delete", async () => {

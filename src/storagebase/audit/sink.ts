@@ -7,6 +7,7 @@ import { storagebaseTimers } from "@/storagebase/core/timers";
 import { getForkStore } from "@/storagebase/store";
 import { MAX_AUDIT_STATEMENT_LENGTH } from "./masker";
 import { storagebaseQueryEvent } from "./query-event";
+import { storagebaseAuditSiemSend } from "./siem";
 import {
   STORAGEBASE_AUDIT_SCHEMA,
   type StoragebaseAuditCounts,
@@ -195,6 +196,8 @@ interface StoragebaseAuditLogLine {
   engine?: string;
   host?: string;
   database?: string;
+  datasource?: string;
+  format?: string;
   statement_kind?: StoragebaseAuditEvent["statementKind"];
   statement?: string;
   statement_truncated?: boolean;
@@ -242,6 +245,8 @@ function toStoragebaseAuditLine(event: StoragebaseAuditEvent): StoragebaseAuditL
     ...(event.engine ? { engine: event.engine } : {}),
     ...(event.host ? { host: event.host } : {}),
     ...(event.database ? { database: event.database } : {}),
+    ...(event.datasource ? { datasource: event.datasource } : {}),
+    ...(event.format ? { format: event.format } : {}),
     ...(event.statementKind ? { statement_kind: event.statementKind } : {}),
     ...(event.statement !== undefined ? { statement: event.statement } : {}),
     ...(event.statementTruncated ? { statement_truncated: true } : {}),
@@ -447,6 +452,9 @@ function recordBuilt(build: () => StoragebaseAuditEventInput, mirrored = false):
       state.ring.push(event);
       if (state.ring.length > RING_CAPACITY) state.ring.splice(0, state.ring.length - RING_CAPACITY);
     }
+    // Every fork event may be forwarded to the configured SIEM systems; unconfigured is a no-op
+    // and the dispatcher isolates its own failures so it can never fail the record or the request.
+    storagebaseAuditSiemSend(event);
     enqueue(state, event, mirrored);
   } catch (error) {
     logger.error("A StorageBase audit event could not be recorded", error, { route: ROUTE });

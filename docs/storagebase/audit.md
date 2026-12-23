@@ -17,7 +17,7 @@ never free text.
 | Field | Meaning | Filled by |
 | --- | --- | --- |
 | `id`, `timestamp` | The event's identity. Minted at record time; an S3 event keeps the upstream event's own, so the fork line joins the upstream line by id | sink |
-| `type` | `query_execution`, `resource_operation`, or any upstream `AuditEventType` | all |
+| `type` | `query_execution`, `resource_operation`, `export_operation`, `copy_operation`, `feature_flag`, or any upstream `AuditEventType` | all |
 | `action` | `executed` / `explained` / `failed` / `cancelled` / `refused` for queries; the resource vocabulary (`blob.download`, `kafka.messages.read`, …) for resource actions; the upstream verb for S3 events | all |
 | `target` | The query event's source surface (`editor`, `transaction`, …); a resource action's address (bucket/key, vault path, topic); the upstream event's route | all |
 | `result` | `success` or `failure` | all |
@@ -28,6 +28,7 @@ never free text.
 | `connectionId`, `engine` | The connection the action ran on, and its engine type | queries / resource |
 | `host`, `database` | The connection's host and database. **Unfilled today**: the S2 input's connection names neither, and nothing else reaches them | — |
 | `statementKind` | `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `DDL` / `OTHER`, read through the query limiter's own classifier (or the route's own statement type when it knows better) | queries |
+| `datasource`, `format` | The datasource family (`database`, `blob`, `messaging`, `vault`) and the export/copy format (`csv`, `json`, `text`, `binary`, …) | exports / copies |
 | `statement`, `statementTruncated` | The MASKED statement (see below), and whether it was cut to its 4096-character bound | queries |
 | `rowsReturned`, `rowsAffected` | The count the engine reported: a write's count is what it changed, a read's is what it returned; an EXPLAIN never counts as a write | queries |
 | `error` | The driver's sentence with its quoted values masked | queries |
@@ -132,6 +133,30 @@ credential survives — with the store failing and the stdout failing in turn, p
 fails the query. `resource-audit-redaction.test.ts` does the same for the resource helpers' counts
 and addresses. (The old fork's vault-audit-redaction suite is deferred with the vault routes it
 drove — phase 2.)
+
+## SIEM forwarding
+
+`src/storagebase/audit/siem.ts` sends every audit event the sink records to the targets named by
+`STORAGEBASE_SIEM_TARGETS` (a JSON array of `{ id, url, format, token?, tokenScheme?, headers?,
+timeoutMs?, attempts?, index?, source?, sourcetype? }`; see [`.env.example`](../../.env.example)).
+No targets means no outbound traffic. Each target gets its own well-formed structured format:
+
+- `ecs` — an Elastic Common Schema document (`@timestamp`, `event.*`, `user.*`, `source.*`, `db.*`,
+  `host.*`, and the complete sanitized event under `storagebase`), for Elastic SIEM ingest.
+- `splunk` — a Splunk HTTP Event Collector envelope (`time`, `host`, `source`, `sourcetype`,
+  optional `index`, and the ECS document as `event`), with `Authorization: Splunk <token>`.
+- `cef` — a `CEF:0|StorageBase|StorageBase Studio|1.0|…` line with escaped header/extension values
+  (`rt`, `externalId`, `suser`, `act`, `outcome`, `src`, target/connection/engine/format/datasource/
+  statement/counts custom strings and row/duration counts), for FortiSIEM CEF connectors and other
+  CEF collectors.
+- `json` — the canonical `storagebase.audit.v1` event as one JSON document.
+
+Delivery is fire-and-forget and isolated from requests and the audit sink: per-target bounded
+retries with short backoff and a request timeout, a single warning naming only the target id and
+event id when all attempts fail (never a token or URL), and a bounded `storagebase-siem-flush`
+shutdown hook joins in-flight sends. Bodies are already sanitized and masked by the sink, so no
+raw statement literal or secret is forwarded. A malformed target entry is skipped with a warning
+naming its index.
 
 ## Reading the trail: `/sb-admin/audit`
 

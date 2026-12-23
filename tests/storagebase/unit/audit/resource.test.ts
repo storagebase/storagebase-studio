@@ -26,6 +26,7 @@ const { auditedResourceRead, beginResourceWrite, endResourceWrite } = await impo
 const {
   ResourceConflictError,
   ResourceConnectionError,
+  ResourceFeatureDisabledError,
   ResourceInvalidRequestError,
   ResourceNotFoundError,
   ResourceOperationUnsupportedError,
@@ -77,6 +78,7 @@ describe("the write helpers", () => {
       [new ResourceNotFoundError("x"), "resource_not_found"],
       [new ResourceConflictError("x"), "resource_conflict"],
       [new ResourceConnectionError("x"), "resource_failed"],
+      [new ResourceFeatureDisabledError(), "resource_feature_disabled"],
       [new Error("x"), "resource_failed"],
     ] as const;
     for (const [error, reason] of cases) {
@@ -228,6 +230,7 @@ describe("auditedResourceRead", () => {
     [new ResourceNotFoundError("gone"), "resource_not_found"],
     [new ResourceOperationUnsupportedError("no"), "resource_unsupported"],
     [new ResourceConflictError("busy"), "resource_conflict"],
+    [new ResourceFeatureDisabledError(), "resource_feature_disabled"],
     [new ResourceInvalidRequestError("bad"), "resource_invalid_request"],
     [new ResourceRouteError("bad", 400), "resource_invalid_request"],
     [new ResourceConnectionError("down"), "resource_failed"],
