@@ -17,11 +17,16 @@ mock.module("@/components/storagebase/sections/SectionShell", () => ({
 
 import { mock } from "bun:test";
 
+let messagingEnabled = true;
+mock.module("@/storagebase/features/store", () => ({
+  storagebaseFeatureEnabled: async (flag: string) => flag === "messaging" && messagingEnabled,
+}));
+
 const storage = await import("@/app/(storagebase)/storage/page");
 const messaging = await import("@/app/(storagebase)/messaging/page");
 const vaults = await import("@/app/(storagebase)/vaults/page");
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { cleanup, render, screen } from "@testing-library/react";
 
 type SectionRoute = {
@@ -30,6 +35,9 @@ type SectionRoute = {
 };
 
 describe("section routes", () => {
+  beforeEach(() => {
+    messagingEnabled = true;
+  });
   afterEach(() => cleanup());
 
   test.each([
@@ -52,5 +60,15 @@ describe("section routes", () => {
     cleanup();
     render(await page.default({ searchParams: Promise.resolve({ connection: ["k2", "k3"] }) }));
     expect(screen.getByTestId("section-page-body").getAttribute("data-connection")).toBe("k2");
+  });
+
+  test("the Messaging page renders a disabled notice, not the workbench, while the messaging flag is OFF", async () => {
+    messagingEnabled = false;
+    const page = messaging as SectionRoute;
+    render(await page.default({ searchParams: Promise.resolve({}) }));
+    expect(screen.getByTestId("messaging-disabled")).toBeDefined();
+    expect(screen.getByText("Messaging is disabled.")).toBeDefined();
+    expect(screen.queryByTestId("section-shell")).toBeNull();
+    expect(screen.queryByTestId("section-page-body")).toBeNull();
   });
 });

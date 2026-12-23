@@ -117,7 +117,7 @@ describe("GET /api/sb/admin/feature-flags", () => {
     expect(initial.status).toBe(200);
     expect(initial.headers.get("cache-control")).toBe("no-store");
     expect(await initial.json()).toEqual({
-      flags: { export: false, copy: false },
+      flags: { export: false, copy: false, messaging: false },
       persistent: false,
       updatedAt: null,
       updatedBy: null,
@@ -129,13 +129,14 @@ describe("GET /api/sb/admin/feature-flags", () => {
         id: "global",
         export: true,
         copy: false,
+        messaging: true,
         updatedAt: "2026-01-01T00:00:00.000Z",
         updatedBy: "alice",
       },
     ];
     const stored = await GET(request("GET"));
     expect(await stored.json()).toEqual({
-      flags: { export: true, copy: false },
+      flags: { export: true, copy: false, messaging: true },
       persistent: true,
       updatedAt: "2026-01-01T00:00:00.000Z",
       updatedBy: "alice",
@@ -165,12 +166,10 @@ describe("POST /api/sb/admin/feature-flags", () => {
   test("refuses a malformed body and missing/non-boolean flags with the fork code", async () => {
     for (const [body, expected] of [
       ["not json", { code: "SB_FEATURE_FLAGS_INVALID_BODY", error: "Invalid request body" }],
-      [
-        { export: true },
-        { code: "SB_FEATURE_FLAGS_INVALID_BODY", error: 'Both "export" and "copy" must be booleans.' },
-      ],
+      [{ export: true }, { code: "SB_FEATURE_FLAGS_INVALID_BODY", error: "The feature flags must be booleans." }],
       [{ export: "yes", copy: true }, { code: "SB_FEATURE_FLAGS_INVALID_BODY" }],
       [{ export: true, copy: 0 }, { code: "SB_FEATURE_FLAGS_INVALID_BODY" }],
+      [{ export: true, copy: true, messaging: "yes" }, { code: "SB_FEATURE_FLAGS_INVALID_BODY" }],
     ] as const) {
       const res = await POST(request("POST", body as unknown));
       expect(res.status).toBe(400);
@@ -180,15 +179,15 @@ describe("POST /api/sb/admin/feature-flags", () => {
   });
 
   test("writes the process-memory fallback, records one feature_flag audit event and answers", async () => {
-    const res = await POST(request("POST", { export: true, copy: false }));
+    const res = await POST(request("POST", { export: true, copy: false, messaging: true }));
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      flags: { export: boolean; copy: boolean };
+      flags: { export: boolean; copy: boolean; messaging: boolean };
       persistent: boolean;
       updatedAt: string;
       updatedBy: string;
     };
-    expect(body.flags).toEqual({ export: true, copy: false });
+    expect(body.flags).toEqual({ export: true, copy: false, messaging: true });
     expect(body.persistent).toBe(false);
     expect(body.updatedBy).toBe("admin");
     expect(typeof body.updatedAt).toBe("string");
@@ -200,7 +199,7 @@ describe("POST /api/sb/admin/feature-flags", () => {
       user: "admin",
       role: "admin",
       result: "success",
-      details: "export=true,copy=false",
+      details: "export=true,copy=false,messaging=true",
       ip: "203.0.113.9",
       userAgent: "probe-agent",
     });
@@ -211,13 +210,16 @@ describe("POST /api/sb/admin/feature-flags", () => {
     currentStore = durableStore();
     const res = await POST(request("POST", { export: false, copy: true }));
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ flags: { export: false, copy: true }, persistent: true });
+    expect(await res.json()).toMatchObject({
+      flags: { export: false, copy: true, messaging: false },
+      persistent: true,
+    });
     expect(fake.puts).toHaveLength(1);
     expect(fake.puts[0]).toMatchObject({
       kind: "feature-flags",
       id: "global",
       actor: "admin",
-      value: { export: false, copy: true, updatedBy: "admin" },
+      value: { export: false, copy: true, messaging: false, updatedBy: "admin" },
     });
   });
 
@@ -226,7 +228,7 @@ describe("POST /api/sb/admin/feature-flags", () => {
     fake.putError = new Error("disk full");
     const logged = spyOn(logger, "error").mockImplementation(() => {});
     try {
-      const failed = await POST(request("POST", { export: true, copy: true }));
+      const failed = await POST(request("POST", { export: true, copy: true, messaging: true }));
       expect(failed.status).toBe(500);
       expect(await failed.json()).toEqual({
         error: "The feature flags could not be saved.",
@@ -242,9 +244,9 @@ describe("POST /api/sb/admin/feature-flags", () => {
     auditThrows = true;
     const auditLogged = spyOn(logger, "error").mockImplementation(() => {});
     try {
-      const ok = await POST(request("POST", { export: true, copy: true }));
+      const ok = await POST(request("POST", { export: true, copy: true, messaging: true }));
       expect(ok.status).toBe(200);
-      expect(await ok.json()).toMatchObject({ flags: { export: true, copy: true } });
+      expect(await ok.json()).toMatchObject({ flags: { export: true, copy: true, messaging: true } });
       expect(auditLogged).toHaveBeenCalledTimes(1);
     } finally {
       auditLogged.mockRestore();
@@ -253,7 +255,7 @@ describe("POST /api/sb/admin/feature-flags", () => {
 
   test("a non-admin write is refused and audited through the role-denial path", async () => {
     guardAnswer = { session: { role: "user", username: "mallory" } };
-    const res = await POST(request("POST", { export: true, copy: true }));
+    const res = await POST(request("POST", { export: true, copy: true, messaging: true }));
     expect(res.status).toBe(403);
     expect(denials).toEqual(["mallory@POST /api/sb/admin/feature-flags"]);
     expect(recorded).toHaveLength(0);

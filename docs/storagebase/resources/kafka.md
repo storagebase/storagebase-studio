@@ -53,8 +53,11 @@ strings (int64 on the wire).
 
 ## Routes and permission matrix
 
-Every route is POST and calls `guardRoute({ bucket: "query" })` **before** the body is
-parsed. Levels come from the Kafka route table in `kafka-route.ts`
+Every route is POST, calls `guardRoute({ bucket: "query" })` **before** the body is
+parsed, and then checks the admin `messaging` feature flag (OFF by default): while it is
+OFF every Kafka route answers `403 SB_FEATURE_DISABLED` before resolving a connection or
+building a provider, the `/messaging` page renders a disabled notice, and the Messaging
+entry is hidden from the left section rail. Levels come from the Kafka route table in `kafka-route.ts`
 (`KAFKA_ROUTE_PERMISSIONS`, same read/write/admin vocabulary the resource spine
 uses); admin routes additionally call upstream's `adminRequiredResponse()`.
 

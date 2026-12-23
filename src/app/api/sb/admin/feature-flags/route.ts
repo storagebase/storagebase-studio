@@ -10,7 +10,7 @@ import { normalizeStoragebaseFeatureFlags, type StoragebaseFeatureFlags } from "
 
 /**
  * GET/POST /api/sb/admin/feature-flags (StorageBase fork): the admin-only switches for the fork's
- * export and copy feature flags. Both default OFF; only an admin session reads or writes them, and
+ * export, copy and messaging-module feature flags. All default OFF; only an admin reads or writes, and
  * every write leaves one `feature_flag` audit event naming the flags' new values (never a secret).
  *
  * Like the fork audit route, the path is JWT-protected by src/proxy.ts but not role-gated by it,
@@ -40,7 +40,10 @@ async function requireAdmin(
 
 function readFlagsBody(body: Record<string, unknown>): StoragebaseFeatureFlags | null {
   if (typeof body.export !== "boolean" || typeof body.copy !== "boolean") return null;
-  return normalizeStoragebaseFeatureFlags(body);
+  // `messaging` is optional for older callers that only knew the two action flags; omitted is OFF.
+  const messaging = body.messaging === undefined ? false : body.messaging;
+  if (typeof messaging !== "boolean") return null;
+  return normalizeStoragebaseFeatureFlags({ export: body.export, copy: body.copy, messaging });
 }
 
 export async function GET(req: Request) {
@@ -72,7 +75,7 @@ export async function POST(req: Request) {
   }
   const flags = readFlagsBody(body);
   if (flags === null) {
-    return forkError('Both "export" and "copy" must be booleans.', "SB_FEATURE_FLAGS_INVALID_BODY", 400);
+    return forkError("The feature flags must be booleans.", "SB_FEATURE_FLAGS_INVALID_BODY", 400);
   }
   try {
     const state = await writeStoragebaseFeatureFlags(flags, admission.session.username || admission.session.role);
@@ -85,7 +88,7 @@ export async function POST(req: Request) {
         user: admission.session.username || admission.session.role,
         role: admission.session.role,
         result: "success",
-        details: `export=${state.flags.export},copy=${state.flags.copy}`,
+        details: `export=${state.flags.export},copy=${state.flags.copy},messaging=${state.flags.messaging}`,
         ...storagebaseRequestContext(req),
       });
     } catch (auditError) {

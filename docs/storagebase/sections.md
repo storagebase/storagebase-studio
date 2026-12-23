@@ -14,7 +14,7 @@ and admin sections are never edited for navigation.
 |---|---|---|---|
 | `databases` | `/` | Databases | upstream Studio inside `WorkspaceOwnerGate` |
 | `blob` | `/storage` | Blob storage | `ResourceSectionPage category="blob"` |
-| `messaging` | `/messaging` | Messaging | `ResourceSectionPage category="messaging"` |
+| `messaging` | `/messaging` | Messaging | `ResourceSectionPage category="messaging"` — only while the admin `messaging` flag is ON (OFF by default; see [`feature-flags.md`](feature-flags.md)) |
 | `vault` | `/vaults` | Vaults | `ResourceSectionPage category="vault"` |
 
 `SectionId` is `"databases" | ResourceCategory` and the `ResourceCategory`
@@ -24,6 +24,11 @@ union in `src/storagebase/resources/types.ts` is the only category list.
 Databases. The rail is `aria-label="Sections"`, each item is a real link with
 an accessible name and `aria-current="page"`, and the mobile strip shows the
 `shortLabel` under the icon.
+
+The Messaging entry is omitted from the rail while the installed shell reads the
+admin `messaging` feature flag as OFF; `/messaging` renders a disabled notice and
+the Kafka routes refuse `SB_FEATURE_DISABLED` until an admin enables it. Outside
+an installed shell the flag is inert so the four-section census keeps passing.
 
 The admin-only entry is a link to the fork's own `/sb-admin/audit` page, both
 in the rail and in the header's account menu. `useAuth()` is imported from

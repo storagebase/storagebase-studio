@@ -12,6 +12,7 @@ import {
   reads,
   resetHarness,
   responses,
+  setMessagingModuleEnabled,
   writes,
   upstreamConnection,
 } from "./harness";
@@ -35,9 +36,24 @@ const { POST: removeGroup } = await import("@/app/api/sb/kafka/group/delete/rout
 const connection = { connectionId: "seed:kafka-1" };
 
 describe("Kafka workbench routes", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearRateLimitState();
     resetHarness();
+    await setMessagingModuleEnabled(true);
+  });
+
+  test("every route answers 403 SB_FEATURE_DISABLED while the Messaging module flag is OFF", async () => {
+    await setMessagingModuleEnabled(false);
+    const res = await cluster(createMockRequest("/api/sb/kafka/cluster", { method: "POST", body: connection }));
+    expect(res.status).toBe(403);
+    expect(await parseResponseJSON(res)).toEqual({
+      error: "The Messaging module is disabled by an administrator.",
+      code: "SB_FEATURE_DISABLED",
+      statusCode: 403,
+    });
+    expect(calls).toHaveLength(0);
+    expect(reads).toHaveLength(0);
+    expect(writes).toHaveLength(0);
   });
 
   test("read routes answer the provider's data and record one audit read each", async () => {

@@ -59,14 +59,14 @@ describe("POST /api/sb/feature-flags", () => {
     const res = await POST(request());
     expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(await res.json()).toEqual({ flags: { export: false, copy: false }, persistent: false });
+    expect(await res.json()).toEqual({ flags: { export: false, copy: false, messaging: false }, persistent: false });
   });
 
   test("answers the durable record's flags when the store is configured", async () => {
     store = { listRecords: async () => records as never } as unknown as ForkStore;
-    records = [{ id: "global", export: true, copy: true, updatedAt: "t", updatedBy: "admin" }];
+    records = [{ id: "global", export: true, copy: true, messaging: true, updatedAt: "t", updatedBy: "admin" }];
     const res = await POST(request());
-    expect(await res.json()).toEqual({ flags: { export: true, copy: true }, persistent: true });
+    expect(await res.json()).toEqual({ flags: { export: true, copy: true, messaging: true }, persistent: true });
   });
 
   test("fails closed to both OFF and logs when the store cannot be read", async () => {
@@ -75,7 +75,7 @@ describe("POST /api/sb/feature-flags", () => {
     try {
       const res = await POST(request());
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ flags: { export: false, copy: false }, persistent: false });
+      expect(await res.json()).toEqual({ flags: { export: false, copy: false, messaging: false }, persistent: false });
       expect(warned).toHaveBeenCalledTimes(1);
     } finally {
       warned.mockRestore();

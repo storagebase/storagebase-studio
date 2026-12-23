@@ -16,7 +16,7 @@ import {
  * `useStoragebaseFeatureFlags`, and the leaf gates (`storagebaseAllowExport`/`storagebaseAllowCopy`)
  * consult the same state before an export or a copy happens.
  *
- * Default is OFF. Before the answer arrives, and whenever it cannot be read, both flags read false
+ * Default is OFF. Before the answer arrives, and whenever it cannot be read, every flag reads false
  * in the installed shell. Outside the shell (`installed: false` — upstream unit tests and the
  * embeddable library rendered without the fork shell) the leaf helpers stay inert, which is what
  * keeps upstream behaviour and its tests unchanged.
@@ -86,7 +86,8 @@ function publish(state: ClientState, next: StoragebaseFeatureFlagsSnapshot): voi
     current.installed === next.installed &&
     current.loaded === next.loaded &&
     current.flags.export === next.flags.export &&
-    current.flags.copy === next.flags.copy
+    current.flags.copy === next.flags.copy &&
+    current.flags.messaging === next.flags.messaging
   ) {
     return;
   }

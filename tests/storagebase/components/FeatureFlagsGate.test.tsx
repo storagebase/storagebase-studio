@@ -25,7 +25,7 @@ beforeEach(() => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     calls.push({ url, init });
     if (url.includes("/api/sb/feature-flags")) {
-      return new Response(JSON.stringify({ flags: { export: true, copy: false }, persistent: true }), {
+      return new Response(JSON.stringify({ flags: { export: true, copy: false, messaging: true }, persistent: true }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -44,7 +44,13 @@ describe("FeatureFlagsGate", () => {
   test("installs, loads flags, gates native copy events and uninstalls on unmount", async () => {
     const view = render(<FeatureFlagsGate />);
     expect(storagebaseFeatureFlagsSnapshotForTests().installed).toBe(true);
-    await waitFor(() => expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({ export: true, copy: false }));
+    await waitFor(() =>
+      expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({
+        export: true,
+        copy: false,
+        messaging: true,
+      }),
+    );
     const copy = new Event("copy", { bubbles: true, cancelable: true });
     document.dispatchEvent(copy);
     expect(copy.defaultPrevented).toBe(true);

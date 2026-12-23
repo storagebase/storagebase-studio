@@ -1,20 +1,29 @@
 import "../../../setup-dom";
 import { resetMockPathname, setMockPathname } from "../../../helpers/mock-navigation";
 
-import { afterEach, describe, expect, test } from "bun:test";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { mockGlobalFetch, restoreGlobalFetch } from "../../../helpers/mock-fetch";
 import { SectionRail } from "@/components/storagebase/sections/SectionRail";
 import { SectionShell } from "@/components/storagebase/sections/SectionShell";
 import { StorageBaseShell } from "@/components/storagebase/sections/StorageBaseShell";
+import {
+  resetStoragebaseFeatureFlagsForTests,
+  setStoragebaseFeatureFlagsForTests,
+} from "@/storagebase/features/client";
 
 function signIn(role: "admin" | "user") {
   mockGlobalFetch({ "api/auth/me": { json: { user: { role } } } });
 }
 
 describe("SectionRail", () => {
+  beforeEach(() => {
+    resetStoragebaseFeatureFlagsForTests();
+  });
+
   afterEach(() => {
     cleanup();
+    resetStoragebaseFeatureFlagsForTests();
     resetMockPathname();
     restoreGlobalFetch();
   });
@@ -58,6 +67,27 @@ describe("SectionRail", () => {
     );
     expect(screen.getByTestId("section-rail")).toBeDefined();
     expect(screen.getByTestId("section-page").contains(screen.getByTestId("page-body"))).toBe(true);
+  });
+
+  test("inside the shell Messaging is hidden before any flag answer arrives", () => {
+    signIn("user");
+    render(<SectionRail inShell />);
+    expect(screen.queryByRole("link", { name: "Messaging" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Databases" })).toBeDefined();
+    // Outside the shell (unmanaged render) all sections remain visible until the flag says otherwise.
+    cleanup();
+    render(<SectionRail />);
+    expect(screen.getByRole("link", { name: "Messaging" })).toBeDefined();
+  });
+
+  test("hides Messaging while the installed shell has the messaging flag OFF and shows it when ON", async () => {
+    signIn("user");
+    setStoragebaseFeatureFlagsForTests({ messaging: false });
+    render(<SectionRail />);
+    expect(screen.queryByRole("link", { name: "Messaging" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Vaults" })).toBeDefined();
+    act(() => setStoragebaseFeatureFlagsForTests({ messaging: true }));
+    expect(await screen.findByRole("link", { name: "Messaging" })).toBeDefined();
   });
 
   test("the S1 wrapper is the same shell, so the studio slot keeps its full-height override", () => {

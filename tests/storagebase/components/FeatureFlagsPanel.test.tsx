@@ -31,7 +31,7 @@ function mockFetch(): void {
     }
     const next = responses.shift() ?? {
       status: 200,
-      body: { flags: { export: false, copy: false }, persistent: true },
+      body: { flags: { export: false, copy: false, messaging: false }, persistent: true },
     };
     return new Response(typeof next.body === "string" ? next.body : JSON.stringify(next.body), {
       status: next.status ?? 200,
@@ -52,36 +52,41 @@ afterEach(() => cleanup());
 describe("FeatureFlagsPanel", () => {
   test("loads both flags OFF, toggles them, and saves both booleans", async () => {
     responses = [
-      { body: { flags: { export: false, copy: false }, persistent: true } },
-      { body: { flags: { export: true, copy: true }, persistent: true } },
+      { body: { flags: { export: false, copy: false, messaging: false }, persistent: true } },
+      { body: { flags: { export: true, copy: true, messaging: false }, persistent: true } },
     ];
     render(<FeatureFlagsPanel />);
     const exportSwitch = screen.getByTestId("feature-export-switch");
     const copySwitch = screen.getByTestId("feature-copy-switch");
+    const messagingSwitch = screen.getByTestId("feature-messaging-switch");
     await waitFor(() => expect((screen.getByTestId("feature-flags-save") as HTMLButtonElement).disabled).toBe(false));
     expect(exportSwitch.getAttribute("aria-checked")).toBe("false");
     expect(copySwitch.getAttribute("aria-checked")).toBe("false");
+    expect(messagingSwitch.getAttribute("aria-checked")).toBe("false");
     expect(calls[0]).toMatchObject({ url: "/api/sb/admin/feature-flags" });
     expect(calls[0]?.init?.method).toBe("GET");
 
     fireEvent.click(exportSwitch);
     fireEvent.click(copySwitch);
+    fireEvent.click(messagingSwitch);
     expect(exportSwitch.getAttribute("aria-checked")).toBe("true");
     expect(copySwitch.getAttribute("aria-checked")).toBe("true");
+    expect(messagingSwitch.getAttribute("aria-checked")).toBe("true");
 
     fireEvent.click(screen.getByTestId("feature-flags-save"));
     await waitFor(() => expect(screen.getByTestId("feature-flags-notice").textContent).toBe("Feature flags saved."));
     const post = calls.find((call) => call.init?.method === "POST");
     expect(post).toBeDefined();
-    expect(JSON.parse(String(post?.init?.body))).toEqual({ export: true, copy: true });
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ export: true, copy: true, messaging: true });
     expect(screen.queryByTestId("feature-flags-error")).toBeNull();
   });
 
   test("shows the in-memory warning when the server store is not persistent", async () => {
-    responses = [{ body: { flags: { export: true, copy: false }, persistent: false } }];
+    responses = [{ body: { flags: { export: true, copy: false, messaging: true }, persistent: false } }];
     render(<FeatureFlagsPanel />);
     await waitFor(() => expect(screen.getByTestId("feature-flags-persistent-warning")).toBeDefined());
     expect(screen.getByTestId("feature-export-switch").getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByTestId("feature-messaging-switch").getAttribute("aria-checked")).toBe("true");
   });
 
   test("reports a refused load, a network load failure, and a refused save with the server sentence", async () => {
@@ -105,7 +110,7 @@ describe("FeatureFlagsPanel", () => {
     cleanup();
 
     responses = [
-      { body: { flags: { export: false, copy: false }, persistent: true } },
+      { body: { flags: { export: false, copy: false, messaging: false }, persistent: true } },
       { status: 500, body: { error: "save failed" } },
       { status: 500, body: "not json again" },
     ];
@@ -120,7 +125,7 @@ describe("FeatureFlagsPanel", () => {
   });
 
   test("a save network failure is reported", async () => {
-    responses = [{ body: { flags: { export: false, copy: false }, persistent: true } }];
+    responses = [{ body: { flags: { export: false, copy: false, messaging: false }, persistent: true } }];
     render(<FeatureFlagsPanel />);
     await waitFor(() => expect((screen.getByTestId("feature-flags-save") as HTMLButtonElement).disabled).toBe(false));
     fetchError = new Error("write offline");
