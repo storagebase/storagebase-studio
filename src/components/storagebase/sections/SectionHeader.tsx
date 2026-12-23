@@ -153,9 +153,14 @@ export function SectionHeader({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56 bg-raised border-hairline-strong text-fg-secondary">
               {isAdmin && (
-                <DropdownMenuItem onClick={() => router.push("/sb-admin/audit")} className="cursor-pointer">
-                  <Settings strokeWidth={1.5} className="w-3.5 h-3.5 mr-2" /> Audit trail
-                </DropdownMenuItem>
+                <>
+                  <DropdownMenuItem onClick={() => router.push("/sb-admin/audit")} className="cursor-pointer">
+                    <Settings strokeWidth={1.5} className="w-3.5 h-3.5 mr-2" /> Audit trail
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => router.push("/sb-admin/settings")} className="cursor-pointer">
+                    <Settings strokeWidth={1.5} className="w-3.5 h-3.5 mr-2" /> Feature flags
+                  </DropdownMenuItem>
+                </>
               )}
               {/* The bar has no room for the theme toggle on a phone, so it is a row here instead. */}
               <ThemeToggle showLabel className="w-full px-2 py-1.5 text-sm md:hidden" />

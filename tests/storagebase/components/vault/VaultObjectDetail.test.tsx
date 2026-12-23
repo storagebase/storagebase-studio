@@ -5,6 +5,10 @@ import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/re
 import { restoreGlobalFetch } from "../../../helpers/mock-fetch";
 import { mockToastError, mockToastSuccess } from "../../../helpers/mock-sonner";
 import { ALL_FLAGS, connection, installVaultServer, refuse } from "./vault-server";
+import {
+  resetStoragebaseFeatureFlagsForTests,
+  setStoragebaseFeatureFlagsForTests,
+} from "@/storagebase/features/client";
 import type { ResourceOperation } from "@/storagebase/resources/types";
 
 import { VaultObjectDetail } from "@/components/storagebase/resources/vault/VaultObjectDetail";
@@ -22,11 +26,15 @@ describe("VaultObjectDetail", () => {
     writeText.mockClear();
     mockToastSuccess.mockClear();
     mockToastError.mockClear();
+    resetStoragebaseFeatureFlagsForTests();
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     restoreGlobalFetch();
   });
 
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    resetStoragebaseFeatureFlagsForTests();
+  });
 
   function renderDetail(
     type: "secret" | "key" | "certificate",
@@ -81,6 +89,37 @@ describe("VaultObjectDetail", () => {
     fireEvent.click(screen.getByRole("button", { name: "Hide" }));
     expect(screen.queryByText("revealed-value")).toBeNull();
     expect(screen.getByText("Value hidden")).toBeDefined();
+  });
+
+  test("the copy handler refuses when the flag turns OFF between render and click", async () => {
+    installVaultServer();
+    setStoragebaseFeatureFlagsForTests({ export: false, copy: true });
+    renderDetail("secret", "db-password");
+    await waitFor(() => screen.getByRole("button", { name: "Reveal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
+    await waitFor(() => screen.getByText("revealed-value"));
+    const copyButton = screen.getByRole("button", { name: "Copy" });
+    setStoragebaseFeatureFlagsForTests({ export: false, copy: false });
+    fireEvent.click(copyButton);
+    await waitFor(() => expect(mockToastError).toHaveBeenCalledWith("Copying is disabled by the administrator."));
+    expect(writeText).not.toHaveBeenCalled();
+  });
+
+  test("the Copy control is withheld while the installed shell has the copy flag OFF", async () => {
+    installVaultServer();
+    setStoragebaseFeatureFlagsForTests({ export: false, copy: false });
+    renderDetail("secret", "db-password");
+    await waitFor(() => screen.getByRole("button", { name: "Reveal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
+    await waitFor(() => screen.getByText("revealed-value"));
+    expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
+    cleanup();
+    setStoragebaseFeatureFlagsForTests({ export: false, copy: true });
+    renderDetail("secret", "db-password");
+    await waitFor(() => screen.getByRole("button", { name: "Reveal" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reveal" }));
+    await waitFor(() => screen.getByText("revealed-value"));
+    expect(screen.getByRole("button", { name: "Copy" })).toBeDefined();
   });
 
   test("a refused reveal shows the sentence", async () => {

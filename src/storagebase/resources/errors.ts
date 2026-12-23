@@ -27,7 +27,9 @@ export type ResourceErrorCode =
   /** Seeded connections are read-only from the UI: only the seed file changes them. */
   | "SB_RESOURCE_SEED_READONLY"
   /** The fork store is not configured (STORAGE_PROVIDER=local), so nothing can be persisted. */
-  | "SB_STORE_UNAVAILABLE";
+  | "SB_STORE_UNAVAILABLE"
+  /** The administrator switched the requested export or copy feature OFF. */
+  | "SB_FEATURE_DISABLED";
 
 export class ResourceError extends Error {
   public readonly code: ResourceErrorCode;
@@ -144,6 +146,14 @@ export class ResourceStoreUnavailableError extends ResourceError {
       503,
     );
     this.name = "ResourceStoreUnavailableError";
+  }
+}
+
+/** The administrator switched the export/copy feature this route performs OFF (the default). */
+export class ResourceFeatureDisabledError extends ResourceError {
+  constructor(message = "This feature is disabled by the administrator.") {
+    super(message, "SB_FEATURE_DISABLED", 403);
+    this.name = "ResourceFeatureDisabledError";
   }
 }
 

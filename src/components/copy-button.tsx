@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { Check, Copy, TriangleAlert } from "lucide-react";
+import { storagebaseAllowCopy } from "@/storagebase/features/client";
 import { cn } from "@/lib/utils";
 
 /**
@@ -75,6 +76,7 @@ function copyByEditingCommand(text: string): boolean {
  * uses the component above.
  */
 export async function writeToClipboard(text: string): Promise<boolean> {
+  if (!storagebaseAllowCopy({ counts: { characters: text.length } })) return false;
   // Typed as always present by the DOM lib, and absent in every insecure context, so
   // the narrowing is the honest reading rather than defensive noise.
   const clipboard = navigator.clipboard as Clipboard | undefined;

@@ -13,12 +13,14 @@
  *
  * Both are fixed once, here.
  */
+import { storagebaseAllowExport } from "@/storagebase/features/client";
 
 /** How long the object URL is kept alive after the click that consumes it. */
 const REVOKE_DELAY_MS = 0;
 
 /** Hand `blob` to the browser as a download named `fileName`. */
 export function downloadBlob(blob: Blob, fileName: string): void {
+  if (!storagebaseAllowExport({ target: fileName, format: blob.type, counts: { bytes: blob.size } })) return;
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;

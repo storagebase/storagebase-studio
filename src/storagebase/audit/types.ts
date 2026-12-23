@@ -34,8 +34,17 @@ import type { AuditEventType } from "@/lib/audit";
 /** The schema name every fork audit destination stamps: the durable rows and the stdout line. */
 export const STORAGEBASE_AUDIT_SCHEMA = "storagebase.audit.v1";
 
-/** The fork's event types: upstream's closed union, plus the one type upstream does not declare. */
-export type StoragebaseAuditEventType = AuditEventType | "resource_operation";
+/**
+ * The fork's event types: upstream's closed union, plus the fork's own additions upstream does not
+ * declare — resource actions, the two gated activity events (an export or a copy while its admin
+ * flag is ON) and the admin change to those feature flags themselves.
+ */
+export type StoragebaseAuditEventType =
+  | AuditEventType
+  | "resource_operation"
+  | "export_operation"
+  | "copy_operation"
+  | "feature_flag";
 
 /** What kind of statement a `query_execution` event recorded. The query limiter's own vocabulary. */
 export type StoragebaseStatementKind = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "DDL" | "OTHER";
@@ -84,6 +93,10 @@ export interface StoragebaseAuditEvent {
   /** The connection's configured host field, never parsed out of a connection string. */
   host?: string;
   database?: string;
+  /** Which datasource family the action belonged to: `database`, `blob`, `messaging` or `vault`. */
+  datasource?: string;
+  /** The export's format (csv, json, sql-ddl, …) or a copy's text shape. */
+  format?: string;
   statementKind?: StoragebaseStatementKind;
   /**
    * The MASKED statement (src/storagebase/audit/masker.ts), never the raw text: every literal is

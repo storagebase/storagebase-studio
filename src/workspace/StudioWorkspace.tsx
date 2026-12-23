@@ -28,6 +28,7 @@ import {
 import { useTabSummaries } from "@/hooks/use-tab-summaries";
 import { useStableCallback } from "@/hooks/use-stable-callback";
 import { useConnectionAdapter } from "@/workspace/hooks/use-connection-adapter";
+import { storagebaseSetAuditConnection } from "@/storagebase/features/client";
 import { LIBRARY_CATALOG } from "@/workspace/library-catalog";
 import { EngineCatalogValue, useEngineCatalog } from "@/hooks/use-client-catalog";
 import { servedEngine } from "@/lib/catalog/client-catalog";
@@ -231,6 +232,7 @@ function StudioWorkspaceView({
     onSchemaFetch,
     onObjectsFetch,
   });
+  storagebaseSetAuditConnection(conn.activeConnection);
 
   /**
    * Whether the Source pane has an apply in flight: sent, and no answer back yet (D82).

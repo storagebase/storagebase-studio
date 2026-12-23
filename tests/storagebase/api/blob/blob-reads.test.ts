@@ -1,7 +1,9 @@
-import { describe, test, expect, beforeEach } from "bun:test";
+import { describe, test, expect, beforeEach, mock, spyOn } from "bun:test";
 import { createMockRequest, parseResponseJSON } from "../../../helpers/mock-next";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { ResourceNotFoundError } from "@/storagebase/resources/errors";
+import { logger } from "@/lib/logger";
+import { resetStoragebaseFeatureFlagMemoryForTests, writeStoragebaseFeatureFlags } from "@/storagebase/features/store";
 import {
   installResourceRouteDoubles,
   mockGetOrCreateResourceProvider,
@@ -62,6 +64,13 @@ const fakeBlob = {
 
 const doubles: RouteDoubles = await installResourceRouteDoubles();
 
+let sinkThrows = false;
+mock.module("@/storagebase/audit/sink", () => ({
+  recordStoragebaseAuditEvent: () => {
+    if (sinkThrows) throw new Error("sink refused");
+  },
+}));
+
 const { POST: postMeta } = await import("@/app/api/sb/blob/meta/route");
 const { POST: postDownload } = await import("@/app/api/sb/blob/download/route");
 const { POST: postPreview } = await import("@/app/api/sb/blob/preview/route");
@@ -75,9 +84,11 @@ const connection = {
 };
 
 describe("blob read routes", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearRateLimitState();
     doubles.resetRouteDoubles();
+    resetStoragebaseFeatureFlagMemoryForTests();
+    await writeStoragebaseFeatureFlags({ export: true, copy: true }, "test-admin");
     mockGetSession.mockClear();
     mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));
     mockGetOrCreateResourceProvider.mockClear();
@@ -184,6 +195,37 @@ describe("blob read routes", () => {
     expect(res.headers.get("Content-Length")).toBe("18");
     expect(await res.text()).toBe("hello storagebase\n");
     expect(doubles.reads[0]).toMatchObject({ action: "blob.download", counts: { bytes: 18 } });
+  });
+
+  test("a broken audit sink after a successful download is logged and the bytes still stream", async () => {
+    sinkThrows = true;
+    const logged = spyOn(logger, "error").mockImplementation(() => {});
+    try {
+      const req = createMockRequest("/api/sb/blob/download", {
+        method: "POST",
+        body: { connection, bucket: "fixture-blobs", name: "hello.txt" },
+      });
+      const res = await postDownload(req as never);
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("hello storagebase\n");
+      expect(logged).toHaveBeenCalledTimes(1);
+    } finally {
+      sinkThrows = false;
+      logged.mockRestore();
+    }
+  });
+
+  test("download is refused while the admin export flag is OFF, before any provider call", async () => {
+    resetStoragebaseFeatureFlagMemoryForTests();
+    const req = createMockRequest("/api/sb/blob/download", {
+      method: "POST",
+      body: { connection, bucket: "fixture-blobs", name: "hello.txt" },
+    });
+    const res = await postDownload(req as never);
+    expect(res.status).toBe(403);
+    expect(await parseResponseJSON<{ code: string }>(res)).toMatchObject({ code: "SB_FEATURE_DISABLED" });
+    expect(mockGetOrCreateResourceProvider).not.toHaveBeenCalled();
+    expect(doubles.reads).toHaveLength(0);
   });
 
   test("preview validates the byte limit and answers the provider's preview", async () => {

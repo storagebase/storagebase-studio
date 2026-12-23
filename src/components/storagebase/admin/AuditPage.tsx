@@ -40,6 +40,9 @@ const EVENT_TYPE_OPTIONS: ReadonlyArray<readonly [string, string]> = [
   ["mcp_operation", "MCP Operation"],
   ["object_edit", "Object Edit"],
   ["resource_operation", "Resource Operation"],
+  ["export_operation", "Export Operation"],
+  ["copy_operation", "Copy Operation"],
+  ["feature_flag", "Feature Flag"],
   ["login_success", "Login Success"],
   ["login_failure", "Login Failure"],
   ["logout", "Logout"],
@@ -80,6 +83,12 @@ const RESOURCE_ACTION_OPTIONS: readonly string[] = [
   "kafka.produce",
   "kafka.group.delete",
   "kafka.group.reset-offsets",
+  "export.file",
+  "export.blob",
+  "copy.clipboard",
+  "copy.selection",
+  "copy.secret",
+  "feature.update",
 ];
 
 /** One page on screen; "Load more" asks for the next. */
@@ -108,6 +117,8 @@ function detailRows(event: StoragebaseAuditEvent): Array<[string, string]> {
     ["Connection", event.connectionName],
     ["Connection ID", event.connectionId],
     ["Engine", event.engine],
+    ["Datasource", event.datasource],
+    ["Format", event.format],
     ["Host", event.host],
     ["Database", event.database],
     ["Statement Kind", event.statementKind],

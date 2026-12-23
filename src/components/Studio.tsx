@@ -64,6 +64,7 @@ import { useConnectionOrder } from "@/hooks/use-connection-order";
 import { useConnectionGroups } from "@/hooks/use-connection-groups";
 import { useAuth } from "@/hooks/use-auth";
 import { useConnectionManager } from "@/hooks/use-connection-manager";
+import { storagebaseSetAuditConnection } from "@/storagebase/features/client";
 import {
   type RunTabStatement,
   type ServerRequestWriter,
@@ -156,6 +157,7 @@ export default function Studio() {
 
   // 2. Connection Manager + Provider Metadata
   const conn = useConnectionManager(storageReady);
+  storagebaseSetAuditConnection(conn.activeConnection);
   const engineCatalog = useEngineCatalog();
   const {
     metadata,

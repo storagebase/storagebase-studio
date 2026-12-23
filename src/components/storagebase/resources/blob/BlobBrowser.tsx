@@ -7,6 +7,7 @@ import { appFetch } from "@/lib/config/base-path";
 import { registerResourceViewer, type ResourceViewerProps } from "@/components/storagebase/resources/viewer-registry";
 import { routeRefusal } from "@/components/storagebase/resources/route-refusal";
 import { resourceConnectionBody } from "@/storagebase/resources/connection-body";
+import { useStoragebaseFeatureFlags } from "@/storagebase/features/client";
 import type { ResourceNode, ResourceNodePage } from "@/storagebase/resources/types";
 import type { BlobObjectMeta, BlobPreview } from "@/storagebase/resources/operations";
 
@@ -55,6 +56,8 @@ function toMessage(error: unknown): string {
 }
 
 export function BlobBrowser({ connection, node, onChanged, onClose, readOnly = false }: ResourceViewerProps) {
+  const featureFlags = useStoragebaseFeatureFlags();
+  const exportAllowed = !featureFlags.installed || featureFlags.flags.export;
   const [children, setChildren] = useState<ResourceNodePage | null>(null);
   const [meta, setMeta] = useState<BlobObjectMeta | null>(null);
   const [preview, setPreview] = useState<BlobPreview | null>(null);
@@ -285,10 +288,12 @@ export function BlobBrowser({ connection, node, onChanged, onClose, readOnly = f
             </p>
           )}
           <div className="flex gap-2">
-            <Button variant="outline" size="sm" disabled={busy} onClick={handleDownload} className="text-xs">
-              <Download strokeWidth={1.5} className="w-3.5 h-3.5 mr-1.5" />
-              Download
-            </Button>
+            {exportAllowed && (
+              <Button variant="outline" size="sm" disabled={busy} onClick={handleDownload} className="text-xs">
+                <Download strokeWidth={1.5} className="w-3.5 h-3.5 mr-1.5" />
+                Download
+              </Button>
+            )}
             {!readOnly && (
               <Button
                 variant="outline"
