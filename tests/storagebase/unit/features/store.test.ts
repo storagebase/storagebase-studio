@@ -61,43 +61,53 @@ afterEach(() => {
 });
 
 describe("feature flag vocabulary", () => {
-  test("only export and copy are flags, and normalization fails closed", () => {
+  test("only export, copy and messaging are flags, and normalization fails closed", () => {
     expect(isStoragebaseFeatureFlag("export")).toBe(true);
     expect(isStoragebaseFeatureFlag("copy")).toBe(true);
+    expect(isStoragebaseFeatureFlag("messaging")).toBe(true);
     expect(isStoragebaseFeatureFlag("both")).toBe(false);
     expect(isStoragebaseFeatureFlag(null)).toBe(false);
 
     expect(normalizeStoragebaseFeatureFlags(undefined)).toEqual(DEFAULT_STORAGEBASE_FEATURE_FLAGS);
-    expect(normalizeStoragebaseFeatureFlags(null)).toEqual({ export: false, copy: false });
-    expect(normalizeStoragebaseFeatureFlags({ export: "true", copy: 1 })).toEqual({ export: false, copy: false });
-    expect(normalizeStoragebaseFeatureFlags({ export: true, copy: true })).toEqual({ export: true, copy: true });
-    expect(DEFAULT_STORAGEBASE_FEATURE_FLAGS).toEqual({ export: false, copy: false });
+    expect(normalizeStoragebaseFeatureFlags(null)).toEqual({ export: false, copy: false, messaging: false });
+    expect(normalizeStoragebaseFeatureFlags({ export: "true", copy: 1 })).toEqual({
+      export: false,
+      copy: false,
+      messaging: false,
+    });
+    expect(normalizeStoragebaseFeatureFlags({ export: true, copy: true, messaging: true })).toEqual({
+      export: true,
+      copy: true,
+      messaging: true,
+    });
+    expect(DEFAULT_STORAGEBASE_FEATURE_FLAGS).toEqual({ export: false, copy: false, messaging: false });
     expect([DEFAULT_STORAGEBASE_FEATURE_FLAGS].map((flags) => flags.export)).toEqual([false]);
   });
 });
 
 describe("process-memory fallback (local storage)", () => {
-  test("defaults both flags OFF, persists an admin write in process and reports non-persistent", async () => {
+  test("defaults every flag OFF, persists an admin write in process and reports non-persistent", async () => {
     const initial = await readStoragebaseFeatureFlags();
     expect(initial).toEqual({
-      flags: { export: false, copy: false },
+      flags: { export: false, copy: false, messaging: false },
       persistent: false,
       updatedAt: null,
       updatedBy: null,
     });
     expect(await storagebaseFeatureEnabled("export")).toBe(false);
 
-    const saved = await writeStoragebaseFeatureFlags({ export: true, copy: false }, "admin");
-    expect(saved.flags).toEqual({ export: true, copy: false });
+    const saved = await writeStoragebaseFeatureFlags({ export: true, copy: false, messaging: true }, "admin");
+    expect(saved.flags).toEqual({ export: true, copy: false, messaging: true });
     expect(saved.persistent).toBe(false);
     expect(saved.updatedBy).toBe("admin");
     expect(typeof saved.updatedAt).toBe("string");
-    expect((await readStoragebaseFeatureFlags()).flags).toEqual({ export: true, copy: false });
+    expect((await readStoragebaseFeatureFlags()).flags).toEqual({ export: true, copy: false, messaging: true });
     expect(await storagebaseFeatureEnabled("export")).toBe(true);
     expect(await storagebaseFeatureEnabled("copy")).toBe(false);
+    expect(await storagebaseFeatureEnabled("messaging")).toBe(true);
 
     resetStoragebaseFeatureFlagMemoryForTests();
-    expect((await readStoragebaseFeatureFlags()).flags).toEqual({ export: false, copy: false });
+    expect((await readStoragebaseFeatureFlags()).flags).toEqual({ export: false, copy: false, messaging: false });
   });
 });
 
@@ -107,7 +117,7 @@ describe("durable fork-store records", () => {
     currentStore = forkStore;
     const state = await readStoragebaseFeatureFlags();
     expect(state).toEqual({
-      flags: { export: false, copy: false },
+      flags: { export: false, copy: false, messaging: false },
       persistent: true,
       updatedAt: null,
       updatedBy: null,
@@ -122,6 +132,7 @@ describe("durable fork-store records", () => {
         id: FEATURE_FLAGS_RECORD_ID,
         export: true,
         copy: "yes",
+        messaging: true,
         updatedAt: "2026-01-01T00:00:00.000Z",
         updatedBy: "alice",
       },
@@ -129,7 +140,7 @@ describe("durable fork-store records", () => {
     currentStore = forkStore;
     const state = await readStoragebaseFeatureFlags();
     expect(state).toEqual({
-      flags: { export: true, copy: false },
+      flags: { export: true, copy: false, messaging: true },
       persistent: true,
       updatedAt: "2026-01-01T00:00:00.000Z",
       updatedBy: "alice",
@@ -140,17 +151,21 @@ describe("durable fork-store records", () => {
     const { forkStore, store } = fakeStore();
     currentStore = forkStore;
     const saved = await writeStoragebaseFeatureFlags(
-      { export: true, copy: "true" } as unknown as { export: boolean; copy: boolean },
+      { export: true, copy: "true", messaging: 1 } as unknown as {
+        export: boolean;
+        copy: boolean;
+        messaging: boolean;
+      },
       "admin",
     );
-    expect(saved.flags).toEqual({ export: true, copy: false });
+    expect(saved.flags).toEqual({ export: true, copy: false, messaging: false });
     expect(saved.persistent).toBe(true);
     expect(store.put).toHaveLength(1);
     expect(store.put[0]).toMatchObject({
       kind: FEATURE_FLAGS_RECORD_KIND,
       id: FEATURE_FLAGS_RECORD_ID,
       actor: "admin",
-      value: { export: true, copy: false, updatedBy: "admin" },
+      value: { export: true, copy: false, messaging: false, updatedBy: "admin" },
     });
   });
 
@@ -171,7 +186,9 @@ describe("durable fork-store records", () => {
     const second = fakeStore();
     second.store.putError = new Error("write refused");
     currentStore = second.forkStore;
-    await expect(writeStoragebaseFeatureFlags({ export: true, copy: true }, "admin")).rejects.toThrow("write refused");
+    await expect(writeStoragebaseFeatureFlags({ export: true, copy: true, messaging: true }, "admin")).rejects.toThrow(
+      "write refused",
+    );
   });
 
   test("getForkStore throwing is handled as an unreadable store by the gate", async () => {

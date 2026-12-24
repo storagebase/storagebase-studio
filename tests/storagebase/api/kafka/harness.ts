@@ -1,6 +1,7 @@
 import { mock } from "bun:test";
 import * as realAuth from "@/lib/auth";
 import * as realResolve from "@/lib/seed/resolve-connection";
+import { resetStoragebaseFeatureFlagMemoryForTests, writeStoragebaseFeatureFlags } from "@/storagebase/features/store";
 
 /**
  * Route-test doubles for the Kafka workbench. The REAL request chain runs —
@@ -136,4 +137,10 @@ export function resetHarness(): void {
   for (const key of Object.keys(responses)) delete responses[key];
   mockResolveConnection.mockImplementation(async () => ({ connection: upstreamConnection }) as never);
   mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));
+}
+
+/** Enable or disable the fork's Messaging module flag for a route test (process memory). */
+export async function setMessagingModuleEnabled(enabled: boolean): Promise<void> {
+  resetStoragebaseFeatureFlagMemoryForTests();
+  await writeStoragebaseFeatureFlags({ export: false, copy: false, messaging: enabled }, "test");
 }

@@ -88,7 +88,7 @@ describe("blob read routes", () => {
     clearRateLimitState();
     doubles.resetRouteDoubles();
     resetStoragebaseFeatureFlagMemoryForTests();
-    await writeStoragebaseFeatureFlags({ export: true, copy: true }, "test-admin");
+    await writeStoragebaseFeatureFlags({ export: true, copy: true, messaging: false }, "test-admin");
     mockGetSession.mockClear();
     mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));
     mockGetOrCreateResourceProvider.mockClear();

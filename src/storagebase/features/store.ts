@@ -15,7 +15,7 @@ import {
  * Server-side feature-flag state (StorageBase fork): persisted as a fork-owned record of kind
  * `"feature-flags"` in `storagebase_records` when `STORAGE_PROVIDER` names sqlite or postgres.
  * With `local` storage there is no durable store, so an administrator's choice lives in process
- * memory and the answer says `persistent: false`; the default is always both flags OFF.
+ * memory and the answer says `persistent: false`; the default is always every flag OFF.
  *
  * Reads never cache across requests, so an admin toggle is seen by the next gated request and by
  * every replica sharing the store. `storagebaseFeatureEnabled` fails closed: a store that cannot
@@ -89,7 +89,7 @@ export async function storagebaseFeatureEnabled(flag: StoragebaseFeatureFlag): P
   }
 }
 
-/** Replaces both flags from an admin write: the store when there is one, process memory otherwise. */
+/** Replaces the flags from an admin write: the store when there is one, process memory otherwise. */
 export async function writeStoragebaseFeatureFlags(
   flags: StoragebaseFeatureFlags,
   actor: string,

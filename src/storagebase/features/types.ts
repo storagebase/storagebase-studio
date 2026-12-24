@@ -1,22 +1,25 @@
 /**
- * The fork's admin-controlled feature flags (StorageBase fork): export and copy are switched off
- * by default and only an administrator can turn either on, for every datasource the studio serves.
+ * The fork's admin-controlled feature flags (StorageBase fork): export, copy and the Messaging
+ * module are switched off by default and only an administrator can turn any on. Export/copy apply
+ * to every datasource the studio serves; `messaging` shows the Messaging section in the rail and
+ * enables its Kafka workbench and routes.
  *
  * Kept in the fork namespace and never added to an upstream closed union (STORAGEBASE.md P3): the
  * flag vocabulary is this module's own, and the shape is normalized fail-closed — only a literal
  * `true` enables a flag, so a malformed stored record or answer can never silently enable one.
  */
 
-export const STORAGEBASE_FEATURE_FLAGS = ["export", "copy"] as const;
+export const STORAGEBASE_FEATURE_FLAGS = ["export", "copy", "messaging"] as const;
 
 export type StoragebaseFeatureFlag = (typeof STORAGEBASE_FEATURE_FLAGS)[number];
 
 export type StoragebaseFeatureFlags = Record<StoragebaseFeatureFlag, boolean>;
 
-/** Both flags OFF: the default before an administrator enables one. */
+/** Every flag OFF: the default before an administrator enables one. */
 export const DEFAULT_STORAGEBASE_FEATURE_FLAGS: StoragebaseFeatureFlags = Object.freeze({
   export: false,
   copy: false,
+  messaging: false,
 });
 
 /** The fork store record kind and id the admin toggles are persisted under. */
@@ -36,9 +39,9 @@ export interface StoragebaseFeatureFlagsState {
   updatedBy: string | null;
 }
 
-/** Whether a feature name is one of the fork's two flags. */
+/** Whether a feature name is one of the fork's flags. */
 export function isStoragebaseFeatureFlag(value: unknown): value is StoragebaseFeatureFlag {
-  return value === "export" || value === "copy";
+  return value === "export" || value === "copy" || value === "messaging";
 }
 
 /** Fail-closed normalization: any value other than literal `true` reads as false. */
@@ -47,5 +50,6 @@ export function normalizeStoragebaseFeatureFlags(value: unknown): StoragebaseFea
   return {
     export: record.export === true,
     copy: record.copy === true,
+    messaging: record.messaging === true,
   };
 }

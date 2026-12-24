@@ -51,7 +51,8 @@ function installFetch(override?: (url: string, init?: RequestInit) => Promise<Re
     override ??
     (async (url, init) => {
       if (url.includes("/api/sb/audit/export-copy")) return jsonResponse({ recorded: true });
-      if (url.includes("/api/sb/feature-flags")) return jsonResponse({ flags: { export: true, copy: false } });
+      if (url.includes("/api/sb/feature-flags"))
+        return jsonResponse({ flags: { export: true, copy: false, messaging: true } });
       return jsonResponse({ error: "not found" }, 404);
     });
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -83,7 +84,7 @@ function Probe() {
   const snapshot = useStoragebaseFeatureFlags();
   return (
     <div data-testid="probe">
-      {`${snapshot.installed}:${snapshot.loaded}:${snapshot.flags.export}:${snapshot.flags.copy}`}
+      {`${snapshot.installed}:${snapshot.loaded}:${snapshot.flags.export}:${snapshot.flags.copy}:${snapshot.flags.messaging}`}
     </div>
   );
 }
@@ -104,21 +105,21 @@ describe("installStoragebaseFeatureFlags", () => {
     expect(storagebaseFeatureFlagsSnapshotForTests()).toEqual({
       installed: true,
       loaded: false,
-      flags: { export: false, copy: false },
+      flags: { export: false, copy: false, messaging: false },
     });
     expect(calls.some((call) => call.url.includes("/api/sb/feature-flags"))).toBe(true);
     expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({});
 
     const second = installStoragebaseFeatureFlags();
     await act(async () => {
-      release?.(jsonResponse({ flags: { export: true, copy: true } }));
+      release?.(jsonResponse({ flags: { export: true, copy: true, messaging: true } }));
       await Promise.resolve();
     });
     await waitFor(() =>
       expect(storagebaseFeatureFlagsSnapshotForTests()).toEqual({
         installed: true,
         loaded: true,
-        flags: { export: true, copy: true },
+        flags: { export: true, copy: true, messaging: true },
       }),
     );
     expect(calls.filter((call) => call.url.includes("/api/sb/feature-flags"))).toHaveLength(1);
@@ -130,7 +131,7 @@ describe("installStoragebaseFeatureFlags", () => {
     expect(storagebaseFeatureFlagsSnapshotForTests()).toEqual({
       installed: false,
       loaded: false,
-      flags: { export: false, copy: false },
+      flags: { export: false, copy: false, messaging: false },
     });
   });
 
@@ -145,7 +146,11 @@ describe("installStoragebaseFeatureFlags", () => {
       installFetch(impl);
       const uninstall = installStoragebaseFeatureFlags();
       await waitFor(() => expect(storagebaseFeatureFlagsSnapshotForTests().loaded).toBe(true));
-      expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({ export: false, copy: false });
+      expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({
+        export: false,
+        copy: false,
+        messaging: false,
+      });
       uninstall();
     }
   });
@@ -164,21 +169,24 @@ describe("installStoragebaseFeatureFlags", () => {
     );
     const uninstall = installStoragebaseFeatureFlags();
     uninstall();
-    release?.(jsonResponse({ flags: { export: true, copy: true } }));
+    release?.(jsonResponse({ flags: { export: true, copy: true, messaging: true } }));
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(storagebaseFeatureFlagsSnapshotForTests().installed).toBe(false);
   });
 
   test("the React hook subscribes to snapshot changes and renders the flags", async () => {
     render(<Probe />);
-    expect(screen.getByTestId("probe").textContent).toBe("false:false:false:false");
+    expect(screen.getByTestId("probe").textContent).toBe("false:false:false:false:false");
     act(() => setStoragebaseFeatureFlagsForTests({ export: true }));
-    expect(screen.getByTestId("probe").textContent).toBe("true:true:true:false");
+    expect(screen.getByTestId("probe").textContent).toBe("true:true:true:false:false");
+    // A messaging-only change republishes the snapshot.
+    act(() => setStoragebaseFeatureFlagsForTests({ export: true, messaging: true }));
+    expect(screen.getByTestId("probe").textContent).toBe("true:true:true:false:true");
     act(() => setStoragebaseFeatureFlagsForTests({ export: true }, false));
-    expect(screen.getByTestId("probe").textContent).toBe("false:true:true:false");
+    expect(screen.getByTestId("probe").textContent).toBe("false:true:true:false:false");
     // Publishing the same snapshot does not notify or change the rendered value.
     act(() => setStoragebaseFeatureFlagsForTests({ export: true }, false));
-    expect(screen.getByTestId("probe").textContent).toBe("false:true:true:false");
+    expect(screen.getByTestId("probe").textContent).toBe("false:true:true:false:false");
   });
 });
 

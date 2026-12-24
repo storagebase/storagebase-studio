@@ -20,7 +20,7 @@ export function SectionShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex h-dvh w-full flex-col overflow-hidden bg-canvas md:flex-row">
       <FeatureFlagsGate />
-      <SectionRail />
+      <SectionRail inShell />
       <div data-testid="section-page" className="relative flex min-h-0 min-w-0 flex-1 [&>*]:h-full!">
         {children}
       </div>

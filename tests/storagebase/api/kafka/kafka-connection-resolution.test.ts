@@ -5,7 +5,13 @@ import { clearRateLimitState } from "@/lib/api/rate-limit";
 import * as realConnections from "@/storagebase/resources/connections";
 import * as realSeed from "@/storagebase/resources/seed";
 import type { ResourceConnection } from "@/storagebase/resources/types";
-import { mockResolveConnection, responses, resetHarness, upstreamConnection } from "./harness";
+import {
+  mockResolveConnection,
+  responses,
+  resetHarness,
+  setMessagingModuleEnabled,
+  upstreamConnection,
+} from "./harness";
 
 const createMockRequest = (...args: Parameters<typeof rawRequest>): NextRequest =>
   rawRequest(...args) as unknown as NextRequest;
@@ -53,9 +59,10 @@ async function post(body: Record<string, unknown>): Promise<{ status: number; js
 }
 
 describe("kafka workbench connection resolution", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearRateLimitState();
     resetHarness();
+    await setMessagingModuleEnabled(true);
     mockOpenSeeded.mockImplementation(async () => null);
     mockResolveStored.mockImplementation(async () => storedWithGrant());
     responses.describeCluster = { clusterId: "c", brokers: [], controllerId: 1 };

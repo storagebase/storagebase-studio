@@ -12,7 +12,13 @@ import {
   type ResourceRequestContext,
 } from "@/storagebase/audit/resource";
 import { forkResourceErrorResponse } from "../../handle-request";
-import { ResourceAccessDeniedError, ResourceInvalidRequestError, ResourceRouteError } from "../../errors";
+import {
+  ResourceAccessDeniedError,
+  ResourceFeatureDisabledError,
+  ResourceInvalidRequestError,
+  ResourceRouteError,
+} from "../../errors";
+import { storagebaseFeatureEnabled } from "@/storagebase/features/store";
 import { permits } from "../../permissions";
 import { isResourceType, RESOURCE_CATEGORY_OF, type ResourceConnection, type ResourcePermission } from "../../types";
 import { KafkaProvider } from "./kafka";
@@ -128,6 +134,12 @@ export async function handleKafkaRequest(
 ): Promise<NextResponse> {
   const guard = await guardRoute({ route: `POST /${route}`, bucket: "query", request: req });
   if ("response" in guard) return guard.response;
+  if (!(await storagebaseFeatureEnabled("messaging"))) {
+    return forkResourceErrorResponse(
+      new ResourceFeatureDisabledError("The Messaging module is disabled by an administrator."),
+      { route },
+    );
+  }
   try {
     const body = await readBody(req);
     const connection = await resolveKafkaConnection(body, guard.session);
