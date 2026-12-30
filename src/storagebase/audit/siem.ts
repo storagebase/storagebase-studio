@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { onShutdown } from "@/lib/shutdown";
 import { logger } from "@/lib/logger";
 import { storagebaseTimers } from "@/storagebase/core/timers";
@@ -185,13 +186,14 @@ export function resetStoragebaseSiemForTests(): void {
   cachedTargets = [];
   const holder = globalThis as { [SIEM_STATE_KEY]?: SiemDeliveryState };
   delete holder[SIEM_STATE_KEY];
+  (globalThis as { [key: symbol]: unknown })[Symbol.for("storagebase.siemConfig.cache")] = null;
 }
 
 // ── The structured formats ──
 
 function ecsCategoryOf(event: StoragebaseAuditEvent): readonly string[] {
   if (event.type === "export_operation" || event.type === "copy_operation") return ["database", "file"];
-  if (event.type === "feature_flag") return ["configuration"];
+  if (event.type === "feature_flag" || event.type === "siem_config") return ["configuration"];
   if (event.type === "login_success" || event.type === "login_failure" || event.type === "logout") {
     return ["authentication"];
   }
@@ -412,22 +414,72 @@ async function deliverToTarget(target: SiemTarget, event: StoragebaseAuditEvent)
   });
 }
 
-/** Starts one delivery per configured target; returns immediately and never throws. */
+/**
+ * Starts one delivery per effective target (saved admin targets, else `STORAGEBASE_SIEM_TARGETS`);
+ * returns immediately and never throws. The whole dispatch rides one tracked promise so the shutdown
+ * join and `flushStoragebaseSiemEvents` await the configuration read and every target together.
+ */
 export function storagebaseAuditSiemSend(event: StoragebaseAuditEvent): void {
-  try {
-    const targets = readSiemTargets();
-    if (targets.length === 0) return;
-    const state = deliveryState();
-    for (const target of targets) {
-      const delivery = deliverToTarget(target, event);
-      state.pending.add(delivery);
-      void delivery.finally(() => {
-        state.pending.delete(delivery);
-      });
+  const state = deliveryState();
+  const work = (async () => {
+    try {
+      const { resolveEffectiveSiemTargets } = await import("./siem-config");
+      const targets = await resolveEffectiveSiemTargets();
+      if (targets.length === 0) return;
+      await Promise.all(targets.map((target) => deliverToTarget(target, event)));
+    } catch (error) {
+      logger.error("The StorageBase SIEM dispatch could not be started", error, { route: ROUTE });
     }
-    onShutdown(SHUTDOWN_HOOK, flushStoragebaseSiemEvents);
+  })();
+  state.pending.add(work);
+  void work.finally(() => {
+    state.pending.delete(work);
+  });
+  onShutdown(SHUTDOWN_HOOK, flushStoragebaseSiemEvents);
+}
+
+export interface SiemTestResult {
+  readonly ok: boolean;
+  readonly status: number | null;
+  readonly message: string;
+}
+
+/** Sends one synthetic event to a single target once and reports the outcome for the admin test button. */
+export async function sendSiemTestEvent(target: SiemTarget): Promise<SiemTestResult> {
+  const event: StoragebaseAuditEvent = {
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    type: "siem_config",
+    action: "siem.test",
+    target: target.id,
+    result: "success",
+    user: "admin",
+    role: "admin",
+    details: "StorageBase SIEM test event",
+  };
+  try {
+    const response = await fetch(target.url, {
+      method: "POST",
+      headers: storagebaseAuditSiemHeaders(target),
+      body: storagebaseAuditSiemPayload(target, event),
+      signal: AbortSignal.timeout(target.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    });
+    return {
+      ok: response.ok,
+      status: response.status,
+      message: response.ok
+        ? `SIEM target accepted the test event (HTTP ${response.status}).`
+        : `SIEM target refused the test event (HTTP ${response.status}).`,
+    };
   } catch (error) {
-    logger.error("The StorageBase SIEM dispatch could not be started", error, { route: ROUTE });
+    return {
+      ok: false,
+      status: null,
+      message:
+        error instanceof Error && error.name === "TimeoutError"
+          ? "The SIEM target timed out."
+          : "The SIEM target could not be reached.",
+    };
   }
 }
 

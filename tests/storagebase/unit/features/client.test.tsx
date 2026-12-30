@@ -13,7 +13,10 @@ mock.module("sonner", () => ({
 }));
 
 import {
+  FEATURE_FLAGS_CHANGED_STORAGE_KEY,
+  announceStoragebaseFeatureFlagsChanged,
   installStoragebaseFeatureFlags,
+  refreshStoragebaseFeatureFlags,
   resetStoragebaseFeatureFlagsForTests,
   setStoragebaseFeatureFlagsForTests,
   storagebaseAllowCopy,
@@ -172,6 +175,51 @@ describe("installStoragebaseFeatureFlags", () => {
     release?.(jsonResponse({ flags: { export: true, copy: true, messaging: true } }));
     await new Promise((resolve) => setTimeout(resolve, 5));
     expect(storagebaseFeatureFlagsSnapshotForTests().installed).toBe(false);
+  });
+
+  test("refreshStoragebaseFeatureFlags is inert outside the shell and refreshes an installed shell", async () => {
+    await refreshStoragebaseFeatureFlags();
+    expect(calls).toHaveLength(0);
+
+    let current = { export: false, copy: false, messaging: false };
+    installFetch(async (url) => {
+      if (url.includes("/api/sb/feature-flags")) return jsonResponse({ flags: current });
+      return jsonResponse({ recorded: true });
+    });
+    const uninstall = installStoragebaseFeatureFlags();
+    await waitFor(() => expect(storagebaseFeatureFlagsSnapshotForTests().loaded).toBe(true));
+    expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({ export: false, copy: false, messaging: false });
+    current = { export: true, copy: true, messaging: true };
+    await refreshStoragebaseFeatureFlags();
+    expect(storagebaseFeatureFlagsSnapshotForTests().flags).toEqual({
+      export: true,
+      copy: true,
+      messaging: true,
+    });
+    uninstall();
+  });
+
+  test("announceStoragebaseFeatureFlagsChanged writes the cross-tab key and tolerates storage refusal", () => {
+    window.localStorage.removeItem(FEATURE_FLAGS_CHANGED_STORAGE_KEY);
+    announceStoragebaseFeatureFlagsChanged();
+    expect(window.localStorage.getItem(FEATURE_FLAGS_CHANGED_STORAGE_KEY)).not.toBeNull();
+
+    const windowRef = window as unknown as { localStorage: Storage };
+    const original = Object.getOwnPropertyDescriptor(windowRef, "localStorage");
+    Object.defineProperty(windowRef, "localStorage", {
+      value: {
+        setItem: () => {
+          throw new Error("quota exceeded");
+        },
+      },
+      configurable: true,
+    });
+    try {
+      expect(() => announceStoragebaseFeatureFlagsChanged()).not.toThrow();
+    } finally {
+      if (original === undefined) delete (windowRef as unknown as Record<string, unknown>).localStorage;
+      else Object.defineProperty(windowRef, "localStorage", original);
+    }
   });
 
   test("the React hook subscribes to snapshot changes and renders the flags", async () => {

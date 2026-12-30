@@ -26,6 +26,9 @@ export default async function SbAdminSettingsPage() {
         <Link href="/sb-admin/audit" className="text-xs text-hue-blue-alt hover:underline">
           Audit trail
         </Link>
+        <Link href="/sb-admin/siem" className="text-xs text-hue-blue-alt hover:underline">
+          SIEM settings
+        </Link>
       </div>
       <FeatureFlagsPanel />
     </div>

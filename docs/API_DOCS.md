@@ -151,6 +151,7 @@ Access: **public** needs nothing, **session** needs a signed-in user, **admin** 
 <!-- StorageBase fork (SEAMS.md S43): the fork's resource routes, one row per route file. -->
 | `/api/sb/admin/audit` | POST | session | Reads the fork's buffered audit events. |
 | `/api/sb/admin/feature-flags` | GET, POST | session | Reads or sets the fork's admin-only export and copy feature flags. |
+| `/api/sb/admin/siem` | GET, POST | session | Reads, saves or tests the fork's SIEM target settings. |
 | `/api/sb/audit/export-copy` | POST | session | Records one gated export or copy event in the fork audit trail. |
 | `/api/sb/feature-flags` | POST | session | Reads the effective export and copy feature flags for the browser shell. |
 | `/api/sb/blob/delete` | POST | session | Deletes a fork resource blob. |

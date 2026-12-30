@@ -33,6 +33,9 @@ export default async function SbAdminAuditPage() {
         <Link href="/sb-admin/settings" className="text-xs text-hue-blue-alt hover:underline">
           Feature flags
         </Link>
+        <Link href="/sb-admin/siem" className="text-xs text-hue-blue-alt hover:underline">
+          SIEM settings
+        </Link>
       </div>
       <AuditPage />
     </div>

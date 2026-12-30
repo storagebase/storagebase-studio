@@ -30,6 +30,9 @@ fails closed (logs and answers false) when the store cannot be read.
   `SB_FEATURE_FLAGS_WRITE_FAILED` (500).
 - `/sb-admin/settings` — the admin-only page (`FeatureFlagsPanel`) with Export, Copy and
   Messaging-module switches, linked from the admin audit page and the section header account menu.
+  A save announces the change to other open tabs, and every open shell revalidates on focus,
+  visibility, interaction and a 5 s poll, so turning a flag off stops export/copy in already-open
+  tabs without a reload. `/sb-admin/siem` is the companion SIEM settings screen.
 - `POST /api/sb/feature-flags` — any signed-in session may read the effective flags for the
   browser shell; an unreadable store answers all OFF.
 

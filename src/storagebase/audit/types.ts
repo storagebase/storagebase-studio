@@ -44,7 +44,8 @@ export type StoragebaseAuditEventType =
   | "resource_operation"
   | "export_operation"
   | "copy_operation"
-  | "feature_flag";
+  | "feature_flag"
+  | "siem_config";
 
 /** What kind of statement a `query_execution` event recorded. The query limiter's own vocabulary. */
 export type StoragebaseStatementKind = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "DDL" | "OTHER";

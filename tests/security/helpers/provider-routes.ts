@@ -180,6 +180,8 @@ export const PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY: Readonly<Record<string, 
     "the fork's audit search page: an admin-only query over the fork's own audit store, with no database connection to resolve",
   "sb/admin/feature-flags":
     "the fork's admin feature-flag switches: reads and writes the fork-owned flags record, with no database connection to resolve",
+  "sb/admin/siem":
+    "the fork's admin SIEM target settings: reads, saves and tests stored SIEM targets without resolving a database connection",
   "sb/audit/export-copy":
     "the fork's browser export/copy audit report: records a fork audit event after checking the admin flag, with no database connection to resolve",
   "sb/feature-flags":

@@ -1,6 +1,7 @@
 "use client";
 
 import { type ReactNode, useRef, useState } from "react";
+import { storagebaseAllowCopy } from "@/storagebase/features/client";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { Drawer, DrawerContent, DrawerHeader, DrawerTitle, DrawerDescription } from "@/components/ui/drawer";
 import { Button } from "@/components/ui/button";
@@ -106,6 +107,7 @@ function FixStatement({ statement }: { readonly statement: string }) {
           size="sm"
           variant="outline"
           onClick={() => {
+            if (!storagebaseAllowCopy({ action: "copy.connection_fix", target: "connection-fix" })) return;
             void navigator.clipboard.writeText(statement).then(() => setCopied(true));
           }}
           className="h-7 px-3 text-xs"
