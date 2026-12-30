@@ -17,9 +17,9 @@ const INTERACTION_REFRESH_MS = 1000;
  * Mounted once by the fork shell (SectionShell): installs the client feature-flag state, loads
  * the admin's flags (all OFF until the answer arrives), intercepts the browser's native copy
  * event so Ctrl/Cmd+C is gated and audited like every Copy control, and keeps the flags fresh:
- * a periodic visible-tab revalidation, refresh on focus/visibility and before interactions
- * (throttled), and an immediate refresh on the cross-tab storage announcement an admin save
- * emits. Removed on unmount, which also resets the leaf gates to their inert unmanaged state.
+ * a periodic visible-tab revalidation, refresh on focus/visibility and before mouse/touch/tab-focus
+ * interactions (throttled), and an immediate refresh on the cross-tab storage announcement an admin
+ * save emits. Removed on unmount, which also resets the leaf gates to their inert unmanaged state.
  */
 export function FeatureFlagsGate() {
   useEffect(() => {
@@ -46,7 +46,7 @@ export function FeatureFlagsGate() {
     document.addEventListener("copy", onCopy, true);
     document.addEventListener("visibilitychange", onVisibility);
     document.addEventListener("pointerdown", onInteraction, true);
-    document.addEventListener("keydown", onInteraction, true);
+    document.addEventListener("focusin", onInteraction, true);
     window.addEventListener("storage", onStorage);
     window.addEventListener("focus", refresh);
     const timer = window.setInterval(() => {
