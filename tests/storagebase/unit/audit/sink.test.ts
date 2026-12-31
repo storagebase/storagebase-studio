@@ -5,6 +5,7 @@ import { logger } from "@/lib/logger";
 import { resetShutdownHooks, runShutdownHooks } from "@/lib/shutdown";
 import { SqlForkStore } from "@/storagebase/store/sql-store";
 import { sqliteDriver, type SqliteDatabaseLike } from "@/storagebase/store/sqlite-driver";
+import type { StoragebaseTimers } from "@/storagebase/core/timers";
 import type { ForkStore } from "@/storagebase/store/types";
 import type { StoragebaseAuditEvent, StoragebaseAuditEventInput } from "@/storagebase/audit/types";
 
@@ -86,6 +87,16 @@ async function elapse(ms: number): Promise<void> {
   await settle();
 }
 
+/** The pair the sink pinned at its load, saved so each test restores it. */
+const realTimers: StoragebaseTimers = (globalThis as Record<symbol, StoragebaseTimers | undefined>)[
+  Symbol.for("storagebase.auditTimers")
+] ?? { setTimeout, clearTimeout };
+
+/** Points the fork's timer pin at `timers` for the next sink schedule. */
+function repinTimers(timers: StoragebaseTimers): void {
+  (globalThis as Record<symbol, StoragebaseTimers | undefined>)[Symbol.for("storagebase.auditTimers")] = timers;
+}
+
 /** The sink's stdout lines, parsed, of everything logged while `logSpy` was installed. */
 function parsedLines(): Array<Record<string, unknown>> {
   return logSpy.mock.calls.map((call: unknown[]) => JSON.parse(String(call[0])) as Record<string, unknown>);
@@ -122,9 +133,13 @@ function refusing(real: SqlForkStore, refuse: { value: boolean }): ForkStore {
 }
 
 beforeEach(() => {
+  jest.useFakeTimers();
+  // The fork pins the process's real timers at load (src/storagebase/core/timers.ts) so no upstream
+  // fake clock can capture a fork flush. This suite is the fork's OWN fake clock: point the pin at
+  // bun's fake timers while it runs, so `elapse` below drives the sink's flush intervals.
+  repinTimers({ setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout });
   resetShutdownHooks();
   resetStoragebaseAuditSinkForTests();
-  jest.useFakeTimers();
   store = null;
   openError = null;
   logSpy = spyOn(process.stdout, "write").mockImplementation(() => true);
@@ -135,6 +150,7 @@ afterEach(() => {
   resetStoragebaseAuditSinkForTests();
   resetShutdownHooks();
   jest.useRealTimers();
+  repinTimers(realTimers);
 });
 
 describe("recordStoragebaseAuditEvent", () => {
