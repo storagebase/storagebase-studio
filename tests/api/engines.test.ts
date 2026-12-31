@@ -46,9 +46,10 @@ import {
   withStatementLanguageData,
 } from "../helpers/package-catalog";
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "user", username: "ada" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "user",
+  username: "ada",
+}));
 
 // Spread over the real module: a partial replacement stays installed process-wide and breaks the
 // next importer of an export this one forgot.
@@ -77,6 +78,7 @@ const CLIENT_GRANT_KEYS = [
   "readRootsRequired",
   "readsSqlText",
   "reviewedGrammar",
+  "serverLevelAtCatalogChoice",
   "sshTunnel",
   "statementLanguage",
   "writeReach",
@@ -351,7 +353,19 @@ describe("GET /api/engines", () => {
     for (const engine of body.engines) {
       expect([engine.id, Object.keys(engine).sort()]).toEqual([
         engine.id,
-        ["agentRail", "client", "declaredCatalogCapture", "grants", "id", "presentation", "relatives", "sqlText"],
+        [
+          "agentContainers",
+          "agentRail",
+          "client",
+          "declaredCatalogCapture",
+          "declaredColumnValues",
+          "declaredObjectTree",
+          "grants",
+          "id",
+          "presentation",
+          "relatives",
+          "sqlText",
+        ],
       ]);
       expect([engine.id, Object.keys(engine.grants).sort()]).toEqual([engine.id, CLIENT_GRANT_KEYS]);
     }

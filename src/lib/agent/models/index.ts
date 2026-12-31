@@ -34,7 +34,6 @@
  * passing run and so protects nothing. A stated value still wins in both.
  */
 
-import { AGENT_THREAD_CONTEXT_MAX_CHARS } from "../execution-policy";
 import { activeTuning } from "../model-tuning";
 import type { AgentRunWorkflowType } from "../types";
 import {
@@ -99,7 +98,7 @@ export function reportReminderLimitFor(modelId: string): number {
  * How many extra turns this model's PLAN runs get when they named no statement, and for a model
  * NOBODY HAS MEASURED: one ask rather than none.
  *
- * A resolver falling back to `DEFAULT_PLAN_STATEMENT_RETRIES` would fold "this profile states 0"
+ * A resolver falling back to 0 would fold "this profile states 0"
  * and "there is no profile" onto the same number, which is right for a setting and wrong for a
  * decision: a stated 0 is a measurement, and an absent profile is the absence of one.
  *
@@ -115,8 +114,8 @@ export function reportReminderLimitFor(modelId: string): number {
  * by this one sentence — recorded as a number against their names rather than as a rule. The
  * mechanism has now been found four times.
  *
- * A measured model is untouched, including the twenty whose profiles state 0: their plan cells
- * locked without the ask, and a number somebody measured is not this function's to overrule.
+ * A stated value wins. Studio's own entries state none since 2026-12-23, because a question that only suggests
+ * queries is never asked for a statement (`askForPlanStatement`).
  */
 export function planStatementAsksFor(modelId: string): number {
   return resolve(modelId, "planStatementRetries") ?? 1;
@@ -136,10 +135,10 @@ export function retriesEmptyTurn(modelId: string): boolean {
  * Whether a stop with nothing read is answered with the instruments rather than accepted, and for a
  * model NOBODY HAS MEASURED: the sentence is sent rather than withheld.
  *
- * A resolver falling back to `DEFAULT_RETRY_UNREAD_STOP` would fold two different answers into
+ * A resolver falling back to `false` would fold two different answers into
  * one, as `planStatementAsksFor` avoids too: a profile stating `false` is a measurement, and no
  * profile at all is the absence of one. Reading the absence as a `false` withheld the drive's own
- * sentence — "Read it yourself. Call inspect_schema for the tables and their columns, and
+ * sentence — "Read it yourself. Call describe_tables for the tables and their columns, and
  * inspect_plan for how a statement will run" — from precisely the models nobody had measured yet,
  * which is to say from every model this project has not reached.
  *
@@ -150,9 +149,8 @@ export function retriesEmptyTurn(modelId: string): boolean {
  * drive saying anything — `mistral-small3.1:24b` 51, `granite3.3:8b` 41, `mistral:7b` 40,
  * `gpt-oss:20b` 18, a hundred and ten of them on `investigation`, the first surface a model meets.
  *
- * A measured model is untouched. All twenty-eight profiles stated the field when the two were
- * split, so not one shipped model's turn count moved on the day this landed; thirty state it now,
- * and the three that say `true` say it because that is what their runs were taken under.
+ * A stated value wins. Studio's own entries state none since 2026-12-23, because no run that a question opens
+ * reaches the gate: it ends in text before it, or does not hold the tools the sentence names.
  */
 /**
  * How many times THIS model's stop-without-reading is answered. One unless measured otherwise.
@@ -195,19 +193,6 @@ export function suppressesAgentReasoning(modelId: string): boolean {
  */
 export function turnTimeoutMsFor(modelId: string): number | undefined {
   return resolve(modelId, "turnTimeoutMs");
-}
-
-/**
- * How much of a CONVERSATION this model may be handed, in characters.
- *
- * Falls back to the compiled budget, which is what drives every model today: nothing
- * measured ships for this setting, because nobody has measured one. It is per-model
- * rather than per-server because the value that is right is a function of the context
- * window, and this product runs a hosted 200k-window model and a small local one under
- * the same code.
- */
-export function threadContextMaxCharsFor(modelId: string): number {
-  return resolve(modelId, "threadContextMaxChars") ?? AGENT_THREAD_CONTEXT_MAX_CHARS;
 }
 
 /**

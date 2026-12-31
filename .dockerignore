@@ -56,10 +56,12 @@ scripts/isolation-ratchet.ts
 scripts/core-engine-prose.ts
 playwright-report
 test-results
+data-e2e-agent
 data-e2e-offline
 data-e2e-base-path
 data-e2e-launch
 data-e2e-passkey
+data-e2e-settings
 .loop
 loop
 .claude
@@ -132,6 +134,7 @@ tsconfig.tsbuildinfo
 next-env.d.ts
 
 # Other
+AGENTS.md
 CLAUDE.md
 CONTRIBUTING.md
 CODE_OF_CONDUCT.md

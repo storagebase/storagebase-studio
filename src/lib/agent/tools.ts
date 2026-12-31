@@ -59,18 +59,14 @@
  *
  * The engine's sessions are INJECTED rather than imported (`AgentEngineSessions`): the
  * spy-provider invariant above needs a seam, and a static import of the factory would
- * make this module's behaviour depend on whether some other test file has replaced
- * that module process-wide (`mock.module` is global).
+ * make this module's behaviour depend on whether a test has replaced that module with
+ * `mock.module`, which has no undo within the process it runs in.
  */
 
-import {
-  AGENT_READING_PANELS,
-  type HealthInfo,
-  type MonitoringPanelRequest,
-  type TreeContainersAnswer,
-} from "@libredb/provider-sdk/calls";
+import type { AgentColumnValues } from "@libredb/provider-sdk/agent";
+import { AGENT_READING_PANELS, type HealthInfo, type MonitoringPanelRequest } from "@libredb/provider-sdk/calls";
 import { z } from "zod";
-import { type GrantedObjectTree, grantedObjectTree } from "@/lib/api/object-tree";
+import { grantedObjectTree } from "@/lib/api/object-tree";
 import {
   type AgentReadingTarget,
   type ComposedStatementsTarget,
@@ -110,8 +106,6 @@ import {
   connectionTextScrub,
   engineAuthor,
   type ProviderTextScrub,
-  type ProviderWords,
-  providerSentence,
   scrubProviderText,
   withScrubbedWarnings,
 } from "@/lib/db/operations/provider-text";
@@ -140,70 +134,64 @@ import {
   agentQueryReadSqlInput,
   type ComposedStatementAdmission,
 } from "@/lib/db/operations/statement-guard";
-import type {
-  Container,
-  DatabaseObject,
-  ObjectDetail,
-  ReadOnlyStatementBudget,
-  ReadOnlyStatementMode,
-} from "@/lib/db/types";
-import type { ContainerEnumeration } from "@/lib/db/container-walk";
+import type { ReadOnlyStatementBudget, ReadOnlyStatementMode } from "@/lib/db/types";
 import type { RunReadAllowance } from "@/lib/db/read-allowance";
-import {
-  enumerationOf,
-  kindsByContainer,
-  scopeGroundingContainers,
-  scopeReadsUnder,
-  sessionDefaultContainer,
-} from "@/lib/db/container-walk";
-import {
-  type ObjectKindView,
-  applicableKinds,
-  containerDepth,
-  enumerableKinds,
-  isCountSampled,
-  isCountUnavailable,
-  isIndexesUnavailable,
-  kindCountIsListing,
-  kindNamesWithheld,
-} from "@/lib/db/object-kinds";
-import { pathKey } from "@/lib/db/object-path";
-import { machineColumns } from "@/lib/db/detailed-object";
-// The inventory route's bounds, and now nobody's second copy of them: one owner, so the
-// agent's grounding walk and `POST /api/db/objects/inventory` cannot come to disagree about
-// how much of a database an inventory is. They used to be declared again here, because
-// `object-route.ts` imports `next/server` at its top level and the agent tree must not
-// (#789). Both are stated again in `docs/AGENT.md`.
-import {
-  INVENTORY_LIMIT,
-  INVENTORY_PAIR_LIMIT,
-  INVENTORY_TRUNCATION_REASON,
-  PAIR_TRUNCATION_REASON,
-} from "@/lib/db/inventory-bounds";
-import { asBytes, binaryText } from "@/lib/export/binary";
-import { nonFiniteWord } from "@/lib/non-finite";
-import { hasOptimizerHint } from "@/lib/sql/optimizer-hints";
+import { containerDepth, enumerableKinds } from "@/lib/db/object-kinds";
 import {
   type AgentStatementArgument,
   AgentManifestError,
   type AgentStatementLanguageId,
   PLAN_ESTIMATE_OPERATIONS,
 } from "./agent-manifest";
-import { connectionIdentity, heldSnapshotForConnection, rowBudgetIn } from "./context-snapshot";
+import { rowBudgetIn } from "./context-snapshot";
 import { offersRefusalExamples } from "./models";
+import { cellOf } from "@/lib/export/csv";
 import type { ColumnSchema, QueryResult } from "@/lib/types";
-import { type ProfileTargetResolution, type ResolvedProfileTarget, resolveProfileTarget } from "./inventory-address";
-import { addressableObjects } from "./inventory-objects";
-import type {
-  AgentInventory,
-  AgentInventoryKind,
-  AgentInventoryObject,
-  AgentUnlistedParent,
-  AgentUnlistedParentsNotNamed,
-  AgentUnreadPart,
-  AgentUnreadPartAddress,
-  AgentUnreadPartRead,
-} from "./types";
+import { tableNames, type TableNames } from "./context/tables";
+import { inventoryNoun } from "./inventory-noun";
+import { contextBudget } from "./context/budget";
+import { describeTables, searchSchema, type SchemaToolAnswer } from "./context/context-tools";
+import {
+  columnCalled,
+  type Digest,
+  type DigestOptions,
+  jsonDigest,
+  resultColumns,
+  rowsDigest,
+  textWithin,
+} from "./context/digest";
+import { weightWithin } from "./context/estimate";
+import { endsInText } from "./goal-rule-of-run";
+import { ASSUMED_WINDOW_TOKENS } from "./context/window/model-window";
+import { isEarlierResult, resultNameOf, withCorrelationIds } from "./result-ids";
+import type { ShownRows } from "./text-answer";
+import {
+  holdsNothing,
+  LOOK_AT_THE_VALUES,
+  lookedOnlyInText,
+  markerText,
+  OUT_OF_TIME,
+  resultNameText,
+} from "./text-ending";
+import {
+  type AgentSchemaToolName,
+  describeTablesInput,
+  READ_RESULT_DEFINITION,
+  readResultInput,
+  type ReadResultRequest,
+  SCHEMA_TOOL_DEFINITIONS,
+  searchSchemaInput,
+} from "./schema-tools";
+import {
+  addressSegments,
+  type ProfileTargetResolution,
+  type ResolvedProfileTarget,
+  resolveProfileTarget,
+} from "./inventory-address";
+import { addressableObjects, holdsEveryName } from "./inventory-objects";
+import { coveredNames, coveredTable, outsideChosen, outsideSentence, uncoveredSentence } from "./statement-containers";
+import { readStatementNames } from "./statement-tables";
+import { AgentSchemaReadTimeout, type PartFailure, unlistedReason, walkObjectInventory } from "./inventory-walk";
 import { composeCatalogRead, composeEstimatingExplain, composeStatisticsAvailabilityProbe } from "./composed-sql";
 import {
   type AgentCatalogKind,
@@ -213,14 +201,19 @@ import {
   type AgentEstimatingExplain,
 } from "./composed-sql-primitives";
 import type { AgentDeadlineDenyCode, AgentRunDeadline } from "./deadline";
-import { AGENT_MINIMUM_CALL_MS, AGENT_WORKFLOW_BUDGETS } from "./execution-policy";
+import {
+  AGENT_MINIMUM_CALL_MS,
+  AGENT_WORKFLOW_BUDGETS,
+  type AgentResultLimits,
+  catalogReadPolicy,
+} from "./execution-policy";
 import type { AgentRepairDenyCode, AgentRepairLedger } from "./repair-ledger";
-import { fingerprintStatement } from "./repair-ledger";
 import { statementFamilyOf } from "./languages/client";
 import { engineServerDialect } from "./package-dialect";
 import type {
   AgentDeclaredReadOperation,
   AgentFamilyOperationIds,
+  AgentLanguageServerAdapter,
   AgentOfferedTool,
   AgentPlanReading,
   AgentRecommendationCard,
@@ -236,8 +229,7 @@ import {
   runServerPack,
   serverLanguageClientPack,
 } from "./languages/server";
-import { type AgentAutoExecutePlan, evaluateAutoExecute } from "./auto-execute";
-import { type AgentPlanSummary, agentPlanReading, summarisePlan } from "./plan-summary";
+import { agentPlanReading, summarisePlan } from "./plan-summary";
 import {
   MAX_PROFILE_COLUMNS,
   type AgentProfileDepth,
@@ -251,7 +243,6 @@ import {
   AGENT_EVIDENCE_CONTRACT,
   READING_REFUSAL_TEXT,
   UNAVAILABLE_TEXT,
-  capturedSnapshot,
   catalogSelectorSchema,
   describeFindings,
   evidenceSchema,
@@ -264,8 +255,10 @@ import {
 import type {
   AgentArtifactReference,
   AgentChartSpec,
+  AgentChosenContainers,
   AgentContextSnapshot,
   AgentEvidenceReference,
+  AgentInventory,
   AgentPlanSide,
   AgentReadingDenyCode,
   AgentReportClaim,
@@ -276,7 +269,14 @@ import type {
   AgentRunWorkflowType,
   AgentToolRefusal,
 } from "./types";
-import { fenceProviderText, fenceUntrustedContent, nameForPrompt, quoteIdentifierForPrompt } from "./untrusted-content";
+import {
+  fenceProviderText,
+  fenceUntrustedContent,
+  nameForPrompt,
+  neutraliseUntrustedMarkers,
+  oneLineForPrompt,
+  quoteIdentifierForPrompt,
+} from "@/lib/ai/untrusted-content";
 
 /** The tools an agent-mode run may be offered. Nothing else is a tool. */
 export type AgentToolName =
@@ -300,6 +300,10 @@ export type AgentToolName =
    * answer.
    */
   | "present_answer"
+  /** Tables of the captured inventory by words, and by name. Reach no database (`schema-tools.ts`). */
+  | AgentSchemaToolName
+  /** Another part of a stored result. Reaches no database (`readResultTool`). */
+  | "read_result"
   /** The tool of a curated reading a statement language declares as data, offered in the reading's workflow alone. */
   | AgentDeclaredToolName;
 
@@ -443,6 +447,8 @@ export interface AgentToolContext {
   readonly actor: AgentRunActor;
   /** The run's connection, of any engine the server serves; the engine's record is read by its type (`runEngine`). */
   readonly connection: EngineConnection;
+  /** What the person limited the question to, from the run record. Absent, it is about everything. */
+  readonly chosen?: AgentChosenContainers;
   /** The engine's facts the run reads, its package's declaration of it (`agentEngineDeclarations`). */
   readonly capabilities: AgentEngineCapabilities;
   /**
@@ -452,7 +458,7 @@ export interface AgentToolContext {
    * Here for one job: what this engine CALLS the rows of a schema inventory. Every
    * block a run is shown said "table" on every engine until a live drive found what
    * that costs on a keyspace — see `inventory-noun.ts`. The alternative was branching
-   * on `connection.type` in the prompt layer, which `CLAUDE.md` forbids and which
+   * on `connection.type` in the prompt layer, which `tests/unit/lib/no-engine-branches.test.ts` forbids and which
    * would have had to be extended by hand for every engine added since.
    *
    * The agent's view of the labels (`AgentEngineLabels`): a provider package's engine is
@@ -475,9 +481,56 @@ export interface AgentToolContext {
    * drives spent; a context built outside a drive may leave it out, and its reads then carry none.
    */
   readonly readAllowance?: RunReadAllowance;
+  /**
+   * How a stored result is written for this run's model. A context built outside a drive may leave it out: a result is
+   * then named by its correlation id and written for the assumed window.
+   */
+  readonly handover?: AgentResultHandover;
+  /** Whether the run may call `run_read_query` at this moment. Absent where nobody asks a model. */
+  readonly mayQuery?: boolean;
+  /** The highest number a result of the earlier questions has. Absent or 0 where the model was shown none. */
+  readonly earlierResults?: number;
+  /** Whether the run ends in text: it points at a result with `[r7]`, and is never sent to a report (#3889). */
+  readonly answersInText?: boolean;
   /** Injected for the audited-execution elapsed measurement, as in `execution.ts`. */
   readonly clock?: () => number;
 }
+
+/** What a tool needs to know to write a result for the model (#3886). */
+export interface AgentResultHandover {
+  /** What the model calls the result of the step being performed: `r7` (`AgentRunService.runStep` gives it). */
+  readonly resultId?: string;
+  /** One result's share of the window, in tokens (`contextBudget`). */
+  readonly share: number;
+  /** Whether the run holds `read_result` at this moment. */
+  readonly readsMore: boolean;
+  /** How many results the run itself has stored, the one being written included. Only an answer in text asks. */
+  readonly results?: number;
+}
+
+/**
+ * What the model is told to do with the result it was just handed. In a run that ends in text only the rows of a
+ * statement the model wrote stand below the answer, so a plan, a profile and a reading of the server are given their
+ * name only. `earlier` is a result of an earlier question.
+ */
+const resultNote = (
+  { answersInText, mayQuery, chosen }: AgentToolContext,
+  { resultId, results }: Required<AgentResultHandover>,
+  { operationId, summary }: Pick<AgentArtifactReference, "operationId" | "summary">,
+  { rows }: Pick<QueryResult, "rows">,
+  earlier = false,
+): string => {
+  if (answersInText !== true) return handoverText(resultId);
+  if (!isStatementReadOperation(operationId)) return resultNameText(resultId);
+  const marker = markerText(resultId, earlier || results > 1, summary.rowCount);
+  if (!holdsNothing(rows)) return marker;
+  return [
+    marker,
+    ...(mayQuery === false ? [] : [LOOK_AT_THE_VALUES]),
+    // An earlier question covered what it was asked about, not what this one is.
+    ...(chosen === undefined || earlier ? [] : [lookedOnlyInText(coveredNames(chosen.containers))]),
+  ].join(" ");
+};
 
 /**
  * The record of the run's engine, read by its connection's type: the one reading of the run's engine every author,
@@ -569,18 +622,10 @@ export type AgentToolUnavailableCode =
    * it. This one confirms the object and refuses the action.
    */
   | "OBJECT_NOT_PROFILABLE"
-  /** A catalog read matched no object at all, so there is nothing to inspect or cite. */
-  | "CATALOG_MATCHED_NOTHING"
-  /**
-   * An index or relation inventory that exists and declares nothing.
-   *
-   * Split from `CATALOG_MATCHED_NOTHING` because the two say opposite things: that one denies
-   * the object, and this one confirms it and reports an absence. "No secondary index" is an
-   * answer to an optimization question rather than a failed lookup.
-   */
-  | "CATALOG_INVENTORY_EMPTY"
   /** The profile ran, and its aggregate row could not be read back. */
   | "PROFILE_UNREADABLE"
+  /** The inventory holds the table by name only (`AgentInventoryObject.columnsUnread`), so no offset is past its end. */
+  | "TABLE_COLUMNS_UNREAD"
   /** The requested column offset is past the end of the table. */
   | "NO_COLUMNS_AT_OFFSET"
   /** One plan cited as both sides: a before and an after have to be two plans. */
@@ -614,6 +659,11 @@ export type AgentToolUnavailableCode =
    */
   | "STATEMENT_NOT_ADMITTED"
   /**
+   * The statement names a table the question does not cover (`outsideChosen` in statement-containers.ts), and the
+   * detail says which. Its own code, because the statement is a read and another read of the same kind is what to write.
+   */
+  | "STATEMENT_OUTSIDE_CHOSEN"
+  /**
    * A provider package's inventory check found, from the inventory the run read, that the admitted request would answer
    * nothing (an unknown collection, a case-variant spelling), and its sentence is the detail, fenced as the provider's
    * text. Split from `STATEMENT_NOT_ADMITTED` because that one is Studio's or the language's own sentence, told
@@ -639,7 +689,13 @@ type AgentToolUnavailable = {
 };
 
 export type AgentToolOutcome =
-  | { readonly kind: "completed"; readonly artifact: AgentArtifactReference; readonly modelText: string }
+  | {
+      readonly kind: "completed";
+      readonly artifact: AgentArtifactReference;
+      readonly modelText: string;
+      /** How many of the stored rows `modelText` shows whole; absent for a read whose rows go to the server alone. */
+      readonly rowsShown?: number;
+    }
   | { readonly kind: "refused"; readonly refusal: AgentToolRefusal; readonly modelText: string }
   | AgentToolUnavailable;
 
@@ -736,6 +792,17 @@ export interface AgentOperationRequest {
    */
   readonly grounding?: boolean;
   /**
+   * Which limits the answer is held to. Absent, the workflow's own, sized for an answer the model reads. Stated,
+   * it is a read whose rows go to the server and to no prompt (`catalogReadPolicy` in execution-policy.ts): these rows
+   * and bytes, no rows in the outcome's `modelText`, and a failure that costs the model no repair.
+   */
+  readonly resultLimits?: AgentResultLimits;
+  /**
+   * The inventory the run was shown, set with a statement of the model's: a column the statement names and the
+   * database does not have is explained from it (`columnsThatExist`).
+   */
+  readonly inventory?: AgentInventory | null;
+  /**
    * The engine's answer turned into the rows the call reads as, before the run keeps it: only the catalog read sets
    * it, from its engine's row mapper (`AgentCatalogRead.mapRows`). Absent keeps the answer as the engine gave it.
    */
@@ -754,13 +821,10 @@ export interface AgentOperationRequest {
 // ============================================================================
 
 /**
- * The same selector, plus the one kind the model is not offered.
+ * What the server's own catalog read takes: the selector `inspect_schema` is defined with, plus `statistics`.
  *
- * `statistics` is composed only while the SERVER establishes a run's context, and it
- * is deliberately absent from the model-facing schema above: a kind the tool
- * description does not explain is a kind a model would call blind. Both schemas parse
- * the same shape otherwise, so the grounding path gets the same argument validation
- * rather than a private, unvalidated one.
+ * `statistics` is composed only while the SERVER establishes a run's context, and the
+ * definition does not name it.
  */
 const groundingSelectorSchema = catalogSelectorSchema.extend({
   kind: z.enum(["columns", "relations", "indexes", "statistics"]).optional(),
@@ -1114,6 +1178,8 @@ export const AGENT_TOOL_DEFINITIONS: Readonly<Record<AgentToolName, AgentToolDef
     description: `Compose the run's findings and finish. Every claim must cite at least one artifact this run read or the schema snapshot it captured; an uncited claim is refused. ${AGENT_EVIDENCE_CONTRACT}`,
     inputSchema: reportSchema,
   },
+  ...SCHEMA_TOOL_DEFINITIONS,
+  read_result: READ_RESULT_DEFINITION,
 } satisfies Record<AgentToolName, AgentToolDefinition>);
 
 /**
@@ -1220,11 +1286,30 @@ function workflowTools(
   return tools;
 }
 
+/** The sets of the runs that file a report in a workflow whose variant no longer does, by the variant's own set. */
+const WITH_REPORT = new WeakMap<readonly AgentToolDefinition[], readonly AgentToolDefinition[]>();
+
+/** `own` with `compose_report` last, where it stood while the workflow offered it. */
+function withReport(run: AgentToolSelection, own: readonly AgentToolDefinition[]): readonly AgentToolDefinition[] {
+  let tools = WITH_REPORT.get(own);
+  if (tools === undefined) {
+    tools = Object.freeze([...own, agentToolDefinition(run.statementLanguage, run.workflowType, "compose_report")]);
+    WITH_REPORT.set(own, tools);
+  }
+  return tools;
+}
+
+/** What a run's tools are decided from. */
+type AgentToolSelection = Pick<AgentRunRecord, "mode" | "workflowType" | "statementLanguage" | "engine" | "verifier">;
+
 /**
- * The tools this run may use, decided from its persisted mode, workflow type,
- * statement language and engine and nothing else.
+ * The tools of this run's own workflow variant, decided from its persisted mode, workflow type,
+ * statement language, engine and goal rule and nothing else.
  *
- * The parameter is the run record (narrowed to the four fields that matter) rather
+ * The rule decides one thing: a run whose rule asks for a report holds `compose_report`, also where its workflow has
+ * gone over to answers in text since the run was opened (#3889).
+ *
+ * The parameter is the run record (narrowed to the five fields that matter) rather
  * than bare strings, so the values can only have come from persisted state. There is
  * no parameter through which a request body could contribute a tool, which is what
  * "a client-supplied tool list is ignored, not merged" means here.
@@ -1233,10 +1318,57 @@ function workflowTools(
  * contract whatever it is for, so a workflow type is never a way to give a planning
  * run a tool.
  */
-export function selectAgentTools(
-  run: Pick<AgentRunRecord, "mode" | "workflowType" | "statementLanguage" | "engine">,
+export function selectAgentTools(run: AgentToolSelection): readonly AgentToolDefinition[] {
+  if (run.mode !== "agent") return NO_TOOLS;
+  const own = workflowTools(run.statementLanguage, run.workflowType, run.engine);
+  return endsInText(run) || own.some(({ name }) => name === "compose_report") ? own : withReport(run, own);
+}
+
+/**
+ * What a `read-data` question is offered beside the list of the workflow it is recorded as (#3890): the table profile
+ * and the curated readings the run's language has in any workflow, with the definition they have there, and the readings
+ * of what the engine reports about itself, where it offers agent mode any. Nobody opens those workflows for such a
+ * question, so without this it would have none of them.
+ */
+function readDataTools(run: Pick<AgentRunRecord, "statementLanguage" | "engine">): readonly AgentToolDefinition[] {
+  const { workflowTools: byWorkflow } = languageServerPack(statementFamilyOf(run.statementLanguage));
+  const tools = new Map<AgentToolName, AgentToolDefinition>();
+  for (const tool of Object.values(byWorkflow).flat()) {
+    if (typeof tool === "object") tools.set(tool.definition.name, tool.definition);
+    else if (tool === "profile_table") {
+      tools.set(tool, agentToolDefinition(run.statementLanguage, "investigation", tool));
+    }
+  }
+  const readings = agentReadingsOf(run.engine);
+  return [...tools.values(), ...(readings.length === 0 ? [] : [inspectOperationsDefinition(readings)])];
+}
+
+/**
+ * The tools this run is offered: those of its workflow variant and what Studio offers beside them.
+ *
+ * A variant's own list is not where Studio's additions go, because for a declared language it equals the SDK's list of
+ * that workflow's tools. `inventory` is what the run captured, and null where it captured nothing.
+ *
+ * - `search_schema` and `describe_tables` go to every run whose inventory holds an object. Several engines list no name
+ *   to the agent, and there both could only answer that there is nothing. An operations run does not get them, because
+ *   it reads only what the server reports about itself.
+ * - `read_result` goes to every run in agent mode, because every one of them can store a result larger than its part.
+ * - A run opened with the permission `read-data` also gets `readDataTools`.
+ * - `inspect_schema` is not offered to any run. Its definition stays, because the SDK's list and older ledgers name it.
+ */
+export function offeredTools(
+  run: AgentToolSelection & Pick<AgentRunRecord, "permission">,
+  inventory: AgentInventory | null,
 ): readonly AgentToolDefinition[] {
-  return run.mode === "agent" ? workflowTools(run.statementLanguage, run.workflowType, run.engine) : NO_TOOLS;
+  const own = selectAgentTools(run).filter((definition) => definition.name !== "inspect_schema");
+  const searches = run.workflowType !== "operations" && inventory !== null && inventory.objects.length > 0;
+  if (run.mode !== "agent") return own;
+  return [
+    ...own,
+    ...(run.permission === "read-data" ? readDataTools(run) : []),
+    ...(searches ? Object.values(SCHEMA_TOOL_DEFINITIONS) : []),
+    READ_RESULT_DEFINITION,
+  ];
 }
 
 // ============================================================================
@@ -1258,7 +1390,7 @@ export function selectAgentTools(
  *   bother is how a legitimate column becomes unreachable for the whole run.
  * - `target` — the DECLARED target is outside the run's scope. The statement's
  *   wording is irrelevant, but a tool that takes a target selector (today
- *   `inspect_schema`) can be asked for an in-scope one instead.
+ *   `profile_table` and `inspect_operations`) can be asked for an in-scope one instead.
  *
  * A total `Record` rather than a comparison against a string: a new
  * `PolicyDenyCode` must not silently inherit whichever branch happened to be the
@@ -1266,7 +1398,7 @@ export function selectAgentTools(
  * `execution.ts` and `DEADLINE_REASONS` uses below.
  *
  * The advice is keyed on the DENY CODE and not on the tool, which is a real
- * imprecision worth naming: for `inspect_schema` and `inspect_plan` the statement is
+ * imprecision worth naming: for `profile_table` and `inspect_plan` the statement is
  * server-composed, so an `INPUT_VALIDATION_FAILED` there would be a server defect
  * rather than something the model shaped, and `shape`'s "a differently shaped read
  * may still be admitted" is advice it cannot act on. Left as-is on purpose. No
@@ -1432,7 +1564,7 @@ function exampleCompareCall(events: readonly AgentRunEvent[]): string | undefine
   const plans: string[] = [];
   for (const event of events) {
     if (event.kind === "tool-completed" && PLAN_ESTIMATE_OPERATIONS.has(event.artifact.operationId))
-      plans.push(event.artifact.correlationId);
+      plans.push(resultNameOf(events, event.artifact.correlationId));
   }
   if (plans.length < 2) return undefined;
   return JSON.stringify({ before: plans.at(-2), after: plans.at(-1) });
@@ -1465,7 +1597,7 @@ export function presentableArtifact(events: readonly AgentRunEvent[]): string | 
 function exampleAnswerCall(events: readonly AgentRunEvent[]): string | undefined {
   const latest = presentableArtifact(events);
   if (latest === undefined) return undefined;
-  return JSON.stringify({ artifact: latest, presentation: { kind: "table" } });
+  return JSON.stringify({ artifact: resultNameOf(events, latest), presentation: { kind: "table" } });
 }
 
 /**
@@ -1479,7 +1611,7 @@ function exampleAnswerCall(events: readonly AgentRunEvent[]): string | undefined
 function exampleReportCall(events: readonly AgentRunEvent[]): string | undefined {
   let latest: string | undefined;
   for (const event of events) {
-    if (event.kind === "tool-completed") latest = event.artifact.correlationId;
+    if (event.kind === "tool-completed") latest = resultNameOf(events, event.artifact.correlationId);
   }
   if (latest === undefined) return undefined;
   return JSON.stringify({
@@ -1487,33 +1619,186 @@ function exampleReportCall(events: readonly AgentRunEvent[]): string | undefined
   });
 }
 
+// ============================================================================
+// A stored result as the model sees it
+// ============================================================================
+
+/** Which part of a stored result to write, and what the server says beside it. */
+interface ResultPart {
+  readonly handover: Required<AgentResultHandover>;
+  readonly operationId: string;
+  /** What the rows are, in the fence's own header. */
+  readonly label: string;
+  /** One more sentence of the server. */
+  readonly note?: string;
+  readonly from?: number;
+  readonly rows?: number;
+  readonly columns?: readonly string[];
+}
+
+/** A result's share where no step said it: the one of the window a run is given when its model states none. */
+const ASSUMED_RESULT_SHARE = contextBudget(ASSUMED_WINDOW_TOKENS).result;
+
+/** How much more than a data read's share a plan or a reading may take: it is one text, and a part of it says little. */
+const JSON_RESULT_SHARES = 2;
+
+/** The most of a result's room its warnings take, so they never leave none for the rows. */
+const WARNINGS_DIVISOR = 4;
+
 /**
- * Renders result rows for a prompt.
+ * One stored result for the model: the rows of a data read as lines under facts over all of them (`rowsDigest`), and
+ * everything else, a plan or a reading, as the JSON it always was (`jsonDigest`). The one place a stored row becomes
+ * text of a prompt, so a first look, a repeated statement and `read_result` cannot differ.
  *
- * `bigint` is replaced rather than left to `JSON.stringify`, which throws on one:
- * `node:sqlite` returns a BigInt for an INTEGER outside the safe range, and an engine's
- * driver can too, so this is a live shape rather than a defensive guess.
- *
- * A binary cell (`asBytes` recognises it — the wire-serialized `{type:"Buffer",…}`
- * shape and a live `Uint8Array` both count) is replaced by `binaryText`, the same
- * hex the grid, the row detail sheet and the CSV read. It is the FULL hex,
- * not the grid's 32-byte `binaryPreview`: that cutoff exists because a compact
- * grid cell has one line to lay out, a constraint the prompt does not share, and
- * a model asked to reason about a value (compare it, quote it back) needs the
- * whole thing rather than a head it cannot complete.
+ * What the provider said about its own answer (an applied tail, a defaulted container) is part of the answer: a model
+ * that cannot see it reads 100 lines as the whole log. Fenced like the rows, because a provider may quote engine text
+ * in one, and paid from the same share. Absent when there is none.
  */
-function renderRows(rows: readonly Record<string, unknown>[]): string {
-  return rows
-    .map((row) =>
-      JSON.stringify(row, (_key, value) => {
-        if (typeof value === "bigint") return value.toString();
-        // NaN and the infinities as words: left to `JSON.stringify` they read as SQL NULL.
-        if (typeof value === "number") return nonFiniteWord(value) ?? value;
-        const bytes = asBytes(value);
-        return bytes === undefined ? value : binaryText(bytes);
-      }),
-    )
-    .join("\n");
+function resultText(context: AgentToolContext, result: QueryResult, part: ResultPart): Digest {
+  const { handover, operationId, label } = part;
+  const fence = (body: string, about: string): string =>
+    fenceUntrustedContent(body, {
+      label: about,
+      operationId,
+      reference: handover.resultId,
+      relayedBy: runAuthor(context),
+    });
+  const dataRead = isStatementReadOperation(operationId);
+  const share = dataRead ? handover.share : JSON_RESULT_SHARES * handover.share;
+  const warnings = neutraliseUntrustedMarkers((result.warnings ?? []).map((warning) => warning.message).join("\n"));
+  const warned =
+    warnings === ""
+      ? ""
+      : `\n${fence(textWithin(warnings, weightWithin(share) / WARNINGS_DIVISOR).text, `${label} warnings`)}`;
+  const options: DigestOptions = {
+    id: handover.resultId,
+    share,
+    readsMore: handover.readsMore,
+    compose: (head, body) => `${head.join("\n")}\n${fence(body, `${label}, ${result.rows.length} row(s)`)}${warned}`,
+    ...(part.note === undefined ? {} : { note: part.note }),
+    ...(part.from === undefined ? {} : { from: part.from }),
+    ...(part.rows === undefined ? {} : { rows: part.rows }),
+    ...(part.columns === undefined ? {} : { columns: part.columns }),
+  };
+  return dataRead
+    ? rowsDigest(result, {
+        ...options,
+        rowLimit: AGENT_WORKFLOW_BUDGETS[context.workflowType].policy.budgets.maxResultRows,
+      })
+    : jsonDigest(result, options);
+}
+
+/** What a stored result is called in its fence when it is shown again: the ledger does not hold the first label. */
+const storedLabel = (operationId: string): string =>
+  isStatementReadOperation(operationId)
+    ? "read result"
+    : PLAN_ESTIMATE_OPERATIONS.has(operationId)
+      ? "query plan"
+      : "stored result";
+
+/**
+ * The result of a step this run already completed, as the model first saw it, or null where its rows are gone. Nothing
+ * is sent, so an identical statement costs the database nothing (#3886).
+ */
+export function heldResultText(
+  context: AgentToolContext,
+  artifact: AgentArtifactReference,
+  name: string,
+): string | null {
+  const stored = context.artifacts.get(artifact.correlationId, (context.clock ?? Date.now)());
+  if (stored === undefined) return null;
+  const handover = { ...handoverOf(context, name), resultId: name };
+  return resultText(context, stored.value, {
+    handover,
+    operationId: artifact.operationId,
+    label: storedLabel(artifact.operationId),
+    note: resultNote(context, handover, artifact, stored.value),
+  }).text;
+}
+
+const handoverOf = (context: AgentToolContext, correlationId: string): Required<AgentResultHandover> => ({
+  resultId: correlationId,
+  share: ASSUMED_RESULT_SHARE,
+  readsMore: false,
+  results: 0,
+  ...context.handover,
+});
+
+/** The context of a step whose result, if it stores one, the model will call `resultId`. */
+export const stepContext = (context: AgentToolContext, resultId: string): AgentToolContext => {
+  const handover = handoverOf(context, resultId);
+  return { ...context, handover: { ...handover, resultId, results: handover.results + 1 } };
+};
+
+/** What a `read_result` call asks for, or the refusal of arguments that say nothing. */
+export function readResultRequest(
+  context: AgentToolContext,
+  input: unknown,
+): { readonly kind: "asked"; readonly request: ReadResultRequest } | AgentToolUnavailable {
+  if (context.mode !== "agent") return unavailable("MODE_HAS_NO_TOOLS");
+  const parsed = parseToolInput(readResultInput, input);
+  return parsed.ok ? { kind: "asked", request: parsed.value } : unavailable("INVALID_TOOL_INPUT", parsed.problems);
+}
+
+/** The result a `read_result` call names, as the conversation's ledgers know it. */
+export interface AgentReadableResult {
+  readonly runId: string;
+  readonly resultId: string;
+  readonly artifact: AgentArtifactReference;
+  readonly tool: string;
+  readonly statement?: string;
+}
+
+/**
+ * Another part of a stored result. Nothing is sent, so nothing is charged and no step is recorded.
+ *
+ * @param found What `AgentRunService.findResult` answered: a result of this conversation, null for anything else, so a
+ *   result of somebody else reads as one that does not exist.
+ * @returns The text for the model, and the rows it shows. An answer that shows none is a sentence about the call.
+ */
+export function readResultTool(
+  context: AgentToolContext,
+  found: AgentReadableResult | null,
+  request: ReadResultRequest,
+): { readonly text: string; readonly shown?: ShownRows } {
+  if (found === null)
+    return { text: `No result ${oneLineForPrompt(request.result).slice(0, 64)} in this conversation.` };
+  const { artifact, resultId, statement, tool } = found;
+  const handover = { ...handoverOf(context, artifact.correlationId), resultId };
+  const stored = context.artifacts.get(artifact.correlationId, (context.clock ?? Date.now)());
+  if (stored === undefined) {
+    const gone = `The rows of ${resultId} are no longer held.`;
+    if (statement === undefined) return { text: `${gone} They came from ${tool}.` };
+    // The model's own statement, but a literal in it can be a value the model copied out of a row.
+    const again = textWithin(oneLineForPrompt(statement), weightWithin(handover.share) / 2).text;
+    return { text: `${gone} Run its statement again: ${again}` };
+  }
+  const { rows } = stored.value;
+  const { from = 1 } = request;
+  if (rows.length > 0 && from > rows.length) {
+    return { text: `${resultId} has ${rows.length} row${rows.length === 1 ? "" : "s"}, so there is no row ${from}.` };
+  }
+  const every = resultColumns(stored.value);
+  const columns = request.columns?.map((asked) => ({ asked, column: columnCalled(every, asked) }));
+  const unknown = columns?.filter(({ column }) => column === undefined).map(({ asked }) => nameForPrompt(asked));
+  if (unknown !== undefined && unknown.length > 0) {
+    const refused = `${resultId} has no column ${unknown.join(", ")}. Read it without columns to see their names.`;
+    return { text: textWithin(refused, weightWithin(handover.share)).text };
+  }
+  const { text, rowsShown } = resultText(context, stored.value, {
+    handover,
+    operationId: artifact.operationId,
+    label: storedLabel(artifact.operationId),
+    from,
+    // Evidence is verified against the run that reports, so only a result of its own can be cited. An answer in text
+    // may point at any result of the conversation.
+    ...(found.runId === context.runId || context.answersInText === true
+      ? { note: resultNote(context, handover, artifact, stored.value, found.runId !== context.runId) }
+      : {}),
+    ...(request.rows === undefined ? {} : { rows: request.rows }),
+    ...(columns === undefined ? {} : { columns: [...new Set(columns.flatMap(({ column }) => column ?? []))] }),
+  });
+  return { text, shown: { from, rows: rowsShown } };
 }
 
 // ============================================================================
@@ -1754,6 +2039,8 @@ export async function executeAgentOperation(
     ...(request.label === undefined ? {} : { label: request.label }),
     ...(request.target === undefined ? {} : { target: request.target }),
     ...(request.grounding === undefined ? {} : { grounding: request.grounding }),
+    ...(request.resultLimits === undefined ? {} : { resultLimits: request.resultLimits }),
+    ...(request.inventory === undefined ? {} : { inventory: request.inventory }),
     invoke: (validatedInput, budget, phase, holdUntilSettled) => {
       const answered = runStatement(context, validatedInput, budget, phase, holdUntilSettled, argument, request.mode);
       const { mapRows } = request;
@@ -1820,6 +2107,10 @@ export interface AuditedAgentCall {
   readonly target?: { readonly catalog?: string; readonly schema?: string };
   /** The server's own grounding read. See `AgentOperationRequest.grounding`. */
   readonly grounding?: boolean;
+  /** Which limits the answer is held to. See `AgentOperationRequest.resultLimits`. */
+  readonly resultLimits?: AgentResultLimits;
+  /** The run's inventory, with a statement of the model's. See `AgentOperationRequest.inventory`. */
+  readonly inventory?: AgentInventory | null;
   /**
    * A statement this call sends that its descriptor's input does not carry, set by the operations-profile statistics
    * read alone: it is audited under `db.schema.read`, whose input is empty, and sends a composed statement through
@@ -1858,13 +2149,19 @@ export class AgentCuratedReadError extends Error {
   }
 }
 
+/** What the inventory says about a column that is not there, and whether that corrects the statement or only explains it. */
+interface ColumnAdvice {
+  readonly text: string;
+  readonly answered: boolean;
+}
+
 /**
  * The columns a table actually has, for the largest family of database refusal there is.
  *
  * Roughly eighty of 368 `database-error` refusals are a column that is not there — `no such
  * column: salary.dept_no`, `employee.dept_no`, `d.dept_name`. The engine says which name failed
- * and never which names would have worked, and this process is holding exactly that:
- * `heldSnapshotForConnection` keeps the inventory for the connection the statement ran against.
+ * and never which names would have worked, and the run is holding exactly that: `snapshot` is the
+ * inventory it was shown, handed on with the call by the handlers that send a statement of the model.
  *
  * The identifier is extracted from the untrusted message and used ONLY as a lookup key. What
  * goes back is column names read out of our own snapshot, so no fragment of the engine's text
@@ -1874,15 +2171,12 @@ export class AgentCuratedReadError extends Error {
  * table and sometimes an alias, and resolving an alias would need the statement's FROM clause;
  * inventing a mapping is worse than saying nothing.
  */
-function columnsThatExist(message: string, connection: EngineConnection): string | undefined {
+function columnsThatExist(message: string, snapshot: AgentInventory | null): ColumnAdvice | undefined {
   // The LAST two segments, because the engine names the column as the statement wrote it and a
   // statement usually writes an alias in front: `e.dept_emp.dept_no` is alias, table, column, and
   // taking the first two would look up "e" and find nothing. Measured — the only database error
   // this fix could have answered in a whole sweep had that shape, and the first version missed it.
   const qualified = /no such column:\s*(?:\w+\.)*?(\w+)\.(\w+)\s*$/i.exec(message.trim());
-  const snapshot = heldSnapshotForConnection(
-    connectionIdentity(connection, servedEngineRecord(connection.type).connection.agentIdentityFields),
-  );
   if (snapshot === null) return undefined;
   /*
     The column named with NO table in front of it, which is what a model writes most of the time.
@@ -1907,7 +2201,10 @@ function columnsThatExist(message: string, connection: EngineConnection): string
       .slice(0, 6)
       .map((entry) => nameForPrompt(entry.name));
     if (holders.length === 0) return undefined;
-    return `${missing} is in ${holders.join(", ")} — join through one of those, or qualify it.`;
+    return {
+      text: `${missing} is in ${holders.join(", ")} (join through one of those, or qualify it).`,
+      answered: true,
+    };
   }
   const [, qualifier, missing] = qualified;
   // The inventory names a table as the engine qualifies it - `public.engineering` on
@@ -1929,17 +2226,19 @@ function columnsThatExist(message: string, connection: EngineConnection): string
     knowing the table; WHERE the column lives needs no alias at all, and that is the half a model
     can act on.
   */
-  if (table === undefined || table.columns.length === 0) {
+  if (table === undefined || (table.columns.length === 0 && table.columnsUnread !== true)) {
     const holders = snapshot.objects
       .filter((entry) => entry.columns.some((column) => column.name.toLowerCase() === missing.toLowerCase()))
       .slice(0, 6)
       .map((entry) => nameForPrompt(entry.name));
-    return holders.length === 0
-      ? undefined
-      : `${missing} is in ${holders.join(", ")} — "${qualifier}" is not one of them.`;
+    if (holders.length === 0) return undefined;
+    // A table the inventory does not hold may have the column, where the walk left names out.
+    const isKnown = table !== undefined || holdsEveryName(snapshot);
+    return {
+      text: `${missing} is in ${holders.join(", ")}${isKnown ? `, and "${qualifier}" is not one of them` : ""}.`,
+      answered: true,
+    };
   }
-  // Bounded: a wide table's whole column list would bury the sentence that carries it.
-  const named = table.columns.slice(0, 12).map((column) => nameForPrompt(column.name));
   /*
     And WHERE the column it wanted actually lives, when the inventory has it elsewhere.
     Measured: one model asked for `department.emp_no` twice in one run, having been told after
@@ -1953,8 +2252,21 @@ function columnsThatExist(message: string, connection: EngineConnection): string
     )
     .slice(0, 6)
     .map((entry) => nameForPrompt(entry.name));
+  // Nobody knows whether the table has the column, so neither it nor a join is ruled in or out.
+  if (table.columnsUnread === true) {
+    const found = elsewhere.length === 0 ? "" : ` ${missing} is in ${elsewhere.join(", ")}.`;
+    return {
+      text: `The columns of ${nameForPrompt(table.name)} were not read. A query for one row of it shows them.${found}`,
+      answered: elsewhere.length > 0,
+    };
+  }
+  // Bounded: a wide table's whole column list would bury the sentence that carries it.
+  const named = table.columns.slice(0, 12).map((column) => nameForPrompt(column.name));
   const found = elsewhere.length === 0 ? "" : ` ${missing} is in ${elsewhere.join(", ")} — join through one of those.`;
-  return `${quoteIdentifierForPrompt(table.name)} has no ${missing}. Its columns are ${named.join(", ")}.${found}`;
+  return {
+    text: `${quoteIdentifierForPrompt(table.name)} has no ${missing}. Its columns are ${named.join(", ")}.${found}`,
+    answered: true,
+  };
 }
 
 /**
@@ -2065,7 +2377,10 @@ export async function runAuditedAgentCall(
   // The ceilings this run is bounded by, chosen by its OWN persisted workflow. Read
   // once here so that the deadline admission, the clamp and the denial text a model
   // reads can never come from three different rows.
-  const workflowPolicy = AGENT_WORKFLOW_BUDGETS[context.workflowType].policy;
+  const forServer = call.resultLimits !== undefined;
+  const { policy: modelPolicy } = AGENT_WORKFLOW_BUDGETS[context.workflowType];
+  const workflowPolicy =
+    call.resultLimits === undefined ? modelPolicy : catalogReadPolicy(modelPolicy, call.resultLimits);
 
   const admission = context.deadline.admit({
     statementTimeoutMs: workflowPolicy.budgets.statementTimeoutMs,
@@ -2073,7 +2388,8 @@ export async function runAuditedAgentCall(
   });
   if (!admission.admitted) {
     auditDeadlineRefusal(context, actor, call.operationId, admission.reasonCode);
-    return unavailable(admission.reasonCode);
+    const refusal = unavailable(admission.reasonCode);
+    return context.answersInText === true ? { ...refusal, modelText: OUT_OF_TIME[admission.reasonCode] } : refusal;
   }
 
   // The clamp: the pipeline's own `effectiveBudget` becomes the clamped one, so the
@@ -2231,28 +2547,34 @@ export async function runAuditedAgentCall(
     // The read allowance is this server's own sentence, said in its voice; a provider's refusal is the provider's
     // text, fenced naming the provider. A sent statement whose answer this server refused by its own row, byte or time
     // budget is this server's sentence too, said in its voice and recorded as Studio's; any other failure of a sent
-    // statement is the database's text, fenced naming the provider that relayed it. Every one of them still costs a
+    // statement is the database's text, fenced naming the provider that relayed it. Each one of the model's costs a
     // repair attempt, because the repair is a statement the model has to author.
     // The failure's class as its error record, built with the same scrub: the row advice and the ledger decide what
     // the failure is by it, never by `message`, which stays beside it for the model's repair.
     const record = errorRecord(scrub, error);
     const notSent = error instanceof RefusedBeforeSendError;
     const studioRefused = isStudioRefusal(error);
-    const columns = notSent ? undefined : columnsThatExist(message, context.connection);
-    const advice = notSent
-      ? studioRefused
-        ? READ_ALLOWANCE_ADVICE
-        : REFUSED_BEFORE_SEND_ADVICE
-      : (columns ??
-        otherStatementAdvice(
-          record.kind,
-          message,
-          context.connection.type,
-          call.fingerprintSource,
-          call.fingerprintLanguage ?? CURATED_CALL_LANGUAGE,
-        ));
-    const answered = columns !== undefined;
-    context.repairs.recordFailure(fingerprint, answered ? "database-error-answered" : "database-error");
+    const columns = notSent || forServer ? undefined : columnsThatExist(message, call.inventory ?? null);
+    // No advice on a catalog read of the server's own: the model wrote no statement it could correct or narrow.
+    const advice = forServer
+      ? undefined
+      : notSent
+        ? studioRefused
+          ? READ_ALLOWANCE_ADVICE
+          : REFUSED_BEFORE_SEND_ADVICE
+        : (columns?.text ??
+          otherStatementAdvice(
+            record.kind,
+            message,
+            context.connection.type,
+            call.fingerprintSource,
+            call.fingerprintLanguage ?? CURATED_CALL_LANGUAGE,
+          ));
+    const answered = columns?.answered === true;
+    context.repairs.recordFailure(
+      fingerprint,
+      forServer ? "grounding-error" : answered ? "database-error-answered" : "database-error",
+    );
     return {
       kind: "refused",
       // `elapsedMs` is the tracker's own charge for this failed execution, recorded so
@@ -2264,9 +2586,8 @@ export async function runAuditedAgentCall(
         statementFingerprint: fingerprint,
         message,
         elapsedMs: context.tracker.usage(context.runId).totalElapsedMs - chargedBeforeMs,
-        // Recorded rather than left to be inferred: whether the inventory was in hand decides what
-        // this failure cost, and it depends on a process-wide cache a run cannot see. See the
-        // field's own note in `types.ts`.
+        // Recorded rather than left to be inferred: whether the inventory could answer decides what
+        // this failure cost. See the field's own note in `types.ts`.
         answered,
         ...(notSent
           ? { sent: false as const, refusedBy: studioRefused ? ("studio" as const) : ("provider" as const) }
@@ -2347,35 +2668,21 @@ export async function runAuditedAgentCall(
       elapsedMs: result.executionTime,
     },
   };
-  const warnings = result.warnings ?? [];
-  // What the provider said about its own answer (an applied tail, a defaulted container) is part of the answer: a
-  // model that cannot see it reads 100 lines as the whole log. Fenced like the rows, because a provider may quote
-  // engine text in one. Absent when there is none, so a result with no warnings reads exactly as it always did.
-  const warned =
-    warnings.length === 0
-      ? ""
-      : `\n${fenceUntrustedContent(warnings.map((warning) => warning.message).join("\n"), {
-          label: `${call.label ?? "result"} warnings`,
-          operationId: artifact.operationId,
-          reference: artifact.correlationId,
-          relayedBy: runAuthor(context),
-        })}`;
-  return {
-    kind: "completed",
-    artifact,
-    // The handover sentence comes FIRST, in the server's own voice, before the
-    // fence (#350). This is the moment the id changes hands, and it is where the
-    // model needs the form: the live runs that failed were HOLDING the correlation
-    // id and still never produced the object, so naming an id is demonstrably not
-    // the same as saying how to cite it. The id is a server-minted UUID, so nothing
-    // untrusted is spliced into this sentence.
-    modelText: `${handoverText(artifact.correlationId)}\n${fenceUntrustedContent(renderRows(result.rows), {
-      label: `${call.label ?? "result"}, ${result.rowCount} row(s)`,
-      operationId: artifact.operationId,
-      reference: artifact.correlationId,
-      relayedBy: runAuthor(context),
-    })}${warned}`,
-  };
+  const handover = handoverOf(context, artifact.correlationId);
+  // How to cite the result is said in the server's own voice before the fence (#350). This is the moment the name
+  // changes hands, and it is where the model needs the form: the live runs that failed were HOLDING the id and still
+  // never produced the object, so naming an id is demonstrably not the same as saying how to cite it. The name is the
+  // server's own, and the chosen schemas it can name are escaped, so nothing untrusted is spliced into it as it is.
+  const note = resultNote(context, handover, artifact, result);
+  // A catalog read's rows go to the server alone, so they are not rendered into a text of up to 16 MiB nobody reads.
+  if (forServer) return { kind: "completed", artifact, modelText: note };
+  const { text, rowsShown } = resultText(context, result, {
+    handover,
+    operationId: artifact.operationId,
+    label: call.label ?? "result",
+    note,
+  });
+  return { kind: "completed", artifact, modelText: text, rowsShown };
 }
 
 // ============================================================================
@@ -2729,6 +3036,11 @@ function describeIssue(issue: z.core.$ZodIssue, where: string, input: unknown): 
       example does it, the citable-id list does it — and a closed set is its cheapest case:
       the permitted values are in the schema, already in hand at the point of refusal.
     */
+  // The bare code, "too big", names no size that would have worked.
+  if (issue.code === "too_big") {
+    const unit = issue.origin === "array" ? " entries" : issue.origin === "string" ? " characters" : "";
+    return `${where}: at most ${issue.maximum}${unit}`;
+  }
   if (issue.code === "invalid_value") return `${where}: expected one of ${issue.values.join(", ")}`;
   /*
       A custom issue carries its sentence, because a declared field's rule is written as one: a curated reading's or a
@@ -2766,60 +3078,6 @@ function describeIssue(issue: z.core.$ZodIssue, where: string, input: unknown): 
 function composedSqlOutcome(error: unknown): AgentToolOutcome {
   if (error instanceof AgentComposedSqlError) return unavailable("INVALID_TOOL_INPUT", error.reasonCode);
   throw error;
-}
-
-/**
- * The catalog inspection. Per planning decision P1 this IS the canonical bounded
- * read — the server composes the statement, so no fourth operation descriptor is
- * needed and the reach is audited exactly like every other one.
- *
- * The engines answer differently, and the difference is real rather than
- * cosmetic: one engine returns a structured column inventory from `information_schema`, while an embedded engine
- * returns each object's own DDL text from its schema table, because the guard refuses the `pragma_*` table-valued
- * functions that would give it a structured column list (see `composed-sql.ts`).
- */
-export async function inspectSchemaTool(
-  context: AgentToolContext,
-  input: { readonly kind?: AgentCatalogKind; readonly schema?: string; readonly table?: string },
-): Promise<AgentToolOutcome> {
-  return readCatalog(context, catalogSelectorSchema, input, false);
-}
-
-/**
- * The same catalog read, taken by the SERVER while it establishes a run's context.
- *
- * Two things separate it from the tool above and nothing else does: it accepts the
- * `statistics` kind the model is not offered, and it is marked as a grounding read so
- * the mode gate admits it in planning mode — where the model still has no tools and
- * still sends nothing. Everything that makes the call safe is the same code path.
- *
- * A named function rather than a flag threaded through `inspectSchemaTool`, because
- * the model's tool dispatch calls that one by name: an option there could be set by a
- * future caller wiring the dispatch through, and this cannot be reached from it at
- * all.
- */
-export async function readCatalogForGrounding(
-  context: AgentToolContext,
-  input: { readonly kind?: AgentCatalogKind; readonly schema?: string; readonly table?: string },
-): Promise<AgentToolOutcome> {
-  return readCatalog(context, groundingSelectorSchema, input, true);
-}
-
-/**
- * The provider object read overran the time this call was granted.
- *
- * A sentinel rather than a refusal code, for the same reason `AgentCuratedReadError`
- * is one: `executeAuditedOperation` owns the invoke callback's result type and there
- * is no seam for a second outcome. It is raised INSIDE the callback, propagates
- * through the audited pipeline untouched — it is not a `DatabaseError`, so the phase
- * gate rethrows it rather than offering the model a repair — and is caught by the one
- * function below.
- */
-class AgentSchemaReadTimeout extends Error {
-  constructor(readonly grantedMs: number) {
-    super(`the provider object read did not answer within ${grantedMs}ms`);
-    this.name = "AgentSchemaReadTimeout";
-  }
 }
 
 /**
@@ -2913,9 +3171,8 @@ function groundingStatementsUnderExecutionProfile(context: AgentToolContext): bo
  * than a measure of its traffic: inside that one statement the walk issues a
  * `listContainers` per container level, a `countObjects` per container and a `listObjects`
  * per container-and-kind pair, up to the pair bound below. It is charged and audited
- * exactly like the other two, under the same `db.schema.read` descriptor: it is a schema read, an operator
- * denying that descriptor means to deny this too, and a second canonical descriptor for
- * the same fact would let the two be governed apart by accident. Its fingerprint source
+ * exactly like the other two, under the same `db.schema.read` descriptor: it is a schema read, and a second
+ * canonical descriptor for the same fact would let the two be governed apart by accident. Its fingerprint source
  * differs from the schema read's, so the repair ledger does not read the two as one
  * attempt.
  *
@@ -2994,6 +3251,7 @@ export async function readObjectInventoryForGrounding(context: AgentToolContext)
             declared,
             { scrub, ownWords: engine.grants.ownWords, route: OBJECT_INVENTORY_ROUTE },
             unreadPartRule(answers, raised, scrub),
+            context.chosen?.containers,
           );
           inventory = walked.inventory;
           defaultContainer = walked.defaultContainer;
@@ -3074,394 +3332,6 @@ async function groundingTreeTarget(
 }
 
 /**
- * The walk itself: every container, every kind the object surface enumerates, under both bounds.
- *
- * `declared` is `enumerableKinds()` and never `declaredKinds()`: a kind only the Keys panel
- * enumerates is declared so its Source tab and edit resolve, and walking it would put one entry per
- * key in the capture and in plan mode's prompt (#1089 3.4, E13).
- *
- * Written as one flat pair loop for the reason the route states: two nested loops need a
- * label to leave both, and a check in the outer one re-enters for every later container.
- * The counts are taken first because they decide which pairs are worth listing at all.
- *
- * A kind whose COUNT was refused is still listed. A refusal to count is not a refusal to
- * list, because on more than one engine the count is an aggregate over a catalog the listing
- * does not need, and skipping it would drop objects the engine would have named, which is the
- * absence this epic exists to prevent. A kind the engine counted as zero is skipped,
- * because that IS the engine's answer and listing it would cost a round trip to be told
- * the same thing.
- *
- * THE ONE EXCEPTION is a kind that declares `countIsListing` (`kindCountIsListing()`, #1089 4.7):
- * its count and its listing are one read, so a refused count IS a refused listing, and listing it
- * anyway would only meet the same refusal. For such a kind the walk
- * sends no listing and carries the provider's sentence as the kind's `unavailable`, which
- * `inventoryNotes` in `context-snapshot.ts` tells the run; a kind that declares nothing is listed
- * exactly as before.
- *
- * A read below the top-level listing that the package raised a failure of one part for (`part`, the rule
- * `unreadPartRule` states) costs that part, recorded in `unreadParts`: a failed count costs its container, which is
- * not listed, since the count is the package's one answer about it; a failed listing costs that kind in that
- * container; a failed bulk description costs the folder's columns and indexes, and its objects are kept by the names
- * the listing answered. Where no read answered what the inventory holds (a listing, or a count the walk keeps without a
- * listing: a kind counted as none, or one whose names are withheld), the walk throws Studio's answer of the first
- * failure, so a reading of nothing fails as it always did. Any other failure ends the walk.
- */
-async function walkObjectInventory(
-  tree: GrantedObjectTree,
-  capabilities: AgentEngineCapabilities,
-  declared: readonly ObjectKindView[],
-  words: ProviderWords,
-  part: PartFailure,
-): Promise<{ readonly inventory: AgentInventory; readonly defaultContainer?: readonly string[] }> {
-  // The walk's first read, where the engine declares a container level (U189): a provider whose inventory is
-  // configuration the connection lacks lists no container and says why on that top-level listing, and that empty
-  // answer is no answer about what the engine holds. Every kind then carries the provider's sentence as
-  // `unavailable`, the note a refused kind already has, and `context-snapshot.ts` says nothing was listed.
-  const top = await topLevelListing(tree, capabilities);
-  const needs = top.needsConfiguration;
-  if (needs !== undefined) {
-    return {
-      inventory: {
-        objects: [],
-        kinds: declared.map((spec) =>
-          inventoryKind(spec, capabilities, { unavailable: providerSentence(words, needs) }),
-        ),
-      },
-    };
-  }
-
-  // A provider that declares a session-default walk scope is read in its session-default container and the ones it
-  // names; the rest are counted, and a parent the scope reads nothing below whose listing failed is named, so the
-  // inventory can say what it did not read.
-  const unread: UnreadParts = { part, named: [], notNamed: 0 };
-  const grounding = await enumerateGroundingContainers(tree, capabilities, unread, top.containers);
-  const { unlistedParents, unlistedParentsNotNamed } = grounding;
-  const scoped = scopeGroundingContainers(grounding.enumeration, capabilities.agentWalkScope, grounding.parentDefault);
-  const enumeration = scoped.enumeration;
-  const { containers, defaultContainer } = enumeration;
-  // A container that names its kinds is walked for those alone: asking it for another would meet the
-  // provider's refusal of a request the model does not state.
-  const kindsOf = kindsByContainer(enumeration);
-  const sampledFrom = new Map<string, string>();
-  /** The provider's sentence for each `countIsListing` kind whose count was refused, never listed. */
-  const unavailable = new Map<string, string>();
-  /** What each kind whose names are withheld counted, summed over the containers read; none of it is listed. */
-  const withheld = new Map<string, number>();
-  /** The kinds whose names are withheld that some container read answered no count for. */
-  const withheldUncounted = new Set<string>();
-  const objects: AgentInventoryObject[] = [];
-  let truncated: AgentInventory["truncated"];
-  // The deepest level's words, because the scope keeps or skips containers at that level, and an unread part of a
-  // container is named by them.
-  const level = capabilities.containerLevels?.[containerDepth(capabilities) - 1];
-  const at = (container: readonly string[]): AgentUnreadPartAddress =>
-    level === undefined ? {} : { container: container.join("."), containerLabel: level.label };
-  /**
-   * Whether some read answered what the inventory holds: a listing, or a count the walk takes as the answer without
-   * listing, a kind counted as none or one whose names are withheld. A count of a kind that is then listed holds
-   * nothing of its own where that listing fails.
-   */
-  let answered = false;
-
-  let pairs = 0;
-  for (const container of containers) {
-    let counts: Awaited<ReturnType<GrantedObjectTree["countObjects"]>>;
-    try {
-      // oxlint-disable-next-line no-await-in-loop -- the walk reads in order and stops reading when its grant ends, so the loop's order is the behaviour.
-      counts = await tree.countObjects(container);
-    } catch (error) {
-      recordUnreadPart(unread, error, { read: "count", ...at(container) });
-      continue;
-    }
-    for (const spec of applicableKinds(declared, kindsOf.get(JSON.stringify(container)))) {
-      const count = Object.hasOwn(counts, spec.id) ? counts[spec.id] : undefined;
-      if (count !== undefined && !isCountUnavailable(count) && count.count === 0) {
-        answered = true;
-        continue;
-      }
-      // A kind whose names are withheld is counted and never listed, so no name of it reaches a model.
-      if (kindNamesWithheld(spec)) {
-        if (count === undefined) withheldUncounted.add(spec.id);
-        else if (isCountUnavailable(count)) unavailable.set(spec.id, providerSentence(words, count.unavailable));
-        else {
-          answered = true;
-          withheld.set(spec.id, (withheld.get(spec.id) ?? 0) + count.count);
-          if (isCountSampled(count)) sampledFrom.set(spec.id, providerSentence(words, count.sampledFrom));
-        }
-        continue;
-      }
-      // The exception the docblock names: the refusal this count met is the refusal the listing
-      // would meet, so no listing is sent and the sentence travels on the kind (#1089 4.7).
-      if (count !== undefined && isCountUnavailable(count) && kindCountIsListing(capabilities, spec.id)) {
-        unavailable.set(spec.id, providerSentence(words, count.unavailable));
-        continue;
-      }
-      if (count !== undefined && isCountSampled(count)) {
-        sampledFrom.set(spec.id, providerSentence(words, count.sampledFrom));
-      }
-      if (pairs >= INVENTORY_PAIR_LIMIT) {
-        truncated = { limit: INVENTORY_PAIR_LIMIT, reason: PAIR_TRUNCATION_REASON };
-        break;
-      }
-      pairs += 1;
-      let answer: readonly DatabaseObject[];
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- the walk reads in order and stops reading when its grant ends, so the loop's order is the behaviour.
-        answer = await tree.listObjects(container, spec.id);
-      } catch (error) {
-        recordUnreadPart(unread, error, { read: "list", ...at(container), kind: spec.id });
-        continue;
-      }
-      answered = true;
-      const listed: DatabaseObject[] = [];
-      for (const object of answer) {
-        if (objects.length + listed.length >= INVENTORY_LIMIT) {
-          // Overwrites a pair-limit reason where both bit, the same way the route resolves
-          // it: the object limit is the one a reader can see reflected in what they hold.
-          truncated = { limit: INVENTORY_LIMIT, reason: INVENTORY_TRUNCATION_REASON };
-          break;
-        }
-        listed.push(object);
-      }
-
-      // One bulk read for the whole folder, bounded by what is left of the object budget, and
-      // only where the folder held something: describing a pair that named nothing would buy a
-      // round trip for an empty answer.
-      let details: readonly ObjectDetail[] = [];
-      if (listed.length > 0) {
-        let batch: Awaited<ReturnType<GrantedObjectTree["describeObjects"]>> | undefined;
-        try {
-          // oxlint-disable-next-line no-await-in-loop -- the walk reads in order and stops reading when its grant ends, so the loop's order is the behaviour.
-          batch = await tree.describeObjects(container, spec.id, listed.length);
-        } catch (error) {
-          // The names the listing answered are kept, with no detail, as a folder the provider bounded before it
-          // reached them is: the part records that their columns and indexes were not read.
-          recordUnreadPart(unread, error, { read: "describeMany", ...at(container), kind: spec.id });
-        }
-        if (batch !== undefined) {
-          details = batch.details;
-          // The provider's own bound in the provider's own words. Reported even when the listing
-          // fitted, because a complete list of objects whose columns were cut is still an
-          // incomplete reading, and a model told otherwise reads a missing column as an absent one.
-          if (batch.truncated !== undefined) {
-            truncated = { limit: batch.truncated.limit, reason: providerSentence(words, batch.truncated.reason) };
-          }
-        }
-      }
-      const byPath = new Map(details.map((detail) => [pathKey(detail.path), detail]));
-      for (const object of listed) {
-        const detail = byPath.get(pathKey(object.path));
-        objects.push({
-          path: object.path,
-          name: object.name,
-          kind: object.kind,
-          // Empty rather than absent where the folder answered no detail for this object, which
-          // is a true reading on both of its arms: a kind that has no columns at all, and a
-          // bulk read the provider bounded before it reached this object. Neither may be shown
-          // to a model as a column list that was read and found empty, which is why `truncated`
-          // above travels with the inventory.
-          // A column the engine only inferred from sampled data is named by the data, so it never enters the
-          // inventory a model is grounded on.
-          columns: machineColumns(detail?.columns ?? []),
-          // A refused index read carries the provider's sentence, read under the record's grant of its words like every
-          // other provider sentence here (`providerSentence`).
-          indexes: isIndexesUnavailable(detail?.indexes)
-            ? { unavailable: providerSentence(words, detail.indexes.unavailable) }
-            : (detail?.indexes ?? []),
-          foreignKeys: detail?.foreignKeys ?? [],
-          // `rowCount` and `sizeBytes` are deliberately NOT carried, and the reason is the
-          // fingerprint: a snapshot's identity is over the schema, so a row estimate on it
-          // would change identity every time somebody inserted a row, and a resumed run
-          // could no longer tell whether it was looking at the schema its earlier claims
-          // were made about. Each engine means something different by the number anyway.
-          // The ranges a grant reads are NOT carried either, since a piece may name a key (E13): only
-          // the mark that they do not cover the object, so plan mode does not draft a read of all of it.
-          ...(object.readRanges === undefined ? {} : { partlyReadable: true }),
-        });
-      }
-      if (truncated !== undefined) break;
-    }
-    if (truncated !== undefined) break;
-  }
-  // A walk whose every read failed read nothing: it fails as the reading it was, in the first failure's sentence.
-  if (unread.first !== undefined && !answered) throw unread.first.answer;
-
-  const kinds = declared.map((spec) =>
-    inventoryKind(spec, capabilities, {
-      ...(sampledFrom.has(spec.id) ? { sampledFrom: sampledFrom.get(spec.id) } : {}),
-      ...(unavailable.has(spec.id) ? { unavailable: unavailable.get(spec.id) } : {}),
-      ...(withheld.has(spec.id) ? { withheldCount: withheld.get(spec.id) } : {}),
-      ...(withheldUncounted.has(spec.id) ? { withheldUncounted: true as const } : {}),
-    }),
-  );
-
-  const inventory: AgentInventory = {
-    objects,
-    kinds,
-    ...(truncated === undefined ? {} : { truncated }),
-    ...((scoped.unread > 0 || unlistedParents.length > 0) && level !== undefined
-      ? {
-          unreadContainers: {
-            count: scoped.unread,
-            label: level.label,
-            labelPlural: level.labelPlural,
-            read: containers.map((path) => path.join(".")),
-            ...(unlistedParents.length === 0 ? {} : { unlistedParents }),
-            ...(unlistedParentsNotNamed === undefined ? {} : { unlistedParentsNotNamed }),
-          },
-        }
-      : {}),
-    ...(unread.named.length === 0 ? {} : { unreadParts: unread.named }),
-    ...(unread.notNamed === 0 ? {} : { unreadPartsNotNamed: unread.notNamed }),
-  };
-  return defaultContainer === undefined ? { inventory } : { inventory, defaultContainer };
-}
-
-/** What the inventory records of a declared kind: its declaration, what the walk read of it, and the derived mark. */
-function inventoryKind(
-  spec: ObjectKindView,
-  capabilities: AgentEngineCapabilities,
-  read: Omit<AgentInventoryKind, "id" | "role" | "label" | "labelPlural" | "derivedGroupings">,
-): AgentInventoryKind {
-  return {
-    id: spec.id,
-    role: spec.role,
-    label: spec.label,
-    labelPlural: spec.labelPlural,
-    ...read,
-    // The refusal `tablesAreDerivedGroupings` carries is about the rows of the inventory,
-    // which are the relation kinds: a function library is a named object and a key pattern
-    // is not, and both are declared by the one provider that sets the flag.
-    ...(capabilities.tablesAreDerivedGroupings === true && spec.role === "relation" ? { derivedGroupings: true } : {}),
-  };
-}
-
-/**
- * Every container the inventory covers, derived from the declared depth, and the SESSION
- * DEFAULT among them.
- *
- * `containerDepth()` decides, never `containerLevels.length`, and a zero-level engine has
- * exactly one container: the empty path, which is trivially the session's as well.
- *
- * The default is read off this walk and carried out of it because the join downstream ties
- * without it (#789). A bare `orders` in the flat reading answers two databases on any
- * server holding `app` beside `app_test` (measured on one shipped engine), and the object side of the join walks both
- * while the flat side is a reading of ONE. `sessionDefaultContainer` is the shared rule for
- * which container that is, taken at the DEEPEST level only under ruling 5a2, and `enumerationOf`
- * reads it, with each container's kinds, off that level. This walk calls it rather than
- * `enumerateContainers` for one reason: the depth here comes from the capabilities the RUN
- * CONTEXT holds, not from `provider.getCapabilities()`.
- *
- * `parentDefault` is the default the level above the deepest marks, read by the same rule, for a walk scope that
- * declares `whenNoDefault`; it is absent on an engine of one level.
- *
- * A parent whose listing the package failed by the rule `unreadPartRule` states costs the containers below it, and
- * the walk goes on with the other parents, because a configured catalog the engine cannot load, or one too large for
- * the provider to walk, would otherwise leave every run on the connection with no inventory. Under a walk scope, a
- * parent the scope reads nothing below (`scopeReadsUnder`) is carried in `unlistedParents` with Studio's answer of the
- * failure, since the walk would never have read it; any other is an unread part (`unread`). Past the first
- * `UNLISTED_PARENTS_NAMED_MAX` unlisted parents, in walk order, the rest are counted in `unlistedParentsNotNamed` and
- * not named, and every parent is still asked. Any other failure ends the walk, and a walk whose listings all answer is
- * unchanged.
- */
-async function enumerateGroundingContainers(
-  tree: GrantedObjectTree,
-  capabilities: AgentEngineCapabilities,
-  unread: UnreadParts,
-  topLevel: readonly Container[],
-): Promise<{
-  readonly enumeration: ContainerEnumeration;
-  readonly parentDefault?: readonly string[];
-  readonly unlistedParents: readonly AgentUnlistedParent[];
-  readonly unlistedParentsNotNamed?: AgentUnlistedParentsNotNamed;
-}> {
-  const depth = containerDepth(capabilities);
-  if (depth === 0) return { enumeration: { containers: [[]], defaultContainer: [] }, unlistedParents: [] };
-  const levels = capabilities.containerLevels ?? [];
-
-  let level = topLevel;
-  let parentDefault: readonly string[] | undefined;
-  const unlistedParents: AgentUnlistedParent[] = [];
-  let unlistedParentsNotNamed: AgentUnlistedParentsNotNamed | undefined;
-  for (let below = 1; below < depth; below += 1) {
-    parentDefault = sessionDefaultContainer(level);
-    const { label, labelPlural } = levels[below - 1];
-    const next: Container[] = [];
-    for (const parent of level) {
-      try {
-        // oxlint-disable-next-line no-await-in-loop -- the walk reads in order and stops reading when its grant ends, so the loop's order is the behaviour.
-        next.push(...(await tree.containers(parent.path)).containers);
-      } catch (error) {
-        if (scopeReadsUnder(capabilities.agentWalkScope, parent)) {
-          recordUnreadPart(unread, error, {
-            read: "containers",
-            container: parent.path.join("."),
-            containerLabel: label,
-          });
-          continue;
-        }
-        const { reason } = unread.part(error);
-        if (unlistedParents.length < UNLISTED_PARENTS_NAMED_MAX) {
-          unlistedParents.push({ path: parent.path.join("."), label, reason });
-        } else {
-          unlistedParentsNotNamed = { count: (unlistedParentsNotNamed?.count ?? 0) + 1, label, labelPlural };
-        }
-      }
-    }
-    level = next;
-  }
-
-  const enumeration = enumerationOf(level);
-  return {
-    enumeration,
-    ...(parentDefault === undefined ? {} : { parentDefault }),
-    unlistedParents,
-    ...(unlistedParentsNotNamed === undefined ? {} : { unlistedParentsNotNamed }),
-  };
-}
-
-/**
- * How much of a provider's sentence for a parent it could not list reaches the inventory, in code points: the 200
- * the capability probe allows untrusted text in a message, since this sentence is read inside every packing of the
- * inventory and recorded with the snapshot.
- */
-const UNLISTED_REASON_MAX_CHARS = 200;
-
-/**
- * How many of the parents it could not list the walk names, each with the provider's sentence; the rest are counted.
- * Each note is read inside every packing of the inventory, and beside the parent's own name it is at most about 470
- * characters, the sentence cut and its quoting bounded by `unlistedReason`, so this many of them stay well inside
- * `AGENT_CONTEXT_PACK_MAX_CHARS` and leave the packing room for its rows however many configured catalogs cannot load.
- * The inventory route names as many unlisted containers in a refusal before it counts the rest (`UNLISTED_ECHO_LIMIT`).
- */
-const UNLISTED_PARENTS_NAMED_MAX = 5;
-
-/**
- * How many of the reads it could not make the walk names (`AgentInventory.unreadParts`), each with its reason; the rest
- * are counted. Each is read inside every packing of the inventory beside the unlisted parents, and a note of one is at
- * most about 470 characters, its reason cut and quoted as an unlisted parent's is, so this many beside the parents'
- * notes stay inside `AGENT_CONTEXT_PACK_MAX_CHARS` and leave the packing room for its rows however many reads fail.
- */
-const UNREAD_PARTS_NAMED_MAX = 3;
-
-/** A read of the walk below its top-level listing that failed one part: Studio's answer of it and the reason carried. */
-interface FailedPart {
-  readonly answer: unknown;
-  readonly reason: string;
-}
-
-/** The failed part of a value one of the walk's reads raised (`unreadPartRule`), or a throw that ends the walk. */
-type PartFailure = (error: unknown) => FailedPart;
-
-/** What the walk could not read: the parts it names, the count past them, and the first failure, which it ends with. */
-interface UnreadParts {
-  readonly part: PartFailure;
-  readonly named: AgentUnreadPart[];
-  notNamed: number;
-  first?: FailedPart;
-}
-
-/**
  * The rule that tells one part's failure from one that ends the walk, for a value `error` a read of the walk raised.
  * It is one part's where all three hold: the package's own tree function raised it (`raised`); it is the package's
  * failure and not Studio's own (`isPackageFailure`), so a refusal of the run's read allowance or of core's socket egress
@@ -3485,64 +3355,15 @@ function unreadPartRule(
   };
 }
 
-/** Records in `unread` the read `where` names as one the walk could not make, or throws `error` on (`PartFailure`). */
-function recordUnreadPart(
-  unread: UnreadParts,
-  error: unknown,
-  where: Omit<AgentUnreadPartRead, "reason"> & AgentUnreadPartAddress,
-): void {
-  const failed = unread.part(error);
-  unread.first ??= failed;
-  if (unread.named.length < UNREAD_PARTS_NAMED_MAX) unread.named.push({ ...where, reason: failed.reason });
-  else unread.notNamed += 1;
-}
-
-/**
- * A provider's sentence as `AgentUnlistedParent.reason` carries it: on one line, so it cannot read as a line of the
- * inventory, and cut at `UNLISTED_REASON_MAX_CHARS` code points with the cut marked, so no surrogate pair is split.
- * A control character is read as a space and a lone surrogate as U+FFFD, because the note quotes the sentence as JSON,
- * which writes either as six characters: so quoted, a sentence at the cut stays near its own length.
- */
-function unlistedReason(message: string): string {
-  const line = message
-    .toWellFormed()
-    .replace(/[\s\p{Cc}]+/gu, " ")
-    .trim();
-  let end = 0;
-  let count = 0;
-  for (const point of line) {
-    if (count === UNLISTED_REASON_MAX_CHARS) return `${line.slice(0, end)}...`;
-    end += point.length;
-    count += 1;
-  }
-  return line;
-}
-
 /** The route the grounding walk's reads that fail after the walk stopped waiting are logged under. */
 const OBJECT_INVENTORY_ROUTE = "agent/object-inventory";
 
 /**
- * An engine with no container level reads no top-level listing: its one container is the empty path, which
- * `enumerateGroundingContainers` answers without a read, so the walk has no listing to read the question on.
- */
-const NO_TOP_LEVEL: TreeContainersAnswer = Object.freeze({ containers: Object.freeze([]) });
-
-/**
- * The walk's first read: the top-level container listing, which carries the provider's reason where its inventory
- * needs configuration the session lacks, and whose containers are the walk's first level. None at depth 0.
- */
-function topLevelListing(
-  tree: GrantedObjectTree,
-  capabilities: AgentEngineCapabilities,
-): Promise<TreeContainersAnswer> {
-  return containerDepth(capabilities) === 0 ? Promise.resolve(NO_TOP_LEVEL) : tree.containers();
-}
-
-/**
  * One server-composed statement, taken as part of a run's grounding.
  *
- * The narrow companion to `readCatalogForGrounding`, for the one composed statement
- * that is not a catalog KIND: an embedded engine's statistics table availability probe, which has
+ * The narrow companion to `readCatalogForGrounding`, for the two composed statements
+ * that are not a catalog KIND: the reading of column values (`column-values.ts`), whose rows go to the
+ * server and which states its limits, and an embedded engine's statistics table availability probe, which has
  * to be its own statement because that engine resolves table names at prepare time (see
  * `composeStatisticsAvailabilityProbe`). The caller composes it — this layer neither
  * accepts nor builds SQL from anything a model wrote — and the statement guard,
@@ -3551,12 +3372,14 @@ function topLevelListing(
 export async function readStatementForGrounding(
   context: AgentToolContext,
   request: { readonly sql: string; readonly label: string },
+  resultLimits?: AgentResultLimits,
 ): Promise<AgentToolOutcome> {
   return executeAgentOperation(context, {
     operationId: "sql.query.read",
     sql: request.sql,
     label: request.label,
     grounding: true,
+    ...(resultLimits === undefined ? {} : { resultLimits }),
   });
 }
 
@@ -3603,8 +3426,8 @@ export async function readStatisticsForGrounding(
   }
   const sql =
     statement === "availability" ? availabilityProbe(dialect) : composeCatalogRead(dialect, { kind: "statistics" });
-  // The estimates are the dialect's catalog read, so they carry the admission `readCatalog` gives that read; the probe
-  // is validated plain, as `readStatementForGrounding` sends it. Supplied: `readSchemaStatistics` asks only where the
+  // The estimates are the dialect's catalog read, so they carry the admission `readCatalogForGrounding` gives that read;
+  // the probe is validated plain, as `readStatementForGrounding` sends it. Supplied: `readSchemaStatistics` asks only where the
   // composer serves this dialect.
   const admission = statement === "estimates" ? catalogReadAdmission(dialect, sql) : {};
   // A provider package's engine sends it on its read-only metadata session (`sendPackageStatistics`), the session its
@@ -3716,13 +3539,32 @@ function catalogReadAdmission(type: string, sql: string): { readonly composed?: 
   return servedEngineRecord(type).grants.catalogReadCommandShaped ? { composed: admitComposedStatement(sql) } : {};
 }
 
-async function readCatalog(
+/**
+ * The catalog read, taken by the SERVER while it establishes a run's context.
+ *
+ * Per planning decision P1 this IS the canonical bounded read: the server composes the
+ * statement, so no fourth operation descriptor is needed and the reach is audited exactly
+ * like every other one. It is marked as a grounding read, so the mode gate admits it in
+ * planning mode, where the model has no tools and sends nothing. No tool of a run calls it.
+ *
+ * The engines answer differently, and the difference is real rather than cosmetic: one
+ * engine returns a structured column inventory from `information_schema`, while an embedded
+ * engine returns each object's own DDL text from its schema table, because the guard refuses
+ * the `pragma_*` table-valued functions that would give it a structured column list (see
+ * `composed-sql.ts`).
+ *
+ * An empty answer is a completed read: it is the honest state of a database with no tables,
+ * and the drive says so in its opening note.
+ *
+ * `resultLimits` is named by the caller, because `grounding` alone does not decide it: the inventory's reads answer the
+ * server and state their limits, and the statistics read's answer goes into a plan run's prompt and names none.
+ */
+export async function readCatalogForGrounding(
   context: AgentToolContext,
-  selectorSchema: z.ZodType<{ kind?: AgentCatalogKind; schema?: string; table?: string }>,
   input: { readonly kind?: AgentCatalogKind; readonly schema?: string; readonly table?: string },
-  grounding: boolean,
+  resultLimits?: AgentResultLimits,
 ): Promise<AgentToolOutcome> {
-  const parsed = parseToolInput(selectorSchema, input);
+  const parsed = parseToolInput(groundingSelectorSchema, input);
   if (!parsed.ok) return unavailable("INVALID_TOOL_INPUT", parsed.problems);
   const selector = normalizeSelector(parsed.value);
   const type = context.connection.type;
@@ -3738,7 +3580,8 @@ async function readCatalog(
   const request: AgentOperationRequest = {
     operationId: "sql.query.read",
     sql,
-    grounding,
+    grounding: true,
+    ...(resultLimits === undefined ? {} : { resultLimits }),
     label: CATALOG_LABELS[selector.kind ?? "columns"],
     ...(mapRows === undefined ? {} : { mapRows }),
     // Minted right after composing, where Studio grants the overlay's claim that its catalog statement is a command
@@ -3793,58 +3636,49 @@ async function readCatalog(
       outcome = await executeAgentOperation(context, { ...request, sql: fallback, composed: undefined });
     }
   }
-  /*
-    A catalog read that matched NO OBJECT is a refusal, not a result.
-
-    Measured, and it is the server answering wrongly rather than the model asking wrongly.
-    This repository's own `query-optimization` eval objective is "Why is the employee listing
-    query slow?" — and there is no `employee_listing` object in the sample, because "employee
-    listing" names a QUERY. Models called `inspect_schema` for it, the composed schema table
-    read matched nothing, and this function returned a COMPLETED step with `rowCount: 0` and a
-    citable correlation id. The model then cited it, as it should be able to cite anything the
-    server called a success, and `restsOnlyOnEmptyResults` scored the run `empty-evidence`.
-    Three families produced character-identical ledgers doing exactly this: `gemma4:26b`,
-    two models measured during evaluation.
-
-    `profile_table` has had the right behaviour all along — it refuses a table the inventory
-    does not list (`TABLE_NOT_INVENTORIED`) — and this is the same refusal for the same reason.
-
-    What this deliberately does NOT refuse is an empty RESULT. `run_read_query` returning no
-    rows has established something about the data, and this workflow family has a whole eval
-    file about not treating that as a failure. The distinction is between a question about the
-    data, which zero rows answers, and a question about the CATALOG, which zero objects does
-    not: nothing was inspected, so there is nothing to cite.
-
-    Only the model's own calls. A grounding read is the server asking, and an empty answer
-    there is the honest state of a database with no tables — the drive reads that itself and
-    says so in the opening note rather than being refused.
-  */
-  if (!grounding && outcome.kind === "completed" && outcome.artifact.summary.rowCount === 0) {
-    /*
-      Which empty answer this is, because the two mean opposite things.
-
-      Zero rows from a COLUMN read means the object was not found — the case above. Zero rows
-      from an index or relation read means the objects were found and carry none, which is an
-      ANSWER to an optimization question rather than a failure of one. Telling a run "there is
-      no object of that name" when it asked which indexes exist is false, and it sends the
-      model hunting a misspelling it did not make.
-
-      That is not a corner. `query-optimization`'s first rule ORDERS an index read, the sample
-      database declares no `CREATE INDEX` anywhere, so the call returns zero rows every time:
-      it is the opening turn of 79 of the 133 optimization runs measured, answered with a
-      false sentence whose own advice cannot help, because the inventory it points at lists no
-      indexes either. Since sampling went deterministic the dead opening became a dead
-      certainty — `qwen3:8b` opened this way in 10 of 10 runs and lost all ten.
-
-      Both stay refusals rather than becoming citable empty artifacts: that is the
-      `empty-evidence` regression this function's docblock records, and nothing here reopens
-      it. What changes is that the sentence is true.
-    */
-    const kind = (parsed.value as { kind?: string }).kind;
-    if (kind === "indexes" || kind === "relations") return unavailable("CATALOG_INVENTORY_EMPTY", kind);
-    return unavailable("CATALOG_MATCHED_NOTHING");
-  }
   return outcome;
+}
+
+/** The refusal of a statement that names, among `names`, a table the question does not cover, or null. */
+function outsideRefusal(
+  { chosen, capabilities }: AgentToolContext,
+  names: () => readonly (readonly string[])[],
+  snapshot: AgentContextSnapshot | null,
+): AgentToolUnavailable | null {
+  if (chosen === undefined) return null;
+  const addresses = snapshot === null ? [] : addressableObjects(snapshot).map(addressSegments);
+  const tables = addresses.flatMap((address) => address.slice(-1));
+  const outside = outsideChosen(names(), chosen, containerDepth(capabilities), tables);
+  if (outside === null) return null;
+  const sentence = outsideSentence(outside, chosen, capabilities.containerLevels ?? [], (name) =>
+    coveredTable(name, addresses)?.join("."),
+  );
+  return unavailable("STATEMENT_OUTSIDE_CHOSEN", sentence);
+}
+
+/**
+ * The tables a statement names. SQL, whose adapter admits nothing itself (`admit`), is read by its own reader. Of a
+ * declared language they are the names its inventory does not list, each one text that is read at its dots; a
+ * question in one that states no inventory check has no choice (`questionLimitOf`).
+ */
+function namesOf(
+  { admit, planDraftIdentifiers }: AgentLanguageServerAdapter,
+  statement: string,
+  snapshot: AgentContextSnapshot | null,
+): readonly (readonly string[])[] {
+  if (admit === null) return readStatementNames(statement);
+  const identifiers = planDraftIdentifiers?.(statement, snapshot);
+  return identifiers?.kind === "checked" ? identifiers.unknownTables.map((name) => [name]) : [];
+}
+
+/** `snapshot` as the inventory of an unlimited question where the choice covers every container that is listed. */
+function asWhole(
+  snapshot: AgentContextSnapshot | null,
+  chosen: AgentToolContext["chosen"],
+): AgentContextSnapshot | null {
+  if (snapshot === null || chosen?.others?.length !== 0 || chosen.othersNotNamed !== undefined) return snapshot;
+  const { onlyIn: _everything, ...whole } = snapshot;
+  return whole;
 }
 
 /**
@@ -3873,10 +3707,13 @@ export async function runReadQueryTool(
   // shape advice (no `admit`), which the golden snapshot holds.
   const refusal = server.admit?.(statement) ?? null;
   if (refusal !== null) return unavailable("STATEMENT_NOT_ADMITTED", refusal.message);
+  const checked = asWhole(snapshot, context.chosen);
+  const uncovered = outsideRefusal(context, () => namesOf(server, statement, checked), snapshot);
+  if (uncovered !== null) return uncovered;
   // After the reader, so a malformed command meets the reader's sentence first; before the pipeline, because what it
   // catches the engine would answer with an empty result rather than an error. Studio's own sentence (the check failed)
   // is told as Studio's; the package's is its provider's text, scrubbed of the connection's secrets and fenced.
-  const problem = server.inventoryProblem?.(statement, snapshot) ?? null;
+  const problem = server.inventoryProblem?.(statement, checked) ?? null;
   if (problem?.author === "studio") return unavailable("STATEMENT_NOT_ADMITTED", problem.sentence);
   if (problem?.author === "package") {
     const sentence = scrubProviderText(runTextScrub(context), problem.sentence);
@@ -3895,6 +3732,7 @@ export async function runReadQueryTool(
     sql: statement,
     argument,
     label: "read result",
+    inventory: snapshot,
   });
 }
 
@@ -3962,8 +3800,7 @@ interface CuratedReading {
 
 /** What a curated reading's host call answered: its projected rows, or that the session does not offer its panel. */
 type CuratedRows =
-  | { readonly kind: "answered"; readonly rows: Record<string, unknown>[] }
-  | { readonly kind: "not-offered" };
+  { readonly kind: "answered"; readonly rows: Record<string, unknown>[] } | { readonly kind: "not-offered" };
 
 const NOT_OFFERED: CuratedRows = Object.freeze({ kind: "not-offered" });
 
@@ -4374,14 +4211,18 @@ export async function inspectOperationsTool(context: AgentToolContext, input: un
  */
 export async function inspectPlanTool(
   context: AgentToolContext,
-  input: { readonly sql: string },
+  input: unknown,
+  snapshot: AgentContextSnapshot | null = null,
 ): Promise<AgentToolOutcome> {
   const parsed = parseToolInput(REFERENCE_STATEMENT_DEFINITIONS.inspect_plan.inputSchema, input);
   if (!parsed.ok) return unavailable("INVALID_TOOL_INPUT", parsed.problems);
+  const { sql } = parsed.value;
+  const uncovered = outsideRefusal(context, () => readStatementNames(sql), snapshot);
+  if (uncovered !== null) return uncovered;
   const type = context.connection.type;
   let plan: AgentEstimatingExplain;
   try {
-    plan = composeEstimatingExplain(type, parsed.value.sql);
+    plan = composeEstimatingExplain(type, sql);
   } catch (error) {
     return composedSqlOutcome(error);
   }
@@ -4390,6 +4231,7 @@ export async function inspectPlanTool(
     sql: plan.sql,
     mode: plan.mode,
     label: "query plan",
+    inventory: snapshot,
   });
 }
 
@@ -4419,7 +4261,7 @@ function estimatedPlansOf(events: readonly AgentRunEvent[]): ReadonlyMap<string,
   const plans = new Map<string, { stepId: string; sql: string }>();
   for (const event of events) {
     // Every language's plan-estimate operation (`PLAN_ESTIMATE_OPERATIONS`), not one id: the
-    // notion a comparison or the auto-execute gate holds - "the run inspected the plan of a
+    // notion a comparison holds - "the run inspected the plan of a
     // statement" - is about the KIND of artifact, not the language it was asked in.
     if (event.kind !== "tool-completed" || !PLAN_ESTIMATE_OPERATIONS.has(event.artifact.operationId)) continue;
     const sql = sqlByStep.get(event.stepId);
@@ -4436,11 +4278,6 @@ function runPlanReading(
   context: Pick<AgentToolContext, "connection" | "capabilities">,
 ): AgentPlanReading | "unverified" {
   return agentPlanReading(context.connection.type, context.capabilities.explainFormat);
-}
-
-/** The plan the auto-execute gate weighs: `summary`, and whether `reading` is costed, left out where it is unverified. */
-function weighedPlan(reading: AgentPlanReading | "unverified", summary: AgentPlanSummary): AgentAutoExecutePlan {
-  return reading === "unverified" ? { summary } : { costed: reading.costed, summary };
 }
 
 /**
@@ -4477,13 +4314,8 @@ function readPlanSide(
  * a third outcome would have nothing to say: "would this have resolved without the
  * qualifier?" is answered no by an ambiguity just as it is by an absence.
  */
-function inventoriedTable(
-  objects: readonly AgentInventoryObject[],
-  schema: string | undefined,
-  table: string,
-  preferredContainer: readonly string[] | undefined,
-): ResolvedProfileTarget | null {
-  const resolution = resolveProfileTarget(objects, schema, table, preferredContainer);
+function inventoriedTable(names: TableNames, schema: string | undefined, table: string): ResolvedProfileTarget | null {
+  const resolution = resolveProfileTarget(names, schema, table);
   return resolution.kind === "resolved" ? resolution.target : null;
 }
 
@@ -4516,24 +4348,23 @@ export interface AgentProfilePlan {
 }
 
 export type AgentProfilePlanOutcome =
-  | { readonly kind: "planned"; readonly plan: AgentProfilePlan }
-  | AgentToolUnavailable;
+  { readonly kind: "planned"; readonly plan: AgentProfilePlan } | AgentToolUnavailable;
 
-/** Resolves and composes, and reaches nothing. */
+/** What is said of a name that stands in a schema or database the question does not cover, where it does. */
+const uncoveredName = ({ chosen, capabilities }: AgentToolContext, name: readonly string[]): string | undefined =>
+  chosen === undefined ? undefined : uncoveredSentence(name, chosen, containerDepth(capabilities));
+
+/** Resolves against `snapshot`, the inventory of the run, and composes, and reaches nothing. */
 export function planTableProfile(
   context: AgentToolContext,
-  run: Pick<AgentRunRecord, "runId" | "events">,
+  snapshot: AgentContextSnapshot | null,
   input: unknown,
 ): AgentProfilePlanOutcome {
   if (context.mode !== "agent") return unavailable("MODE_HAS_NO_TOOLS");
-  if (run.runId !== context.runId) {
-    throw new Error("agent tool layer: the profile's run record does not belong to this run");
-  }
 
   const parsed = parseToolInput(profileSelectorSchema, input);
   if (!parsed.ok) return unavailable("INVALID_TOOL_INPUT", parsed.problems);
 
-  const snapshot = capturedSnapshot(run.events);
   // What a profile may target is the declared ROLE and nothing else (#789). The statement
   // this composes is `SELECT count(*) ...` over the resolved name, and the inventory a run
   // reads carries the schema's views, sequences and functions beside its tables, so
@@ -4541,10 +4372,11 @@ export function planTableProfile(
   // also refuses a kind whose rows are groupings this server derived, which is the refusal
   // the old flat row menu carried on `tablesAreDerivedGroupings`.
   const profilable = snapshot === null ? [] : addressableObjects(snapshot);
+  const profilableNames = snapshot === null ? null : tableNames(snapshot, profilable);
   const resolution: ProfileTargetResolution =
-    snapshot === null
+    profilableNames === null
       ? { kind: "absent" }
-      : resolveProfileTarget(profilable, parsed.value.schema, parsed.value.table, snapshot.defaultContainer);
+      : resolveProfileTarget(profilableNames, parsed.value.schema, parsed.value.table);
   // Asked BEFORE the three questions below, because none of them is about this failure: the
   // qualifier is not unknown, the object is not un-profilable and the table is not missing.
   // The run read every candidate and cannot say which the caller meant, and the candidates
@@ -4580,19 +4412,25 @@ export function planTableProfile(
       This only asks the second question once the first has failed — would this table have
       resolved unqualified? — and, when it would, says so and gives the name to use.
     */
+    const { schema, table } = parsed.value;
+    const uncovered = uncoveredName(context, schema === undefined ? [table] : [schema, table]);
+    if (snapshot !== null && uncovered !== undefined) return unavailable("TABLE_NOT_INVENTORIED", uncovered);
     const unqualified =
-      snapshot !== null &&
-      inventoriedTable(profilable, undefined, parsed.value.table, snapshot.defaultContainer) !== null;
-    if (unqualified) return unavailable("TABLE_QUALIFIER_UNKNOWN");
+      profilableNames === null ? null : inventoriedTable(profilableNames, undefined, parsed.value.table);
+    if (snapshot !== null && unqualified !== null) {
+      // An inventory that lacks names may lack the table that was asked for, and the call without the schema would
+      // profile another one of its name.
+      return holdsEveryName(snapshot)
+        ? unavailable("TABLE_QUALIFIER_UNKNOWN")
+        : unavailable("TABLE_NOT_INVENTORIED", `it lists ${nameForPrompt(unqualified.entry.name)}`);
+    }
     // The third question, and it is asked over the WHOLE inventory: a name that resolves
     // there and not among the profilable ones is an object this run has been shown and may
     // not profile, which is a different thing to tell a model than "no such table". The
     // engine's own word for the kind travels as the detail, because the kinds are the
     // provider's and this sentence may not enumerate them.
     const listed =
-      snapshot === null
-        ? null
-        : inventoriedTable(snapshot.objects, parsed.value.schema, parsed.value.table, snapshot.defaultContainer);
+      snapshot === null ? null : inventoriedTable(tableNames(snapshot), parsed.value.schema, parsed.value.table);
     if (listed !== null) {
       const kind = (snapshot?.kinds ?? []).find((declared) => declared.id === listed.entry.kind);
       return unavailable("OBJECT_NOT_PROFILABLE", kind === undefined ? undefined : `it is listed under ${kind.label}`);
@@ -4608,6 +4446,7 @@ export function planTableProfile(
 
   const depth = parsed.value.depth ?? "basic";
   const from = parsed.value.fromColumn ?? 0;
+  if (target.entry.columnsUnread === true) return unavailable("TABLE_COLUMNS_UNREAD");
   if (from >= target.entry.columns.length) return unavailable("NO_COLUMNS_AT_OFFSET");
   // Bounded because the composed statement grows with the column count. A wider
   // table is profiled in more than one call, and `fromColumn` is how the model asks
@@ -4655,11 +4494,12 @@ export async function profileTableTool(
   // The inventory-derived finding rides along, so one profile is one complete
   // statement about the table rather than two half-statements.
   const findings = [...profile.findings, ...findUnindexedForeignKeys(table)];
+  const name = context.handover?.resultId ?? outcome.artifact.correlationId;
   return {
     kind: "profiled",
     artifact: outcome.artifact,
     profile: { ...profile, findings },
-    // The correlation id is named because a report has to be able to CITE this:
+    // The result is named because a report has to be able to CITE this:
     // without it the assessment template could profile a table and then be unable
     // to compose a cited claim about it, which its own goal verifier requires.
     // Found by the scenario suite before any model saw it.
@@ -4667,7 +4507,7 @@ export async function profileTableTool(
     // into a sentence the model reads as the server speaking. Found by review on
     // #345: an identifier is exactly as untrusted as a row value.
     modelText: [
-      `Profiled a table: ${profile.rowCount} row(s), columns ${plan.from + 1}-${plan.from + columns.length} at ${depth} depth, ${findings.length} finding(s). ${handoverText(outcome.artifact.correlationId)}`,
+      `Profiled a table: ${profile.rowCount} row(s), columns ${plan.from + 1}-${plan.from + columns.length} at ${depth} depth, ${findings.length} finding(s). ${context.answersInText === true ? resultNameText(name) : handoverText(name)}`,
       plan.remaining === 0
         ? "Every column of that table is covered."
         : `${plan.remaining} further column(s) are NOT covered by this profile; call profile_table again with fromColumn=${plan.from + columns.length} to reach them.`,
@@ -4675,11 +4515,49 @@ export async function profileTableTool(
       fenceUntrustedContent(`table: ${table.name}`, {
         label: "profiled table name",
         operationId: "sql.table.profile",
-        reference: outcome.artifact.correlationId,
+        reference: name,
         relayedBy: runAuthor(context),
       }),
       describeFindings(findings, "sql.table.profile", runAuthor(context)),
     ].join(" "),
+  };
+}
+
+/**
+ * What `search_schema` or `describe_tables` answers, from the inventory this run captured. Nothing is sent, so nothing
+ * is charged and no step is recorded.
+ *
+ * @param inventory What the drive shows the model of its schema; the tools are offered only where it holds an object
+ *   (`offeredTools`).
+ * @param share The most tokens the answer may take.
+ * @param values The values of columns this drive read, which `describe_tables` shows.
+ */
+export function schemaToolAnswer(
+  context: AgentToolContext,
+  inventory: AgentContextSnapshot | null,
+  name: AgentSchemaToolName,
+  input: unknown,
+  share: number,
+  values?: AgentColumnValues,
+): ({ readonly kind: "answered" } & SchemaToolAnswer) | AgentToolUnavailable {
+  if (context.mode !== "agent") return unavailable("MODE_HAS_NO_TOOLS");
+  if (inventory === null) throw new Error(`agent tool layer: ${name} was called in a run that captured no inventory`);
+  const options = {
+    share,
+    relayedBy: runAuthor(context),
+    noun: inventoryNoun(context.labels),
+    uncovered: (asked: string) => uncoveredName(context, [asked]),
+  };
+  if (name === "search_schema") {
+    const parsed = parseToolInput(searchSchemaInput, input);
+    if (!parsed.ok) return unavailable("INVALID_TOOL_INPUT", parsed.problems);
+    return { kind: "answered", ...searchSchema(inventory, parsed.value, options) };
+  }
+  const parsed = parseToolInput(describeTablesInput, input);
+  if (!parsed.ok) return unavailable("INVALID_TOOL_INPUT", parsed.problems);
+  return {
+    kind: "answered",
+    ...describeTables(inventory, parsed.value, { ...options, ...(values === undefined ? {} : { values }) }),
   };
 }
 
@@ -4697,7 +4575,7 @@ export function comparePlansTool(
     throw new Error("agent tool layer: the comparison's run record does not belong to this run");
   }
 
-  const parsed = parseToolInput(planComparisonSchema, input);
+  const parsed = parseToolInput(planComparisonSchema, withCorrelationIds(run.events, input));
   if (!parsed.ok) {
     // The last id-bearing tool to get a worked call. One model failed the shape of this one
     // three times in a single run while also failing `recommend_change` four times -- both
@@ -4767,7 +4645,7 @@ export function recommendChangeTool(
   const parsed = parseToolInput(
     card.inputSchema,
     readUndiscriminatedEvidence(
-      withoutBlankLocators(card.prepare === undefined ? input : card.prepare(input)),
+      withCorrelationIds(run.events, withoutBlankLocators(card.prepare === undefined ? input : card.prepare(input))),
       run.events,
       context.workflowType,
     ),
@@ -4785,7 +4663,7 @@ export function recommendChangeTool(
     // and both now name WHICH citation failed, for the same reason.
     return unavailable(
       "UNVERIFIABLE_EVIDENCE",
-      unverifiableCitation(run.events, [{ evidence: parsed.value.evidence }]),
+      unverifiableCitation(context, run.events, [{ evidence: parsed.value.evidence }]),
     );
   }
   return card.record(run.events, parsed.value, runAuthor(context), runEngine(context));
@@ -4860,7 +4738,7 @@ function citableEvidence(events: readonly AgentRunEvent[]): string | undefined {
     const { correlationId } = event.artifact;
     if (seen.has(correlationId)) continue;
     seen.add(correlationId);
-    ids.unshift(correlationId);
+    ids.unshift(resultNameOf(events, correlationId));
   }
   const snapshot = events.find((event) => event.kind === "context-captured");
   const offer = ids.slice(0, 5);
@@ -5074,6 +4952,7 @@ function readMisfiledEvidence(
  * loop when the id was right all along.
  */
 function unverifiableCitation(
+  { mayQuery, earlierResults = 0 }: AgentToolContext,
   events: readonly AgentRunEvent[],
   claims: readonly { readonly evidence: readonly AgentEvidenceReference[] }[],
 ): string | undefined {
@@ -5089,9 +4968,15 @@ function unverifiableCitation(
       // case at the call boundary, so a reference reaching here names nothing this run holds under
       // EITHER source. What is left to offer is what IS citable.
       const offer = citableEvidence(events);
-      return [`${path} does not match anything this run produced`, offer]
-        .filter((part) => part !== undefined)
-        .join(" — ");
+      // The model reads the names of earlier results in its conversation (#3888) and repeats earlier answers as claims.
+      // Told only that r1 matches nothing, one sent the same report until its turns ran out.
+      const name = reference.source === "artifact" ? reference.correlationId : "";
+      const again =
+        mayQuery === true ? `. Where the answer needs ${name}, run its query again and cite the new result` : "";
+      const fault = isEarlierResult(name, earlierResults)
+        ? `cites ${name}, a result of an earlier question, and a report cites only what this question read. Leave out the claims that repeat earlier answers${again}`
+        : "does not match anything this run produced";
+      return [`${path} ${fault}`, offer].filter((part) => part !== undefined).join(" — ");
     }
   }
   // No return past the loop: both callers ask only after a reference failed `verifiedAgainst`, so the loop always
@@ -5130,7 +5015,7 @@ function statementBehind(events: readonly AgentRunEvent[], correlationId: string
  * component is a client module that pulls a charting library into whatever imports it.
  */
 function isNumericColumn(rows: readonly Record<string, unknown>[], column: string): boolean {
-  const values = rows.map((row) => row[column]).filter((value) => value !== null && value !== undefined);
+  const values = rows.map((row) => cellOf(row, column)).filter((value) => value !== null && value !== undefined);
   const numeric = values.filter(
     (value) => typeof value === "number" || (typeof value === "string" && !Number.isNaN(Number(value))),
   ).length;
@@ -5140,6 +5025,7 @@ function isNumericColumn(rows: readonly Record<string, unknown>[], column: strin
 /** The column-name refusal, listing the real names: engine text, so fenced naming the provider that relayed them. */
 function chartColumnRefusal(
   artifact: AgentArtifactReference,
+  name: string,
   relayedBy: string,
 ): AgentAnswerOutcome & { kind: "unavailable" } {
   const names = artifact.summary.columnNames;
@@ -5147,9 +5033,9 @@ function chartColumnRefusal(
     kind: "unavailable",
     reasonCode: "CHART_COLUMN_NOT_IN_RESULT",
     modelText: `${UNAVAILABLE_TEXT.CHART_COLUMN_NOT_IN_RESULT}\n${fenceUntrustedContent(names.join("\n"), {
-      label: `the ${names.length} column name(s) of result ${artifact.correlationId}`,
+      label: `the ${names.length} column name(s) of result ${name}`,
       operationId: artifact.operationId,
-      reference: artifact.correlationId,
+      reference: name,
       relayedBy,
     })}`,
   };
@@ -5160,21 +5046,21 @@ function chartColumnRefusal(
  * column it names is a column the artifact actually has, and every value column holds
  * numbers in the rows that were delivered.
  *
- * The numeric half needs the ROWS, so it can only run while the run is live: the
- * artifact store is process memory released when the run ends, and `answer-composed`
- * is written during the run, which is why the rows are there to read. One instant
- * later they are not — and then the honest answer is `ANSWER_RESULT_RELEASED`, never
- * a spec that passed because there was nothing left to check it against.
+ * The numeric half needs the ROWS, and the artifact store is process memory that may
+ * have dropped them, to make room or with an earlier process. Then the honest answer is
+ * `ANSWER_RESULT_RELEASED`, never a spec that passed because there was nothing left to
+ * check it against.
  */
 function refuseChartSpec(
   context: AgentToolContext,
   artifact: AgentArtifactReference,
+  name: string,
   spec: AgentChartSpec,
 ): (AgentAnswerOutcome & { kind: "unavailable" }) | null {
   const columns = new Set(artifact.summary.columnNames);
   const named = [spec.x, ...spec.y];
   if (named.some((column) => !columns.has(column))) {
-    return chartColumnRefusal(artifact, runAuthor(context));
+    return chartColumnRefusal(artifact, name, runAuthor(context));
   }
   if (artifact.summary.rowCount < 2) return unavailable("CHART_TOO_FEW_ROWS");
   if (spec.type === "pie" && spec.y.length !== 1) return unavailable("CHART_SHAPE_MISMATCH");
@@ -5187,136 +5073,6 @@ function refuseChartSpec(
   if (spec.type === "scatter" && !isNumericColumn(stored.value.rows, spec.x))
     return unavailable("CHART_SHAPE_MISMATCH");
   return null;
-}
-
-/**
- * The statements this run EXECUTED on its own bounded path, verbatim.
- *
- * Read-class results only, which is the whole of condition 1's content here: an
- * `inspect_plan` step carries a drafted statement too, and that statement was
- * described rather than run. Handing one over as though the run had measured it
- * would be auto-executing a statement whose row count, size and duration nobody has
- * ever seen — the exact case the condition exists for.
- *
- * A profile's statement is composed by the server from the run's own inventory and
- * is not the model's text, so it is not offered here either.
- */
-function executedStatements(events: readonly AgentRunEvent[]): readonly string[] {
-  const sqlByStep = new Map<string, string>();
-  for (const event of events) {
-    if (event.kind === "statement-drafted") sqlByStep.set(event.stepId, event.sql);
-  }
-  const executed: string[] = [];
-  for (const event of events) {
-    if (event.kind !== "tool-completed" || !isStatementReadOperation(event.artifact.operationId)) continue;
-    const sql = sqlByStep.get(event.stepId);
-    if (sql !== undefined) executed.push(sql);
-  }
-  return executed;
-}
-
-/**
- * The estimating plan this run holds for that exact statement, or nothing.
- *
- * The join is the ledger's, never the model's, exactly as `compare_plans` makes it:
- * `statement-drafted` says what a step asked and `tool-completed` says what it
- * produced. A plan of some other statement says nothing about this one.
- *
- * Where the run holds no plan — it never inspected one, or the store has released
- * its rows — the answer is nothing, and the gate reads nothing as risky. The run
- * can obtain one at the cost of one statement out of its budget by calling
- * `inspect_plan` before it answers, which is what the workflow's rules tell it to do
- * when the setting is on; a plan obtained HERE would be a statement executed with no
- * `tool-invoked` and no `tool-completed` behind it, and the ledger invariant is that
- * everything a run did is in its ledger.
- */
-function heldPlanFor(context: AgentToolContext, events: readonly AgentRunEvent[], sql: string): AgentPlanSide | null {
-  const plans = estimatedPlansOf(events);
-  /*
-    The one comment that is not trivia (#373 review).
-
-    A statement carrying an optimizer directive takes no part in this join, on either
-    side. Under `pg_hint_plan` a `+`-marked comment block is not a note about the
-    statement, it is an instruction to the planner: the cheap indexed plan taken for
-    the unhinted text says nothing about a statement whose hint forces a sequential
-    scan, and the canonical form below normalises the difference away. So the gate
-    would have passed condition 2 with a plan that is not the plan of the statement
-    the editor will run — which is the whole of what condition 2 promises.
-
-    Fixed HERE and deliberately not in `fingerprintStatement`. That function is the
-    repair ledger's canonical identity and is consulted before EVERY statement, where
-    treating a comment as trivia is not a bug but a bound: a model that re-sent a
-    statement the ledger had already refused, with a comment added, would otherwise
-    fingerprint differently and be admitted again. Making a directive significant
-    there would widen "the same statement" for repair accounting in the one direction
-    that layer exists to close. The join is the only place the distinction matters,
-    so the distinction lives at the join.
-
-    Refused rather than joined on the hint text. Joining would assert that the plan
-    the run holds IS the hinted plan, and `inspect_plan` obtains that plan by sending
-    the statement under an `EXPLAIN` prefix — whether `pg_hint_plan` still reads a
-    hint from behind one is a property of an extension this repository does not ship,
-    does not test against and cannot verify. The cost of refusing is that a hinted
-    answer is placed in the editor unrun with the gate's own warning, which is what
-    every other unweighable statement already gets.
-  */
-  if (hasOptimizerHint(sql)) return null;
-  // Joined on the canonical form, not on the exact characters. The two statements
-  // being compared were drafted INDEPENDENTLY — one as `run_read_query`'s argument
-  // and one as `inspect_plan`'s — so a model that formats its aggregate over four
-  // lines and then re-emits it on one has written the same statement twice and typed
-  // it differently. Exact equality missed those, and the gate then resolved to
-  // `plan-risky`: fail-closed and safe, but it made the feature inert far more often
-  // than §2.4.0 implies, and a user reads a working gate as a broken one.
-  //
-  // `fingerprintStatement` is the repair ledger's own canonical form rather than a
-  // second normalisation invented here, which matters in both directions: whitespace,
-  // comments, unquoted case and a trailing terminator normalise away, while literals
-  // and quoted names keep their exact spelling — so this cannot join a plan of
-  // `WHERE id = 1` to an answer of `WHERE id = 2`.
-  const wanted = fingerprintStatement(sql);
-  for (const [correlationId, plan] of plans) {
-    if (hasOptimizerHint(plan.sql)) continue;
-    if (fingerprintStatement(plan.sql) !== wanted) continue;
-    const side = readPlanSide(context, plans, correlationId);
-    if (typeof side !== "string") return side;
-  }
-  return null;
-}
-
-/** What the model is told about where its statement went. Total, so a new outcome cannot go unsaid. */
-const HANDOVER_MODEL_TEXT: Readonly<Record<AgentComposedAnswer["handover"], string>> = Object.freeze({
-  none: "Nothing was executed and nothing was sent to the editor.",
-  applied: "The statement was placed in the user's editor and NOT run there.",
-  "auto-executed": "The statement was placed in the user's editor and handed over to be run there.",
-});
-
-/**
- * Whether this answer's statement is also handed to the editor to be RUN.
- *
- * The setting comes from the RUN RECORD, decided by the request that opened the run
- * and unwidenable afterwards; the three conditions come from `auto-execute.ts`,
- * which is pure and enumerable. All this does is gather what that gate weighs: the
- * statements the run executed, the plan it holds for this one, and the elapsed time
- * the ledger recorded for this very result.
- */
-function decideHandover(
-  context: AgentToolContext,
-  run: Pick<AgentRunRecord, "events" | "autoExecute">,
-  sql: string,
-  artifact: AgentArtifactReference,
-): Pick<AgentComposedAnswer, "handover" | "handoverWarning"> {
-  if (!run.autoExecute) return { handover: "none" };
-  const plan = heldPlanFor(context, run.events, sql);
-  const decision = evaluateAutoExecute({
-    sql,
-    executedStatements: executedStatements(run.events),
-    elapsedMs: artifact.summary.elapsedMs,
-    ...(plan === null ? {} : { plan: weighedPlan(runPlanReading(context), plan.summary) }),
-  });
-  return decision.handover === "auto-executed"
-    ? { handover: "auto-executed" }
-    : { handover: "applied", handoverWarning: decision.warning };
 }
 
 /**
@@ -5336,7 +5092,7 @@ function decideHandover(
  */
 export function presentAnswerTool(
   context: AgentToolContext,
-  run: Pick<AgentRunRecord, "runId" | "events" | "autoExecute">,
+  run: Pick<AgentRunRecord, "runId" | "events">,
   input: unknown,
 ): AgentAnswerOutcome {
   if (context.mode !== "agent") return unavailable("MODE_HAS_NO_TOOLS");
@@ -5352,10 +5108,9 @@ export function presentAnswerTool(
 
     The tool is non-terminal — only `compose_report` ends the loop — so nothing stopped
     a model calling it twice, and the second call was as successful as the first: two
-    `answer-composed` entries, two statements the rail delivered to the editor, and on
-    an auto-execute run BOTH of them run there without a timeout, under a checkbox that
-    promised the final answer. The verdict reads the same ledger and is satisfied by
-    one entry, so the second was never buying anything either.
+    `answer-composed` entries, and two results that each claim to be the answer. The
+    verdict reads the same ledger and is satisfied by one entry, so the second was
+    never buying anything either.
 
     Refused BEFORE the arguments are parsed, and that order is the point: an
     `INVALID_TOOL_INPUT` would invite the model to correct its arguments and call
@@ -5369,7 +5124,7 @@ export function presentAnswerTool(
 
     The consequence across a resumed drive is deliberate rather than incidental: the
     entry is durable, so a run resumed after answering is told it has answered rather
-    than being allowed to answer again for a second hand-over.
+    than being allowed to answer again.
   */
   if (run.events.some((event) => event.kind === "answer-composed")) {
     return unavailable("ANSWER_ALREADY_RECORDED");
@@ -5377,7 +5132,10 @@ export function presentAnswerTool(
 
   const parsed = parseToolInput(
     presentAnswerSchema,
-    readMisrenderedPresentation(readNearMissKeys(readSerializedPresentation(input), ["artifact", "presentation"])),
+    withCorrelationIds(
+      run.events,
+      readMisrenderedPresentation(readNearMissKeys(readSerializedPresentation(input), ["artifact", "presentation"])),
+    ),
   );
   if (!parsed.ok) {
     /*
@@ -5434,7 +5192,7 @@ export function presentAnswerTool(
     question for a CITATION and the wrong one for an answer. A claim may rest on a plan
     the run read (that is what `recommend_change` is built on), so narrowing that path
     would make an honest report uncomposable. An answer is a different act: it nominates
-    one result as WHAT THE QUESTION ASKED FOR, hands its statement to the rail, and is
+    one result as WHAT THE QUESTION ASKED FOR, and is
     what `agent-data-analysis.1` counts. Without this, a run could present a
     `sql.explain.estimate` artifact, the engine's DESCRIPTION of a statement, with no
     data read, no rows and no measured duration, and satisfy the workflow's verdict
@@ -5444,8 +5202,8 @@ export function presentAnswerTool(
     profile IS a real reading of data, so the question is honest. Three things settle it:
     it returns COUNTS the server composed from the run's own inventory rather than rows
     the model asked for, so what would be shown is not an answer to the user's question
-    but an aggregate about a table; its statement is the server's, so there is nothing of
-    the model's to hand to an editor, which is why it could never have been presented
+    but an aggregate about a table; its statement is the server's and not the model's,
+    which is why it could never have been presented
     anyway (`statementBehind` returns null for it, and today that is the refusal it
     gets); and its single aggregate row fails `CHART_TOO_FEW_ROWS` on every chart. So
     admitting it would only change which refusal it is given, and the refusal it is
@@ -5454,14 +5212,6 @@ export function presentAnswerTool(
 
     The check goes BEFORE `statementBehind`, because a plan step DOES carry a drafted
     statement: a check placed after it would have accepted the plan outright.
-
-    One consequence, recorded rather than left to be discovered: the auto-execute gate's
-    first condition, "this run executed that exact statement", can no longer FAIL from
-    this layer, because the only artifact presentable is a read whose own drafted
-    statement is by construction among `executedStatements`. Presenting a plan was the
-    one way to reach it. The condition stays in `auto-execute.ts` anyway: it is pure and
-    enumerated over every combination there, and a gate guarding an unbounded execution
-    path must not depend on which artifacts some other layer happens to admit.
   */
   if (!isStatementReadOperation(artifact.operationId)) {
     /*
@@ -5487,7 +5237,8 @@ export function presentAnswerTool(
     // cell to this code 28 times a sweep, and the two readings it could have - nothing readable
     // existed, or the named alternative was ignored - call for opposite fixes. The cited operation
     // and whether an alternative was offered are what tell them apart.
-    const detail = instead === undefined ? undefined : `this run already read ${instead}, present that`;
+    const detail =
+      instead === undefined ? undefined : `this run already read ${resultNameOf(run.events, instead)}, present that`;
     const reason = runServerPack(context.statementLanguage, context.connection.type).answerNotADataRead;
     return {
       ...unavailable("ANSWER_NOT_A_DATA_READ", detail),
@@ -5497,6 +5248,7 @@ export function presentAnswerTool(
   const sql = statementBehind(run.events, artifact.correlationId);
   if (sql === null) return unavailable("ANSWER_STATEMENT_UNKNOWN");
 
+  const name = resultNameOf(run.events, artifact.correlationId);
   const shown = parsed.value.presentation;
   let presentation: AgentAnswerPresentation = { kind: "table" };
   if (shown.kind === "chart") {
@@ -5508,26 +5260,24 @@ export function presentAnswerTool(
       y: shown.spec.y as [string, ...string[]],
       caption: shown.spec.caption,
     };
-    const refusal = refuseChartSpec(context, artifact, spec);
+    const refusal = refuseChartSpec(context, artifact, name, spec);
     if (refusal !== null) return refusal;
     presentation = { kind: "chart", spec };
   }
 
-  const handover = decideHandover(context, run, sql, artifact);
   return {
     kind: "answered",
-    answer: { sql, artifact, presentation, ...handover },
+    // A run hands nothing over: the field is the event's, whose older entries hold the other values.
+    answer: { sql, artifact, presentation, handover: "none" },
     // The caption is the model's prose and the columns are the engine's text, so
     // neither is echoed here. What the model is told is what happens next: the chart
-    // shows the result, and the claims are what say what it means — and, when the
-    // gate declined, why, so the report it writes next is not written beside a
-    // statement the user can see was not run.
+    // shows the result, and the claims are what say what it means.
     //
     // It also names the id to cite, which is the verdict's third arm said at the one
     // moment it is free to satisfy (#350). The model is holding that id; being told to
     // cite it "somewhere" and being handed the characters are different instructions,
     // and the second is the one a confused model can act on.
-    modelText: `Answer recorded against result ${artifact.correlationId}, shown as a ${presentation.kind}. ${HANDOVER_MODEL_TEXT[handover.handover]}${handover.handoverWarning === undefined ? "" : ` ${handover.handoverWarning}`} Now call compose_report: the presentation shows the result, the claims are the answer. At least one claim must cite ${artifact.correlationId}.`,
+    modelText: `Answer recorded against result ${name}, shown as a ${presentation.kind}. Nothing was executed and nothing was sent to the editor. Now call compose_report: the presentation shows the result, the claims are the answer. At least one claim must cite ${name}.`,
   };
 }
 
@@ -5560,7 +5310,11 @@ export function composeReportTool(
   const parsed = parseToolInput(
     reportSchema,
     readMisfiledEvidence(
-      readUndiscriminatedEvidence(withoutBlankLocators(readSerializedClaims(input)), run.events, context.workflowType),
+      readUndiscriminatedEvidence(
+        withCorrelationIds(run.events, withoutBlankLocators(readSerializedClaims(input))),
+        run.events,
+        context.workflowType,
+      ),
       run.events,
       context.workflowType,
     ),
@@ -5588,7 +5342,7 @@ export function composeReportTool(
       // and models go on citing something else - one `granite4.2:3b` optimize run was refused here
       // fourteen times and spent its whole 450-second budget in the loop. The paths cannot say
       // what it cited instead, and that is the only thing that would explain the loop.
-      return unavailable("UNVERIFIABLE_EVIDENCE", unverifiableCitation(run.events, parsed.value.claims));
+      return unavailable("UNVERIFIABLE_EVIDENCE", unverifiableCitation(context, run.events, parsed.value.claims));
     }
     claims.push({
       claim: claim.claim,

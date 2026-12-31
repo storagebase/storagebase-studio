@@ -113,9 +113,10 @@ beforeAll(async () => {
 });
 afterAll(forgetServerCatalog);
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock auth + seed resolution BEFORE importing the route ─────────────────
 mock.module("@/lib/auth", () => ({
@@ -262,13 +263,14 @@ function withSecondCallDeadline<T>(ms: number, run: () => Promise<T>): Promise<T
 }
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/db/profile", () => {
+describe("control 3.43: POST /api/db/profile", () => {
   beforeEach(async () => {
     await freshState();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   // The column name arrives in the request. It used to be embedded as a string literal
@@ -965,7 +967,7 @@ describe("POST /api/db/profile on the host core", () => {
   });
 });
 
-describe("POST /api/db/profile under governance", () => {
+describe("control 3.43: POST /api/db/profile under governance", () => {
   const GOVERNANCE_ENV: Readonly<Record<string, string>> = {
     GOVERNANCE_SOURCE: "postgres",
     GOVERNANCE_POSTGRES_URL: "postgresql://libredb_studio@db.internal:5432/libredb?sslmode=verify-full",

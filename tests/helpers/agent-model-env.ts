@@ -6,16 +6,23 @@
  * Two hazards make this a helper rather than four copies. First, `bun` loads a
  * checkout's `.env` into `process.env`, so a suite that leaves the LLM keys alone
  * answers one way on a developer machine with a real key and the opposite way in
- * CI, which has none — the failure appears only after push. Second, the core
- * suites share one process under `bun run test`, so a file that sets a key without
- * putting it back hands the next file a model it never asked for.
+ * CI, which has none: the failure appears only after push. Second, a test that
+ * sets a key without putting it back hands every later test in its file a model
+ * it never asked for.
  *
  * Deliberately not a `mock.module` helper: those are the ones this repository
  * refuses to share, because `mock.module` is process-wide. This only touches
  * environment variables, which each suite already saves and restores itself.
  */
 
-const MODEL_ENV_KEYS = ["LLM_PROVIDER", "LLM_API_KEY", "LLM_MODEL", "LLM_API_URL", "LLM_MODEL_EFFORT"] as const;
+const MODEL_ENV_KEYS = [
+  "LLM_PROVIDER",
+  "LLM_API_KEY",
+  "LLM_MODEL",
+  "LLM_API_URL",
+  "LLM_MODEL_EFFORT",
+  "LLM_CONTEXT_WINDOW",
+] as const;
 
 let saved: Map<string, string | undefined> | null = null;
 

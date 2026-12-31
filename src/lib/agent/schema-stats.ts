@@ -53,7 +53,7 @@ import { AgentComposedSqlError } from "./composed-sql-primitives";
 import { type AgentToolContext, readStatisticsForGrounding } from "./tools";
 import { addressableObjects } from "./inventory-objects";
 import { engineServerDialect } from "./package-dialect";
-import { fenceUntrustedContent } from "./untrusted-content";
+import { fenceUntrustedContent } from "@/lib/ai/untrusted-content";
 import type { AgentInventory } from "./types";
 import { engineAuthor } from "@/lib/db/operations/provider-text";
 import { StudioProfileRefusal } from "@/lib/db/errors";
@@ -277,7 +277,7 @@ function renderTable(name: string, estimate: AgentTableEstimate | undefined, det
  * its own line saying so. A reading keyed on a table the inventory does not carry is
  * dropped — it is a table the model was never shown and cannot write about.
  *
- * Bounded by construction like `packContextForTask`: lines are added while the FENCED
+ * Bounded by construction like `packOperationsInventory`: lines are added while the FENCED
  * result still fits, and what does not fit is NAMED as omitted rather than silently
  * dropped, so a model told nothing about 30 tables asks rather than assumes.
  *

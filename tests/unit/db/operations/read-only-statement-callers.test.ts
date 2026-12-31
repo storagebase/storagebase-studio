@@ -1,20 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import ts from "@typescript/typescript6";
+import * as ts from "typescript/ast";
+import { parseSources } from "../../../../scripts/typescript-syntax.mjs";
 
 /**
  * The protected read path has one core caller.
  *
- * A provider's `queryReadOnly` is the read-only statement path the agent, the hand-over replay and MCP run statements
- * on. All three reach a provider package's read-only statement session through the host core's read-only execute
+ * A provider's `queryReadOnly` is the read-only statement path the agent and MCP run statements on. Both reach a provider package's read-only statement session through the host core's read-only execute
  * (`runReadOnlyExecute`, src/lib/api/read-only-execute.ts), which holds the answer to the budget handed out. A reader
  * of the method would be a path where the caps are only the provider's claim, so no module reads it except to test that
  * it exists (`typeof`). Any read counts, not only a call: a read is how a call, a `.bind`, a `.call`, an `.apply` or an
  * alias begins. `runReadOnlyStatement`, MCP's own reader until its statements moved onto the host core, is declared by
  * no module.
  *
- * The same paths never fall back to the writable path: under the agent, hand-over and MCP sources no function calls a
+ * The same paths never fall back to the writable path: under the agent and MCP sources no function calls a
  * method named `query`. There the rule counts calls, since other objects on those paths carry a plain `query` field.
  * The one plain statement on those paths is the statistics read's, which sends a statement the statement guard has
  * admitted through the host core's composed statement facade (`runComposedSessionStatement`,
@@ -53,14 +53,34 @@ function sourceFiles(directory: string): string[] {
   return found;
 }
 
-function parse(file: string, text: string): ts.SourceFile {
-  return ts.createSourceFile(
-    file,
-    text,
-    ts.ScriptTarget.Latest,
-    true,
-    file.endsWith(".tsx") ? ts.ScriptKind.TSX : undefined,
+/** The trees of `sources`, in their order, from one parse: a `.tsx` file is read as TSX, any other by its extension. */
+function parseAll(sources: readonly { readonly file: string; readonly text: string }[]): Promise<ts.SourceFile[]> {
+  return parseSources(
+    sources.map(({ file, text }) => ({
+      path: file,
+      text,
+      kind: file.endsWith(".tsx") ? ts.ScriptKind.TSX : undefined,
+    })),
   );
+}
+
+async function parse(file: string, text: string): Promise<ts.SourceFile> {
+  const [source] = await parseAll([{ file, text }]);
+  return source;
+}
+
+/** Every source file under `SOURCE_ROOTS`, parsed once for every scan below, by its path as `sourceFiles` spells it. */
+const SOURCE_TREES: ReadonlyMap<string, ts.SourceFile> = await (async () => {
+  const files = SOURCE_ROOTS.flatMap(sourceFiles);
+  const trees = await parseAll(files.map((file) => ({ file, text: readFileSync(join(ROOT, file), "utf8") })));
+  return new Map(files.map((file, index) => [file, trees[index]]));
+})();
+
+/** The tree of a source file under `SOURCE_ROOTS`. */
+function sourceTree(file: string): ts.SourceFile {
+  const source = SOURCE_TREES.get(file);
+  if (source === undefined) throw new Error(`${file} is no source file under ${SOURCE_ROOTS.join(" or ")}`);
+  return source;
 }
 
 /** Whether `node` only wraps an expression without changing its value: parentheses, `!`, `as`, `satisfies`, `<T>`. */
@@ -70,7 +90,7 @@ function isTransparent(node: ts.Node): boolean {
     ts.isNonNullExpression(node) ||
     ts.isAsExpression(node) ||
     ts.isSatisfiesExpression(node) ||
-    ts.isTypeAssertionExpression(node)
+    ts.isTypeAssertion(node)
   );
 }
 
@@ -107,14 +127,14 @@ function isAssignmentPatternEntry(node: ts.Node): node is ts.ShorthandPropertyAs
 function readsMember(node: ts.Node, name: string): boolean {
   if (ts.isPropertyAccessExpression(node)) return node.name.text === name;
   if (ts.isElementAccessExpression(node)) {
-    return ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === name;
+    return ts.isStringLiteralLikeNode(node.argumentExpression) && node.argumentExpression.text === name;
   }
   if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
     const key = node.propertyName ?? node.name;
-    return (ts.isIdentifier(key) || ts.isStringLiteralLike(key)) && key.text === name;
+    return key !== undefined && (ts.isIdentifier(key) || ts.isStringLiteralLikeNode(key)) && key.text === name;
   }
   if (isAssignmentPatternEntry(node)) {
-    return (ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name)) && node.name.text === name;
+    return (ts.isIdentifier(node.name) || ts.isStringLiteralLikeNode(node.name)) && node.name.text === name;
   }
   return false;
 }
@@ -177,9 +197,8 @@ interface Finding {
   readonly typeofTest: boolean;
 }
 
-/** Every read of a member called `name` in `text`, with whether it is called and whether it is only a `typeof` test. */
-function memberReads(file: string, text: string, name: string): Finding[] {
-  const source = parse(file, text);
+/** Every read of a member called `name` in `source`, with whether it is called and whether it is only a `typeof` test. */
+function memberReads(file: string, source: ts.SourceFile, name: string): Finding[] {
   const found: Finding[] = [];
   const visit = (node: ts.Node) => {
     if (readsMember(node, name)) {
@@ -192,26 +211,26 @@ function memberReads(file: string, text: string, name: string): Finding[] {
         typeofTest: parent !== undefined && ts.isTypeOfExpression(parent),
       });
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return found;
 }
 
 /** The reads of `queryReadOnly` that are more than a test of whether it exists. */
-function queryReadOnlyUses(file: string, text: string): Finding[] {
-  return memberReads(file, text, "queryReadOnly").filter((finding) => !finding.typeofTest);
+function queryReadOnlyUses(file: string, source: ts.SourceFile): Finding[] {
+  return memberReads(file, source, "queryReadOnly").filter((finding) => !finding.typeofTest);
 }
 
 /** The calls of a method named `query`. */
-function queryCalls(file: string, text: string): Finding[] {
-  return memberReads(file, text, "query").filter((finding) => finding.called);
+function queryCalls(file: string, source: ts.SourceFile): Finding[] {
+  return memberReads(file, source, "query").filter((finding) => finding.called);
 }
 
 const label = (finding: Finding) => `${finding.file} in ${finding.declaration}`;
 
-describe("the protected read path", () => {
-  test("the scan finds every form of a queryReadOnly call, and not a comment that names one", () => {
+describe("control 3.4: the protected read path", () => {
+  test("the scan finds every form of a queryReadOnly call, and not a comment that names one", async () => {
     const planted = [
       "function direct(p) { return p.queryReadOnly('SELECT 1', budget); }",
       "function optional(p) { return p.queryReadOnly?.('SELECT 1', budget); }",
@@ -225,28 +244,20 @@ describe("the protected read path", () => {
       "function tested(p) { return typeof p.queryReadOnly === 'function'; }",
       "/** p.queryReadOnly('SELECT 1', budget) */ // p.queryReadOnly?.('SELECT 1')",
     ].join("\n");
-    expect(queryReadOnlyUses("planted.ts", planted).map((finding) => finding.declaration)).toEqual([
-      "direct",
-      "optional",
-      "bound",
-      "called",
-      "applied",
-      "indexed",
-      "destructured",
-      "assigned",
-      "renamed",
-    ]);
+    expect(
+      queryReadOnlyUses("planted.ts", await parse("planted.ts", planted)).map((finding) => finding.declaration),
+    ).toEqual(["direct", "optional", "bound", "called", "applied", "indexed", "destructured", "assigned", "renamed"]);
   });
 
   test("no module calls queryReadOnly", () => {
     // The scan is not vacuous: the case above plants every form of a read and finds each.
     const outside = SOURCE_ROOTS.flatMap(sourceFiles);
     expect(outside.length).toBeGreaterThan(0);
-    const uses = outside.flatMap((file) => queryReadOnlyUses(file, readFileSync(join(ROOT, file), "utf8")));
+    const uses = outside.flatMap((file) => queryReadOnlyUses(file, sourceTree(file)));
     expect(uses.map(label)).toEqual([]);
   }, 60_000);
 
-  test("the scan finds a query() call, and not a comment that names one", () => {
+  test("the scan finds a query() call, and not a comment that names one", async () => {
     const planted = [
       "function direct(p) { return p.query('SELECT 1'); }",
       "function optional(p) { return p.query?.('SELECT 1'); }",
@@ -262,7 +273,7 @@ describe("the protected read path", () => {
       "function field(entry) { return { text: entry.query }; }",
       "/** p.query('SELECT 1') */ // p.query('SELECT 1')",
     ].join("\n");
-    expect(queryCalls("planted.ts", planted).map((finding) => finding.declaration)).toEqual([
+    expect(queryCalls("planted.ts", await parse("planted.ts", planted)).map((finding) => finding.declaration)).toEqual([
       "direct",
       "optional",
       "bound",
@@ -277,16 +288,15 @@ describe("the protected read path", () => {
     ]);
   });
 
-  test("the agent, hand-over and MCP sources call query() nowhere: the statistics read sends its statement through the host core's composed statement facade", () => {
+  test("the agent and MCP sources call query() nowhere: the statistics read sends its statement through the host core's composed statement facade", () => {
     // The scan is not vacuous: the case above plants every form of a call and finds each.
     const files = AGENT_AND_MCP_SOURCES.flatMap(sourceFiles);
     expect(files.length).toBeGreaterThan(0);
-    const calls = files.flatMap((file) => queryCalls(file, readFileSync(join(ROOT, file), "utf8")));
+    const calls = files.flatMap((file) => queryCalls(file, sourceTree(file)));
     expect(calls.map(label)).toEqual([]);
   });
 });
 
-const HANDOVER_ROUTE = join("src", "app", "api", "agent", "runs", "[runId]", "handover", "route.ts");
 /** MCP's statement core, whose one helper sends every statement tool's statement through the read-only execute. */
 const MCP_STATEMENT = join("src", "lib", "mcp", "tools", "run-statement.ts");
 const MCP_STATEMENT_HELPER = "statementOnHost";
@@ -303,8 +313,8 @@ const PACKAGE_SESSION_BUILDER = "readOnlyStatementSession";
 /** The core statement call MCP was the last to use, removed with that use. */
 const RETIRED = "runReadOnlyStatement";
 
-/** Whether `text` declares, calls or imports a binding named `name`; a comment that names it is none of these. */
-function declaresOrCalls(file: string, text: string, name: string): boolean {
+/** Whether `source` declares, calls or imports a binding named `name`; a comment that names it is none of these. */
+function declaresOrCalls(source: ts.SourceFile, name: string): boolean {
   let found = false;
   const visit = (node: ts.Node) => {
     if (found) return;
@@ -312,9 +322,9 @@ function declaresOrCalls(file: string, text: string, name: string): boolean {
       found = true;
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
-  visit(parse(file, text));
+  visit(source);
   return found;
 }
 
@@ -323,8 +333,10 @@ const AGENT_TOOLS = join("src", "lib", "agent", "tools.ts");
 const TARGET_COMPOSED_READ = "composedRead";
 /** The data profile's read facade, the one caller of a console target's composed read. */
 const PROFILE_READS = join("src", "lib", "api", "profile-reads.ts");
-/** The data profile route, whose reads run through the profile's read facade. */
+/** The data profile route, whose profile is the shared core's. */
 const PROFILE_ROUTE = join("src", "app", "api", "db", "profile", "route.ts");
+/** The data profile's shared core, whose reads run through the profile's read facade. */
+const OBJECT_PROFILE = join("src", "lib", "api", "object-profile.ts");
 /** The provider statement members other than `query`, each held by any read: a read is how a call begins. */
 const PROVIDER_STATEMENT_MEMBERS = [
   "prepareQuery",
@@ -342,9 +354,8 @@ interface FunctionCall {
   readonly names: ReadonlySet<string>;
 }
 
-/** Every call of the function named `name` in `text`, with the identifiers its innermost named function names. */
-function functionCalls(file: string, text: string, name: string): FunctionCall[] {
-  const source = parse(file, text);
+/** Every call of the function named `name` in `source`, with the identifiers its innermost named function names. */
+function functionCalls(file: string, source: ts.SourceFile, name: string): FunctionCall[] {
   const found: FunctionCall[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isCallExpression(node) && ts.isIdentifier(inner(node.expression))) {
@@ -354,13 +365,13 @@ function functionCalls(file: string, text: string, name: string): FunctionCall[]
         const names = new Set<string>();
         const collect = (at: ts.Node) => {
           if (ts.isIdentifier(at)) names.add(at.text);
-          ts.forEachChild(at, collect);
+          at.forEachChild(collect);
         };
         if (scope !== undefined) collect(scope);
         found.push({ file, declaration: enclosingDeclaration(node), names });
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return found;
@@ -368,29 +379,25 @@ function functionCalls(file: string, text: string, name: string): FunctionCall[]
 
 /** Every call of `name` in the tracked sources. */
 function sourceCalls(name: string): FunctionCall[] {
-  return SOURCE_ROOTS.flatMap(sourceFiles).flatMap((file) =>
-    functionCalls(file, readFileSync(join(ROOT, file), "utf8"), name),
-  );
+  return SOURCE_ROOTS.flatMap(sourceFiles).flatMap((file) => functionCalls(file, sourceTree(file), name));
 }
 
-describe("the agent's statements and the hand-over replay on the host core", () => {
-  test("the agent, the hand-over and MCP call no runReadOnlyStatement, and no module declares it: every statement runs through the host core's read-only execute", () => {
+describe("control 3.4: the agent's statements on the host core", () => {
+  test("the agent and MCP call no runReadOnlyStatement, and no module declares it: every statement runs through the host core's read-only execute", () => {
     const files = SOURCE_ROOTS.flatMap(sourceFiles);
     expect(files.length).toBeGreaterThan(0);
-    const named = files.filter((file) => declaresOrCalls(file, readFileSync(join(ROOT, file), "utf8"), RETIRED));
+    const named = files.filter((file) => declaresOrCalls(sourceTree(file), RETIRED));
     expect(named).toEqual([]);
     const callersOf = (facade: string) =>
       AGENT_AND_MCP_SOURCES.flatMap(sourceFiles)
-        .flatMap((file) => functionCalls(file, readFileSync(join(ROOT, file), "utf8"), facade))
+        .flatMap((file) => functionCalls(file, sourceTree(file), facade))
         .map((call) => `${call.file} in ${call.declaration}`)
         .sort();
-    expect(callersOf("runReadOnlyExecute")).toEqual(
-      [`${HANDOVER_ROUTE} in POST`, `${AGENT_TOOLS} in runStatement`].sort(),
-    );
+    expect(callersOf("runReadOnlyExecute")).toEqual([`${AGENT_TOOLS} in runStatement`]);
     expect(callersOf(PAGE_FACADE)).toEqual([`${MCP_STATEMENT} in ${MCP_STATEMENT_HELPER}`]);
   }, 60_000);
 
-  test("only the agent's statement path, the hand-over route, MCP's statement path and the published library's session-backed provider open a read-only statement session, each one the factory opened under the read-only statement policy", () => {
+  test("only the agent's statement path, MCP's statement path and the published library's session-backed provider open a read-only statement session, each one the factory opened under the read-only statement policy", () => {
     // The session is read-only for statements because the factory opened it under a policy that has both readOnly and
     // sendsStatements; the host trusts the facade's word, so the callers are held here.
     // The paged facade is called by the facade of every row and by MCP's statement helper alone.
@@ -401,13 +408,12 @@ describe("the agent's statements and the hand-over replay on the host core", () 
         .sort(),
     ).toEqual([`${EXECUTE_FACADE} in runReadOnlyExecute`, mcpCaller].sort());
     const facade = sourceCalls("runReadOnlyExecute");
-    // Each caller names the one function that hands it its target: the agent's and the hand-over's read the read-only
+    // Each caller names the one function that hands it its target: the agent's reads the read-only
     // statement session opened below; the library's provider runs one only where it was built as a read-only statement
     // session, which its own flag names, and its embedder hands it the execution context
     // (src/lib/provider-host/session-backed-provider.ts).
     const openers: Record<string, string> = {
       [`${AGENT_TOOLS} in runStatement`]: "packageStatements",
-      [`${HANDOVER_ROUTE} in POST`]: "packageReplayStatements",
       [`${SESSION_BACKED_PROVIDER} in queryReadOnly`]: "readOnlyStatementSession",
     };
     expect(facade.map((call) => `${call.file} in ${call.declaration}`).sort()).toEqual(Object.keys(openers).sort());
@@ -422,8 +428,7 @@ describe("the agent's statements and the hand-over replay on the host core", () 
       -1,
     );
     // A provider package's read-only statement session is opened by the factory under the read-only statement policy,
-    // through one builder, which agent mode's drive, in the sessions it hands a run, the hand-over route's replay on a
-    // package engine and MCP's statement target alone call; that builder and the published library's session-backed
+    // through one builder, which agent mode's drive, in the sessions it hands a run, and MCP's statement target alone call; that builder and the published library's session-backed
     // provider, over the session it opened under that policy, alone read an entry as a facade target.
     expect(sourceCalls(PACKAGE_SESSION_OPENER).map((call) => `${call.file} in ${call.declaration}`)).toEqual([
       `${EDITOR_PROVIDER} in ${PACKAGE_SESSION_BUILDER}`,
@@ -434,8 +439,7 @@ describe("the agent's statements and the hand-over replay on the host core", () 
         .sort(),
     ).toEqual(
       [
-        `${join("src", "lib", "agent", "runtime.ts")} in readOnlyStatements`,
-        `${HANDOVER_ROUTE} in packageReplayStatements`,
+        `${join("src", "lib", "agent", "run-sessions.ts")} in readOnlyStatements`,
         `${join("src", "lib", "mcp", "context.ts")} in statementTarget`,
       ].sort(),
     );
@@ -452,37 +456,47 @@ describe("the agent's statements and the hand-over replay on the host core", () 
     ]);
   }, 60_000);
 
-  test("no MCP module calls a provider's prepareQuery: run_read_query's page is applied by the read-only statement session", () => {
+  test("no MCP module calls a provider's prepareQuery: run_read_query's page is applied by the read-only statement session", async () => {
     const files = sourceFiles(join("src", "lib", "mcp"));
     expect(files).toContain(MCP_STATEMENT);
     const reads = files
       .map((file) => ({ file, text: readFileSync(join(ROOT, file), "utf8") }))
       .filter(({ text }) => text.includes("prepareQuery"))
-      .flatMap(({ file, text }) => memberReads(file, text, "prepareQuery"));
+      .flatMap(({ file }) => memberReads(file, sourceTree(file), "prepareQuery"));
     expect(reads.map(label)).toEqual([]);
     // The rule is not vacuous: the scan finds a planted call of a provider's prepare.
     const planted = "function paged(p) { return p.prepareQuery('SELECT 1', { limit: 10 }); }";
-    expect(memberReads("planted.ts", planted, "prepareQuery").map((read) => [read.declaration, read.called])).toEqual([
-      ["paged", true],
-    ]);
+    expect(
+      memberReads("planted.ts", await parse("planted.ts", planted), "prepareQuery").map((read) => [
+        read.declaration,
+        read.called,
+      ]),
+    ).toEqual([["paged", true]]);
   });
 
-  test("only the data profile's reads call a console target's composed read, and only the profile route opens them", () => {
+  test("only the data profile's reads call a console target's composed read, and only the profile's shared core opens them", () => {
     // A console target's composed read sends its statement unprepared, so its callers are held here: the profile's
     // `composed` read alone, in the reads `openProfileReads` opens.
     const targetReads = SOURCE_ROOTS.flatMap(sourceFiles)
       .map((file) => ({ file, text: readFileSync(join(ROOT, file), "utf8") }))
       .filter(({ text }) => text.includes(TARGET_COMPOSED_READ))
-      .flatMap(({ file, text }) => memberReads(file, text, TARGET_COMPOSED_READ))
+      .flatMap(({ file }) => memberReads(file, sourceTree(file), TARGET_COMPOSED_READ))
       .filter((read) => read.called);
     expect(targetReads.map(label)).toEqual([`${PROFILE_READS} in composed`]);
     expect(
       firstCall(declaredFunction(PROFILE_READS, "openProfileReads"), `target.${TARGET_COMPOSED_READ}`),
     ).toBeGreaterThan(-1);
-    // The data profile's reads are opened by the profile route alone, on the console target it opened under the
-    // editor posture.
+    // The data profile's reads are opened by the profile's shared core alone, on the console target its caller's open
+    // answered, and the core is read by the profile route, under the editor posture, and by the library's cached
+    // session profile.
     const profile = sourceCalls("openProfileReads");
-    expect(profile.map((call) => `${call.file} in ${call.declaration}`)).toEqual([`${PROFILE_ROUTE} in POST`]);
+    expect(profile.map((call) => `${call.file} in ${call.declaration}`)).toEqual([
+      `${OBJECT_PROFILE} in objectProfile`,
+    ]);
+    const core = sourceCalls("objectProfile");
+    expect(core.map((call) => `${call.file} in ${call.declaration}`).sort()).toEqual(
+      [`${PROFILE_ROUTE} in POST`, `${SESSION_BACKED_PROVIDER} in cachedSessionProfile`].sort(),
+    );
   }, 60_000);
 
   test("only the agent's statistics read sends a provider package engine's composed statement, on the read-only metadata session's composed statements target", () => {
@@ -503,24 +517,29 @@ describe("the agent's statements and the hand-over replay on the host core", () 
     ).toBeGreaterThan(-1);
   }, 60_000);
 
-  test("the data profile route calls no provider statement member: its reads run through the host core", () => {
-    const text = readFileSync(join(ROOT, PROFILE_ROUTE), "utf8");
-    const reached = [
-      ...queryCalls(PROFILE_ROUTE, text).map((finding) => `query in ${finding.declaration}`),
-      ...PROVIDER_STATEMENT_MEMBERS.flatMap((member) =>
-        memberReads(PROFILE_ROUTE, text, member).map((finding) => `${member} in ${finding.declaration}`),
-      ),
-    ];
-    expect(reached).toEqual([]);
-    // The scan is not vacuous: the route reads its statements through the profile's reads.
-    expect(firstCall(declaredFunction(PROFILE_ROUTE, "POST"), "openProfileReads")).toBeGreaterThan(-1);
+  test("the data profile route and its shared core call no provider statement member: the reads run through the host core", () => {
+    for (const file of [PROFILE_ROUTE, OBJECT_PROFILE]) {
+      const source = sourceTree(file);
+      const reached = [
+        ...queryCalls(file, source).map((finding) => `query in ${finding.declaration}`),
+        ...PROVIDER_STATEMENT_MEMBERS.flatMap((member) =>
+          memberReads(file, source, member).map((finding) => `${member} in ${finding.declaration}`),
+        ),
+      ];
+      expect({ file, reached }).toEqual({ file, reached: [] });
+    }
+    // The scan is not vacuous: the route reads the profile through the shared core, which reads its statements
+    // through the profile's reads.
+    expect(firstCall(declaredFunction(PROFILE_ROUTE, "POST"), "objectProfile")).toBeGreaterThan(-1);
+    expect(firstCall(declaredFunction(OBJECT_PROFILE, "objectProfile"), "openProfileReads")).toBeGreaterThan(-1);
   });
 
-  test("the data profile route opens every engine's editor session through its console target, within the connect budget its record states", () => {
+  test("the data profile route opens every engine's editor session through its console target, and the shared core waits for it within the connect budget its record states", () => {
     const post = declaredFunction(PROFILE_ROUTE, "POST");
     const calls = (names: readonly string[]) => names.filter((name) => firstCall(post, name) > -1);
-    expect(calls(["editorTarget", "openWithinBudget", "packageConnectBudget"])).toEqual([
-      "editorTarget",
+    expect(calls(["editorTarget", "objectProfile"])).toEqual(["editorTarget", "objectProfile"]);
+    const core = declaredFunction(OBJECT_PROFILE, "objectProfile");
+    expect(["openWithinBudget", "packageConnectBudget"].filter((name) => firstCall(core, name) > -1)).toEqual([
       "openWithinBudget",
       "packageConnectBudget",
     ]);
@@ -531,11 +550,11 @@ describe("the agent's statements and the hand-over replay on the host core", () 
 
 /** The function declared as `name` in `file`, parsed from the source. */
 function declaredFunction(file: string, name: string): ts.FunctionDeclaration {
-  const source = parse(file, readFileSync(join(ROOT, file), "utf8"));
+  const source = sourceTree(file);
   let found: ts.FunctionDeclaration | undefined;
   const visit = (node: ts.Node) => {
     if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node;
-    else ts.forEachChild(node, visit);
+    else node.forEachChild(visit);
   };
   visit(source);
   if (found === undefined) throw new Error(`${file} declares no function ${name}`);
@@ -565,7 +584,7 @@ function firstCall(node: ts.Node, callee: string): number {
         return;
       }
     }
-    ts.forEachChild(at, visit);
+    at.forEachChild(visit);
   };
   visit(node);
   return first;
@@ -601,7 +620,7 @@ function refusalOf(statement: ts.Statement): PresenceTest["refusal"] {
   return ts.isCallExpression(error) &&
     ts.isIdentifier(error.expression) &&
     error.expression.text === "ownWordsError" &&
-    ts.isStringLiteralLike(reason)
+    ts.isStringLiteralLikeNode(reason)
     ? "returned-refusal"
     : null;
 }
@@ -624,7 +643,11 @@ function absenceRefusal(test: ts.TypeOfExpression): PresenceTest["refusal"] {
     return null;
   }
   const other = inner(comparison.left) === test ? comparison.right : comparison.left;
-  if (!ts.isStringLiteralLike(inner(other)) || (inner(other) as ts.StringLiteralLike).text !== "function") return null;
+  if (
+    !ts.isStringLiteralLikeNode(inner(other)) ||
+    (inner(other) as ts.StringLiteral | ts.NoSubstitutionTemplateLiteral).text !== "function"
+  )
+    return null;
   let at: ts.Node = comparison;
   let parent = at.parent;
   while (
@@ -647,15 +670,14 @@ interface PresenceTest {
   readonly refusal: "throw" | "returned-refusal" | null;
 }
 
-/** Every `typeof` test of a member called `queryReadOnly` in `text`, with how it refuses the absence. */
-function presenceTests(file: string, text: string): PresenceTest[] {
-  const source = parse(file, text);
+/** Every `typeof` test of a member called `queryReadOnly` in `source`, with how it refuses the absence. */
+function presenceTests(file: string, source: ts.SourceFile): PresenceTest[] {
   const found: PresenceTest[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isTypeOfExpression(node) && readsMember(inner(node.expression), "queryReadOnly")) {
       found.push({ file, declaration: enclosingDeclaration(node), refusal: absenceRefusal(node) });
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return found;
@@ -672,8 +694,8 @@ const KNOWN_PRESENCE_TESTS: readonly string[] = [];
 /** The presence tests that return their refusal as a value: none. */
 const RETURNED_REFUSALS: readonly string[] = [];
 
-describe("the review record gates the protected read path", () => {
-  test("the scan finds a presence test that opens, and not one that refuses the absence", () => {
+describe("control 3.42: the review record gates the protected read path", () => {
+  test("the scan finds a presence test that opens, and not one that refuses the absence", async () => {
     const planted = [
       "function opens(p) { if (typeof p.queryReadOnly === 'function') run(); }",
       "function ternary(p) { return typeof p.queryReadOnly === 'function' ? run() : refuse(); }",
@@ -689,8 +711,9 @@ describe("the review record gates the protected read path", () => {
       "function otherTuple(p) { if (typeof p.queryReadOnly !== 'function') return [result, 'mcp_execution_failed']; }",
       "function tuple(p) { if (typeof p.queryReadOnly !== 'function') { const refusal = text(); return [ownWordsError(refusal), 'mcp_execution_failed']; } }",
     ].join("\n");
+    const source = await parse("planted.ts", planted);
     expect(
-      presenceTests("planted.ts", planted)
+      presenceTests("planted.ts", source)
         .filter((found) => found.refusal === null)
         .map((found) => found.declaration),
     ).toEqual([
@@ -706,7 +729,7 @@ describe("the review record gates the protected read path", () => {
       "otherTuple",
     ]);
     expect(
-      presenceTests("planted.ts", planted)
+      presenceTests("planted.ts", source)
         .filter((found) => found.refusal !== null)
         .map((found) => [found.declaration, found.refusal]),
     ).toEqual([
@@ -719,7 +742,7 @@ describe("the review record gates the protected read path", () => {
   test("no module decides from the presence of queryReadOnly", () => {
     const outside = SOURCE_ROOTS.flatMap(sourceFiles);
     expect(outside.length).toBeGreaterThan(0);
-    const found = outside.flatMap((file) => presenceTests(file, readFileSync(join(ROOT, file), "utf8")));
+    const found = outside.flatMap((file) => presenceTests(file, sourceTree(file)));
     expect(found.filter((test) => test.refusal === null).map((test) => `${test.file} in ${test.declaration}`)).toEqual(
       [],
     );
@@ -731,9 +754,9 @@ describe("the review record gates the protected read path", () => {
     expect(found.map((test) => `${test.file} in ${test.declaration}`).sort()).toEqual([...KNOWN_PRESENCE_TESTS]);
   }, 60_000);
 
-  test("the scan finds a choke point that reaches the provider before the record is read", () => {
+  test("the scan finds a choke point that reaches the provider before the record is read", async () => {
     const file = "planted.ts";
-    const planted = parse(
+    const planted = await parse(
       file,
       [
         "async function late(c) { const p = await createDatabaseProvider(c); assertStatementsReviewed(c.type); return p; }",

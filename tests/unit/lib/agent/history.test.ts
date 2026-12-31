@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   type AgentHistoryEntry,
+  type AgentHistoryLine,
+  type AgentHistoryOpening,
+  conversationDatabase,
   decodeHistoryCursor,
   encodeHistoryCursor,
   foldHistoryEntries,
@@ -71,6 +74,12 @@ describe("parseHistoryEntry", () => {
     expect(parseHistoryEntry(JSON.stringify(source))).toEqual(source);
   });
 
+  test("reads the database of a connection that reaches a whole server, and none where the line names none", () => {
+    const source = entry({ catalog: "sales" });
+    expect(parseHistoryEntry(JSON.stringify(source))).toEqual(source);
+    expect(parseHistoryEntry(JSON.stringify(entry()))).not.toHaveProperty("catalog");
+  });
+
   test("returns null for a line that is not JSON", () => {
     expect(parseHistoryEntry("not json")).toBeNull();
   });
@@ -83,7 +92,7 @@ describe("parseHistoryEntry", () => {
   test("returns null for an entry of another kind, which is how a newer build's line is skipped", () => {
     // Every field is valid except `kind`: what rejects the line is the kind
     // check, not the missing-field checks that would reject any bare object.
-    expect(parseHistoryEntry(JSON.stringify({ ...entry(), kind: "history-opened" }))).toBeNull();
+    expect(parseHistoryEntry(JSON.stringify({ ...entry(), kind: "history-renamed" }))).toBeNull();
   });
 
   test.each<[string, Record<string, unknown>]>([
@@ -94,6 +103,8 @@ describe("parseHistoryEntry", () => {
     ["createdAtMs", { createdAtMs: "1" }],
     ["atMs", { atMs: null }],
     ["threadId", { threadId: 7 }],
+    ["catalog", { catalog: 7 }],
+    ["catalog", { catalog: null }],
   ])("returns null when %s is off-shape", (_field, overrides) => {
     expect(parseHistoryEntry(JSON.stringify(entry(overrides as Partial<AgentHistoryEntry>)))).toBeNull();
   });
@@ -138,6 +149,27 @@ describe("foldHistoryEntries", () => {
     const entries = [1, 2, 3].map((n) => entry({ runId: `arun_${n}`, threadId: `t_${n}`, atMs: n }));
 
     expect(foldHistoryEntries(entries, 2).map((c) => c.threadId)).toEqual(["t_3", "t_2"]);
+  });
+});
+
+describe("the database of a conversation", () => {
+  const databaseOf = (...lines: readonly AgentHistoryLine[]) => {
+    const [conversation] = foldHistoryEntries(lines);
+    return conversation === undefined ? null : conversationDatabase(conversation);
+  };
+
+  test("is the connection and the database its lines name", () => {
+    expect(databaseOf(entry({ catalog: "sales" }))).toEqual({ connectionId: "seed:sales", catalog: "sales" });
+    expect(databaseOf(entry())).toEqual({ connectionId: "seed:sales" });
+  });
+
+  test("is the one any of its lines names, where an earlier Studio wrote some without it", () => {
+    const follow = entry({ runId: "arun_2", atMs: 2_000, catalog: "sales" });
+    expect(databaseOf(entry(), follow)?.catalog).toBe("sales");
+    const { status: _status, answered: _answered, createdAtMs: _createdAtMs, ...line } = entry({ catalog: "sales" });
+    const opening: AgentHistoryOpening = { ...line, kind: "history-opened" };
+    expect(databaseOf(opening, entry())?.catalog).toBe("sales");
+    expect(databaseOf(entry(), opening)?.catalog).toBeUndefined();
   });
 });
 
@@ -268,5 +300,84 @@ describe("history index hardening", () => {
     const older = entry({ runId: "arun_old", threadId: "t_old", atMs: 999 });
 
     expect(foldHistoryEntries([older, newer]).map((c) => c.threadId)).toEqual(["t_new", "t_old"]);
+  });
+});
+
+describe("a question that is still being answered", () => {
+  const opened = (overrides: Partial<AgentHistoryOpening> = {}): AgentHistoryOpening => ({
+    kind: "history-opened",
+    atMs: 1_000,
+    runId: "arun_1",
+    sessionId: "ada",
+    threadId: "arun_1",
+    objective: "Why is checkout slow?",
+    workflowType: "investigation",
+    mode: "agent",
+    connectionId: "seed:sales",
+    ...overrides,
+  });
+
+  test("its line is read back field for field, and one that lacks a field is not read", () => {
+    const line = opened();
+    expect(parseHistoryEntry(JSON.stringify(line))).toEqual(line);
+    for (const field of Object.keys(line)) {
+      expect(parseHistoryEntry(JSON.stringify({ ...line, [field]: null })), field).toBeNull();
+    }
+  });
+
+  test("is a step without an end, at its opening time", () => {
+    const [conversation] = foldHistoryEntries([opened()]);
+    expect(conversation?.steps).toEqual([
+      {
+        runId: "arun_1",
+        objective: "Why is checkout slow?",
+        workflowType: "investigation",
+        mode: "agent",
+        status: null,
+        answered: null,
+        connectionId: "seed:sales",
+        createdAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+    ]);
+  });
+
+  test("the finished line wins over the opened one, in whichever order they were written", () => {
+    const finished = entry({ atMs: 9_000, createdAtMs: 1_000 });
+    for (const lines of [
+      [opened(), finished],
+      [finished, opened()],
+    ]) {
+      const [conversation] = foldHistoryEntries(lines);
+      expect(conversation?.steps).toHaveLength(1);
+      expect(conversation?.steps[0]).toMatchObject({ status: "succeeded", answered: true, updatedAtMs: 9_000 });
+    }
+  });
+
+  test("the first finished line of a run still wins over a second one", () => {
+    const [conversation] = foldHistoryEntries([
+      opened(),
+      entry({ atMs: 2_000 }),
+      entry({ atMs: 3_000, status: "failed", answered: false }),
+    ]);
+    expect(conversation?.steps).toEqual([expect.objectContaining({ status: "succeeded", updatedAtMs: 2_000 })]);
+  });
+
+  test("questions keep the order they were asked in, also where the first ends after the second was asked", () => {
+    const [conversation] = foldHistoryEntries([
+      opened(),
+      opened({ runId: "arun_2", atMs: 2_000 }),
+      entry({ atMs: 3_000 }),
+    ]);
+    expect(conversation?.steps.map(({ runId }) => runId)).toEqual(["arun_1", "arun_2"]);
+  });
+
+  test("a conversation being answered sorts by when its question was asked", () => {
+    const conversations = foldHistoryEntries([
+      entry({ runId: "arun_old", threadId: "arun_old", atMs: 1_500 }),
+      opened({ runId: "arun_new", threadId: "arun_new", atMs: 2_000 }),
+      entry({ runId: "arun_newest", threadId: "arun_newest", atMs: 2_500 }),
+    ]);
+    expect(conversations.map(({ threadId }) => threadId)).toEqual(["arun_newest", "arun_new", "arun_old"]);
   });
 });

@@ -120,10 +120,10 @@ export const PLANTED_REQUEST_FUNCTIONS = Object.freeze({ table: "treeClickReques
 export const PLANTED_ROW_ACTION_FUNCTION = "rowActionRequest";
 
 /** The name the planted row states for its count function, where a case hands one. */
-export const PLANTED_COUNT_FUNCTION = "countRequest";
+const PLANTED_COUNT_FUNCTION = "countRequest";
 
 /** The name the planted row states for its Generate Test Data function, where a case hands one. */
-export const PLANTED_INSERT_FUNCTION = "insertRequest";
+const PLANTED_INSERT_FUNCTION = "insertRequest";
 
 /** One object kind of a planted model, `id` of `role`, with no columns, no source and nothing else. */
 function plantedKind(id: string, role: "config" | "relation"): ObjectModel["objectKinds"][number] {
@@ -148,7 +148,7 @@ export const PLANTED_ROW_ACTION_MODEL: ObjectModel = Object.freeze({
   containerNameSpelling: null,
   objectKinds: [plantedKind("widgets", "config"), plantedKind("gadgets", "relation")],
   rowActions: [
-    { id: "inspect", label: "Inspect", kinds: ["widgets"], activates: false },
+    { id: "inspect", label: "Inspect", kinds: ["widgets"] },
     { id: "trace", label: "Trace", kinds: ["widgets"], activates: true },
   ],
   containersNameKinds: false,

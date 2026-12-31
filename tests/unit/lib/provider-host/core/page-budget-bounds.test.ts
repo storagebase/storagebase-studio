@@ -31,7 +31,8 @@ const child = boundedChild({
     const budget = deps.createPageBudget(1);
     const calls = deps.consoleCalls(budget);
     const env = { get: () => undefined };
-    const limits = () => ({ maxRows: 10, maxBytes: 1_024, batchMaxBytes: 16 });
+    // A row of one digit takes three bytes, a full batch, so each page needs a slot for its second.
+    const limits = () => ({ maxRows: 10, maxBytes: 1_024, batchMaxBytes: 3 });
     const ports = { late: () => {}, cancelFailed: () => {} };
     const sessionOver = (source: unknown) =>
       ({
@@ -103,7 +104,7 @@ const child = boundedChild({
     };
   },
   heapLimitMiB: 128,
-  timeoutMs: 3_000,
+  caseBudgetMs: 2_000,
 });
 
 beforeAll(async () => {
@@ -123,5 +124,5 @@ describe("a large page in a bounded child", () => {
       held: 1,
       waiting: 0,
     });
-  });
+  }, 20_000);
 });

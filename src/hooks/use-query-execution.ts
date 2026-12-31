@@ -2,7 +2,7 @@
 
 import { appFetch } from "@/lib/config/base-path";
 import { useState, useEffect, useCallback, useRef, type Dispatch, type SetStateAction, type RefObject } from "react";
-import type { DatabaseConnection, QueryTab } from "@/lib/types";
+import type { DatabaseConnection, QueryTab, ResultSource, StatementAtRun } from "@/lib/types";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
 import type { QueryEditorRef } from "@/components/QueryEditor";
 import type { BottomPanelMode } from "@/components/studio/BottomPanel";
@@ -27,20 +27,24 @@ import {
 } from "@/lib/confirmation-connection";
 import { newLocalId } from "@/lib/ids";
 import { appendResultPage } from "@/lib/results/append-page";
+import { NO_ROWS_READ, reachSource, rowsRead } from "@/lib/results/result-source";
 import { keepJsonTexts } from "@/lib/results/json-texts";
 import { classifySelectPrefix } from "@/lib/sql/select-prefix";
 import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
 import { sandboxRefusal } from "@/lib/editor/sandbox-refusal";
 import { historyMaskOf, maskStatementForHistory } from "@/lib/history-mask";
-import { servedEngine } from "@/lib/catalog/client-catalog";
+import { declaredFieldNames, servedEngine } from "@/lib/catalog/client-catalog";
 import { executionUiOf, planOfferOf } from "@/lib/catalog/editor-facts";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
-import { buildConnectionPayload } from "./use-connection-payload";
+import { buildConnectionPayload, connectionReadKey } from "./use-connection-payload";
 import { transactionGone } from "./use-transaction-control";
 
 export interface QueryExecutionOptions {
-  /** The database to run in on a server-level connection when not the active one: an object's (#1530). */
-  catalog?: string;
+  /**
+   * The database to run in on a server-level connection when not the active one: an object's (#1530), or the one the
+   * rows on screen were read in. Null names none, for rows read before any database was active.
+   */
+  catalog?: string | null;
   limit?: number;
   offset?: number;
   skipSafety?: boolean;
@@ -183,6 +187,22 @@ const RUN_NOT_SENT = {
   description: "The run was cancelled before it was sent, so nothing ran on the server.",
 };
 
+/** What a run whose answer never arrived whole says. The server states 200 only once the statement ran. */
+const ANSWER_BROKE_OFF =
+  "The connection broke off before the whole answer arrived. The statement may have run, so check before you run it again.";
+
+/** The body of a run's 2xx answer. */
+async function answerOf(response: Response): Promise<Awaited<ReturnType<Response["json"]>>> {
+  try {
+    return await response.json();
+  } catch (error) {
+    // A body that breaks off is a TypeError, whose words differ by browser ("network error"); an abort is none, and
+    // neither is a body that arrived whole and is no JSON.
+    if (!(error instanceof TypeError)) throw error;
+    throw new Error(ANSWER_BROKE_OFF, { cause: error });
+  }
+}
+
 /** Whether one `POST /api/db/cancel` answer says the engine stopped the statement. */
 async function cancelConfirmed(response: Response): Promise<boolean> {
   if (!response.ok) return false;
@@ -193,6 +213,13 @@ async function cancelConfirmed(response: Response): Promise<boolean> {
     return false;
   }
 }
+
+/** What the user is told where there is no connection to send a request to. */
+const NO_CONNECTION = {
+  title: "No Connection",
+  description: "Select a connection first.",
+  variant: "destructive" as const,
+};
 
 /** What the user is told when a SANDBOX run's changes were NOT rolled back. */
 const SANDBOX_NOT_ROLLED_BACK = {
@@ -329,9 +356,8 @@ export function useQueryExecution({
 
   // Latest-value refs. `executeQuery` reads these at call time only, so keeping
   // them out of its dependency list makes the callback identity stable across a
-  // keystroke — which is what stops the `execute-query` listener below from being
-  // torn down and re-attached on every character typed into the editor, and what
-  // lets callers memoize on it.
+  // keystroke, which is what keeps `runEditorStatement` below the same function
+  // on every character typed into the editor, and what lets callers memoize on it.
   const tabsRef = useRef(tabs);
   const currentTabRef = useRef(currentTab);
   const activeTabIdRef = useRef(activeTabId);
@@ -366,12 +392,14 @@ export function useQueryExecution({
    * The statement the safety dialog shows, and what the person types before it runs: the local verdict's ask, the
    * server's, or `undefined` where the dialog reads the ask itself. `raisedOn` is the connection it was raised on (null
    * where none was open), so Proceed (`proceedSafetyCheck`) runs it on no other: the connection manager can open
-   * another one while the dialog is open.
+   * another one while the dialog is open. `tabId` is the tab it was raised for, and Proceed runs it there: the
+   * new-tab shortcut can bring another tab to the front meanwhile (#3881).
    */
   const [safetyCheck, showSafetyCheck] = useState<{
     readonly query: string;
     readonly typedConfirmation: TypedConfirmation | null | undefined;
     readonly raisedOn: RaisedOn | null;
+    readonly tabId: string;
   } | null>(null);
   /**
    * The server's confirmation token for the statement the safety dialog shows, when the server opened it (an ask for a
@@ -394,6 +422,7 @@ export function useQueryExecution({
         query: string;
         typedConfirmation: TypedConfirmation | null | undefined;
         raisedOn: RaisedOn | null;
+        tabId: string;
       } | null,
     ) => {
       serverConfirmationRef.current = null;
@@ -404,7 +433,7 @@ export function useQueryExecution({
     },
     [],
   );
-  /** Raises the dialog for `query` on the connection open now (null with none), or closes it with null. */
+  /** Raises the dialog for `query` on the connection and the tab open now, or closes it with null. */
   const setSafetyCheckQuery = useCallback(
     (query: string | null) =>
       openSafetyCheck(
@@ -414,6 +443,7 @@ export function useQueryExecution({
               query,
               typedConfirmation: undefined,
               raisedOn: activeConnection === null ? null : raisedOn(activeConnection),
+              tabId: activeTabIdRef.current,
             },
       ),
     [openSafetyCheck, activeConnection],
@@ -475,9 +505,17 @@ export function useQueryExecution({
       }
 
       if (!activeConnection) {
-        toast({ title: "No Connection", description: "Select a connection first.", variant: "destructive" });
+        toast(NO_CONNECTION);
         return false;
       }
+      // Where the statement stands in its tab now: the person can type on before the run answers (#3892).
+      const editorTarget = targetTabId === activeTabId ? queryEditorRef.current?.getEffectiveTarget() : undefined;
+      const ran: StatementAtRun = {
+        statement: queryToExecute,
+        // A tab that opened with this run is not among the tabs of the latest render.
+        text: tabsRef.current.find((t) => t.id === targetTabId)?.query ?? queryToExecute,
+        ...(editorTarget?.range && editorTarget.query === queryToExecute ? { range: editorTarget.range } : {}),
+      };
       // The connection manager opens only a served engine's connection, so any other type is refused by name here,
       // with the server's error. The confirmation gate's readers below read the engine's entry.
       const engine = servedEngine(engineCatalog, activeConnection.type);
@@ -493,11 +531,9 @@ export function useQueryExecution({
       const showRefusal = (refusal: string, commit: (update: (tab: QueryTab) => QueryTab) => void) => {
         commit((t) => ({
           ...t,
-          result: null,
-          resultQuery: undefined,
-          allRows: undefined,
-          currentOffset: 0,
+          ...NO_ROWS_READ,
           runError: refusal,
+          failedRun: { ...ran, message: refusal },
           isExecuting: false,
           isLoadingMore: false,
         }));
@@ -539,8 +575,13 @@ export function useQueryExecution({
       // `payloadForRun`.
       const runPayload = payloadForRun(activeConnection, tabToExec.databaseOverride);
       // On a server-level connection, also its database: an object's, else the active one (#1530).
-      const catalog = executionOptions?.catalog ?? activeCatalog;
+      const catalog = executionOptions?.catalog === undefined ? activeCatalog : (executionOptions.catalog ?? undefined);
       if (catalog !== undefined) runPayload.catalog = catalog;
+      // Where this run's rows are read from, committed beside them.
+      const source: ResultSource = {
+        connection: connectionReadKey(activeConnection, declaredFieldNames(engineCatalog, activeConnection.type)),
+        ...(catalog !== undefined && { catalog }),
+      };
 
       // Safety check for dangerous queries (skip for explain, load-more, playground, and force-execute)
       //
@@ -567,6 +608,7 @@ export function useQueryExecution({
           query: queryToExecute,
           typedConfirmation: typedConfirmationFor(activeConnection.name, activeConnection.environment),
           raisedOn: raisedOn(activeConnection),
+          tabId: targetTabId,
         });
         return false;
       }
@@ -587,7 +629,7 @@ export function useQueryExecution({
                 // A new run answers the failure before it, whatever its own outcome: a run that
                 // is then cancelled must not leave the previous run's error in the pane (#1294).
                 // A page and an EXPLAIN never owned that error, so they leave it alone.
-                runError: isLoadMore || isExplain ? t.runError : undefined,
+                ...(isLoadMore || isExplain ? {} : { runError: undefined, failedRun: undefined }),
               }
             : t,
         ),
@@ -647,7 +689,13 @@ export function useQueryExecution({
        */
       const declineExplain = (commit: (update: (tab: QueryTab) => QueryTab) => void) => {
         planGenerationRef.current.set(targetTabId, (planGenerationRef.current.get(targetTabId) ?? 0) + 1);
-        commit((t) => ({ ...t, isExecuting: false, isLoadingMore: false, explainPlan: undefined }));
+        commit((t) => ({
+          ...t,
+          isExecuting: false,
+          isLoadingMore: false,
+          explainPlan: undefined,
+          explainedRun: undefined,
+        }));
       };
 
       if (isExplain && !explainAccepted) {
@@ -750,7 +798,12 @@ export function useQueryExecution({
           function onAbort() {
             openSafetyCheck(null);
           }
-          openSafetyCheck({ query: queryToExecute, typedConfirmation, raisedOn: raisedOn(activeConnection) });
+          openSafetyCheck({
+            query: queryToExecute,
+            typedConfirmation,
+            raisedOn: raisedOn(activeConnection),
+            tabId: targetTabId,
+          });
           if (signal.aborted) {
             openSafetyCheck(null);
             wait.settle(undefined);
@@ -912,7 +965,7 @@ export function useQueryExecution({
 
         let response = await mainQueryPromise;
         // A 2xx answer's body, read once: the run's own answer, or the server's confirmation result.
-        let answered = response.ok ? await response.json() : undefined;
+        let answered = response.ok ? await answerOf(response) : undefined;
 
         // THE SERVER ASKS: its gate asks about a statement this run did not confirm with a token, answered as a 200
         // confirmation result to the ask.
@@ -948,11 +1001,16 @@ export function useQueryExecution({
             response = await sendRun({ token });
           } else {
             commitToTab((t) => ({ ...t, isExecuting: false, isLoadingMore: false }));
-            openSafetyCheck({ query: queryToExecute, typedConfirmation: null, raisedOn: raisedOn(activeConnection) });
+            openSafetyCheck({
+              query: queryToExecute,
+              typedConfirmation: null,
+              raisedOn: raisedOn(activeConnection),
+              tabId: targetTabId,
+            });
             serverConfirmationRef.current = { query: queryToExecute, token };
             return false;
           }
-          answered = response.ok ? await response.json() : undefined;
+          answered = response.ok ? await answerOf(response) : undefined;
         }
         // The server answers a confirmation result only to the ask, so one here answers a run that sent its token, or
         // carries no token to send back: the statement did not run, and the run ends as a failure with the server's
@@ -1085,6 +1143,7 @@ export function useQueryExecution({
         // A script that stopped on an error is also written on the tab, so the panel keeps saying so
         // after the toast has gone (#1385). The rows that stay are the earlier statements' own.
         let scriptFailure: string | undefined;
+        let failedRun: QueryTab["failedRun"];
 
         // Show multi-statement summary
         if (resultData.multiStatement) {
@@ -1103,6 +1162,10 @@ export function useQueryExecution({
               (resultData.openTransaction === "rolled-back"
                 ? "\nThe open transaction was rolled back, so its changes were discarded."
                 : "");
+            failedRun =
+              stmtText === ""
+                ? { ...ran, message: scriptFailure }
+                : { statement: errorStmt.sql, text: ran.text, message: String(errorStmt.error) };
             toast({
               title: `Executed ${executedCount - 1}/${statementCount} statements`,
               description: `Error in statement ${errorStmt?.index + 1}: ${errorStmt?.error}${transactionNotice}`,
@@ -1129,7 +1192,7 @@ export function useQueryExecution({
               // describing the previous statement is worse than no plan at all. A
               // declined Explain takes no run over, so it is asked of separately.
               if (planCleared()) return;
-              commitToTab((t) => ({ ...t, explainPlan: plan }));
+              commitToTab((t) => ({ ...t, explainPlan: plan, explainedRun: ran }));
             })
             .catch((err) => {
               logger.warn("Background EXPLAIN parse failed", {
@@ -1142,7 +1205,10 @@ export function useQueryExecution({
         // Update tab state: Load More (append) vs new query (replace)
         commitToTab((t) => {
           // Load More mode: append rows
-          if (isLoadMore && t.result) {
+          if (isLoadMore) {
+            // The tab was left for another connection and loaded again since, without its rows. On its own this page
+            // would pass for the whole result.
+            if (t.result === null) return { ...t, isLoadingMore: false };
             const existingRows = t.allRows || t.result.rows;
             // The append rule (rows, the shape they are rendered under, rowCount) is
             // `appendResultPage` in `src/lib/results/append-page.ts`.
@@ -1153,10 +1219,7 @@ export function useQueryExecution({
               // The page appended here is what this run fetched, so the tab names it for
               // the same reason the replace branch does: a reader of the rows must never
               // be handed a different statement's name for them.
-              resultQuery: queryToExecute,
-              result: merged,
-              allRows: merged.rows,
-              currentOffset: offset + resultData.rows.length,
+              ...rowsRead(merged, queryToExecute, source, offset + resultData.rows.length),
               isExecuting: false,
               isLoadingMore: false,
             };
@@ -1165,20 +1228,17 @@ export function useQueryExecution({
           // New query mode: replace
           return {
             ...t,
-            result: isExplain ? null : resultData, // Don't show EXPLAIN as results
-            // The rows and the statement that fetched them are committed together, so a
-            // reader of one can never be handed the other's (#881). An EXPLAIN leaves the
-            // results alone, so it leaves this alone too.
-            resultQuery: isExplain ? t.resultQuery : queryToExecute,
-            allRows: isExplain ? t.allRows : resultData.rows,
-            currentOffset: isExplain ? t.currentOffset : resultData.rows.length,
+            // The rows and what they were read with are committed together, so a reader of
+            // one can never be handed the other's (#881). An EXPLAIN shows no rows and
+            // leaves the rest of these alone.
+            ...(isExplain ? { result: null } : rowsRead(resultData, queryToExecute, source)),
             isExecuting: false,
             isLoadingMore: false,
-            explainPlan: planCleared() || !isExplain ? t.explainPlan : (resultData.plan ?? undefined),
+            ...(planCleared() || !isExplain ? {} : { explainPlan: resultData.plan ?? undefined, explainedRun: ran }),
             // A run that landed answers the failure before it. An EXPLAIN leaves the
             // results panel alone, so it leaves that panel's error alone too. A script that
             // stopped on an error keeps the earlier statements' rows AND says it stopped (#1385).
-            runError: isExplain ? t.runError : scriptFailure,
+            ...(isExplain ? {} : { runError: scriptFailure, failedRun }),
           };
         });
 
@@ -1298,11 +1358,9 @@ export function useQueryExecution({
         if (!isLoadMore && !isExplain) {
           commitToTab((t) => ({
             ...t,
-            result: null,
-            resultQuery: undefined,
-            allRows: undefined,
-            currentOffset: 0,
+            ...NO_ROWS_READ,
             runError: errorMessage,
+            failedRun: { ...ran, message: errorMessage },
           }));
         }
         toast({ title, description: errorMessage, variant: "destructive" });
@@ -1342,9 +1400,10 @@ export function useQueryExecution({
   // server's typed-less ask opened hands its token on, so the run is sent confirmed; one this editor's own gate opened
   // asks the server, which may answer with a token that `executeQuery` then sends, with `typed` where it asks for it.
   // It runs on the connection open now, whichever that is: the dialog's Proceed reaches it only through
-  // `proceedSafetyCheck`, which first holds the connection to the one the statement was confirmed for.
+  // `proceedSafetyCheck`, which first holds the connection to the one the statement was confirmed for and names the tab
+  // it was raised for as `tabId`. Without one it runs in the active tab.
   const forceExecuteQuery = useCallback(
-    (query: string, typed?: string) => {
+    (query: string, typed?: string, tabId?: string) => {
       const wait = typedWaitRef.current;
       if (wait !== null && wait.query === query) {
         typedWaitRef.current = null;
@@ -1356,15 +1415,16 @@ export function useQueryExecution({
       const server = serverConfirmationRef.current;
       const confirmationToken = server !== null && server.query === query ? server.token : undefined;
       setSafetyCheckQuery(null);
-      executeQuery(query, undefined, false, { skipSafety: true, confirmationToken, typedConfirmation: typed });
+      executeQuery(query, tabId, false, { skipSafety: true, confirmationToken, typedConfirmation: typed });
     },
     [executeQuery, setSafetyCheckQuery],
   );
 
   /**
    * The safety dialog's Proceed: runs the pending statement, with what the person typed, on the connection it was
-   * confirmed for. When another connection, or none, is open by now, it runs nothing: it closes the dialog (which also
-   * ends a run waiting on the server's typed ask, with nothing, and drops the server's token) and says why.
+   * confirmed for and in the tab it was raised for. When another connection, or none, is open by now, it runs nothing:
+   * it closes the dialog (which also ends a run waiting on the server's typed ask, with nothing, and drops the server's
+   * token) and says why.
    */
   const proceedSafetyCheck = useCallback(
     (typed?: string) => {
@@ -1375,100 +1435,9 @@ export function useQueryExecution({
         toast({ title: CONFIRMATION_REFUSED_TITLE, description: refusal, variant: "destructive" });
         return;
       }
-      forceExecuteQuery(safetyCheck.query, typed);
+      forceExecuteQuery(safetyCheck.query, typed, safetyCheck.tabId);
     },
     [safetyCheck, activeConnection, openSafetyCheck, toast, forceExecuteQuery],
-  );
-
-  /**
-   * Run a statement an agent run handed to this editor (#329, see the "Handing the
-   * answer to the editor (auto-execute)" section of `docs/AGENT.md`; reshaped by the
-   * #373 review).
-   *
-   * It takes a RUN, not a statement to execute. The statement is named only so this
-   * hook can label the history entry with the text the user is looking at; what is
-   * sent is the run id, and the server reads the statement off that run's ledger.
-   *
-   * That is the whole of the security fix. This used to call `executeQuery`, which
-   * goes to `POST /api/db/query` — the editor's ordinary, read-WRITE path, guarded
-   * only by `isDangerousQuery`, a check on the statement's text. The agent's own read
-   * is bounded by the ENGINE (`BEGIN READ ONLY`, `PRAGMA query_only`), and a `SELECT`
-   * that calls a VOLATILE function performing an `INSERT` is refused there and
-   * performed here. No inspection of the text can tell those apart, so the replay is
-   * no longer served by a route that lacks the boundary: it goes to
-   * `POST /api/agent/runs/[runId]/handover`, which runs it on the engine's read-only
-   * statement session at the editor's default row limit and with no
-   * statement timeout — the bounds the checkbox names, enforced by the database.
-   *
-   * The route is named as a literal rather than imported: `src/lib/agent/*` is out of
-   * the published package's module graph by construction
-   * (`tests/unit/agent-package-boundary.test.ts`), and this hook is in it.
-   *
-   * Nothing here appends a `LIMIT`, and nothing refreshes the schema afterwards: the
-   * text stays the text the run's ledger holds, and a read that the engine itself
-   * holds read-only cannot have changed one.
-   */
-  const executeHandedOverStatement = useCallback(
-    async (runId: string, sql: string) => {
-      if (!activeConnection) {
-        toast({ title: "No Connection", description: "Select a connection first.", variant: "destructive" });
-        return;
-      }
-      const engine = servedEngine(engineCatalog, activeConnection.type);
-      const targetTabId = activeTabId;
-      const tabToExec = tabs.find((t) => t.id === targetTabId) || currentTab;
-
-      setTabs((prev) => prev.map((t) => (t.id === targetTabId ? { ...t, isExecuting: true } : t)));
-      setBottomPanelMode("results");
-
-      const startTime = Date.now();
-      try {
-        const response = await appFetch(`/api/agent/runs/${encodeURIComponent(runId)}/handover`, { method: "POST" });
-        const payload = await response.json();
-        if (!response.ok) {
-          throw new Error(payload.error || "The hand-over could not be run");
-        }
-
-        const result = keepJsonTexts(payload.result);
-        storage.addToHistory({
-          id: newLocalId(),
-          connectionId: activeConnection.id,
-          connectionName: activeConnection.name,
-          tabName: tabToExec.name,
-          query: maskStatementForHistory(sql, historyMaskOf(engine.client.editor.dialect)),
-          executionTime: result.executionTime ?? Date.now() - startTime,
-          status: "success",
-          executedAt: new Date(),
-          rowCount: result.rowCount,
-        });
-        setHistoryKey((prev) => prev + 1);
-
-        setTabs((prev) =>
-          prev.map((t) =>
-            t.id === targetTabId
-              ? { ...t, result, allRows: result.rows, currentOffset: result.rows.length, isExecuting: false }
-              : t,
-          ),
-        );
-      } catch (error) {
-        const errorMessage = error instanceof Error ? error.message : "Unknown error";
-        storage.addToHistory({
-          id: newLocalId(),
-          connectionId: activeConnection.id,
-          connectionName: activeConnection.name,
-          tabName: tabToExec.name,
-          query: maskStatementForHistory(sql, historyMaskOf(engine.client.editor.dialect)),
-          executionTime: Date.now() - startTime,
-          status: "error",
-          executedAt: new Date(),
-          errorMessage: maskStatementForHistory(errorMessage, historyMaskOf(engine.client.editor.dialect)),
-        });
-        setHistoryKey((prev) => prev + 1);
-        setTabs((prev) => prev.map((t) => (t.id === targetTabId ? { ...t, isExecuting: false } : t)));
-        toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
-      }
-    },
-    [activeConnection, engineCatalog, activeTabId, tabs, currentTab, setTabs, toast],
   );
 
   /**
@@ -1571,6 +1540,22 @@ export function useQueryExecution({
     // replacement for it, and a caller that renders no such control has to enforce the
     // invariant itself (#816).
     if (currentTab.isLoadingMore) return;
+    if (!activeConnection) {
+      toast(NO_CONNECTION);
+      return;
+    }
+
+    // And the next page of the DATABASE it was read in, on the connection it was read on: a page of the active one
+    // appended another database's rows under these.
+    const reach = reachSource(currentTab.resultSource, {
+      connection: connectionReadKey(activeConnection, declaredFieldNames(engineCatalog, activeConnection.type)),
+      catalog: activeCatalog,
+      transactionActive,
+    });
+    if (reach.refused !== undefined) {
+      toast({ title: "Cannot Load More", description: reach.refused, variant: "destructive" });
+      return;
+    }
 
     const currentOffset = currentTab.currentOffset || currentTab.result.rows.length;
     // The next page of the STATEMENT THAT BUILT THIS GRID, not of whatever has been typed
@@ -1584,26 +1569,26 @@ export function useQueryExecution({
       // ten times the first while the footer's own label promised 500 either way (#816).
       limit: currentTab.result.pagination.limit,
       offset: currentOffset,
+      ...reach,
     });
-  }, [currentTab, executeQuery]);
+  }, [currentTab, executeQuery, activeConnection, activeCatalog, engineCatalog, transactionActive, toast]);
 
-  // Listen for execute-query custom events (from command palette etc.)
-  useEffect(() => {
-    const handleExecuteQueryEvent = (e: Event) => {
-      const customEvent = e as CustomEvent<{ query: string }>;
-      if (customEvent.detail?.query) {
-        executeQuery(customEvent.detail.query);
+  // The editor's run (`QueryEditor`'s `onExecute`): Cmd/Ctrl+Enter, its "Run Query" entry and Run Selected hand it the
+  // statement they resolved, and an empty one runs nothing.
+  const runEditorStatement = useCallback(
+    (query: string) => {
+      if (query) {
+        executeQuery(query);
       }
-    };
-    window.addEventListener("execute-query", handleExecuteQueryEvent);
-    return () => window.removeEventListener("execute-query", handleExecuteQueryEvent);
-  }, [executeQuery]);
+    },
+    [executeQuery],
+  );
 
   return {
     executeQuery,
+    runEditorStatement,
     forceExecuteQuery,
     proceedSafetyCheck,
-    executeHandedOverStatement,
     cancelQuery,
     handleLoadMore,
     safetyCheckQuery: safetyCheck?.query ?? null,

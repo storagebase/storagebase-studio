@@ -5,7 +5,7 @@
  * Every case that spawns a process passes an explicit timeout, and the case that plants a module looping forever
  * runs that module only in the child `node`, which the check bounds by its heap and its timeout.
  */
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -31,15 +31,28 @@ import {
   loadFailures,
   moduleSpecifiers,
   packageNameOf,
+  publishedEntries,
+  publishedLoad,
   undeclaredSpecifiers,
 } from "../../scripts/check-lib-load.mjs";
+import { platformTimeoutMs } from "../helpers/platform-timeout";
 import { missingUnixTool, resolveUnixTool, testIf } from "../helpers/posix-tools";
+import { assertOwnExit } from "../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "../..");
 const CHECK_LIB_LOAD = path.join(REPOSITORY_ROOT, "scripts", "check-lib-load.mjs");
 const LOAD_LIB_ADMISSION_SCRIPT = path.join(REPOSITORY_ROOT, "scripts", "load-lib-admission.mjs");
+const LOAD_LIB_CLOSURE_SCRIPT = path.join(REPOSITORY_ROOT, "scripts", "load-lib-closure.mjs");
 
 const scratchRoots: string[] = [];
+/**
+ * How long a `node` child may run. On windows-latest a test that waits for one such child took 35.5 s (CI run
+ * 51096940355), so Windows gives each twice the time.
+ */
+const CHILD_TIMEOUT_MS = platformTimeoutMs(35_000);
+/** Over a third of the tests of this file start such a child, directly or through the check: the bound is above it. */
+setDefaultTimeout(platformTimeoutMs(60_000));
+
 afterAll(() => {
   for (const root of scratchRoots) rmSync(root, { recursive: true, force: true });
 });
@@ -61,7 +74,7 @@ function write(root: string, files: Record<string, string>): string {
 }
 
 describe("moduleSpecifiers", () => {
-  test("reports every static, dynamic and CommonJS form, in source order", () => {
+  test("reports every static, dynamic and CommonJS form, in source order", async () => {
     const text = [
       'import a from "static-import";',
       'export { b } from "export-from";',
@@ -71,41 +84,54 @@ describe("moduleSpecifiers", () => {
       'const e = require.resolve("require-resolve");',
     ].join("\n");
 
-    expect(moduleSpecifiers(text, "chunk.mjs")).toEqual({
+    expect(await moduleSpecifiers(text, "chunk.mjs")).toEqual({
       specifiers: ["static-import", "export-from", "side-effect", "dynamic-import", "require-call", "require-resolve"],
       computed: [],
     });
   });
 
-  test("reports an import-equals require, an import type node and a triple-slash types reference in a declaration", () => {
+  test("reports an import-equals require, an import type node and a triple-slash types reference in a declaration", async () => {
     const text = [
       '/// <reference types="triple-slash" />',
       'import x = require("import-equals");',
       'export declare const y: import("import-type").Shape;',
     ].join("\n");
 
-    expect(moduleSpecifiers(text, "index.d.ts").specifiers.sort()).toEqual(
+    expect((await moduleSpecifiers(text, "index.d.ts")).specifiers.sort()).toEqual(
       ["import-equals", "import-type", "triple-slash"].sort(),
     );
   });
 
-  test("reports nothing for specifier-like text inside a string or a template literal", () => {
+  test("reports nothing for specifier-like text inside a string or a template literal", async () => {
     const text = [
       "const sql = 'select * from \"AS\"';",
       'const note = `import "inside-template"; require("inside-template")`;',
       "const quoted = \"import x from 'inside-string'\";",
     ].join("\n");
 
-    expect(moduleSpecifiers(text, "chunk.js")).toEqual({ specifiers: [], computed: [] });
+    expect(await moduleSpecifiers(text, "chunk.js")).toEqual({ specifiers: [], computed: [] });
   });
 
-  test("reports the text of each import() and require() argument that is computed, in source order", () => {
+  test("reports nothing for what a JSDoc comment writes in a JavaScript chunk, an @import tag included", async () => {
+    const text = [
+      '/** @import { Shape } from "jsdoc-import" */',
+      '/** @typedef {import("jsdoc-typedef").T} T */',
+      '/** @param {import("jsdoc-param").P} p */',
+      "export function f(p) {",
+      '  return /** @type {import("jsdoc-cast").C} */ (p);',
+      "}",
+    ].join("\n");
+
+    expect(await moduleSpecifiers(text, "chunk.mjs")).toEqual({ specifiers: [], computed: [] });
+  });
+
+  test("reports the text of each import() and require() argument that is computed, in source order", async () => {
     const text = "const n = 'x';\nimport(n);\nrequire(n);\nrequire.resolve(`a${n}`);\nimport();\n";
 
-    expect(moduleSpecifiers(text, "chunk.mjs")).toEqual({ specifiers: [], computed: ["n", "n", "`a${n}`", ""] });
+    expect(await moduleSpecifiers(text, "chunk.mjs")).toEqual({ specifiers: [], computed: ["n", "n", "`a${n}`", ""] });
   });
 
-  test("reports a bare specifier and counts a computed import() in a module minified with names kept", () => {
+  test("reports a bare specifier and counts a computed import() in a module minified with names kept", async () => {
     // A provider package's build minifies with names kept: specifiers are string literals, which minification keeps,
     // and the computed argument stays an expression, renamed or not.
     const text = [
@@ -118,7 +144,7 @@ describe("moduleSpecifiers", () => {
     const minified = transformSync(text, { format: "esm", minify: true, keepNames: true }).code;
 
     expect(minified.split("\n").filter((line) => line !== "")).toHaveLength(1);
-    const { specifiers, computed } = moduleSpecifiers(minified, "chunk.mjs");
+    const { specifiers, computed } = await moduleSpecifiers(minified, "chunk.mjs");
     expect(specifiers).toEqual(["static-bare", "dynamic-bare"]);
     expect(computed).toHaveLength(1);
   });
@@ -133,6 +159,97 @@ describe("packageNameOf", () => {
   });
 });
 
+describe("publishedEntries", () => {
+  test("names every JavaScript target of the exports map inside dist/, ESM and CJS, in the map's order, and no declaration or stylesheet target", () => {
+    const manifest = {
+      exports: {
+        ".": {
+          import: { types: "./dist/index.d.mts", default: "./dist/index.mjs" },
+          require: { types: "./dist/index.d.ts", default: "./dist/index.js" },
+        },
+        "./workspace": {
+          import: { types: "./dist/workspace.d.mts", default: "./dist/workspace.mjs" },
+          require: { types: "./dist/workspace.d.ts", default: "./dist/workspace.js" },
+        },
+        "./tool": ["./dist/tool.cjs"],
+        "./styles.css": "./dist/styles.css",
+      },
+    };
+
+    expect(publishedEntries(manifest)).toEqual({
+      entries: ["index.mjs", "index.js", "workspace.mjs", "workspace.js", "tool.cjs"],
+      refusals: [],
+    });
+  });
+
+  test("names a target two subpaths share once", () => {
+    const manifest = { exports: { ".": "./dist/index.mjs", "./main": "./dist/index.mjs" } };
+
+    expect(publishedEntries(manifest)).toEqual({ entries: ["index.mjs"], refusals: [] });
+  });
+
+  test("refuses a manifest with no exports map, since nothing then says what a host imports", () => {
+    expect(publishedEntries({ name: "planted-library" }).refusals).toEqual([
+      "the packed package.json has no exports map, so no entry can be loaded.",
+    ]);
+  });
+
+  test("refuses a JavaScript target outside dist/ by name", () => {
+    expect(publishedEntries({ exports: { "./cli": { default: "./bin/cli.mjs" } } }).refusals).toEqual([
+      'the exports map publishes "./bin/cli.mjs", which is not a file of dist/, so its load cannot be checked.',
+    ]);
+  });
+
+  test("refuses a target with a .. segment by name, since it leaves dist/ although it starts inside it", () => {
+    expect(publishedEntries({ exports: { ".": "./dist/index.mjs", "./cli": "./dist/../bin/cli.js" } })).toEqual({
+      entries: ["index.mjs"],
+      refusals: [
+        'the exports map publishes "./dist/../bin/cli.js", which holds a .. segment, which Node refuses in a package target, so its load cannot be checked.',
+      ],
+    });
+  });
+
+  test("refuses a target with a . or node_modules segment after ./dist/ by name, since Node refuses both in a package target", () => {
+    expect(
+      publishedEntries({
+        exports: {
+          ".": "./dist/index.mjs",
+          "./dot": "./dist/./index.mjs",
+          "./nested": "./dist/node_modules/yaml/index.js",
+        },
+      }),
+    ).toEqual({
+      entries: ["index.mjs"],
+      refusals: [
+        'the exports map publishes "./dist/./index.mjs", which holds a . segment, which Node refuses in a package target, so its load cannot be checked.',
+        'the exports map publishes "./dist/node_modules/yaml/index.js", which holds a node_modules segment, which Node refuses in a package target, so its load cannot be checked.',
+      ],
+    });
+  });
+
+  test("refuses a subpath pattern target by name, since it names no one file to load", () => {
+    expect(publishedEntries({ exports: { "./*": { import: "./dist/*.mjs" } } }).refusals).toEqual([
+      'the exports map publishes the pattern "./dist/*.mjs", which names no one file, so its load cannot be checked.',
+    ]);
+  });
+
+  test("refuses a .js target in a package whose type is module, since the load requires a .js file as CommonJS", () => {
+    expect(publishedEntries({ type: "module", exports: { ".": "./dist/index.js" } }).refusals).toEqual([
+      'the exports map publishes "./dist/index.js" in a package whose type is "module", and the load requires a .js file as CommonJS, so its load cannot be checked.',
+    ]);
+    expect(publishedEntries({ type: "commonjs", exports: { ".": "./dist/index.js" } })).toEqual({
+      entries: ["index.js"],
+      refusals: [],
+    });
+  });
+
+  test("refuses a manifest whose exports map names no JavaScript file", () => {
+    expect(publishedEntries({ exports: { "./styles.css": "./dist/styles.css" } }).refusals).toEqual([
+      "the packed package.json's exports map publishes no JavaScript file, so no entry can be loaded.",
+    ]);
+  });
+});
+
 describe("undeclaredSpecifiers", () => {
   const manifest = { dependencies: { yaml: "1.0.0", react: "19.0.0" }, peerDependencies: { react: "19.0.0" } };
   const peerOnly = { dependencies: {}, peerDependencies: { react: "19.0.0" } };
@@ -141,69 +258,71 @@ describe("undeclaredSpecifiers", () => {
     return write(scratch("lib-load-dist-"), files);
   }
 
-  test("names the file and the specifier of an undeclared static import", () => {
+  test("names the file and the specifier of an undeclared static import", async () => {
     const dist = distWith({ "chunk-p.mjs": 'import "@libredb/planted";\n' });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/chunk-p.mjs imports "@libredb/planted"'),
     ]);
   });
 
-  test("names an undeclared require inside a function", () => {
+  test("names an undeclared require inside a function", async () => {
     const dist = distWith({ "chunk-p.js": 'function later() { return require("@libredb/planted"); }\n' });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/chunk-p.js imports "@libredb/planted"'),
     ]);
   });
 
-  test("names an undeclared re-export in a declaration file", () => {
+  test("names an undeclared re-export in a declaration file", async () => {
     const dist = distWith({ "providers.d.ts": 'export { x } from "@libredb/planted";\n' });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/providers.d.ts imports "@libredb/planted"'),
     ]);
   });
 
-  test("names a file with a computed import() as one it cannot check", () => {
+  test("names a file with a computed import() as one it cannot check", async () => {
     const dist = distWith({ "chunk-q.mjs": "const name = 'x';\nawait import(name);\n" });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining("dist/chunk-q.mjs has 1 computed import() or require()"),
     ]);
   });
 
-  test("passes a declared package's subpath, a peer, the Node builtins and a Bun runtime module", () => {
+  test("passes a declared package's subpath, a peer, the Node builtins and a Bun runtime module", async () => {
     const dist = distWith({
       "a.mjs": 'import "yaml/util";\nimport "node:fs";\nimport "fs";\nconst s = () => import("node:sqlite");\n',
       "b.mjs": 'const b = () => import("bun:sqlite");\n',
       "c.d.ts": 'import type { FC } from "react";\n',
     });
 
-    expect(undeclaredSpecifiers(dist, manifest)).toEqual({ files: 3, failures: [] });
-    expect(undeclaredSpecifiers(distWith({ "c.d.mts": 'import type { FC } from "react";\n' }), peerOnly)).toEqual({
-      files: 1,
-      failures: [],
-    });
+    expect(await undeclaredSpecifiers(dist, manifest)).toEqual({ files: 3, failures: [] });
+    expect(await undeclaredSpecifiers(distWith({ "c.d.mts": 'import type { FC } from "react";\n' }), peerOnly)).toEqual(
+      {
+        files: 1,
+        failures: [],
+      },
+    );
   });
 
-  test("fails the builtin sqlite without its node: prefix, which Node does not have", () => {
+  test("fails the builtin sqlite without its node: prefix, which Node does not have", async () => {
     const dist = distWith({ "a.mjs": 'const s = () => import("sqlite");\n' });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/a.mjs imports "sqlite"'),
     ]);
   });
 
-  test("a declaration's relative specifier that names no declaration file of the dist is refused, naming the file and the specifier", () => {
+  test("a declaration's relative specifier that names no declaration file of the dist is refused, naming the file and the specifier", async () => {
     const dist = distWith({ "index.d.ts": "export * from './manifest';\n" });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/index.d.ts imports "./manifest", which names no declaration file of the dist'),
     ]);
   });
 
-  test("a declaration's relative specifier in the forms the build writes passes", () => {
+  test("a declaration's relative specifier in the forms the build writes passes", async () => {
     const dist = distWith({
       "index.d.ts": 'export * from "./types-abc.js";\n',
       "types-abc.d.ts": "export type A = 1;\n",
@@ -212,31 +331,33 @@ describe("undeclaredSpecifiers", () => {
       "chunk.mjs": 'import "./not-checked-here.mjs";\n',
     });
 
-    expect(undeclaredSpecifiers(dist, manifest)).toEqual({ files: 5, failures: [] });
+    expect(await undeclaredSpecifiers(dist, manifest)).toEqual({ files: 5, failures: [] });
   });
 
-  test("a declaration's .js specifier whose .d.ts is missing is refused", () => {
+  test("a declaration's .js specifier whose .d.ts is missing is refused", async () => {
     const dist = distWith({ "providers.d.ts": 'export * from "./index.js";\n', "index.d.mts": "export {};\n" });
 
-    expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+    expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
       expect.stringContaining('dist/providers.d.ts imports "./index.js", which names no declaration file of the dist'),
     ]);
   });
 
-  test("a computed import fails in every dist file, the bundled providers directory's included", () => {
+  test("a computed import fails in every dist file, the bundled providers directory's included", async () => {
     const loader = "const load = (url) => import(url);\nmodule.exports = { load };\n";
-    expect(undeclaredSpecifiers(distWith({ "anchor.cjs": 'require("node:path");\n' }), manifest)).toEqual({
+    expect(await undeclaredSpecifiers(distWith({ "anchor.cjs": 'require("node:path");\n' }), manifest)).toEqual({
       files: 1,
       failures: [],
     });
     expect(
-      undeclaredSpecifiers(
-        distWith({
-          "provider-loader.cjs": loader,
-          "other.cjs": 'require("@libredb/planted");\nconst load = (url) => import(url);\n',
-          "providers/@acme/provider-listed/1.0.0/dist/index.mjs": "export default await import(globalThis.name);\n",
-        }),
-        manifest,
+      (
+        await undeclaredSpecifiers(
+          distWith({
+            "provider-loader.cjs": loader,
+            "other.cjs": 'require("@libredb/planted");\nconst load = (url) => import(url);\n',
+            "providers/@acme/provider-listed/1.0.0/dist/index.mjs": "export default await import(globalThis.name);\n",
+          }),
+          manifest,
+        )
       ).failures,
     ).toEqual([
       'dist/other.cjs imports "@libredb/planted", which is not a dependencies or peerDependencies name of the packed package.json, a Node builtin or a Bun runtime module.',
@@ -251,41 +372,41 @@ describe("undeclaredSpecifiers", () => {
     // provider loader's import(pathToFileURL(entry).href), which esbuild may rename with a numeric suffix.
     const loaderImport = "export const load = (entry) => import(pathToFileURL2(entry).href);\n";
 
-    test("passes with its one computed import, the provider loader's import of an entry's file URL", () => {
+    test("passes with its one computed import, the provider loader's import of an entry's file URL", async () => {
       const dist = distWith({ "providers-admit.mjs": `import "node:url";\n${loaderImport}` });
 
-      expect(undeclaredSpecifiers(dist, manifest)).toEqual({ files: 1, failures: [] });
+      expect(await undeclaredSpecifiers(dist, manifest)).toEqual({ files: 1, failures: [] });
       expect(
-        undeclaredSpecifiers(
+        await undeclaredSpecifiers(
           distWith({ "providers-admit.mjs": loaderImport.replace("pathToFileURL2", "pathToFileURL") }),
           manifest,
         ),
       ).toEqual({ files: 1, failures: [] });
     });
 
-    test("fails by name with any other count of computed imports", () => {
+    test("fails by name with any other count of computed imports", async () => {
       const two = distWith({
         "providers-admit.mjs": `${loaderImport}export const again = (entry) => import(entry);\n`,
       });
       const none = distWith({ "providers-admit.mjs": 'export const load = () => import("node:fs");\n' });
 
-      expect(undeclaredSpecifiers(two, manifest).failures).toEqual([
+      expect((await undeclaredSpecifiers(two, manifest)).failures).toEqual([
         "dist/providers-admit.mjs has 2 computed import() or require(), and the provider installer's admission program (scripts/build-admit-module.mjs) holds exactly 1, the provider loader's import(pathToFileURL(entry).href) of a staged package's entry.",
       ]);
-      expect(undeclaredSpecifiers(none, manifest).failures).toEqual([
+      expect((await undeclaredSpecifiers(none, manifest)).failures).toEqual([
         "dist/providers-admit.mjs has 0 computed import() or require(), and the provider installer's admission program (scripts/build-admit-module.mjs) holds exactly 1, the provider loader's import(pathToFileURL(entry).href) of a staged package's entry.",
       ]);
     });
 
-    test("fails by name when its one computed import loads anything but an entry's file URL", () => {
+    test("fails by name when its one computed import loads anything but an entry's file URL", async () => {
       const dist = distWith({ "providers-admit.mjs": "export const load = (name) => import(name);\n" });
 
-      expect(undeclaredSpecifiers(dist, manifest).failures).toEqual([
+      expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual([
         "dist/providers-admit.mjs's computed import() or require() loads name, and the provider installer's admission program (scripts/build-admit-module.mjs) loads only pathToFileURL(entry).href, the provider loader's import of a staged package's entry.",
       ]);
     });
 
-    test("the same computed import fails in any other file, the installer's and a nested providers-admit.mjs included", () => {
+    test("the same computed import fails in any other file, the installer's and a nested providers-admit.mjs included", async () => {
       const dist = distWith({
         "providers-install.mjs": loaderImport,
         "other.mjs": loaderImport,
@@ -293,7 +414,7 @@ describe("undeclaredSpecifiers", () => {
         "providers/@acme/provider-listed/1.0.0/providers-admit.mjs": loaderImport,
       });
 
-      expect(undeclaredSpecifiers(dist, manifest).failures).toEqual(
+      expect((await undeclaredSpecifiers(dist, manifest)).failures).toEqual(
         [
           "bin/providers-admit.mjs",
           "other.mjs",
@@ -307,14 +428,14 @@ describe("undeclaredSpecifiers", () => {
     });
   });
 
-  test("scans a file in a subdirectory and reads no source map or stylesheet", () => {
+  test("scans a file in a subdirectory and reads no source map or stylesheet", async () => {
     const dist = distWith({
       "deep/chunk.js": 'require("undeclared-deep");\n',
       "chunk.mjs.map": '{"sourcesContent":["import \\"undeclared-map\\";"]}',
       "styles.css": '@import "undeclared-css";\n',
     });
 
-    expect(undeclaredSpecifiers(dist, manifest)).toEqual({
+    expect(await undeclaredSpecifiers(dist, manifest)).toEqual({
       files: 1,
       failures: [expect.stringContaining('dist/deep/chunk.js imports "undeclared-deep"')],
     });
@@ -395,25 +516,25 @@ describe("isolation of the temporary root", () => {
   });
 });
 
-describe("loadFailures", () => {
-  /** A consumer-shaped install: `<root>/node_modules/planted-lib/dist/...`, with `yaml` linked as declared. */
-  function plantedInstall(files: Record<string, string>): {
-    packageDir: string;
-    env: Record<string, string | undefined>;
-  } {
-    const root = scratch("lib-load-install-");
-    expect(ancestorNodeModules(root, existsSync)).toBeNull();
-    const packageDir = path.join(root, "node_modules", "planted-lib");
-    write(packageDir, { "package.json": '{"name":"planted-lib","version":"0.0.0"}', ...files });
-    linkDeclaredDependencies(
-      { dependencies: { yaml: "*" } },
-      path.join(REPOSITORY_ROOT, "node_modules"),
-      path.join(root, "node_modules"),
-    );
-    mkdirSync(path.join(root, "home"));
-    return { packageDir, env: childEnvironment(process.env, path.join(root, "home")) };
-  }
+/** A consumer-shaped install: `<root>/node_modules/planted-lib/dist/...`, with `yaml` linked as declared. */
+function plantedInstall(files: Record<string, string>): {
+  packageDir: string;
+  env: Record<string, string | undefined>;
+} {
+  const root = scratch("lib-load-install-");
+  expect(ancestorNodeModules(root, existsSync)).toBeNull();
+  const packageDir = path.join(root, "node_modules", "planted-lib");
+  write(packageDir, { "package.json": '{"name":"planted-lib","version":"0.0.0"}', ...files });
+  linkDeclaredDependencies(
+    { dependencies: { yaml: "*" } },
+    path.join(REPOSITORY_ROOT, "node_modules"),
+    path.join(root, "node_modules"),
+  );
+  mkdirSync(path.join(root, "home"));
+  return { packageDir, env: childEnvironment(process.env, path.join(root, "home")) };
+}
 
+describe("loadFailures", () => {
   test("loads a clean dist, ESM and CJS, a static chunk, a dynamic chunk and a declared dependency", () => {
     const { packageDir, env } = plantedInstall({
       "dist/index.mjs":
@@ -424,7 +545,7 @@ describe("loadFailures", () => {
       "dist/chunk-a.js": "exports.a = 1;\n",
     });
 
-    expect(loadFailures(packageDir, ["index.mjs", "index.js"], { env, timeoutMs: 60_000 })).toEqual({
+    expect(loadFailures(packageDir, ["index.mjs", "index.js"], { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       modules: 5,
       failures: [],
     });
@@ -437,7 +558,7 @@ describe("loadFailures", () => {
       "dist/chunk-u.mjs": 'import "acorn";\n',
     });
 
-    const { failures } = loadFailures(packageDir, ["index.mjs"], { env, timeoutMs: 60_000 });
+    const { failures } = loadFailures(packageDir, ["index.mjs"], { env, timeoutMs: CHILD_TIMEOUT_MS });
 
     expect(failures).toContainEqual(expect.stringMatching(/^dist\/chunk-u\.mjs \(esm\): ERR_MODULE_NOT_FOUND: /));
   });
@@ -448,7 +569,7 @@ describe("loadFailures", () => {
       "dist/chunk-u.js": 'require("acorn");\n',
     });
 
-    const { failures } = loadFailures(packageDir, ["index.js"], { env, timeoutMs: 60_000 });
+    const { failures } = loadFailures(packageDir, ["index.js"], { env, timeoutMs: CHILD_TIMEOUT_MS });
 
     expect(failures).toContainEqual(expect.stringMatching(/^dist\/chunk-u\.js \(cjs\): MODULE_NOT_FOUND: /));
   });
@@ -459,9 +580,82 @@ describe("loadFailures", () => {
       "dist/chunk-t.mjs": 'throw new Error("planted top-level failure");\n',
     });
 
-    expect(loadFailures(packageDir, ["index.mjs"], { env, timeoutMs: 60_000 })).toEqual({
+    expect(loadFailures(packageDir, ["index.mjs"], { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       modules: 2,
       failures: ["dist/chunk-t.mjs (esm): Error: planted top-level failure"],
+    });
+  });
+
+  /** A chunk cycle that throws only when the entry is imported first: chunk-a reads chunk-b's `late` at top level. */
+  const plantedCycle = {
+    "dist/chunk-a.mjs": 'import { late } from "./chunk-b.mjs";\nexport const early = late + 1;\n',
+    "dist/chunk-b.mjs":
+      'import { early } from "./chunk-a.mjs";\nexport const late = 1;\nexport const both = () => early;\n',
+    "dist/workspace.mjs": 'export { both } from "./chunk-b.mjs";\n',
+  };
+  const cycleError = "ReferenceError: Cannot access 'late' before initialization";
+
+  test("names an entry whose chunk cycle throws when a host imports the entry, though each chunk loads first on its own", () => {
+    const { packageDir, env } = plantedInstall(plantedCycle);
+
+    expect(loadFailures(packageDir, ["workspace.mjs"], { env, timeoutMs: CHILD_TIMEOUT_MS }).failures).toContain(
+      `dist/workspace.mjs (esm): ${cycleError}`,
+    );
+  });
+
+  test("loads each entry in a child of its own, so an earlier entry that evaluates the cycle in its safe order hides nothing", () => {
+    const { packageDir, env } = plantedInstall({
+      ...plantedCycle,
+      "dist/index.mjs": 'export { early } from "./chunk-a.mjs";\n',
+    });
+
+    const { failures } = loadFailures(packageDir, ["index.mjs", "workspace.mjs"], { env, timeoutMs: CHILD_TIMEOUT_MS });
+
+    expect(failures).toContain(`dist/workspace.mjs (esm): ${cycleError}`);
+    expect(failures.filter((line) => line.startsWith("dist/index.mjs "))).toEqual([]);
+  });
+
+  test("names a CommonJS entry whose chunk cycle throws when a host requires the entry, though each chunk loads first on its own", () => {
+    const { packageDir, env } = plantedInstall({
+      "dist/chunk-a.js": 'exports.early = require("./chunk-b.js").late.length;\n',
+      "dist/chunk-b.js": 'require("./chunk-a.js");\nexports.late = "late";\n',
+      "dist/workspace.js": 'module.exports = require("./chunk-b.js");\n',
+    });
+
+    expect(loadFailures(packageDir, ["workspace.js"], { env, timeoutMs: CHILD_TIMEOUT_MS }).failures).toContain(
+      "dist/workspace.js (cjs): TypeError: Cannot read properties of undefined (reading 'length')",
+    );
+  });
+
+  test("names a failing chunk once, though every entry reaches it", () => {
+    const { packageDir, env } = plantedInstall({
+      "dist/leaf.mjs": 'throw new Error("planted leaf");\n',
+      "dist/index.mjs": 'import "./leaf.mjs";\n',
+      "dist/workspace.mjs": 'import "./leaf.mjs";\n',
+      "dist/providers.mjs": 'import "./leaf.mjs";\n',
+    });
+
+    const { failures } = loadFailures(packageDir, ["index.mjs", "workspace.mjs", "providers.mjs"], {
+      env,
+      timeoutMs: CHILD_TIMEOUT_MS,
+    });
+
+    expect(failures.filter((line) => line.startsWith("dist/leaf.mjs "))).toEqual([
+      "dist/leaf.mjs (esm): Error: planted leaf",
+    ]);
+    expect(failures).toHaveLength(4);
+  });
+
+  test("counts module loads summed over the entries, so a chunk two entries share counts once for each", () => {
+    const { packageDir, env } = plantedInstall({
+      "dist/chunk-s.mjs": "export const shared = 1;\n",
+      "dist/index.mjs": 'export { shared } from "./chunk-s.mjs";\n',
+      "dist/workspace.mjs": 'export { shared } from "./chunk-s.mjs";\n',
+    });
+
+    expect(loadFailures(packageDir, ["index.mjs", "workspace.mjs"], { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      modules: 4,
+      failures: [],
     });
   });
 
@@ -470,20 +664,121 @@ describe("loadFailures", () => {
       "dist/index.js": 'Promise.reject(new Error("planted rejection at load"));\n',
     });
 
-    expect(loadFailures(packageDir, ["index.js"], { env, timeoutMs: 60_000 })).toEqual({
+    expect(loadFailures(packageDir, ["index.js"], { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       modules: 0,
       failures: [
-        expect.stringMatching(/^the load child exited 1: checked 1 modules\n[\s\S]*planted rejection at load/),
+        expect.stringMatching(
+          /^the load child of index\.js exited 1: checked 1 modules\n[\s\S]*planted rejection at load/,
+        ),
       ],
     });
   });
 
-  test("names a load that does not finish within its timeout", () => {
-    const { packageDir, env } = plantedInstall({ "dist/index.mjs": "while (true) {}\n" });
+  test(
+    "names the entry whose load does not finish within its timeout",
+    () => {
+      const { packageDir, env } = plantedInstall({
+        "dist/index.mjs": "export const ready = 1;\n",
+        "dist/workspace.mjs": "while (true) {}\n",
+      });
 
-    expect(loadFailures(packageDir, ["index.mjs"], { env, timeoutMs: 3_000 }).failures).toEqual([
-      expect.stringContaining("did not finish within 3 s"),
-    ]);
+      expect(loadFailures(packageDir, ["index.mjs", "workspace.mjs"], { env, timeoutMs: 3_000 })).toEqual({
+        modules: 1,
+        failures: [
+          "the load of workspace.mjs did not finish within 3 s: a module's top-level code hangs or keeps the process open.",
+        ],
+      });
+    },
+    platformTimeoutMs(40_000),
+  );
+
+  test(
+    "stops at the first entry that times out, so a hanging chunk the entries share costs one timeout, not one per entry",
+    () => {
+      const { packageDir, env } = plantedInstall({
+        "dist/chunk-h.mjs": "while (true) {}\n",
+        "dist/index.mjs": 'import "./chunk-h.mjs";\n',
+        "dist/workspace.mjs": 'import "./chunk-h.mjs";\n',
+      });
+
+      expect(loadFailures(packageDir, ["index.mjs", "workspace.mjs"], { env, timeoutMs: 3_000 })).toEqual({
+        modules: 0,
+        failures: [
+          "the load of index.mjs did not finish within 3 s: a module's top-level code hangs or keeps the process open. The entries after it are not loaded: workspace.mjs.",
+        ],
+      });
+    },
+    platformTimeoutMs(40_000),
+  );
+
+  test("the load script refuses any argument count but two with its usage line", () => {
+    const run = spawnSync("node", [LOAD_LIB_CLOSURE_SCRIPT, "dist", "index.mjs", "extra.mjs"], {
+      encoding: "utf8",
+      timeout: CHILD_TIMEOUT_MS,
+    });
+
+    assertOwnExit(run, "load-lib-closure.mjs");
+    expect(run.status).toBe(2);
+    expect(run.stderr).toBe("Usage: node scripts/load-lib-closure.mjs <distDir> <entry>\n");
+  });
+});
+
+describe("publishedLoad", () => {
+  const manifest = {
+    name: "planted-lib",
+    exports: {
+      ".": { import: "./dist/index.mjs", require: "./dist/index.js" },
+      "./providers": { import: "./dist/providers.mjs" },
+      "./workspace": { import: "./dist/workspace.mjs", require: "./dist/workspace.js" },
+    },
+  };
+
+  test("loads every entry the exports map publishes and names a failing module of a third entry, neither index nor providers", () => {
+    const { packageDir, env } = plantedInstall({
+      "dist/index.mjs": 'import { parse } from "yaml";\nexport const p = parse;\n',
+      "dist/index.js": 'require("yaml");\n',
+      "dist/providers.mjs": "export const providers = [];\n",
+      "dist/workspace.mjs": 'import { useRouter } from "next/navigation";\nexport const r = useRouter;\n',
+      "dist/workspace.js": "exports.w = 1;\n",
+    });
+
+    expect(publishedLoad(packageDir, manifest, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      refused: false,
+      entries: ["index.mjs", "index.js", "providers.mjs", "workspace.mjs", "workspace.js"],
+      modules: 5,
+      failures: [
+        expect.stringMatching(
+          /^dist\/workspace\.mjs \(esm\): ERR_MODULE_NOT_FOUND: Cannot find package 'next' imported from .*[\\/]planted-lib[\\/]dist[\\/]workspace\.mjs$/,
+        ),
+      ],
+    });
+  });
+
+  test("names each published entry missing from the packed package and loads nothing", () => {
+    const { packageDir, env } = plantedInstall({ "dist/index.mjs": "export {};\n" });
+
+    expect(publishedLoad(packageDir, manifest, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      refused: true,
+      entries: [],
+      modules: 0,
+      failures: ["index.js", "providers.mjs", "workspace.mjs", "workspace.js"].map(
+        (entry) => `dist/${entry} is not in the packed package, so its closure cannot load.`,
+      ),
+    });
+  });
+
+  test("returns the exports map's refusal as its failure and loads nothing, not even the entries the map publishes validly", () => {
+    const { packageDir, env } = plantedInstall({ "dist/index.mjs": "export {};\n" });
+    const mixed = { name: "planted-lib", exports: { ".": "./dist/index.mjs", "./cli": "./dist/../bin/cli.js" } };
+
+    expect(publishedLoad(packageDir, mixed, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      refused: true,
+      entries: [],
+      modules: 0,
+      failures: [
+        'the exports map publishes "./dist/../bin/cli.js", which holds a .. segment, which Node refuses in a package target, so its load cannot be checked.',
+      ],
+    });
   });
 });
 
@@ -553,7 +848,8 @@ describe("the packed library's admission and opens", () => {
    * A consumer-shaped install of a planted library whose lock names `entries` and whose providers entries are `files`;
    * the listed package's manifest grants its engine a local file exactly when `opensLocalFile` is true, states
    * `fieldRules` as its engine's connection field rules and `hostEndpoint` as its host endpoint, each where given and
-   * left out where not, as a manifest leaves out an engine's field rules where it checks no field (#3252).
+   * left out where not, as a manifest leaves out an engine's field rules where it checks no field (#3252), and `fields`
+   * as the fields its connection takes, which hold no port where the host is an endpoint.
    */
   function plantedLibrary(
     entries: readonly (typeof LISTED)[],
@@ -561,6 +857,7 @@ describe("the packed library's admission and opens", () => {
     opensLocalFile = false,
     fieldRules?: readonly { field: string; required?: string }[],
     hostEndpoint?: { schemes: readonly { scheme: string; defaultPort?: number }[] },
+    fields: readonly string[] = hostEndpoint === undefined ? ["host", "port", "user"] : ["host", "user"],
   ): { root: string; packageDir: string; env: Record<string, string | undefined> } {
     const root = scratch("lib-load-admission-");
     expect(ancestorNodeModules(root, existsSync)).toBeNull();
@@ -574,6 +871,7 @@ describe("the packed library's admission and opens", () => {
           {
             id: "acmelisted",
             connection: {
+              fields,
               ...(fieldRules === undefined ? {} : { fieldRules }),
               ...(hostEndpoint === undefined ? {} : { hostEndpoint }),
             },
@@ -596,7 +894,7 @@ describe("the packed library's admission and opens", () => {
       esm: `console.log("a log line the admission prints");\n${providersEntry("esm", MATCHING, `throw ${REFUSED_CONNECT};`)}`,
       cjs: providersEntry("cjs", MATCHING, `throw ${REFUSED_CONNECT};`),
     });
-    expect(admissionFailures(clean.packageDir, { env: clean.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(clean.packageDir, { env: clean.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
@@ -611,7 +909,7 @@ describe("the packed library's admission and opens", () => {
       cjs: providersEntry("cjs", otherDigest, `throw ${REFUSED_CONNECT};`),
     });
     const expected = JSON.stringify([LISTED]);
-    expect(admissionFailures(packageDir, { env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(packageDir, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 0,
       failures: [
         `the esm admission of the packed library (dist/providers.mjs) admitted [], and the packed lock names ${expected}.`,
@@ -626,7 +924,7 @@ describe("the packed library's admission and opens", () => {
       esm: providersEntry("esm", MATCHING, `throw ${REFUSED_CONNECT};`),
       cjs: providersEntry("cjs", MATCHING, `throw ${REFUSED_CONNECT};`),
     });
-    expect(bundledHostFailures(clean.packageDir, clean.root, { env: clean.env, timeoutMs: 60_000 })).toEqual({
+    expect(bundledHostFailures(clean.packageDir, clean.root, { env: clean.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
@@ -647,7 +945,9 @@ describe("the packed library's admission and opens", () => {
         `throw Object.assign(new Error("planted"), { name: "ProviderUnavailableError", code: "PROVIDER_UNAVAILABLE", outcome: "not-sent" });`,
       ),
     });
-    expect(bundledHostFailures(failing.packageDir, failing.root, { env: failing.env, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(failing.packageDir, failing.root, { env: failing.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 0,
       failures: [
         "the esm bundled host of the packed library (bundled-host/esm/host.mjs) opened the engine acmelisted, and its connect() resolved on a refused port.",
@@ -665,7 +965,10 @@ describe("the packed library's admission and opens", () => {
       esm: providersEntry("esm", MATCHING, `throw ${REFUSED_CONNECT};`),
       cjs: `${besideIt}${providersEntry("cjs", MATCHING, `throw ${REFUSED_CONNECT};`)}`,
     });
-    const { failures } = bundledHostFailures(needy.packageDir, needy.root, { env: needy.env, timeoutMs: 60_000 });
+    const { failures } = bundledHostFailures(needy.packageDir, needy.root, {
+      env: needy.env,
+      timeoutMs: CHILD_TIMEOUT_MS,
+    });
     expect(failures).toEqual([
       expect.stringMatching(
         /^the cjs bundled host of the packed library \(bundled-host\/cjs\/host\.cjs\) exited 1: [\s\S]*ENOENT/,
@@ -686,7 +989,9 @@ describe("the packed library's admission and opens", () => {
         'module.exports = require("./addon.linux-x64-gnu.node");\n',
       "dist/providers/@acme/provider-listed/1.0.0/dist/addon.linux-x64-gnu.node": "\u0000ELF",
     });
-    expect(bundledHostFailures(planted.packageDir, planted.root, { env: planted.env, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(planted.packageDir, planted.root, { env: planted.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 1,
       failures: [],
     });
@@ -713,15 +1018,20 @@ describe("the packed library's admission and opens", () => {
     });
     const callerData = scratch("lib-load-caller-data-");
     const env = { ...planted.env, STORAGE_SQLITE_PATH: path.join(callerData, "libredb-storage.db") };
-    expect(admissionFailures(planted.packageDir, { env, timeoutMs: 60_000 })).toEqual({ packages: 1, failures: [] });
-    expect(bundledHostFailures(planted.packageDir, planted.root, { env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(planted.packageDir, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 1,
+      failures: [],
+    });
+    expect(bundledHostFailures(planted.packageDir, planted.root, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
     expect(readdirSync(callerData)).toEqual([]);
     // Without the caller's variable, the default under the bundled host's directory is not written either.
     const { STORAGE_SQLITE_PATH: _unset, ...unsetEnv } = env;
-    expect(bundledHostFailures(planted.packageDir, planted.root, { env: unsetEnv, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(planted.packageDir, planted.root, { env: unsetEnv, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 1,
       failures: [],
     });
@@ -743,11 +1053,13 @@ describe("the packed library's admission and opens", () => {
       cjs: providersEntry("cjs", MATCHING, onADirectory),
     };
     const granted = plantedLibrary([LISTED], files, true);
-    expect(admissionFailures(granted.packageDir, { env: granted.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(granted.packageDir, { env: granted.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
-    expect(bundledHostFailures(granted.packageDir, granted.root, { env: granted.env, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(granted.packageDir, granted.root, { env: granted.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 1,
       failures: [],
     });
@@ -755,7 +1067,7 @@ describe("the packed library's admission and opens", () => {
     // Without the grant the engine is opened on the refused port alone, names no database, and the open check's
     // refusal is not the package's answer.
     const ungranted = plantedLibrary([LISTED], files);
-    expect(admissionFailures(ungranted.packageDir, { env: ungranted.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(ungranted.packageDir, { env: ungranted.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 0,
       failures: ["esm", "cjs"].map((format) =>
         answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
@@ -780,11 +1092,13 @@ describe("the packed library's admission and opens", () => {
     // The password's rule leaves its required sentence out, so a blank password passes it (#3252).
     const rules = [{ field: "user", required: "Username is required. Nothing was sent." }, { field: "password" }];
     const required = plantedLibrary([LISTED], files, false, rules);
-    expect(admissionFailures(required.packageDir, { env: required.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(required.packageDir, { env: required.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
-    expect(bundledHostFailures(required.packageDir, required.root, { env: required.env, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(required.packageDir, required.root, { env: required.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 1,
       failures: [],
     });
@@ -795,7 +1109,7 @@ describe("the packed library's admission and opens", () => {
       plantedLibrary([LISTED], files, false, [{ field: "user" }]),
       plantedLibrary([LISTED], files, false),
     ]) {
-      expect(admissionFailures(unrequired.packageDir, { env: unrequired.env, timeoutMs: 60_000 })).toEqual({
+      expect(admissionFailures(unrequired.packageDir, { env: unrequired.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
         packages: 0,
         failures: ["esm", "cjs"].map((format) =>
           answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
@@ -820,11 +1134,13 @@ describe("the packed library's admission and opens", () => {
     };
     const schemes = [{ scheme: "acme.tcp", defaultPort: 4840 }, { scheme: "acme.ssl" }];
     const stated = plantedLibrary([LISTED], files, false, undefined, { schemes });
-    expect(admissionFailures(stated.packageDir, { env: stated.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(stated.packageDir, { env: stated.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
-    expect(bundledHostFailures(stated.packageDir, stated.root, { env: stated.env, timeoutMs: 60_000 })).toEqual({
+    expect(
+      bundledHostFailures(stated.packageDir, stated.root, { env: stated.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
       packages: 1,
       failures: [],
     });
@@ -832,7 +1148,7 @@ describe("the packed library's admission and opens", () => {
     // Without the member the engine is opened on a bare host and a port, and the open check's refusal is not the
     // package's.
     const bare = plantedLibrary([LISTED], files);
-    expect(admissionFailures(bare.packageDir, { env: bare.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(bare.packageDir, { env: bare.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 0,
       failures: ["esm", "cjs"].map((format) =>
         answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
@@ -843,14 +1159,153 @@ describe("the packed library's admission and opens", () => {
     for (const value of ["acmelisted", "acmelisted:ACME", "acmelisted:acme.tcp:x", ":acme.tcp"]) {
       const run = spawnSync("node", [LOAD_LIB_ADMISSION_SCRIPT, "missing.mjs", "--host-endpoint", value], {
         encoding: "utf8",
-        timeout: 60_000,
+        timeout: CHILD_TIMEOUT_MS,
       });
+      assertOwnExit(run, "load-lib-admission.mjs");
       expect({ value, status: run.status, stderr: run.stderr.trim().startsWith("Usage:") }).toEqual({
         value,
         status: 2,
         stderr: true,
       });
     }
+  });
+
+  test("an engine whose packed manifest lists no port field is opened with no port, so its connect reaches the package's own refusal", () => {
+    // The planted open answers the open check's refusal of a stored port, as an engine reached on one fixed port states
+    // it, unless its connection names the bare host and no port.
+    const withoutAPort = [
+      'if (connection.host === "127.0.0.1" && !("port" in connection)) {',
+      `  throw ${REFUSED_CONNECT};`,
+      "}",
+      `throw ${CONFIG_ERROR};`,
+    ].join("\n");
+    const files = {
+      esm: providersEntry("esm", MATCHING, withoutAPort),
+      cjs: providersEntry("cjs", MATCHING, withoutAPort),
+    };
+    const portless = plantedLibrary([LISTED], files, false, undefined, undefined, ["host", "user"]);
+    expect(admissionFailures(portless.packageDir, { env: portless.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 1,
+      failures: [],
+    });
+    expect(
+      bundledHostFailures(portless.packageDir, portless.root, { env: portless.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
+      packages: 1,
+      failures: [],
+    });
+
+    // An engine whose form has a port is still opened with one, and the open check's refusal is not the package's.
+    const ported = plantedLibrary([LISTED], files);
+    expect(admissionFailures(ported.packageDir, { env: ported.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 0,
+      failures: ["esm", "cjs"].map((format) =>
+        answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
+      ),
+    });
+  });
+
+  test("an engine whose packed manifest lists no port field, and whose open the library answers as Studio's, fails the open step naming the engine, unbundled and by a bundled host", () => {
+    // The planted open answers the open check's refusal, as of a blank required field, where its connection names no
+    // port, and the package's own refusal where it names one.
+    const refusedWithoutAPort = [
+      'if (connection.host === "127.0.0.1" && !("port" in connection)) {',
+      `  throw ${CONFIG_ERROR};`,
+      "}",
+      `throw ${REFUSED_CONNECT};`,
+    ].join("\n");
+    const files = {
+      esm: providersEntry("esm", MATCHING, refusedWithoutAPort),
+      cjs: providersEntry("cjs", MATCHING, refusedWithoutAPort),
+    };
+    const refused = plantedLibrary([LISTED], files, false, undefined, undefined, ["host", "user"]);
+    expect(admissionFailures(refused.packageDir, { env: refused.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 0,
+      failures: ["esm", "cjs"].map((format) =>
+        answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
+      ),
+    });
+    expect(
+      bundledHostFailures(refused.packageDir, refused.root, { env: refused.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
+      packages: 0,
+      failures: ["esm/host.mjs", "cjs/host.cjs"].map((file) =>
+        answeredAsStudios(
+          `the ${file.slice(0, 3)} bundled host of the packed library (bundled-host/${file})`,
+          "DatabaseConfigError",
+          "CONFIG_ERROR",
+        ),
+      ),
+    });
+  });
+
+  test("an engine whose packed manifest lists no host field is opened with no host, so its connect reaches the package's own refusal", () => {
+    // The planted open answers the open check's refusal of a stored host, as an engine reached at one fixed address
+    // states it, unless its connection names neither a host nor a port.
+    const withoutAHost = [
+      'if (!("host" in connection) && !("port" in connection)) {',
+      `  throw ${REFUSED_CONNECT};`,
+      "}",
+      `throw ${CONFIG_ERROR};`,
+    ].join("\n");
+    const files = {
+      esm: providersEntry("esm", MATCHING, withoutAHost),
+      cjs: providersEntry("cjs", MATCHING, withoutAHost),
+    };
+    const hostless = plantedLibrary([LISTED], files, false, undefined, undefined, ["database", "password"]);
+    expect(admissionFailures(hostless.packageDir, { env: hostless.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 1,
+      failures: [],
+    });
+    expect(
+      bundledHostFailures(hostless.packageDir, hostless.root, { env: hostless.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
+      packages: 1,
+      failures: [],
+    });
+
+    // An engine whose form has a host is still opened with one, and the open check's refusal is not the package's.
+    const hosted = plantedLibrary([LISTED], files, false, undefined, undefined, ["host"]);
+    expect(admissionFailures(hosted.packageDir, { env: hosted.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 0,
+      failures: ["esm", "cjs"].map((format) =>
+        answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
+      ),
+    });
+  });
+
+  test("an engine whose packed manifest lists no host field, and whose open the library answers as Studio's, fails the open step naming the engine, unbundled and by a bundled host", () => {
+    // The planted open answers the open check's refusal, as of a blank required field, where its connection names no
+    // host, and the package's own refusal where it names one.
+    const refusedWithoutAHost = [
+      'if (!("host" in connection) && !("port" in connection)) {',
+      `  throw ${CONFIG_ERROR};`,
+      "}",
+      `throw ${REFUSED_CONNECT};`,
+    ].join("\n");
+    const files = {
+      esm: providersEntry("esm", MATCHING, refusedWithoutAHost),
+      cjs: providersEntry("cjs", MATCHING, refusedWithoutAHost),
+    };
+    const refused = plantedLibrary([LISTED], files, false, undefined, undefined, ["database", "password"]);
+    expect(admissionFailures(refused.packageDir, { env: refused.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
+      packages: 0,
+      failures: ["esm", "cjs"].map((format) =>
+        answeredAsStudios(admissionLabel(format), "DatabaseConfigError", "CONFIG_ERROR"),
+      ),
+    });
+    expect(
+      bundledHostFailures(refused.packageDir, refused.root, { env: refused.env, timeoutMs: CHILD_TIMEOUT_MS }),
+    ).toEqual({
+      packages: 0,
+      failures: ["esm/host.mjs", "cjs/host.cjs"].map((file) =>
+        answeredAsStudios(
+          `the ${file.slice(0, 3)} bundled host of the packed library (bundled-host/${file})`,
+          "DatabaseConfigError",
+          "CONFIG_ERROR",
+        ),
+      ),
+    });
   });
 
   test("an engine whose open the library records as its package's own refusal of its configuration before any dial passes the open step, unbundled and by a bundled host", () => {
@@ -861,11 +1316,11 @@ describe("the packed library's admission and opens", () => {
       cjs: providersEntry("cjs", MATCHING, `throw recorded(${CONFIG_ERROR});`),
     };
     const own = plantedLibrary([LISTED], files);
-    expect(admissionFailures(own.packageDir, { env: own.env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(own.packageDir, { env: own.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
-    expect(bundledHostFailures(own.packageDir, own.root, { env: own.env, timeoutMs: 60_000 })).toEqual({
+    expect(bundledHostFailures(own.packageDir, own.root, { env: own.env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 1,
       failures: [],
     });
@@ -876,14 +1331,14 @@ describe("the packed library's admission and opens", () => {
       esm: providersEntry("esm", MATCHING, `throw ${CONFIG_ERROR};`),
       cjs: providersEntry("cjs", MATCHING, `throw ${CONNECTION_ERROR};`),
     });
-    expect(admissionFailures(packageDir, { env, timeoutMs: 60_000 })).toEqual({
+    expect(admissionFailures(packageDir, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 0,
       failures: [
         answeredAsStudios(admissionLabel("esm"), "DatabaseConfigError", "CONFIG_ERROR"),
         answeredAsStudios(admissionLabel("cjs"), "ConnectionError", "CONNECTION_ERROR"),
       ],
     });
-    expect(bundledHostFailures(packageDir, root, { env, timeoutMs: 60_000 })).toEqual({
+    expect(bundledHostFailures(packageDir, root, { env, timeoutMs: CHILD_TIMEOUT_MS })).toEqual({
       packages: 0,
       failures: [
         answeredAsStudios(
@@ -905,7 +1360,7 @@ describe("the packed library's admission and opens", () => {
       esm: providersEntry("esm", MATCHING, `throw ${REFUSED_CONNECT};`, "", { reader: false }),
       cjs: providersEntry("cjs", MATCHING, `throw ${REFUSED_CONNECT};`, "", { reader: false }),
     });
-    const { failures } = admissionFailures(packageDir, { env, timeoutMs: 60_000 });
+    const { failures } = admissionFailures(packageDir, { env, timeoutMs: CHILD_TIMEOUT_MS });
     expect(failures).toEqual(
       ["esm", "cjs"].map((format) =>
         expect.stringMatching(
@@ -917,13 +1372,13 @@ describe("the packed library's admission and opens", () => {
     );
   });
 
-  test("a composed providers specifier that names no lock entry's entry file, or a lock entry no specifier names, fails by name", () => {
+  test("a composed providers specifier that names no lock entry's entry file, or a lock entry no specifier names, fails by name", async () => {
     const entries = [LISTED];
     const clean = plantedLibrary(entries, {
       esm: providersEntry("esm", MATCHING, ""),
       cjs: providersEntry("cjs", MATCHING, ""),
     });
-    expect(composedSpecifierFailures(path.join(clean.packageDir, "dist"))).toEqual([]);
+    expect(await composedSpecifierFailures(path.join(clean.packageDir, "dist"))).toEqual([]);
 
     const misnamed = plantedLibrary(entries, {
       esm: providersEntry("esm", MATCHING, "").replace(
@@ -932,7 +1387,7 @@ describe("the packed library's admission and opens", () => {
       ),
       cjs: "exports.admitBundledProviders = async () => ({ admitted: [], refused: [] });\n",
     });
-    expect(composedSpecifierFailures(path.join(misnamed.packageDir, "dist"))).toEqual([
+    expect(await composedSpecifierFailures(path.join(misnamed.packageDir, "dist"))).toEqual([
       'dist/providers.mjs imports "./providers/@acme/provider-other/1.0.0/dist/index.mjs", which is the entry file of no package of the packed lock dist/providers/providers.lock.json.',
       `no .mjs file of the packed dist imports "${LISTED_ENTRY}", the entry file of @acme/provider-listed 1.0.0 of the packed lock, so the ESM library does not carry it.`,
       `no .js file of the packed dist imports "${LISTED_ENTRY}", the entry file of @acme/provider-listed 1.0.0 of the packed lock, so the CommonJS library does not carry it.`,
@@ -961,8 +1416,9 @@ describe("the repository's lib:load wiring", () => {
   test("the check refuses by name when dist/ is missing", () => {
     const root = scratch("lib-load-nodist-");
 
-    const run = spawnSync("node", [CHECK_LIB_LOAD], { cwd: root, encoding: "utf8", timeout: 60_000 });
+    const run = spawnSync("node", [CHECK_LIB_LOAD], { cwd: root, encoding: "utf8", timeout: CHILD_TIMEOUT_MS });
 
+    assertOwnExit(run, "check-lib-load.mjs");
     expect(run.status).toBe(1);
     expect(run.stderr).toContain("dist/ is missing");
   });
@@ -972,19 +1428,50 @@ describe("the repository's lib:load wiring", () => {
     "the check names each entry missing from the packed package and removes its temporary root",
     () => {
       const root = write(scratch("lib-load-noentry-"), {
+        "package.json": JSON.stringify({
+          name: "planted-library",
+          version: "1.0.0",
+          files: ["dist"],
+          exports: {
+            ".": { import: "./dist/index.mjs", require: "./dist/index.js" },
+            "./providers": { import: "./dist/providers.mjs", require: "./dist/providers.js" },
+            "./workspace": { import: "./dist/workspace.mjs", require: "./dist/workspace.js" },
+          },
+        }),
+        "dist/index.mjs": "export {};\n",
+      });
+      const temporary = scratch("lib-load-tmpdir-");
+      const env = { ...process.env, TMPDIR: temporary, TEMP: temporary, TMP: temporary };
+
+      const run = spawnSync("node", [CHECK_LIB_LOAD], { cwd: root, encoding: "utf8", timeout: CHILD_TIMEOUT_MS, env });
+
+      assertOwnExit(run, "check-lib-load.mjs");
+      expect(run.status).toBe(1);
+      for (const entry of ["index.js", "providers.mjs", "providers.js", "workspace.mjs", "workspace.js"]) {
+        expect(run.stderr).toContain(`dist/${entry} is not in the packed package`);
+      }
+      expect(run.stderr).not.toContain("dist/index.mjs is not in the packed package");
+      expect(readdirSync(temporary)).toEqual([]);
+    },
+  );
+
+  testIf(
+    missingUnixTool("tar"),
+    "the check prints the exports map's refusal as a failure line and a summary, with no stack, and removes its temporary root",
+    () => {
+      const root = write(scratch("lib-load-noexports-"), {
         "package.json": JSON.stringify({ name: "planted-library", version: "1.0.0", files: ["dist"] }),
         "dist/index.mjs": "export {};\n",
       });
       const temporary = scratch("lib-load-tmpdir-");
       const env = { ...process.env, TMPDIR: temporary, TEMP: temporary, TMP: temporary };
 
-      const run = spawnSync("node", [CHECK_LIB_LOAD], { cwd: root, encoding: "utf8", timeout: 60_000, env });
+      const run = spawnSync("node", [CHECK_LIB_LOAD], { cwd: root, encoding: "utf8", timeout: CHILD_TIMEOUT_MS, env });
 
+      assertOwnExit(run, "check-lib-load.mjs");
       expect(run.status).toBe(1);
-      for (const entry of ["index.js", "providers.mjs", "providers.js"]) {
-        expect(run.stderr).toContain(`dist/${entry} is not in the packed package`);
-      }
-      expect(run.stderr).not.toContain("dist/index.mjs is not in the packed package");
+      expect(run.stderr).toBe("lib:load: the packed package.json has no exports map, so no entry can be loaded.\n");
+      expect(run.stdout).toMatch(/^lib:load: 1 failures in \d+\.\d s\n$/);
       expect(readdirSync(temporary)).toEqual([]);
     },
   );

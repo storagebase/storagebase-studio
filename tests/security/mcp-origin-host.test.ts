@@ -3,8 +3,8 @@
  *
  * Origin is validated on every method, GET included, which checkOrigin exempts; Host is validated
  * on a loopback bind. Both answers are the SDK's own 403, audited like checkOrigin's refusal.
- * Driven through the real proxy() here; the route's half, reached with the proxy bypassed, is
- * below it.
+ * Driven through the real proxy() here, and through proxy and route together where the route
+ * decides; the route's half, reached with the proxy bypassed, is below it.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as route from "@/app/api/mcp/route";
@@ -14,6 +14,7 @@ import { proxy } from "@/proxy";
 import { pinMcpTestEnvironment } from "../helpers/mcp-fixtures";
 import { routeServe } from "../helpers/mcp-harness";
 import { useMcpChannel } from "../helpers/mcp-token";
+import { mcpAnswer } from "./helpers/mcp-gate";
 import { originHostRequest, permissionDeniedLines } from "./helpers/mcp-requests";
 
 pinMcpTestEnvironment();
@@ -43,7 +44,7 @@ const sdk403 = async (response: Response, message: string) => {
   expect(await response.json()).toEqual({ jsonrpc: "2.0", error: { code: -32000, message }, id: null });
 };
 
-describe("through proxy(), Origin on every method", () => {
+describe("control 1.3: through proxy(), Origin on every method", () => {
   test("a GET from a foreign Origin gets the SDK's 403: the check checkOrigin does not make", async () => {
     await sdk403(
       await proxy(originHostRequest("GET", { origin: "http://evil.example", host: "localhost:3000" })),
@@ -107,7 +108,9 @@ describe("through proxy(), Origin on every method", () => {
 
   test("the control: an ALLOWED_ORIGINS host passes the Origin check with and without LIBREDB_MCP_URL", async () => {
     process.env.ALLOWED_ORIGINS = "https://studio.example";
-    const probe = () => proxy(originHostRequest("GET", { origin: "https://studio.example", host: "studio.example" }));
+    const probe = async () =>
+      (await mcpAnswer(originHostRequest("GET", { origin: "https://studio.example", host: "studio.example" })))
+        .response;
     restoreChannel();
     restoreChannel = useMcpChannel({ url: null });
     const unset = await probe();
@@ -121,15 +124,17 @@ describe("through proxy(), Origin on every method", () => {
     restoreChannel();
     restoreChannel = useMcpChannel({ url: null });
     expect(
-      (await proxy(originHostRequest("GET", { origin: "http://localhost:5173", host: "localhost:3000" }))).status,
+      (await mcpAnswer(originHostRequest("GET", { origin: "http://localhost:5173", host: "localhost:3000" }))).response
+        .status,
     ).toBe(401);
     expect(
-      (await proxy(originHostRequest("GET", { origin: "https://studio.example", host: "localhost:3000" }))).status,
+      (await mcpAnswer(originHostRequest("GET", { origin: "https://studio.example", host: "localhost:3000" }))).response
+        .status,
     ).toBe(403);
   });
 });
 
-describe("through proxy(), Host on a loopback bind", () => {
+describe("control 1.3: through proxy(), Host on a loopback bind", () => {
   test("a POST with no Origin and a foreign Host gets the SDK's 403, whatever X-Forwarded-Host says", async () => {
     const extras: Record<string, string>[] = [{}, { "x-forwarded-host": "localhost:3000" }];
     for (const extra of extras) {
@@ -162,7 +167,7 @@ describe("through proxy(), Host on a loopback bind", () => {
   });
 });
 
-describe("through proxy(), the two new 403s are audited", () => {
+describe("control 1.4: through proxy(), the two new 403s are audited", () => {
   test("the Origin 403 writes origin_mismatch and the Host 403 writes mcp_host_not_allowed, metered", async () => {
     process.env.RATE_LIMIT_ANON_MAX = "1";
     const spy = spyOn(console, "log").mockImplementation(() => {});
@@ -199,7 +204,7 @@ describe("through proxy(), the two new 403s are audited", () => {
   });
 });
 
-describe("at the route, called directly so the proxy is bypassed", () => {
+describe("control 1.3, 1.4: at the route, called directly so the proxy is bypassed", () => {
   test("the foreign-Origin GET, the rebinding POST, the foreign Host POST and the Host-less GET get the proxy's 403s and lines", async () => {
     const cases: Array<[method: "GET" | "POST", headers: Record<string, string>, message: string, reason: string]> = [
       [

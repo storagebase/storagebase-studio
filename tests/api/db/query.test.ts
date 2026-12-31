@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, test, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
-import { providerError } from "@libredb/provider-sdk/errors";
+import { PROVIDER_ERROR_POSITION_KEY, providerError } from "@libredb/provider-sdk/errors";
 import { installStandInRecord } from "../../helpers/stand-in-record";
 import { STAND_IN_TYPE } from "../../helpers/stand-in-vocabulary";
 import { existsSync, readFileSync } from "node:fs";
@@ -84,9 +84,10 @@ afterAll(() => realFactory.clearProviderCache());
  * The declarations a route reads without connecting, `provider-meta`'s way (#457, FND-2 slice 5): read off the mock
  * provider, so a test that injects one `getCapabilities` answer shapes this read.
  */
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock auth + seed resolution BEFORE importing the route ─────────────────
 mock.module("@/lib/auth", () => ({
@@ -182,16 +183,17 @@ const validConnection = {
 };
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/db/query", () => {
+describe("control 3.43: POST /api/db/query", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateEditorSession.mockClear();
     (mockProvider.query as ReturnType<typeof mock>).mockClear();
     (mockProvider.prepareQuery as ReturnType<typeof mock>).mockClear();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   // `count` is what the engine answered to the statement that ran, which asks for one row past the
@@ -307,6 +309,19 @@ describe("POST /api/db/query", () => {
       "query-42",
       undefined,
     );
+  });
+
+  test("a SELECT ... INTO is sent as written, so the copy holds every row", async () => {
+    const sql = "SELECT * INTO orders_backup FROM orders";
+    const req = createMockRequest("/api/db/query", {
+      method: "POST",
+      body: { connection: validConnection, sql, options: { limit: 500, offset: 0 } },
+    });
+
+    const res = await POST(req as never);
+
+    expect(res.status).toBe(200);
+    expect((mockProvider.query as ReturnType<typeof mock>).mock.calls.map(([statement]) => statement)).toEqual([sql]);
   });
 
   test("answers a multi-result text with its first set and sends no copy of the others (#1312)", async () => {
@@ -649,6 +664,27 @@ describe("POST /api/db/query", () => {
     expect(await refusedAt("nocol", body)).toEqual([
       400,
       "the engine's words",
+      { position: body.sql.indexOf("nocol") + 1 },
+    ]);
+  });
+
+  test.each([
+    ["a run", { sql: "\n SELECT nocol FROM users -- note\n" }],
+    ["an explain", { sql: "\n SELECT nocol FROM users;\n", explain: { mode: "estimate" } }],
+  ])("%s the package refuses before it is sent answers the place it states, not-sent", async (_what, body) => {
+    (mockProvider.query as ReturnType<typeof mock>).mockImplementationOnce(async (sent: string) => {
+      const refused = providerError("refused-before-send", { message: "the package's words", outcome: "not-sent" });
+      // Set by hand: SDK 0.11.0's `providerError` takes a position on a query error alone.
+      throw Object.defineProperty(refused, PROVIDER_ERROR_POSITION_KEY, { value: sent.indexOf("nocol") + 1 });
+    });
+    const req = createMockRequest("/api/db/query", { method: "POST", body: { connection: validConnection, ...body } });
+    const res = await POST(req as never);
+    const { code, kind, outcome, details } = await parseResponseJSON<Record<string, unknown>>(res);
+    expect([res.status, code, kind, outcome, details]).toEqual([
+      400,
+      "QUERY_ERROR",
+      "refused-before-send",
+      "not-sent",
       { position: body.sql.indexOf("nocol") + 1 },
     ]);
   });
@@ -1213,9 +1249,10 @@ describe("POST /api/db/query — the editor path stays outside the agent policy 
     clearRateLimitState();
     mockGetOrCreateEditorSession.mockClear();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   test("executes a write the agent input contract refuses, through the shared provider", async () => {
@@ -1244,12 +1281,9 @@ describe("POST /api/db/query — the editor path stays outside the agent policy 
 
   /**
    * Read from disk rather than asserted through a behaviour, deliberately. The
-   * behavioural version of this check would be "the route emits no
-   * agent_operation audit event", and it cannot fail: `bun run test` runs this
-   * directory in one process with tests/api/db/maintenance.test.ts, whose
-   * `mock.module("@/lib/audit")` replaces `emitAuditEvent` itself
-   * process-wide, so no destination — buffer or stdout — would see an emission
-   * even if the glue WERE wired in. A source-level invariant has no such hole.
+   * behavioural version of this check, "the route emits no agent_operation
+   * audit event", holds only for the requests a test sends; the import check
+   * covers every /api/db route, including one no test drives.
    *
    * `discoverRoutes` is reused rather than re-walked here (it lives under
    * tests/security/helpers because the security enumerations were its first
@@ -1326,9 +1360,10 @@ describe("POST /api/db/query with an explain request", () => {
     mockGetOrCreateEditorSession.mockClear();
     (mockProvider.query as ReturnType<typeof mock>).mockClear();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   test("an explain answers the plan drawn and names no format", async () => {
@@ -2073,6 +2108,7 @@ describe("POST /api/db/query: the request's abort", () => {
 
   test("an abort during the call cancels the bound id once", async () => {
     let release: (() => void) | undefined;
+    const running = Promise.withResolvers<void>();
     const cancelQuery = mock(async (_id: string) => {
       release?.();
       return true;
@@ -2081,6 +2117,7 @@ describe("POST /api/db/query: the request's abort", () => {
     (provider.query as ReturnType<typeof mock>).mockImplementation(async () => {
       await new Promise<void>((resolve) => {
         release = resolve;
+        running.resolve();
       });
       throw new QueryCancelledError("The query was cancelled.");
     });
@@ -2092,7 +2129,7 @@ describe("POST /api/db/query: the request's abort", () => {
         controller.signal,
       ) as never,
     );
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await running.promise;
     controller.abort();
     await answer;
     expect(cancelQuery).toHaveBeenCalledTimes(1);
@@ -2248,14 +2285,12 @@ const { recordGovernanceSnapshot, resetGovernanceState } = await import("@/lib/g
 const { validateSettings } = await import("@/lib/governance/settings");
 const { grantedSnapshot } = await import("../../helpers/governance/granted-snapshot");
 const { queryEventInput } = await import("../../helpers/governance/query-event-input");
-const { flushQueryEvents, queryEventSinkState, recordQueryEvent, resetQueryEventSink } = await import(
-  "@/lib/query-events/sink"
-);
-const { SeedConnectionError: MockedSeedConnectionError } = (await import(
-  "@/lib/seed/resolve-connection"
-)) as unknown as {
-  SeedConnectionError: new (message: string, statusCode: number, code?: string) => Error;
-};
+const { flushQueryEvents, queryEventSinkState, recordQueryEvent, resetQueryEventSink } =
+  await import("@/lib/query-events/sink");
+const { SeedConnectionError: MockedSeedConnectionError } =
+  (await import("@/lib/seed/resolve-connection")) as unknown as {
+    SeedConnectionError: new (message: string, statusCode: number, code?: string) => Error;
+  };
 const { logger } = await import("@/lib/logger");
 
 /**
@@ -2264,7 +2299,7 @@ const { logger } = await import("@/lib/logger");
  * away before it ran. The sink, the builder and the admission gate are the real ones; only the insert is faked, and
  * every test reads the rows the sink handed to it.
  */
-describe("POST /api/db/query: query events under governance", () => {
+describe("control 3.43, 3.47: POST /api/db/query: query events under governance", () => {
   const SUBJECT = "8d0f6a4e-2b1c-4f3a-9e7d-5c6b4a3f2e1d";
   const governedSession = {
     role: "user",
@@ -2453,23 +2488,26 @@ describe("POST /api/db/query: query events under governance", () => {
 
       const res = await run({ connectionId: "seed:orders", sql: "DELETE FROM orders" });
       const data = await parseResponseJSON<{ code: string }>(res);
+      const plan = await run({ connectionId: "seed:orders", sql: "SELECT 1", explain: { mode: "estimate" } });
 
-      expect(res.status).toBe(503);
+      expect([res.status, plan.status]).toEqual([503, 503]);
       expect(data.code).toBe("AUDIT_UNAVAILABLE");
       expect(mockGetOrCreateEditorSession).not.toHaveBeenCalled();
       expect(mockProvider.query).not.toHaveBeenCalled();
 
       insertFailure = null;
       const refused = (await recordedEvents()).filter((event) => event.status === "refused");
-      expect(refused).toHaveLength(1);
+      expect(refused).toHaveLength(2);
       expect(refused[0]).toMatchObject({
         source: "editor",
         connection_id: "orders",
         engine: "postgres",
         access_level: "write",
         statement_type: "DELETE",
+        explain: null,
         error_code: "AUDIT_UNAVAILABLE",
       });
+      expect(refused[1]).toMatchObject({ statement_type: "SELECT", explain: "plan", error_code: "AUDIT_UNAVAILABLE" });
     } finally {
       warn.mockRestore();
     }
@@ -2592,7 +2630,7 @@ describe("POST /api/db/query: a body that is not a JSON object", () => {
 });
 
 // ─── The server's confirmation of a run (FND-5) ─────────────────────────────
-describe("POST /api/db/query: the server's confirmation of a run", () => {
+describe("control 3.47: POST /api/db/query: the server's confirmation of a run", () => {
   const original = process.env.LIBREDB_RUN_CONFIRMATION;
   const session = { role: "user" as const, username: "alice", iat: 1_700_000_000 };
   let warn: ReturnType<typeof spyOn>;

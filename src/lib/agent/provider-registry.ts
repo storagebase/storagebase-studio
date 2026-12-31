@@ -58,7 +58,17 @@
 
 import type { CallWarning, LanguageModel } from "ai";
 import { type LLMConfig, type LLMModelEffort, type LLMProviderType, LLMConfigError } from "@/lib/llm/types";
-import { resolveGeminiSdkBaseUrl } from "@/lib/llm/utils/gemini-endpoint";
+import { GEMINI_DEFAULT_BASE_URL, resolveGeminiSdkBaseUrl } from "@/lib/llm/utils/gemini-endpoint";
+import type { ModelFetch } from "@/lib/llm/utils/model-fetch";
+import {
+  readCompatibleWindow,
+  readGeminiWindow,
+  readOllamaWindow,
+  readOpenAIWindow,
+  type WindowEndpoint,
+  type WindowReading,
+  type WindowReadOptions,
+} from "./context/window/readers";
 
 /**
  * A constructed model instance.
@@ -83,9 +93,17 @@ export interface AgentProviderAdapter {
   readonly kind: LLMProviderType;
   /**
    * @param config - an already-resolved, already-validated configuration
-   * @param fetchImpl - transport override; the SDK providers' documented seam
+   * @param send - what every request of the model goes through, handed to the SDK as its `fetch`. Required, so that no
+   *        adapter leaves the SDK on the runtime's own `fetch` by leaving it out
    */
-  createModel(config: LLMConfig, fetchImpl?: AgentFetch): Promise<AgentLanguageModel>;
+  createModel(config: LLMConfig, send: ModelFetch): Promise<AgentLanguageModel>;
+  /**
+   * Asks how many tokens the configured model is served with (#3883), where the model call goes and with
+   * its credential.
+   *
+   * @param config - an already-resolved, already-validated configuration
+   */
+  readWindow(config: LLMConfig, options: WindowReadOptions): Promise<WindowReading>;
 }
 
 /**
@@ -124,11 +142,11 @@ function openAICompatibleAuth(config: LLMConfig): OpenAICompatibleAuth {
  * The SDK's `fetch` option is `typeof globalThis.fetch`; see `AgentFetch` for
  * why the seam is narrower than that, and why widening it here is safe.
  */
-function asSdkFetch(fetchImpl: AgentFetch | undefined): typeof globalThis.fetch | undefined {
-  return fetchImpl as typeof globalThis.fetch | undefined;
+function asSdkFetch(send: ModelFetch): typeof globalThis.fetch {
+  return send as typeof globalThis.fetch;
 }
 
-async function createOpenAICompatibleModel(config: LLMConfig, fetchImpl?: AgentFetch): Promise<AgentLanguageModel> {
+async function createOpenAICompatibleModel(config: LLMConfig, send: ModelFetch): Promise<AgentLanguageModel> {
   const { createOpenAI } = await import("@ai-sdk/openai");
   const { apiKey, headers } = openAICompatibleAuth(config);
 
@@ -136,7 +154,7 @@ async function createOpenAICompatibleModel(config: LLMConfig, fetchImpl?: AgentF
     apiKey,
     headers,
     baseURL: config.apiUrl,
-    fetch: asSdkFetch(fetchImpl),
+    fetch: asSdkFetch(send),
     name: config.provider,
   });
   // The one difference between the three kinds; see the header for why only OpenAI itself
@@ -144,7 +162,26 @@ async function createOpenAICompatibleModel(config: LLMConfig, fetchImpl?: AgentF
   return config.provider === "openai" ? provider.responses(config.model) : provider.chat(config.model);
 }
 
-async function createGeminiModel(config: LLMConfig, fetchImpl?: AgentFetch): Promise<AgentLanguageModel> {
+/** Where an OpenAI-compatible kind is asked about its window: the base URL and the credential of its model call. */
+function openAICompatibleEndpoint(config: LLMConfig): WindowEndpoint {
+  const { apiKey, headers } = openAICompatibleAuth(config);
+  return {
+    model: config.model,
+    // resolveConfig gives every one of these kinds a URL, or validateConfig refuses the configuration.
+    baseUrl: config.apiUrl ?? "",
+    headers: headers === undefined ? { Authorization: `Bearer ${apiKey}` } : {},
+  };
+}
+
+function geminiEndpoint(config: LLMConfig): WindowEndpoint {
+  return {
+    model: config.model,
+    baseUrl: resolveGeminiSdkBaseUrl(config.apiUrl) ?? GEMINI_DEFAULT_BASE_URL,
+    headers: { "x-goog-api-key": config.apiKey ?? "" },
+  };
+}
+
+async function createGeminiModel(config: LLMConfig, send: ModelFetch): Promise<AgentLanguageModel> {
   const { createGoogleGenerativeAI } = await import("@ai-sdk/google");
 
   return createGoogleGenerativeAI({
@@ -156,7 +193,7 @@ async function createGeminiModel(config: LLMConfig, fetchImpl?: AgentFetch): Pro
     // configured, which selects the SDK's own Google endpoint. That is safe here
     // because this provider has no base-URL env fallback to leak into.
     baseURL: resolveGeminiSdkBaseUrl(config.apiUrl),
-    fetch: asSdkFetch(fetchImpl),
+    fetch: asSdkFetch(send),
   }).chat(config.model);
 }
 
@@ -168,10 +205,26 @@ async function createGeminiModel(config: LLMConfig, fetchImpl?: AgentFetch): Pro
  * configured instead of naming OpenAI for an Ollama server.
  */
 export const AGENT_PROVIDER_ADAPTERS: Readonly<Record<LLMProviderType, AgentProviderAdapter>> = Object.freeze({
-  gemini: { kind: "gemini", createModel: createGeminiModel },
-  openai: { kind: "openai", createModel: createOpenAICompatibleModel },
-  ollama: { kind: "ollama", createModel: createOpenAICompatibleModel },
-  custom: { kind: "custom", createModel: createOpenAICompatibleModel },
+  gemini: {
+    kind: "gemini",
+    createModel: createGeminiModel,
+    readWindow: (config, options) => readGeminiWindow(geminiEndpoint(config), options),
+  },
+  openai: {
+    kind: "openai",
+    createModel: createOpenAICompatibleModel,
+    readWindow: (config, options) => readOpenAIWindow(openAICompatibleEndpoint(config), options),
+  },
+  ollama: {
+    kind: "ollama",
+    createModel: createOpenAICompatibleModel,
+    readWindow: (config, options) => readOllamaWindow(openAICompatibleEndpoint(config), options),
+  },
+  custom: {
+    kind: "custom",
+    createModel: createOpenAICompatibleModel,
+    readWindow: (config, options) => readCompatibleWindow(openAICompatibleEndpoint(config), options),
+  },
 });
 
 /**

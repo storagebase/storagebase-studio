@@ -40,7 +40,7 @@ const profile = {
 };
 
 function renderModals(
-  profilerMasking: React.ComponentProps<typeof StudioModals>["profilerMasking"],
+  profilerMasking: NonNullable<React.ComponentProps<typeof StudioModals>["profiler"]>["masking"],
   overrides: Partial<React.ComponentProps<typeof StudioModals>> = {},
   catalog = standInClientCatalog(),
 ) {
@@ -63,10 +63,8 @@ function renderModals(
       safetyCheckQuery={null}
       onCloseSafety={noop}
       onProceedSafety={noop}
+      profiler={{ path: ["public", "users"], onClose: noop, masking: profilerMasking }}
       showCodeGenerator
-      profilerPath={["public", "users"]}
-      onCloseProfiler={noop}
-      profilerMasking={profilerMasking}
       codeGenPath={null}
       onCloseCodeGen={noop}
       showTestDataGenerator={false}
@@ -106,6 +104,61 @@ describe("StudioModals: the profiler's masking", () => {
       expect(container.textContent).toContain("Column Profiles");
     });
     expect(container.textContent).toContain("alice@example.com");
+  });
+
+  test("a profiler given onProfile and no AI summary reads through it and sends nothing", async () => {
+    restoreGlobalFetch();
+    const sent = mockGlobalFetch({ "/api/db/profile": { ok: true, json: profile } });
+    const onProfile = mock(async () => profile);
+    const noop = mock(() => {});
+    const { container } = renderModals(
+      { config: DEFAULT_MASKING_CONFIG, enabled: false, role: "admin" },
+      {
+        profiler: {
+          path: ["public", "users"],
+          onClose: noop,
+          masking: { config: DEFAULT_MASKING_CONFIG, enabled: false, role: "admin" },
+          onProfile,
+          offersAiSummary: false,
+        },
+      },
+    );
+    await waitFor(() => {
+      expect(container.textContent).toContain("alice@example.com");
+    });
+    await act(async () => {});
+    expect(onProfile).toHaveBeenCalledTimes(1);
+    expect((onProfile.mock.calls as unknown[][])[0]?.[0]).toMatchObject({
+      connectionId: mockPostgresConnection.id,
+      tablePath: ["public", "users"],
+    });
+    expect(container.textContent).not.toContain("AI Analysis");
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  test("the profiler of an object with no schema entry states the failed read, or that the reading holds no such object (#3832)", () => {
+    const masking = { config: DEFAULT_MASKING_CONFIG, enabled: false, role: "admin" };
+    const failed = renderModals(masking, { schema: [], schemaError: "permission denied" });
+    expect(within(failed.container).getByTitle("permission denied")).toBeTruthy();
+    expect(failed.container.textContent).not.toContain("not in the connection's schema reading");
+    cleanup();
+
+    const answered = renderModals(masking, { schema: [] });
+    expect(answered.container.textContent).toContain(
+      "This object is not in the connection's schema reading, so Studio cannot profile it.",
+    );
+  });
+
+  test("a shell that passes no profiler mounts none and sends nothing, with the code generator on (#3739)", async () => {
+    restoreGlobalFetch();
+    const sent = mockGlobalFetch({ "/api/db/profile": { ok: true, json: profile } });
+    const { container } = renderModals(
+      { config: DEFAULT_MASKING_CONFIG, enabled: false, role: "admin" },
+      { profiler: undefined },
+    );
+    await act(async () => {});
+    expect(container.textContent).not.toContain("Data Profiler");
+    expect(sent).not.toHaveBeenCalled();
   });
 });
 
@@ -160,7 +213,7 @@ describe("StudioModals: the safety check's typed confirmation", () => {
         databaseType: STAND_IN_TYPE,
         connectionName: name,
         showCodeGenerator: false,
-        profilerPath: null,
+        profiler: undefined,
         safetyCheckQuery: "wipe-two /a/ /b/",
         safetyCheckTypedConfirmation: { type: "connection-name", expected: name, targets: ["/a"] },
         onProceedSafety,

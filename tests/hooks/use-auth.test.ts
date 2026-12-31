@@ -51,6 +51,7 @@ describe("useAuth", () => {
       expect(result.current.user).toEqual({ role: "user" });
     });
 
+    expect(result.current.isUserUnread).toBe(false);
     expect(fetchMock).toHaveBeenCalledWith("/api/auth/me");
   });
 
@@ -202,7 +203,7 @@ describe("useAuth", () => {
     expect(result.current.isAdmin).toBe(false);
   });
 
-  test("/api/auth/me answers another failure → user stays null and the page stays", async () => {
+  test("/api/auth/me answers another failure → user stays null, the page stays, and it is said", async () => {
     mockGlobalFetch({
       "/api/auth/me": { ok: false, status: 500, json: { error: "Server error" } },
     });
@@ -214,12 +215,13 @@ describe("useAuth", () => {
     });
 
     expect(result.current.user).toBeNull();
+    expect(result.current.isUserUnread).toBe(true);
     expect(mockRouterPush).not.toHaveBeenCalled();
   });
 
   // ── /api/auth/me throws network error ──────────────────────────────────────
 
-  test("/api/auth/me throws network error → user stays null, no crash", async () => {
+  test("/api/auth/me throws network error → user stays null, no crash, and it is said", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -237,6 +239,7 @@ describe("useAuth", () => {
 
     expect(result.current.user).toBeNull();
     expect(result.current.isAdmin).toBe(false);
+    expect(result.current.isUserUnread).toBe(true);
 
     globalThis.fetch = originalFetch;
   });
@@ -438,6 +441,7 @@ describe("useAuth", () => {
     });
 
     test("server mode: pending pushes go out, then the session ends, then the copy is cleared", async () => {
+      localStorage.setItem("libredb_server_migrated", "2026-12-01");
       const order: string[] = [];
       mockGlobalFetch({
         "/api/auth/me": { ok: true, json: { user: { role: "user" } } },
@@ -498,12 +502,13 @@ describe("useAuth", () => {
       expect(localStorage.getItem("libredb_workspace_owner")).toBe("user@libredb.org");
       expect(mockToastSuccess).toHaveBeenCalledWith("Logged out", {
         description:
-          "Some changes could not be saved to server storage. This browser keeps them and saves them when this account signs in here again; a different account signing in here first discards them.",
+          "Some changes could not be saved to server storage. This browser keeps them for the next sign-in of this account here; a different account signing in here first discards them.",
       });
       expect(mockRouterPush).toHaveBeenCalledWith("/login");
     });
 
     test("server mode: a sign-out refused after which no session is left clears the copy and goes to sign in", async () => {
+      localStorage.setItem("libredb_server_migrated", "2026-12-01");
       let signedIn = true;
       mockGlobalFetch({
         "/api/auth/me": () =>

@@ -21,7 +21,7 @@ import {
  * Every gate here is a DECLARATION: the kind's `role`, the kind's `acceptsRowWrites`, the
  * engine-wide `supportsTestDataGeneration`, and what `maintenanceControl` answers for a single
  * entity. None of them is the kind id and none is the database type id, which is what the
- * old flat menu could not avoid and what `CLAUDE.md` forbids one level up.
+ * old flat menu could not avoid and what `tests/unit/lib/no-engine-branches.test.ts` forbids one level up.
  */
 
 // The declaration fields these gates read, `Pick`-bound so renaming a field in
@@ -219,6 +219,39 @@ function idsFor(
     (action) => action.id,
   );
 }
+
+describe("asking the agent about a row (#3892)", () => {
+  const asked: unknown[] = [];
+  const onAskAgent: TreeRowActionHandlers["onAskAgent"] = (object, objectKind) => asked.push([object.path, objectKind]);
+  const actionsOf = (kindId: string, handlers: TreeRowActionHandlers) =>
+    rowActions({ row: objectRow(kindId), object: orders, capabilities: postgres, dialect: rowOf(postgres), handlers });
+
+  test("is the last item of a relation's menu, in the engine's own word for it", () => {
+    const item = actionsOf("table", { ...allHandlers(), onAskAgent }).at(-1)!;
+    expect([item.id, item.label]).toEqual(["ask-agent", "Ask about this table"]);
+    item.run();
+    expect(asked).toEqual([[["app", "orders"], "table"]]);
+    expect(actionsOf("view", { onAskAgent }).map(({ label }) => label)).toEqual(["Ask about this view"]);
+  });
+
+  test("is not offered under a word that the server would refuse in Studio's sentence", () => {
+    const labelled = (label: string) =>
+      rowActions({
+        row: objectRow("table"),
+        object: orders,
+        capabilities: capabilitiesOf({ objectKinds: [{ ...table, label }] }),
+        dialect: null,
+        handlers: { onAskAgent },
+      }).map((action) => action.label);
+    expect(labelled("External Table")).toEqual(["Ask about this external table"]);
+    expect(labelled("Table/View")).toEqual([]);
+  });
+
+  test("is not offered for what holds no rows, and not by a shell without an agent", () => {
+    expect(actionsOf("function", { onAskAgent })).toEqual([]);
+    expect(actionsOf("table", allHandlers()).some(({ id }) => id === "ask-agent")).toBe(false);
+  });
+});
 
 describe("rowActions on an object row", () => {
   test("offers a count query only for a supported relation with a handler", () => {

@@ -27,6 +27,7 @@ import {
   type ProviderCapabilities,
   type ProviderLabels,
 } from "@/lib/db/types";
+import { type EntityWords, entityWords, rowNoun } from "@/lib/db/entity-words";
 import { formatBytes } from "@libredb/provider-sdk/values";
 import {
   MaintenanceEntityDialog,
@@ -101,33 +102,23 @@ function formatVacuumDate(date: Date | undefined, vacuumSupported: boolean): str
 
 /**
  * Three states, not two, which is why this is a function and not the nested ternary it
- * replaces: the vacuum figure can be a real reading, a denial from an engine with no
- * vacuum, or simply unknown because the engine published no table statistics at all. The
- * unknown case must not borrow the green of a healthy reading.
+ * replaces: no table is bloated, some are, or it is unknown because the engine published
+ * no table statistics at all. The unknown case must not borrow the green of a healthy reading.
  */
-function vacuumIconClass(stateKnown: boolean, needingVacuum: number): string {
+function bloatIconClass(stateKnown: boolean, bloated: number): string {
   if (!stateKnown) return "text-muted-foreground";
-  if (needingVacuum > 0) return "text-hue-yellow";
+  if (bloated > 0) return "text-hue-yellow";
   return "text-hue-green";
 }
 
 /** The same three states, as the note under the figure. `null` is the unknown case. */
-function VacuumNote({
+function BloatNote({
   stateKnown,
-  needingVacuum,
-  unsupported,
-}: Readonly<{
-  stateKnown: boolean;
-  needingVacuum: number;
-  unsupported: boolean;
-}>) {
-  if (stateKnown) {
-    return <p className="text-xs sm:text-xs text-muted-foreground mt-1">{needingVacuum > 0 ? "Need" : "OK"}</p>;
-  }
-  if (unsupported) {
-    return <p className="text-xs sm:text-xs text-muted-foreground mt-1">Not supported</p>;
-  }
-  return null;
+  bloated,
+  overNote,
+}: Readonly<{ stateKnown: boolean; bloated: number; overNote: string }>) {
+  if (!stateKnown) return null;
+  return <p className="text-xs sm:text-xs text-muted-foreground mt-1">{bloated > 0 ? overNote : "OK"}</p>;
 }
 
 /**
@@ -156,11 +147,15 @@ function VacuumNote({
  *    already showing the engine's own reason - a permission or catalog failure as often as a missing
  *    statistic - so that branch says only what was measured here: nothing could be read.
  */
-function MaintenanceUnattachableNote({ actions, refused }: Readonly<{ actions: string[]; refused: boolean }>) {
-  const cause = refused ? "no table statistics could be read" : "this database published no table statistics";
+function MaintenanceUnattachableNote({
+  actions,
+  refused,
+  entity,
+}: Readonly<{ actions: string[]; refused: boolean; entity: string }>) {
+  const cause = refused ? `no ${entity} statistics could be read` : `this database published no ${entity} statistics`;
   return (
     <p className="text-xs text-muted-foreground text-center px-4 pb-6" data-testid="tables-maintenance-unattachable">
-      {`Per-table maintenance (${actions.join(", ")}) is run from a row of this list, and ${cause} - so there is no row to run it on.`}
+      {`Per-${entity} maintenance (${actions.join(", ")}) is run from a row of this list, and ${cause} - so there is no row to run it on.`}
     </p>
   );
 }
@@ -171,10 +166,10 @@ function MaintenanceUnattachableNote({ actions, refused }: Readonly<{ actions: s
  * whole list with no match. The middle one must not say no table was found: the search saw only
  * the listed rows, and a table outside them may match.
  */
-function emptyListNote(statsAbsent: boolean, searchMissedAPartialList: boolean): string {
-  if (statsAbsent) return "No table statistics available.";
-  if (searchMissedAPartialList) return "No listed table matches the search.";
-  return "No tables found.";
+function emptyListNote(statsAbsent: boolean, searchMissedAPartialList: boolean, words: EntityWords): string {
+  if (statsAbsent) return `No ${words.entity} statistics available.`;
+  if (searchMissedAPartialList) return `No listed ${words.entity} matches the search.`;
+  return `No ${words.entities} found.`;
 }
 
 function bloatBadgeVariant(ratio: number): "destructive" | "outline" | "secondary" {
@@ -198,9 +193,9 @@ interface TablesTabProps {
    */
   capabilities?: ProviderCapabilities;
   /**
-   * The connected provider's own labels, read here for `tableStatsCaption` alone. Absent while
-   * /api/db/provider-meta is in flight or after it failed, and then the tab renders as it does for
-   * an engine that declares no caption.
+   * The connected provider's own labels, read here for `tableStatsCaption` and for what the engine
+   * calls the listed objects and their rows (`entityWords`). Absent while /api/db/provider-meta is in
+   * flight or after it failed, and then the tab speaks of tables and rows, with no caption.
    */
   labels?: ProviderLabels;
   /**
@@ -231,8 +226,15 @@ export function TablesTab({
   const [entityDialog, setEntityDialog] = useState<EntityDialogOpening | null>(null);
   const [entityDialogOpenings, setEntityDialogOpenings] = useState(0);
 
+  // Whether the engine HAS vacuum is a capability question, not a data question, so it is
+  // read from what the provider declares instead of inferred from the rows. Computed before
+  // the loading skeleton so both the skeleton and the Vacuum column follow the same rule.
+  const vacuumSupported =
+    capabilities?.supportsMaintenance === true && capabilities.maintenanceOperations.includes("vacuum");
+  const showVacuum = capabilities === undefined || vacuumSupported;
+
   if (loading && !data) {
-    return <TablesSkeleton />;
+    return <TablesSkeleton cards={showVacuum ? 3 : 2} />;
   }
 
   const tables = data?.tables ?? [];
@@ -249,7 +251,7 @@ export function TablesTab({
   // on disk (measured 2026-08-25: 1,878 file bytes, five namespaces), and an embedded engine
   // sits in the same shape wherever its page-count table is missing. `every()` keeps a genuine "no tables"
   // answer at 0 B, because there is nothing there to be unknown.
-  const tablesNeedingVacuum = tables.filter((t) => (t.bloatRatio ?? 0) > 10).length;
+  const bloatedTables = tables.filter((t) => (t.bloatRatio ?? 0) > 10).length;
 
   // A panel whose read failed is absent from the payload with its own message under
   // `errors`, and that is a different fact from an empty answer: rendering it as data
@@ -272,7 +274,10 @@ export function TablesTab({
   // today's rendering. Those engines and a wholly unmeasurable catalog no longer reach
   // this heuristic at all: since 2026-08-25 they REJECT with their own sentence and land
   // on `tablesUnavailable` above, which is the reading this approximation exists for.
-  const statsAbsent = tablesUnavailable !== undefined || (tables.length === 0 && (data?.overview?.tableCount ?? 0) > 0);
+  //
+  // A list nobody has read is absent the same way: the dashboard hands no payload while the connection's
+  // declaration loads or after it failed, and "0 tables, 0 B" would then be a reading nobody took (#3865).
+  const statsAbsent = data?.tables === undefined || (tables.length === 0 && (data.overview?.tableCount ?? 0) > 0);
   const sizeAbsent = statsAbsent || !tables.every((t) => t.tableSizeBytes !== undefined);
   // The same gate for the row counts, which `rowCount` became optional for: an engine may list
   // its tables from a catalog whose `reltuples` it answers NULL, and summing those to "0 rows"
@@ -287,18 +292,22 @@ export function TablesTab({
   // over a list that is there: an absent or refused one has nothing to scope and keeps the absence
   // rendering above.
   const listScope = statsAbsent ? undefined : labels?.tableStatsCaption;
+  const words = entityWords(labels);
 
-  // Whether the engine HAS vacuum is a capability question, not a data question, so it is
-  // read from what the provider declares instead of inferred from the rows. An engine
-  // may declare `supportsMaintenance: false, maintenanceOperations: []` because every maintenance
-  // action on it is an operator tool call this studio never issues - a green "OK" there is a
-  // clean bill of health for an operation that does not exist. Undefined capabilities mean
-  // the provider metadata has not resolved yet, which is not a denial: that path keeps the
-  // existing rendering, exactly as the maintenance-control gate (#272) treats it.
-  const vacuumUnsupported = capabilities?.supportsMaintenance === false;
-  const vacuumSupported =
-    capabilities?.supportsMaintenance === true && capabilities.maintenanceOperations.includes("vacuum");
-  const vacuumStateKnown = !vacuumUnsupported && !statsAbsent;
+  // An engine that declares its maintenance and no vacuum gets no Vacuum card (#3851): a green "OK" there is a
+  // clean bill of health for an operation that does not exist. What the card counts is a reading
+  // all the same where a row measured its bloat, so such an engine gets the count under the word
+  // the list's own column has. Undefined capabilities mean the provider metadata has not resolved
+  // or could not be read, which is not a denial, and that path keeps the card and column as they were.
+  // An engine that vacuums and measures no bloat has no count to give, so its card says N/A (#3865). One measured row
+  // is enough for the count, unlike the size and the row count: a table that was never analyzed may have no ratio.
+  const bloatMeasured = tables.some((t) => t.bloatRatio !== undefined);
+  const bloatKnown = !statsAbsent && (tables.length === 0 || bloatMeasured);
+  const bloatCard = showVacuum
+    ? { title: "Vacuum", overNote: "Need" }
+    : bloatMeasured
+      ? { title: "Bloat", overNote: "Over 10%" }
+      : undefined;
 
   // `schemaName` travels beside the table name because the table's namespace is not the same
   // thing to every engine: a schema on one, the database on another, an owner on a
@@ -356,8 +365,10 @@ export function TablesTab({
   // that takes ONE table, and this panel has no table to offer it on. `statsAbsent` covers
   // both readings of that absence - the refusal recorded under `errors.tables` and the empty
   // list an engine returns while its own overview counts tables - and is false for a database
-  // that genuinely holds none, where there is nothing to maintain and nothing to explain.
-  const maintenanceUnattachable = isAdmin && availableActions.length > 0 && statsAbsent;
+  // that genuinely holds none, where there is nothing to maintain and nothing to explain. A list
+  // nobody has read yet is neither, and the note would say the database published no statistics.
+  const listAnswered = data?.tables !== undefined || tablesUnavailable !== undefined;
+  const maintenanceUnattachable = isAdmin && availableActions.length > 0 && statsAbsent && listAnswered;
 
   return (
     <div className="p-3 sm:p-6 space-y-4 sm:space-y-6">
@@ -369,11 +380,11 @@ export function TablesTab({
       )}
 
       {/* Stats Cards */}
-      <div className="grid grid-cols-3 gap-2 sm:gap-4">
+      <div className={`grid gap-2 sm:gap-4 ${bloatCard === undefined ? "grid-cols-2" : "grid-cols-3"}`}>
         <Card className="p-0">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 p-2 sm:p-4 pb-1 sm:pb-2">
             <CardTitle className="text-xs sm:text-xs font-medium text-muted-foreground">
-              {listScope === undefined ? "Tables" : "Listed"}
+              {listScope === undefined ? words.title : "Listed"}
             </CardTitle>
             <Table2 strokeWidth={1.5} className="h-3 w-3 sm:h-4 sm:w-4 text-muted-foreground" />
           </CardHeader>
@@ -382,7 +393,9 @@ export function TablesTab({
               {statsAbsent ? "N/A" : tables.length}
             </div>
             {!rowsAbsent && (
-              <p className="text-xs sm:text-xs text-muted-foreground mt-1">{formatNumber(totalRows)} rows</p>
+              <p className="text-xs sm:text-xs text-muted-foreground mt-1">
+                {formatNumber(totalRows)} {rowNoun(totalRows, words)}
+              </p>
             )}
           </CardContent>
         </Card>
@@ -404,22 +417,20 @@ export function TablesTab({
           </CardContent>
         </Card>
 
-        <Card className="p-0">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 p-2 sm:p-4 pb-1 sm:pb-2">
-            <CardTitle className="text-xs sm:text-xs font-medium text-muted-foreground">Vacuum</CardTitle>
-            <TriangleAlert
-              className={`h-3 w-3 sm:h-4 sm:w-4 ${vacuumIconClass(vacuumStateKnown, tablesNeedingVacuum)}`}
-            />
-          </CardHeader>
-          <CardContent className="p-2 sm:p-4 pt-0">
-            <div className="text-lg sm:text-2xl font-medium">{vacuumStateKnown ? tablesNeedingVacuum : "N/A"}</div>
-            <VacuumNote
-              stateKnown={vacuumStateKnown}
-              needingVacuum={tablesNeedingVacuum}
-              unsupported={vacuumUnsupported}
-            />
-          </CardContent>
-        </Card>
+        {bloatCard !== undefined && (
+          <Card className="p-0">
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 p-2 sm:p-4 pb-1 sm:pb-2">
+              <CardTitle className="text-xs sm:text-xs font-medium text-muted-foreground">{bloatCard.title}</CardTitle>
+              <TriangleAlert className={`h-3 w-3 sm:h-4 sm:w-4 ${bloatIconClass(bloatKnown, bloatedTables)}`} />
+            </CardHeader>
+            <CardContent className="p-2 sm:p-4 pt-0">
+              <div className="text-lg sm:text-2xl font-medium" data-testid="tables-stat-bloat">
+                {bloatKnown ? bloatedTables : "N/A"}
+              </div>
+              <BloatNote stateKnown={bloatKnown} bloated={bloatedTables} overNote={bloatCard.overNote} />
+            </CardContent>
+          </Card>
+        )}
       </div>
 
       {/* Tables List */}
@@ -428,7 +439,7 @@ export function TablesTab({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4">
             <CardTitle className="text-xs sm:text-xs font-medium flex items-center gap-2">
               <Table2 strokeWidth={1.5} className="h-3 w-3 sm:h-4 sm:w-4" />
-              Table Statistics
+              {words.entityTitle} Statistics
             </CardTitle>
             <Input
               placeholder="Search..."
@@ -444,19 +455,21 @@ export function TablesTab({
           ) : filteredTables.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground">
               <Table2 strokeWidth={1.5} className="h-8 w-8 mx-auto mb-2 opacity-50" />
-              <p className="text-xs">{emptyListNote(statsAbsent, listScope !== undefined && tables.length > 0)}</p>
+              <p className="text-xs">
+                {emptyListNote(statsAbsent, listScope !== undefined && tables.length > 0, words)}
+              </p>
             </div>
           ) : (
             <div className="overflow-x-auto">
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="text-xs">Table</TableHead>
-                    <TableHead className="text-right text-xs">Rows</TableHead>
+                    <TableHead className="text-xs">{words.entityTitle}</TableHead>
+                    <TableHead className="text-right text-xs">{words.rowsTitle}</TableHead>
                     <TableHead className="text-right text-xs">Size</TableHead>
-                    <TableHead className="text-right text-xs hidden md:table-cell">Index</TableHead>
+                    <TableHead className="text-right text-xs hidden md:table-cell">Index size</TableHead>
                     <TableHead className="text-right text-xs hidden sm:table-cell">Bloat</TableHead>
-                    <TableHead className="text-xs hidden lg:table-cell">Vacuum</TableHead>
+                    {showVacuum && <TableHead className="text-xs hidden lg:table-cell">Vacuum</TableHead>}
                     <TableHead className="text-right text-xs w-20">Act</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -496,9 +509,11 @@ export function TablesTab({
                           </Badge>
                         )}
                       </TableCell>
-                      <TableCell className="text-xs text-muted-foreground hidden lg:table-cell py-2">
-                        {formatVacuumDate(table.lastVacuum, vacuumSupported)}
-                      </TableCell>
+                      {showVacuum && (
+                        <TableCell className="text-xs text-muted-foreground hidden lg:table-cell py-2">
+                          {formatVacuumDate(table.lastVacuum, vacuumSupported)}
+                        </TableCell>
+                      )}
                       <TableCell className="text-right py-2">
                         {isAdmin && availableActions.length > 0 ? (
                           <div className="flex justify-end gap-0.5">
@@ -539,6 +554,7 @@ export function TablesTab({
             <MaintenanceUnattachableNote
               actions={availableActions.map((a) => a.label)}
               refused={tablesUnavailable !== undefined}
+              entity={words.entity}
             />
           )}
         </CardContent>
@@ -563,11 +579,11 @@ export function TablesTab({
   );
 }
 
-function TablesSkeleton() {
+function TablesSkeleton({ cards }: Readonly<{ cards: 2 | 3 }>) {
   return (
     <div className="p-3 sm:p-6 space-y-4 sm:space-y-6">
-      <div className="grid grid-cols-3 gap-2 sm:gap-4">
-        {[...Array(3)].map((_, i) => (
+      <div className={`grid gap-2 sm:gap-4 ${cards === 2 ? "grid-cols-2" : "grid-cols-3"}`}>
+        {[...Array(cards)].map((_, i) => (
           <Card key={i} className="p-0">
             <CardHeader className="p-2 sm:p-4 pb-1 sm:pb-2">
               <Skeleton className="h-3 sm:h-4 w-12 sm:w-20" />

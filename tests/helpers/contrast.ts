@@ -2,7 +2,7 @@
  * Colour arithmetic for the theme tests.
  *
  * Every contrast figure this repository has ever recorded — the chart palette's
- * header, the login showcase comment, `AgentRail`'s "3.98:1" — is PROSE. It was
+ * header, the login showcase comment, the agent panel's "3.98:1", is PROSE. It was
  * measured once, by hand, in a browser, and written down. Prose does not fail when
  * somebody changes the value it describes, which is how a token tuned against a
  * near-black ground survived into a light theme at 1.46:1 (#402).
@@ -58,7 +58,7 @@ function oklabToLinearSrgb(L: number, a: number, b: number): Rgb {
   ];
 }
 
-/** Linear sRGB → Oklab, the inverse of the above. */
+/** Gamma-encoded sRGB → Oklab. `contrast-oklab.test.ts` holds both directions to published values. */
 export function toOklab([r, g, b]: Rgb): Rgb {
   const lr = toLinear(r);
   const lg = toLinear(g);
@@ -74,19 +74,6 @@ export function toOklab([r, g, b]: Rgb): Rgb {
 }
 
 /**
- * A round trip through the two matrices above, so a transcription slip in either
- * one fails loudly instead of quietly measuring distance in a space that is not
- * Oklab. The a-row cost this file a day: `-2.4285922050` was typed as
- * `-0.2429228246` and the sign on the s term flipped, which left every ratio
- * correct (they never touch Oklab) and every separation figure wrong.
- */
-export function oklabRoundTripError(rgb: Rgb): number {
-  const [L, a, b] = toOklab(rgb);
-  const back = oklabToLinearSrgb(L, a, b).map((channel) => toGamma(clamp01(channel))) as unknown as Rgb;
-  return Math.max(...rgb.map((channel, i) => Math.abs(channel - back[i])));
-}
-
-/**
  * Perceptual distance between two colours. Plain Euclidean distance in Oklab —
  * which is what Oklab is FOR, and what "these two identity hues are still
  * distinguishable" has to be asked in. Asking it in sRGB would call
@@ -99,7 +86,7 @@ export function deltaEOk(a: Rgb, b: Rgb): number {
 }
 
 /** oklch(L% C H) → gamma-encoded sRGB, clipped to gamut the way a browser clips. */
-export function oklchToRgb(lightnessPercent: number, chroma: number, hueDegrees: number): Rgb {
+function oklchToRgb(lightnessPercent: number, chroma: number, hueDegrees: number): Rgb {
   const hue = (hueDegrees * Math.PI) / 180;
   const linear = oklabToLinearSrgb(lightnessPercent / 100, chroma * Math.cos(hue), chroma * Math.sin(hue));
   return linear.map((channel) => toGamma(clamp01(channel))) as unknown as Rgb;

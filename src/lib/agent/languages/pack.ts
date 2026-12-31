@@ -12,7 +12,11 @@ import type { AgentInventoryNoun } from "../inventory-noun";
 import type { PlanStatementIdentifiers } from "../plan-statement";
 import type { AgentStatisticsReading } from "../schema-stats";
 import type { AgentProfileComposition, AgentProfileDepth } from "../table-profile";
-import type { AgentPlanSummary } from "@libredb/provider-sdk/agent";
+import type {
+  AgentColumnValuesBuilder,
+  AgentColumnValuesComposer,
+  AgentPlanSummary,
+} from "@libredb/provider-sdk/agent";
 import type { ComposedAgentCuratedReading } from "@libredb/provider-sdk/manifest";
 import type { z } from "zod";
 import type {
@@ -165,21 +169,20 @@ export interface AgentRecommendationCard<
 /**
  * How an agent-mode run of a language is grounded in words its own tools can act on.
  *
- * `omissionAdvice` names the tool that reads what the packing left out: `inspect_schema` on SQL, and on a
- * command-line language, which holds no `inspect_schema`, a `run_read_query` get. `relations` says whether the
- * relations block is shown at all: a cluster declares no foreign keys, and the block's own omission advice names
- * `inspect_schema` again.
- * `ungrounded` replaces the capture's own advice where the run cannot be ungrounded in the capture's words, which
- * send a model to `inspect_schema`; absent, the capture's text is forwarded as it always was. The diagnosis is
+ * `omissionAdvice` is what a language adds about the objects the schema block does not describe, after the block's own
+ * sentence, which names `search_schema` and `describe_tables`; SQL adds nothing. `relations` says whether the run is
+ * told what is known about foreign keys: a cluster declares none.
+ * `ungrounded` replaces the capture's own advice, which tells a run to read the engine's catalog with a statement;
+ * absent, the capture's text is forwarded as it always was. The diagnosis is
  * passed through as-is, joined with a newline, for the reasons `operationsUngroundedNote` records.
  */
 export interface AgentLanguageGrounding {
-  readonly omissionAdvice: string;
+  readonly omissionAdvice?: string;
   readonly relations: boolean;
   readonly ungrounded?: (detail: string, noun: AgentInventoryNoun) => string;
   /**
    * The language's engine declares no fields, so its inventory's are inferred from sampled documents and a field
-   * every sample held is no constraint: the packing then states no NOT NULL (`packContextForTask`).
+   * every sample held is no constraint: the schema block says so (`schemaNotes`).
    */
   readonly sampledFields?: boolean;
   /** What a plan-mode draft in this language is told on top of the shared contract (`planningStatementContract`). */
@@ -315,12 +318,6 @@ export interface AgentModuleLanguagePack extends Omit<AgentLanguagePack, "server
   readonly server: AgentModuleServerPack;
 }
 
-/** A catalog arm: the selector it parses, and the read. `snapshot` is the inventory this run captured, or null. */
-export interface InspectSchemaArm {
-  readonly inputSchema: z.ZodType<unknown>;
-  run(context: AgentToolContext, input: unknown, snapshot: AgentContextSnapshot | null): Promise<AgentToolOutcome>;
-}
-
 /** A plan arm: the statement it parses, and the estimating plan of it. */
 export interface InspectPlanArm {
   readonly inputSchema: z.ZodType<unknown>;
@@ -339,15 +336,15 @@ export interface ProfileArmPlan {
 }
 
 /**
- * A profile arm: the selector its planning step parses, the planning step that resolves and composes and reaches
- * nothing, and the read of what it planned. `run` is only ever handed the plan its own `plan` produced, which is what
- * lets each language's plan carry what that language's read needs.
+ * A profile arm: the selector its planning step parses, the planning step that resolves a name in the run's inventory
+ * and composes and reaches nothing, and the read of what it planned. `run` is only ever handed the plan its own `plan`
+ * produced, which is what lets each language's plan carry what that language's read needs.
  */
 export interface ProfileArm<Plan extends ProfileArmPlan = ProfileArmPlan> {
   readonly inputSchema: z.ZodType<unknown>;
   plan(
     context: AgentToolContext,
-    run: Pick<AgentRunRecord, "runId" | "events">,
+    inventory: AgentContextSnapshot | null,
     input: unknown,
   ): { readonly kind: "planned"; readonly plan: Plan } | (AgentToolOutcome & { readonly kind: "unavailable" });
   run(context: AgentToolContext, plan: Plan): Promise<AgentTableProfileOutcome>;
@@ -355,7 +352,7 @@ export interface ProfileArm<Plan extends ProfileArmPlan = ProfileArmPlan> {
 
 /**
  * What a statement language does when a run calls one of the tools whose execution differs by language:
- * `inspect_schema`, `inspect_plan` and `profile_table`.
+ * `inspect_plan` and `profile_table`.
  *
  * The execution half of what a pack's `toolOverrides` is for the offer, keyed the same way, by language: a run is
  * offered a language's definition of a tool and executed by that language's arm of it, so the two cannot come to
@@ -371,7 +368,6 @@ export interface ProfileArm<Plan extends ProfileArmPlan = ProfileArmPlan> {
  * SQL's.
  */
 export interface LanguageToolArms {
-  readonly inspect_schema?: InspectSchemaArm;
   readonly inspect_plan?: InspectPlanArm;
   readonly profile_table?: ProfileArm;
 }
@@ -404,20 +400,19 @@ export interface AgentLanguageExecutionPack {
 export type StatementBudgets = { readonly maxResultRows: number; readonly statementTimeoutMs: number };
 
 /**
- * What a language says of one arm of the safety strip's posture: the words, and nothing that ranks them.
+ * What a language says of the agent on its engines: the words, and nothing that ranks them.
  *
- * The tone and the headline are `posture.ts`'s, derived from the run's arm and the review record, so a pack cannot
- * set either: the two `never` members make writing one a compile error in every form a pack declares its facet in,
+ * A pack cannot set a tone or a headline: the two `never` members make writing one a compile error in every form a pack declares its facet in,
  * which the excess-property check alone does not (it passes an arrow checked by `satisfies` and a named function with
- * no return annotation). `posture.ts` then reads the three members by name, so a value cast past the compiler carries
- * nothing else to the strip.
+ * no return annotation). `agentRailOf` in `posture.ts` then reads the three members by name, so a value cast past the
+ * compiler carries nothing else into the engine's catalog entry.
  */
 export type AgentPostureCopy = {
-  /** Beside the pill, always visible: the half a compressed headline would drop. */
+  /** One line: what bounds the agent here. */
   readonly qualifier: string;
-  /** The popover's heading. */
+  /** The heading of the claim. */
   readonly title: string;
-  /** The popover's text, and the whole claim. */
+  /** The whole claim. */
   readonly body: string;
   readonly tone?: never;
   readonly headline?: never;
@@ -425,7 +420,7 @@ export type AgentPostureCopy = {
 
 /**
  * What a language contributes to the browser: data a client bundle may hold, with no server code behind it. A module
- * language's is reached in the browser through `languageClientPack` in `client.ts`, and its plan operation through
+ * language's is reached in the browser through `MODULE_CLIENT_PACKS` in `client.ts`, and its plan operation through
  * `AGENT_PLAN_ESTIMATE_OPERATION` in `agent-manifest.ts`; a language declared as data reaches the browser only as the
  * agent rail words its engine's catalog entry carries. The server reaches every one in its registry composed from the installed
  * catalog (`servedClientPacks` and `serverLanguageClientPack` in `server.ts`).
@@ -455,30 +450,15 @@ export interface AgentLanguageClientPack {
    */
   readonly readingWords?: ClientAgentReadingWords;
   /**
-   * The words `posture.ts` renders for an agent-mode run in this language, and for plan mode where the shared plan
-   * words are not true of it. Each arm answers an `AgentPostureCopy`; the tone and the headline are core's.
+   * The language's words for a run that reads the database, and for one that only suggests queries where the language
+   * states its own. `agentRailOf` in `posture.ts` puts a declared language's into its engines' catalog entries.
    */
   readonly posture: {
     /**
      * Agent mode, executing on its own path and nowhere else, under the boundary its language declares. Keyed by
-     * language rather than compared, like the hand-over terms.
+     * language rather than compared.
      */
     readonly reads: (bounds: StatementBudgets) => AgentPostureCopy;
-    /**
-     * Agent mode with the editor hand-over consented: still read-only, and one statement wider.
-     *
-     * Present exactly where one of the language's workflow variants hands a statement to the editor
-     * (`canAutoExecute`), which `tests/unit/lib/agent/posture.test.ts` holds. Whether the arm is widened is core's
-     * reading of those variants, not this member's: on a language none of whose variants offers the hand-over, a tick
-     * consents to nothing and the posture stays the reads one, since a "widened" pill would claim an editor run the
-     * engine never performs. Only SQL has one.
-     */
-    readonly widened?: (bounds: StatementBudgets) => AgentPostureCopy;
-    /**
-     * One consent sentence per statement language, keyed rather than compared, so a language
-     * registered in the manifest does not compile until it says what its hand-over is.
-     */
-    readonly handoverTerms: (budgets: StatementBudgets) => string;
     /**
      * What plan mode says in this language, where the shared plan posture is not true of it. Absent on every language
      * whose grounding is a schema read of the engine; an engine grounded on configuration the connection keeps sends the
@@ -490,7 +470,7 @@ export interface AgentLanguageClientPack {
 
 /**
  * One statement language, whole. Each facet is reachable alone through its tier's accessor, which returns the very
- * object the pack holds: `languageClientPack` in `client.ts` for a module language's client facet, which the browser modules read (the
+ * object the pack holds: `MODULE_CLIENT_PACKS` in `client.ts` for a module language's client facet, which the browser modules read (the
  * server reads it through `serverLanguageClientPack` in `server.ts`),
  * `languageServerPack` in `server.ts` for the server facet, which `tools.ts` reads below the execution tier, and
  * `agentLanguagePack` in `index.ts` for the whole pack, which only the run loop reads.
@@ -506,14 +486,12 @@ export interface AgentLanguagePack {
 export type Unsupported = "unsupported";
 
 /**
- * The reading of an engine's estimating plan the agent weighs: the structural summary its comparison and its
- * auto-execute gate read (`summarisePlan` in ../plan-summary.ts, `evaluateAutoExecute` in ../auto-execute.ts), and which
- * of the gate's two rules applies.
+ * The reading of an engine's estimating plan: the structural summary a plan comparison reads (`summarisePlan` in
+ * ../plan-summary.ts), and whether that summary carries a cost.
  */
 export interface AgentPlanReading {
   /**
-   * Whether the summary carries a numeric cost for the whole plan that the gate weighs against its ceiling. `false`
-   * weighs the plan by its access alone, the stricter of the gate's two rules.
+   * Whether the summary carries a numeric cost for the whole plan.
    */
   readonly costed: boolean;
   /** Reads the rows the estimating plan answered into the summary. */
@@ -531,7 +509,7 @@ export interface AgentServerProfileComposition extends AgentProfileComposition {
  * member, so an engine that composes nothing has to say so.
  */
 export interface SqlServerDialect {
-  /** The catalog read (`composeCatalogRead` in `composed-sql.ts`, `readCatalog` in `tools.ts`). */
+  /** The catalog read (`composeCatalogRead` in `composed-sql.ts`, `readCatalogForGrounding` in `tools.ts`). */
   readonly catalogRead: AgentCatalogRead | Unsupported;
   /** The estimating plan request (`composeEstimatingExplain` in `composed-sql.ts`). */
   readonly planEstimate: AgentPlanEstimate | Unsupported;
@@ -544,12 +522,19 @@ export interface SqlServerDialect {
   readonly statistics: AgentStatisticsReading | Unsupported;
   /** The grounding capture's composed catalog read (`readInventory` in `context-snapshot.ts`). */
   readonly catalogCapture: AgentCatalogCapture | Unsupported;
+  /** The values of the text columns that hold few (`readColumnValues` in `column-values.ts`). */
+  readonly columnValues: AgentColumnValuesReading | Unsupported;
   /**
    * The reading of the engine's plan (`agentPlanReading` in `plan-summary.ts`), read only on a connection that states
-   * the engine's declared explain format; `"unverified"` reads every such plan as `unknown`, which the auto-execute gate
-   * refuses.
+   * the engine's declared explain format; `"unverified"` reads every such plan as `unknown`.
    */
   readonly planReading: AgentPlanReading | "unverified";
+}
+
+/** The two functions of a package's `agent.overlay.dialect.columnValues`, each called through Studio's one entry. */
+export interface AgentColumnValuesReading {
+  readonly compose: AgentColumnValuesComposer;
+  readonly build: AgentColumnValuesBuilder;
 }
 
 /**

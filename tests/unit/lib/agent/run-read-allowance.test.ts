@@ -19,6 +19,7 @@ import { agentEngineDeclarations } from "@/lib/agent/engine-view";
 import { AGENT_RUN_READ_ALLOWANCE, AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
 import { runInvestigation } from "@/lib/agent/investigation";
 import { servedAvailabilityTables } from "@/lib/agent/languages/server";
+import { packSnapshot } from "@/lib/agent/packed-snapshot";
 import { AgentRepairLedger } from "@/lib/agent/repair-ledger";
 import { AgentRunService } from "@/lib/agent/run-service";
 import { AgentRunStore } from "@/lib/agent/run-store";
@@ -30,7 +31,7 @@ import type {
   AgentRunWorkflowType,
   AgentToolRefusal,
 } from "@/lib/agent/types";
-import { UNTRUSTED_PROVIDER_TEXT_BEGIN, UNTRUSTED_PROVIDER_TEXT_END } from "@/lib/agent/untrusted-content";
+import { UNTRUSTED_PROVIDER_TEXT_BEGIN, UNTRUSTED_PROVIDER_TEXT_END } from "@/lib/ai/untrusted-content";
 import { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
 import { createCanonicalOperationRegistry } from "@/lib/db/operations/descriptors";
@@ -178,7 +179,7 @@ async function startRun(
   return service.start({
     mode,
     workflowType,
-    ...persistedRunFacts(mode, workflowType, connection.type, availability),
+    ...persistedRunFacts(mode, connection.type, availability),
     actor: { sessionId: "sess_1", role: "user" },
     connectionId: connection.id,
     objective: "How many orders are there?",
@@ -245,7 +246,7 @@ async function drive(
 const countOrders = (id: string): ScriptedTurn =>
   callsTool("run_read_query", { sql: MODEL_SQL, rationale: "count them" }, id);
 
-describe("the run read allowance", () => {
+describe("control 3.43: the run read allowance", () => {
   test("is the one allowance of its run: the grounding's catalog reads and the model's statement charge it alike", async () => {
     const { execute, reads } = billingExecute(() => 1);
 
@@ -446,46 +447,57 @@ describe("the run read allowance", () => {
     );
   });
 
-  test("the relations block is fenced naming the provider", async () => {
+  test("the schema block is fenced naming the provider, and says the relations itself", async () => {
     const snapshot = rawSnapshot(crypto.randomUUID());
     const text = await resumedOverEvents([
       { kind: "context-captured", atMs: 1, fingerprint: snapshot.fingerprint, tableCount: 1, snapshot },
     ]);
 
     expect(text).toContain(
-      `[UNTRUSTED DATABASE CONTENT: schema relations; relayed by the ${author()}; operation agent/context-snapshot; reference ${snapshot.fingerprint}]`,
-    );
-    expect(text).toContain(
       `[UNTRUSTED DATABASE CONTENT: schema inventory; relayed by the ${author()}; operation agent/context-snapshot; reference ${snapshot.fingerprint}]`,
     );
+    expect(text).not.toContain("schema relations");
   });
 
-  test("the conversation's earlier steps name no provider", async () => {
+  test("a result of an earlier question is fenced naming the provider", async () => {
     const { execute } = billingExecute(() => 1);
     forgetHeldSnapshots();
     const { service, resources } = await boot(freshDataDir(), execute);
     const availability = workflowAvailability("agent", "investigation", agentEngine(), servedAvailabilityTables());
     if (!availability.open) throw new Error("an agent investigation does not open on postgres");
-    const run = await service.start({
-      mode: "agent",
-      workflowType: "investigation",
-      ...persistedRunFacts("agent", "investigation", connection.type, availability),
-      actor: { sessionId: "sess_1", role: "user" },
-      connectionId: connection.id,
-      objective: "And by region?",
-      thread: { threadId: "thread_1", steps: [], text: "Step 1 asked: How many orders are there?" },
+    const open = (objective: string, more: Partial<Parameters<typeof service.start>[0]> = {}) =>
+      service.start({
+        mode: "agent",
+        workflowType: "investigation",
+        ...persistedRunFacts("agent", connection.type, availability),
+        actor: { sessionId: "sess_1", role: "user" },
+        connectionId: connection.id,
+        objective,
+        ...more,
+      });
+    const { runId } = await open("How many orders are there?");
+    await service.markRunning(runId);
+    await service.recordEvent(runId, { kind: "statement-drafted", stepId: "s1", sql: "SELECT 1", rationale: "why" });
+    await service.runStep(runId, { stepId: "s1", tool: "run_read_query" }, async () => ({
+      kind: "completed",
+      artifact: {
+        correlationId: "corr_1",
+        runId,
+        operationId: "sql.query.read",
+        summary: { rowCount: 1, columnNames: ["count"], elapsedMs: 1 },
+      },
+    }));
+    await service.finish(runId, "succeeded");
+    const run = await open("And by region?", {
+      thread: { threadId: runId, steps: [{ runId, objective: "How many orders are there?" }], text: "" },
     });
     const script = scriptedModel(answersProse("No report."), answersProse("No report."));
-    await runInvestigation(run.runId, {
-      service,
-      model: await modelOver(script.fetch),
-      resources,
-    }).catch(() => undefined);
+    await runInvestigation(run.runId, { service, model: await modelOver(script.fetch), resources });
     const first = script.turns[0];
     if (first === undefined) throw new Error("the run never asked the model");
 
     expect(promptText(first)).toContain(
-      "[UNTRUSTED DATABASE CONTENT: earlier steps; operation agent/thread; reference thread_1]",
+      `[UNTRUSTED DATABASE CONTENT: read result; relayed by the ${author()}; operation sql.query.read; reference r1]`,
     );
   });
 
@@ -608,7 +620,7 @@ describe("the run read allowance", () => {
             snapshot,
           });
         } else {
-          holdSnapshotForConnection(snapshot, connectionIdentity(credentialed, []));
+          holdSnapshotForConnection(await packSnapshot(snapshot), connectionIdentity(credentialed, []));
         }
         const script = scriptedModel(answersProse("No plan."), answersProse("No plan."));
         await runInvestigation(run.runId, {

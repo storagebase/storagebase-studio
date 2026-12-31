@@ -1,6 +1,6 @@
 /**
  * Threat: a signed-in account opening a Kubernetes-discovered database whose credential Secret its Kubernetes roles do
- * not let it read, or learning that such a database exists (docs/SECURITY.md, control 0.10).
+ * not let it read, or learning that such a database exists (docs/SECURITY_CONTROLS.md, control 0.10).
  *
  * With `KUBERNETES_ACCESS_REVIEW` on, a connection that names its Kubernetes Secret carries the reserved role the role
  * filter never selects, so the review is its only gate. This file proves the gate on the routes themselves: every route that turns a request body into a
@@ -180,7 +180,7 @@ async function listedFor(session: auth.UserPayload): Promise<string[]> {
   return ((await response.json()) as { connections: { id: string }[] }).connections.map((connection) => connection.id);
 }
 
-describe("with the Kubernetes access review on, the review is the only way to a reviewed connection", () => {
+describe("control 0.10: with the Kubernetes access review on, the review is the only way to a reviewed connection", () => {
   test("every connection route answers a denied reviewed id, an unknown id and a seed the role may not see with the same 404, and builds no provider, for an admin", async () => {
     // An admin, so the admin-only routes reach their connection handling too; the review allows it no Secret, and its
     // role may not see the user-only seed.

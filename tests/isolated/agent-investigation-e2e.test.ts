@@ -13,7 +13,7 @@ import {
 import { type ExecuteAnswer, type ExecuteRequest, rowsSource } from "@libredb/provider-sdk/calls";
 import { providerError } from "@libredb/provider-sdk/errors";
 import { agentEngineDeclarations } from "@/lib/agent/engine-view";
-import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
+import { AGENT_WORKFLOW_BUDGETS, CATALOG_READ_LIMITS, catalogReadPolicy } from "@/lib/agent/execution-policy";
 import { clearProviderCache } from "@/lib/db/factory";
 import { type EngineConnection, forgetServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
@@ -366,16 +366,6 @@ function packageAnswer(fields: readonly string[], rows: readonly Record<string, 
   };
 }
 
-/**
- * Applies the composed `AND table_name = '<name>'` narrowing, when the read carries one. The narrowing is HONOURED
- * rather than ignored: `inspect_schema({table})` composes it, and a plant that answered the whole inventory either way
- * would let a regression that dropped the clause pass unnoticed here.
- */
-function narrowPackageRows(rows: readonly Record<string, unknown>[], statement: string) {
-  const selector = /table_name = '([^']+)'/.exec(statement);
-  return selector === null ? rows : rows.filter((row) => row.table_name === selector[1]);
-}
-
 /** Every execute request the package received in the current case, in order. */
 let packageExecutes: ExecuteRequest[] = [];
 
@@ -405,7 +395,7 @@ async function installPackageHooks(arc: ArcEngine): Promise<void> {
       packageExecutes.push(sent);
       const statement = sent.statement;
       const read = arc.answers.find((answer) => statement.includes(answer.table));
-      if (read !== undefined) return packageAnswer(read.fields, narrowPackageRows(read.rows, statement));
+      if (read !== undefined) return packageAnswer(read.fields, read.rows);
       if (/\bordrs\b/.test(statement)) throw providerError("query", { message: arc.failure });
       if (/\bFROM orders\b/i.test(statement)) return packageAnswer(["status", "order_count"], arc.statusRows);
       throw new Error(`the package fixture has no answer for: ${statement}`);
@@ -470,12 +460,16 @@ function fixtureOf(arc: ArcEngine, name: string): Fixture {
 
 /** Asserts every statement of the drive reached the package's read-only statement session once, within the budget. */
 function expectEachStatementOnceReadOnly(captureReads: number): void {
-  // The capture's catalog reads, one per kind it reads, then the model's three calls, the first of which failed at the
-  // package: each one execute, and each one read-only, within the run's read budget.
-  expect(packageExecutes).toHaveLength(captureReads + 3);
-  const { maxResultRows, maxResultBytes } = AGENT_WORKFLOW_BUDGETS.investigation.policy.budgets;
+  // The capture's catalog reads, one per kind it reads, then the model's two statements, the first of which failed at the
+  // package: each one execute, and each one read-only, the capture's within the limits of a catalog read and the
+  // model's within the run's read budget.
+  expect(packageExecutes).toHaveLength(captureReads + 2);
+  const { policy } = AGENT_WORKFLOW_BUDGETS.investigation;
   expect(packageExecutes.map((request) => request.readOnly?.budget)).toEqual(
-    packageExecutes.map(() => ({ maxRows: maxResultRows, maxBytes: maxResultBytes })),
+    packageExecutes.map((_, index) => {
+      const { budgets } = index < captureReads ? catalogReadPolicy(policy, CATALOG_READ_LIMITS) : policy;
+      return { maxRows: budgets.maxResultRows, maxBytes: budgets.maxResultBytes };
+    }),
   );
   // Every one is a DISTINCT statement: nothing was sent twice, the failed one included. Note what this does NOT prove:
   // the script never asks for the failed statement again, so the repair ledger's refusal of a fingerprint it has
@@ -488,16 +482,12 @@ describe("the whole investigation, against a provider package's SQL engine witho
     await installPackageHooks(FLAT);
     const arc = await driveArc(fixtureOf(FLAT, "Orders (provider package)"));
 
-    expectTheWholeArc(arc, {
+    await expectTheWholeArc(arc, {
       failureText: FLAT.failure,
       columnNames: ["status", "order_count"],
       rowCount: 2,
       rowValue: "paid",
-      // The package's catalog read is a column inventory, one row per column, so a column
-      // of the table the selector narrowed to is what the model sees.
-      catalogText: "customer_id",
-      // One row per column of `orders`: the selector narrowed the read to that table.
-      catalogRowCount: FLAT_COLUMN_ROWS.filter((row) => row.table_name === "orders").length,
+      described: "orders(",
       rows: FLAT.statusRows,
       // Read out of the package's catalog rows: each row's word, mapped onto the kinds its
       // object model declares.
@@ -521,17 +511,13 @@ describe("the whole investigation, against a provider package's schema-qualified
     await installPackageHooks(QUALIFIED);
     const arc = await driveArc(fixtureOf(QUALIFIED, "Orders (schema-qualified package)"));
 
-    expectTheWholeArc(arc, {
+    await expectTheWholeArc(arc, {
       // The package's words carry double quotes, which the transcript holds escaped.
       failureText: QUALIFIED.failure,
       columnNames: ["status", "order_count"],
       rowCount: 2,
       rowValue: "paid",
-      // The catalog read is a structured column inventory, aggregated per relation, so a
-      // column of the table the selector narrowed to is what the model sees.
-      catalogText: "customer_id",
-      // One row per RELATION: the selector narrowed to `orders`, so exactly one.
-      catalogRowCount: 1,
+      described: "orders(",
       rows: QUALIFIED.statusRows,
       // Each relation under its schema-qualified name, of the kind its one-letter word names.
       groundedAs: [

@@ -245,7 +245,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
-          bun-version: "1.4.5"
+          bun-version-file: package.json
 
       - name: Install dependencies
         uses: ./.github/actions/bun-install
@@ -546,7 +546,7 @@ jobs:
           # source SBOM on the release covers the application closure; this one
           # adds the OS layer of one variant, and anyone can regenerate it from
           # the immutable digest at any time with the command documented in
-          # SECURITY.md.
+          # docs/DISTRIBUTION.md.
           #
           # Same $IMAGE_REF the vuln scan above used, not a second `:latest`
           # resolved independently - a release retagging `:latest` between the

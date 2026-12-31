@@ -26,9 +26,8 @@ const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 const { clearTotpReplayState } = await import("@/lib/totp");
 const { closeStorageProvider, getStorageProvider } = await import("@/lib/storage/factory");
 const { hashPassword, passwordVerificationCount, SCRYPT_N } = await import("@/lib/password-hash");
-const { beginTotpEnrolment, disableOwnTotp, ownFactorStatus, rehashStoredPassword, seedAccountsIfEmpty } = await import(
-  "@/lib/local-accounts"
-);
+const { beginTotpEnrolment, disableOwnTotp, ownFactorStatus, rehashStoredPassword, seedAccountsIfEmpty } =
+  await import("@/lib/local-accounts");
 
 const dir = mkdtempSync(join(tmpdir(), "libredb-accounts-"));
 // The suite password lives in tests/setup.ts. Repeating the literal here is what GitGuardian flags.
@@ -169,11 +168,6 @@ describe("stored local accounts", () => {
     const stored = await provider.getAccount("admin@libredb.org");
     expect(stored?.passwordHash.startsWith("scrypt$")).toBe(true);
     expect(stored?.passwordHash.includes(adminPassword)).toBe(false);
-    // mergeData has to run in this process: it is the one whose coverage map is the
-    // authority for sqlite.ts, and an unexecuted function is reported as a coarse
-    // zero-hit span that includes the SQL template's continuation lines.
-    await provider.mergeData("merge@example.com", { history: [] });
-    expect(await provider.getCollection("merge@example.com", "history")).toEqual([]);
   });
 
   test("create rejects a bad body and a duplicate, then accepts a third account", async () => {

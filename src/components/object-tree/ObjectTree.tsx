@@ -96,7 +96,7 @@ export interface ObjectTreeProps {
    * maintenance page and no create-table modal, and passes neither handler.
    */
   readonly actions?: TreeRowActionHandlers;
-  /** The engine's own wording. Only the menu's maintenance items read it. */
+  /** The engine's own wording, which the menu's maintenance items and a count's title read. */
   readonly labels?: ProviderLabels;
   /**
    * Who answers this tree's reads (#789, B76). Absent means this application's own
@@ -124,6 +124,12 @@ export interface ObjectTreeProps {
    * costs, and why nothing is derived from the statement, is in `useTreeNodes`' `refresh`.
    */
   readonly refreshToken?: number;
+  /**
+   * True while the sidebar keeps this tree mounted behind another panel (#3860). Pending focus
+   * requests and open row menus are dropped while hidden so neither steals focus from the panel
+   * that replaced the tree or reappears when the reader returns.
+   */
+  readonly hidden?: boolean;
   /**
    * The tree's own re-read, for a control the READER presses (#1986).
    *
@@ -199,6 +205,7 @@ export function ObjectTree({
   source,
   readsColumns,
   refreshToken = 0,
+  hidden = false,
   ref,
 }: ObjectTreeProps) {
   const columnsReadable = source === undefined || readsColumns === true;
@@ -238,6 +245,10 @@ export function ObjectTree({
   const [focusRequest, setFocusRequest] = useState<{
     readonly id: string;
   } | null>(null);
+  // Drop transient focus requests and menus when hidden so an activation or Browse Keys handover
+  // cannot steal focus from the newly active tab or leave an obsolete menu open on return.
+  if (hidden && focusRequest !== null) setFocusRequest(null);
+  if (hidden && menu !== null) setMenu(null);
   const treeRef = useRef<HTMLDivElement | null>(null);
 
   /**
@@ -453,8 +464,8 @@ export function ObjectTree({
       // A COLUMN row selects and does nothing else, which is what the flat list's column did
       // (`cursor-default`, no handler). The three alternatives all cost a new handler across the
       // published embedded seam for a gesture nobody asked for: inserting the name at the cursor
-      // needs an editor the embedded shell does not mount, a clipboard write is invisible in the
-      // EMBEDDED shell, which mounts no `<Toaster />` and records why at `StudioWorkspace.tsx`
+      // needs an editor the embedded shell does not mount, a clipboard write is invisible in an
+      // EMBEDDED shell whose host mounts no `<Toaster />`, as `StudioWorkspace.tsx` records
       // (the standalone one does mount it, in `app/layout.tsx`, so this is a two-shell constraint
       // and not a missing surface), and generating a SELECT from one click is a heavier side
       // effect than any other row's activation. Stated as an arm rather than left to the
@@ -598,10 +609,21 @@ export function ObjectTree({
   const attach = useCallback(
     (element: HTMLDivElement | null) => {
       treeRef.current = element;
-      if (element === null) return;
-      setViewportHeight(element.clientHeight);
-      setScroll({ query: filterQuery, top: element.scrollTop });
-      setPinned(false);
+      if (element !== null) {
+        setViewportHeight(element.clientHeight);
+        setScroll({ query: filterQuery, top: element.scrollTop });
+        setPinned(false);
+        // Re-measure when the tree is revealed after being hidden or resized while hidden (#3860).
+        // Ignore 0 so a hidden box does not clear the last visible viewport height.
+        const observer = new ResizeObserver(() => {
+          if (element.clientHeight > 0) setViewportHeight(element.clientHeight);
+        });
+        observer.observe(element);
+        return () => {
+          observer.disconnect();
+          treeRef.current = null;
+        };
+      }
     },
     [filterQuery],
   );
@@ -796,6 +818,7 @@ export function ObjectTree({
                   key={row.id}
                   row={row}
                   object={tree.objectFor(row)}
+                  labels={labels}
                   active={row.id === activeRowId}
                   selected={row.id === activeId}
                   current={row.kind === "container" && row.id === currentRowId}

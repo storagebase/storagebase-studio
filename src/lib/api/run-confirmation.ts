@@ -1,9 +1,17 @@
 /**
  * @file The server's confirmation gate on a run (FND-5).
  *
+ * The gate is an explicit second step, not an authorization check: whoever holds a session can ask for a token and send
+ * it back, so a token proves that the run it confirms is the one the server classified, never that a person read the
+ * dialog, and a typed value proves that the request carries the expected text, not that a person typed it. The
+ * production escalation reads the environment of the connection the request resolved, which for an inline connection,
+ * and in the VS Code extension for the person's own `libredb.connections` entry, is what the caller sent, so there it
+ * guards against a mistake and is no control. A token is accepted once per process, so behind several replicas at most
+ * once by each within its lifetime.
+ *
  * `POST /api/db/query`, `POST /api/db/multi-query` and `POST /api/db/transaction` (its `query` action) call `gateRun`
  * after their own field checks and before the admission gate and any provider, and so does the VS Code extension's
- * backend child on every `query/run` (route `vscode/query/run`, docs/VSCODE_EXTENSION.md), each handing it the server
+ * backend child on every `query/run` (route `vscode/query/run`, vscode-extension/ARCHITECTURE.md), each handing it the server
  * catalog's record of the connection's engine. It classifies the submitted statement with `confirmationVerdict`, the one
  * verdict function the web editor's dialog and `POST /api/db/statement/analyze` read too, over the reading of the
  * engine's record (`readingOfRecord`), for every engine alike and never by the connection's type: the record's
@@ -12,6 +20,10 @@
  * grammar (`EngineRecord.statementGrammar`, none where the declaration states no SQL text), the claims that loosen the
  * gate the record grants (`EngineRecord.grants`) and how it reads the explain claim (`EngineRecord.explainReading`),
  * every statement asked where no register row reviewed that grammar, as none can where the record holds none.
+ *
+ * The classification reads the whole submitted text on the event loop: about 0.015 ms for an ordinary statement and
+ * about 63 ms per 1,000,000 UTF-16 code units, so about 0.69 s at the largest body the routes read, measured on
+ * 2026-11-22 under Bun 1.4.4, where the same routes already spend about 1.17 s applying the row limit to that text.
  *
  * A row read on the server only (`refusesOnServer`, a row whose reader is its package's own) refuses first, in every
  * mode: once the field's shape is read, a statement its reader refuses is answered 400 with the reader's sentence and
@@ -56,6 +68,7 @@
  * connection type and the error's name, never the statement. The token binds the connection by its fields, whichever
  * engine's record read the statement.
  */
+import type { ConfirmationConnection } from "@libredb/provider-sdk/calls";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import { ASK_AS_RESULT, type RunConfirmationResultBody } from "@/lib/api/run-confirmation-result";
 import {
@@ -76,6 +89,7 @@ import {
   TYPED_NAME_MISSING_REFUSAL,
 } from "@/lib/editor/statement-analysis";
 import { logger } from "@/lib/logger";
+import { packageConfirmationConnection } from "@/lib/provider-host/open-context";
 import { readingOfRecord } from "@/lib/sql/dangerous-query";
 import type { TypedConfirmation } from "@/lib/editor/statement-analysis";
 
@@ -109,6 +123,7 @@ const ROUTE_LOG_LABELS: Readonly<Record<RunConfirmationRoute, string>> = {
   "multi-query": "api/db/multi-query",
   transaction: "api/db/transaction",
   "vscode/query/run": "vscode/query/run",
+  "schema-migration": "api/db/schema-migration",
 };
 
 /** The `confirmation` object of a 428 answer: the token to send back and what the gate asks. */
@@ -152,6 +167,11 @@ export interface RunGateRequest {
    * states it neither bills nor runs what it plans (`PlanOffer.background`), which is not classified.
    */
   readonly explain: false | "built" | "by-request" | "by-request-unrun";
+  /**
+   * When true, the gate never spares the request in advisory mode and always requires confirmation even if the
+   * statement classifier would normally allow automatic execution (used for applied schema migrations).
+   */
+  readonly alwaysConfirm?: true;
 }
 
 /**
@@ -164,8 +184,7 @@ export type RunGateDecision =
 
 /** What a run route does: `RunGateDecision`, or the 200 result of a request sent with `ASK_AS_RESULT`. */
 export type HttpRunGateDecision =
-  | RunGateDecision
-  | { readonly kind: "answer"; readonly status: 200; readonly body: RunConfirmationResultBody };
+  RunGateDecision | { readonly kind: "answer"; readonly status: 200; readonly body: RunConfirmationResultBody };
 
 type ConfirmationField =
   | { readonly kind: "absent" }
@@ -184,9 +203,10 @@ function readConfirmationField(value: unknown): ConfirmationField | null {
   return { kind: "token", token, typed: typed as string | undefined };
 }
 
-/** What the gate reads: the request, and the reader of its verdict over the engine's record. */
+/** What the gate reads: the request, its sanitized confirmation connection, and the reader of its verdict over the engine's record. */
 interface GateRequest extends RunGateRequest {
   readonly verdict: () => ConfirmationVerdict;
+  readonly confirmationConnection: ConfirmationConnection | undefined;
 }
 
 /** The verdict, with a reader that throws read as the gate asking. */
@@ -215,10 +235,14 @@ function classify(request: GateRequest): RunVerdict | { readonly decision: "refu
  * `DatabaseConfigError` when the setting cannot be read.
  */
 export async function gateRun(request: RunGateRequest, clock: () => number = Date.now): Promise<RunGateDecision> {
+  const field = readConfirmationField(request.confirmation);
+  if (field === null) return { kind: "answer", status: 400, body: { error: CONFIRMATION_FIELD_MESSAGE } };
   const { engine, connection, sql } = request;
   const { name, environment } = connection;
-  const verdict = () => confirmationVerdict(sql, readingOfRecord(engine), name, environment);
-  return gate({ ...request, verdict }, clock);
+  const confirmationConnection = packageConfirmationConnection(connection, engine);
+  const reading = readingOfRecord(engine, confirmationConnection);
+  const verdict = () => confirmationVerdict(sql, reading, name, environment);
+  return gate({ ...request, verdict, confirmationConnection }, field, clock);
 }
 
 /**
@@ -252,13 +276,11 @@ export async function gateHttpRun(
  */
 function serverRefusal(request: GateRequest): string | undefined {
   const row = request.engine.statementLanguageRow;
-  return row?.refusesOnServer === true ? row.refuse?.(request.sql) : undefined;
+  return row?.refusesOnServer === true ? row.refuse?.(request.sql, request.confirmationConnection) : undefined;
 }
 
 /** The gate: what `request` gets, by its field, its engine's server refusal, the mode and its verdict. */
-async function gate(request: GateRequest, clock: () => number): Promise<RunGateDecision> {
-  const field = readConfirmationField(request.confirmation);
-  if (field === null) return { kind: "answer", status: 400, body: { error: CONFIRMATION_FIELD_MESSAGE } };
+async function gate(request: GateRequest, field: ConfirmationField, clock: () => number): Promise<RunGateDecision> {
   const refusal = serverRefusal(request);
   if (refusal !== undefined) {
     return { kind: "answer", status: 400, body: { error: refusal, code: ApiErrorCode.STATEMENT_REFUSED } };
@@ -266,13 +288,18 @@ async function gate(request: GateRequest, clock: () => number): Promise<RunGateD
   const mode = runConfirmationMode();
   if (request.explain === "built" || request.explain === "by-request-unrun") return { kind: "run", unconfirmed: false };
 
-  const verdict = classify(request);
+  const rawVerdict = classify(request);
   if (request.explain === "by-request") {
-    if (verdict.decision === "run") return { kind: "run", unconfirmed: false };
+    if (rawVerdict.decision === "run") return { kind: "run", unconfirmed: false };
     return { kind: "answer", status: 400, body: { error: PLAN_BY_REQUEST_REFUSAL } };
   }
-  // Advisory mode spares a caller that sent no field, except on a production connection, where nothing skips the ask.
-  const spared = mode === "advisory" && field.kind === "absent" && request.connection.environment !== "production";
+  const verdict = escalateAlwaysConfirm(request, rawVerdict);
+  // Advisory mode spares a caller that sent no field, except on a production connection or when alwaysConfirm holds.
+  const spared =
+    request.alwaysConfirm !== true &&
+    mode === "advisory" &&
+    field.kind === "absent" &&
+    request.connection.environment !== "production";
 
   if (verdict.decision === "refuse") {
     if (spared) return ranUnconfirmed(request);
@@ -323,6 +350,20 @@ async function gate(request: GateRequest, clock: () => number): Promise<RunGateD
       },
     },
   };
+}
+
+/** Promotes a `run` verdict to `confirm` (preserving production typed-name asks) when `alwaysConfirm` is set. */
+function escalateAlwaysConfirm(
+  request: GateRequest,
+  verdict: ReturnType<typeof classify>,
+): ReturnType<typeof classify> {
+  if (request.alwaysConfirm !== true || verdict.decision !== "run") return verdict;
+  const typedConfirmation = resolvedTypedConfirmation(
+    escalatedAsk(undefined, request.connection.environment),
+    request.connection.name,
+  );
+  if (typedConfirmation === undefined) return { decision: "refuse", refusal: TYPED_NAME_MISSING_REFUSAL };
+  return { decision: "confirm", unreadable: false, typedConfirmation, classificationFailed: false };
 }
 
 /** A 400 that names why the confirmation does not confirm the request. */

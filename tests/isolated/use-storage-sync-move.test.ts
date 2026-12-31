@@ -2,6 +2,7 @@ import "../setup-dom";
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { WorkspaceOwnerGate } from "@/components/auth/WorkspaceOwnerGate";
 import { useStorageSync } from "@/hooks/use-storage-sync";
 import { holdWorkspaceOwner } from "@/lib/config/base-path";
 import {
@@ -10,8 +11,8 @@ import {
   down,
   EARLIER_KEY,
   HELD_KEY,
+  heldCopy,
   load,
-  MIGRATED_KEY,
   MOVE_KEY,
   openOwnerServer,
   pastDebounce,
@@ -23,7 +24,6 @@ import {
   serverIds,
   signOut,
   UNSAVED_KEY,
-  USERNAME,
   wait,
 } from "../helpers/storage-owner-browser";
 
@@ -77,7 +77,7 @@ describe("a user whose rows moved before", () => {
     server.ownerAnswer = () => new Promise(() => {});
     cleanup();
     holdWorkspaceOwner(null);
-    const { result } = renderHook(() => useStorageSync());
+    const { result } = renderHook(() => useStorageSync(), { wrapper: WorkspaceOwnerGate });
     await waitFor(() => expect(result.current.isServerMode).toBe(true));
     save("edit");
 
@@ -172,8 +172,7 @@ describe("a server that does not say is asked again", () => {
   beforeEach(() => {
     server.owner = { state: "ready", claims: [] };
     server.ownerAnswer = down;
-    localStorage.setItem(MIGRATED_KEY, "2026-12-01");
-    localStorage.setItem("libredb_workspace_owner", USERNAME);
+    heldCopy();
   });
 
   test("a user with no claims recovers without a reload, and the edit is pushed", async () => {

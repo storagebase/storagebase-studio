@@ -74,7 +74,7 @@ function auditCalls(fetchMock: ReturnType<typeof mockGlobalFetch>): string[] {
     .filter((url: string) => url.includes("/api/admin/audit"));
 }
 
-describe("AuditTab", () => {
+describe("control 1.4: AuditTab", () => {
   afterEach(() => {
     cleanup();
   });
@@ -209,6 +209,48 @@ describe("AuditTab", () => {
         'Timestamp,Type,Action,Target,Connection,User,Result,Duration (ms),Details,IP,Reason,Passkey,Bucket,Correlation ID,ID\n2026-09-09T10:00:00.000Z,maintenance,VACUUM,"users,""archive""\n2026","团队,DB","\'=admin",success,0,"completed ""safely""",192.0.2.1,origin_mismatch,p-1,login_client,op-1,audit-export',
       );
     }
+  });
+
+  test("a CSV names the settings of a save and of a model test in the details column", async () => {
+    fetchMock = mockGlobalFetch({
+      "/api/admin/audit": {
+        json: {
+          events: [
+            {
+              id: "a-save",
+              timestamp: "2026-12-24T10:00:00.000Z",
+              type: "settings",
+              action: "save",
+              target: "version 2",
+              user: "admin",
+              result: "success",
+              settings: "OBJECT_UPLOAD_MAX_BYTES, 1 unknown name",
+            },
+            {
+              id: "a-test",
+              timestamp: "2026-12-24T09:00:00.000Z",
+              type: "settings",
+              action: "model-test",
+              target: "version 1",
+              user: "admin",
+              result: "success",
+              settings: "LLM_MODEL",
+              details: "ready",
+              duration: 900,
+            },
+          ],
+        },
+      },
+    });
+    const user = userEvent.setup();
+    const view = render(<AuditTab />);
+    await waitFor(() => expect(view.queryByText("version 2")).not.toBeNull());
+    await user.click(view.getByRole("button", { name: "Export" }));
+    await user.click(view.getByRole("menuitem", { name: "Export as CSV" }));
+    expect(String(mockDownloadText.mock.calls.at(-1)![0]).split("\n").slice(1)).toEqual([
+      '2026-12-24T10:00:00.000Z,settings,save,version 2,,admin,success,,"OBJECT_UPLOAD_MAX_BYTES, 1 unknown name",,,,,,a-save',
+      "2026-12-24T09:00:00.000Z,settings,model-test,version 1,,admin,success,900,LLM_MODEL; ready,,,,,,a-test",
+    ]);
   });
 
   test.each(["csv", "json"])(
@@ -594,6 +636,36 @@ describe("AuditTab", () => {
       const calls = auditCalls(fetchMock);
       expect(calls.length).toBe(2);
       expect(calls[1]).toContain("type=kill_session");
+    });
+  });
+
+  test("changing the type filter to Schema Migrations refetches with type=schema_migration", async () => {
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<AuditTab />);
+    });
+    const { container, baseElement } = renderResult!;
+
+    await waitFor(() => {
+      expect(auditCalls(fetchMock).length).toBe(1);
+    });
+
+    const selectTrigger = container.querySelector('[data-slot="select-trigger"]') as HTMLElement;
+    await act(async () => {
+      fireEvent.keyDown(selectTrigger, { key: "ArrowDown" });
+    });
+
+    const options = Array.from(baseElement.querySelectorAll('[role="option"]'));
+    const migrationOption = options.find((o) => o.textContent?.trim() === "Schema Migrations") as HTMLElement;
+    expect(migrationOption).not.toBeNull();
+    await act(async () => {
+      fireEvent.keyDown(migrationOption, { key: "Enter" });
+    });
+
+    await waitFor(() => {
+      const calls = auditCalls(fetchMock);
+      expect(calls.length).toBe(2);
+      expect(calls[1]).toContain("type=schema_migration");
     });
   });
 

@@ -2,18 +2,21 @@
  * A Node child with a bounded heap and a spawn timeout, for a case that must never run in the test process: one whose
  * regression would hang or allocate without bound (the host core's waits and deadlines, src/lib/provider-host/core).
  *
- * The SDK keeps a helper of the same shape for its own tests (libredb-studio-plugins/sdk/tests/helpers/node-child.ts), and
- * Studio's tests never reach into a package by path (tests/unit/package-imports.test.ts), so Studio's tests keep this
- * one.
- *
  * `boundedChild` writes a child module that imports what the case needs from Studio's TypeScript source by absolute
  * path, states the case function from its text, runs it with the case name and prints its report as one JSON line.
  * Node loads neither a bun:test file nor TypeScript with `@/` imports, so `build` bundles that module with
- * Bun.build({ target: "node" }). The child holds a referenced interval while the case runs, so a case waiting on a
- * promise nothing settles keeps the child alive until the spawn timeout kills it, instead of letting Node exit early with
- * an unsettled top-level await. `run` spawns the node on PATH under `--max-old-space-size` with a timeout on the spawn,
- * so a child that hangs is killed and one that grows dies at the heap limit; either fails its case with its exit and the
- * first line of its standard error, within seconds.
+ * Bun.build({ target: "node" }). Since Bun 1.5 `Bun.build` inlines `process.env.NODE_ENV` as "production" whatever the
+ * test process has, so a child runs the production branch of code that reads it. The child holds a referenced interval
+ * while the case runs, so a case waiting on a promise nothing settles keeps the child alive until the spawn timeout
+ * kills it, instead of letting Node exit early with an unsettled top-level await. `run` spawns the node on PATH under
+ * `--max-old-space-size` with a timeout on the spawn, so a child that hangs is killed and one that grows dies at the
+ * heap limit; either fails its case with its exit and the first line of its standard error, within seconds. The spawn's
+ * timeout is the case's own budget plus one start allowance shared by every case, so a file states only what its case
+ * needs and never guesses what node's start costs.
+ * A test that calls `run` passes `test()` a bound above the start allowance plus its case budget, since bun's per-test
+ * default is 5 s everywhere but Windows, where the test runner raises it (tests/runner/options.ts): without that bound a
+ * hang fails on bun's timeout with no child exit named. tests/unit/bounded-node-child-bounds.test.ts reads each such
+ * test's bound from the tree and holds it to that.
  *
  * The case function runs from its text, so it names nothing outside itself and reaches its imports only through the
  * `deps` record the child builds. It covers nothing in the test process, by design.
@@ -50,8 +53,11 @@ export interface ChildSpec {
   readonly runCase: (deps: any, name: string) => unknown;
   /** The old space the child may use, in MiB. */
   readonly heapLimitMiB: number;
-  /** How long the child may run before the spawn kills it. */
-  readonly timeoutMs: number;
+  /**
+   * The case's share of the spawn's timeout: the child is killed at the start allowance plus this, counted from the
+   * spawn.
+   */
+  readonly caseBudgetMs: number;
   /** The modules the bundle takes in place of the real ones, by exact specifier; none when left out. */
   readonly stubs?: readonly ChildStub[];
 }
@@ -64,6 +70,23 @@ export interface BoundedChild {
   /** Removes the child's temporary directory; call in `afterAll`. */
   remove(): void;
 }
+
+/**
+ * What a child may spend before its case starts: node's start and the load of the bundle. The spawn's timeout adds it to
+ * the case's own budget, so a slow start on a loaded runner is not read as the case hanging.
+ *
+ * Measured 2026-12-21 on linux-x64 (node 24.24.0, bun 1.4.5), from the spawn to a line the child writes just before its
+ * case runs, under coverage on one core (`taskset -c 0`, the shape #3464 used): four copies at once of three of the
+ * files that use this helper, and all fifteen that used it then with `--jobs=4`, three times each. The start took at
+ * most 158 ms over 156 runs (median 85 ms), and no run, start and case together, took more than 411 ms. One spawn on a
+ * loaded windows-latest runner took far longer: the child of a case whose own work is about 100 ms was killed at its
+ * 3 s spawn timeout with nothing on its standard error (#3687), so its start is inferred from that one kill, not
+ * measured, to have passed about 2.9 s. 10 s is about 3.5 times that floor and 60 times the largest Linux start, and a
+ * child that hangs still fails within seconds of it. Over eight windows-latest jobs of main's CI, four files at a time,
+ * each file that only runs bounded children took 0.4 to 2.4 s whole, bun's start, the bundle and every child included,
+ * which supports 10 s better than the single floor does.
+ */
+export const CHILD_START_ALLOWANCE_MS = 10_000;
 
 /** The node on PATH; no node fails by name. */
 function nodeBinary(label: string): string {
@@ -118,7 +141,7 @@ export function boundedChild(spec: ChildSpec): BoundedChild {
     async run<Report>(name: string): Promise<Report> {
       const child = Bun.spawn(
         [nodeBinary(spec.label), `--max-old-space-size=${spec.heapLimitMiB}`, path.join(dir, "child.js"), name],
-        { cwd: dir, stdout: "pipe", stderr: "pipe", timeout: spec.timeoutMs },
+        { cwd: dir, stdout: "pipe", stderr: "pipe", timeout: CHILD_START_ALLOWANCE_MS + spec.caseBudgetMs },
       );
       const [stdout, stderr, exitCode] = await Promise.all([
         new Response(child.stdout).text(),

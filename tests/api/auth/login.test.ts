@@ -4,6 +4,7 @@ import { AuthConfigError } from "@/lib/auth-errors";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { clearTotpReplayState } from "@/lib/totp";
 import { RFC6238_SECRET } from "../../helpers/rfc6238";
+import { settingsChecks, useStoredSettings } from "../../helpers/stored-settings";
 
 // ─── Mock @/lib/auth BEFORE importing the route ─────────────────────────────
 // oxlint-disable-next-line no-unused-vars
@@ -75,6 +76,59 @@ describe("POST /api/auth/login", () => {
     expect(res.status).toBe(200);
     expect(data.success).toBe(true);
     expect(data.role).toBe("user");
+  });
+
+  test("has the stored settings checked before its own limit, so a limit they bring holds for this request", async () => {
+    const attempt = (password: string) =>
+      POST(
+        createMockRequest("/api/auth/login", {
+          method: "POST",
+          body: { email: "admin@libredb.org", password },
+        }) as never,
+      );
+    const before = process.env.RATE_LIMIT_LOGIN_MAX;
+    expect((await attempt("wrong-password")).status).toBe(401);
+    const remove = useStoredSettings({}, () => {
+      process.env.RATE_LIMIT_LOGIN_MAX = "1";
+    });
+    try {
+      expect((await attempt("wrong-password")).status).toBe(429);
+      expect(settingsChecks()).toBe(1);
+    } finally {
+      remove();
+      if (before === undefined) delete process.env.RATE_LIMIT_LOGIN_MAX;
+      else process.env.RATE_LIMIT_LOGIN_MAX = before;
+    }
+  });
+
+  test("a stored limit applies to the next sign-in, and a higher one lets a refused person in at once", async () => {
+    const attempt = (password: string) =>
+      POST(
+        createMockRequest("/api/auth/login", {
+          method: "POST",
+          body: { email: "admin@libredb.org", password },
+        }) as never,
+      );
+    const before = process.env.RATE_LIMIT_LOGIN_MAX;
+    delete process.env.RATE_LIMIT_LOGIN_MAX;
+    let remove = () => {};
+    try {
+      for (let failed = 1; failed <= 3; failed++) {
+        // oxlint-disable-next-line no-await-in-loop -- one attempt after another from the same address.
+        expect((await attempt("wrong-password")).status).toBe(401);
+      }
+      remove = useStoredSettings({ RATE_LIMIT_LOGIN_MAX: "3" });
+      const refused = await attempt("LibreDB.2026");
+      expect(refused.status).toBe(429);
+      expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
+      remove();
+      remove = useStoredSettings({ RATE_LIMIT_LOGIN_MAX: "4" });
+      expect((await attempt("LibreDB.2026")).status).toBe(200);
+    } finally {
+      remove();
+      if (before === undefined) delete process.env.RATE_LIMIT_LOGIN_MAX;
+      else process.env.RATE_LIMIT_LOGIN_MAX = before;
+    }
   });
 
   test("returns 401 when wrong password is provided", async () => {
@@ -174,11 +228,7 @@ describe("POST /api/auth/login", () => {
   });
 
   // The malformed body's audit-line content and its bounded-log-volume property are covered in
-  // tests/security/login-enumeration.test.ts ("what the audit trail records"), not here: that
-  // suite runs as its own bun process, isolated from tests/api/db/maintenance.test.ts's
-  // mock.module("@/lib/audit", ...) stub (an incomplete getServerAuditBuffer with no .getAll) -
-  // mock.module is process-wide, and this file shares a process with that stub whenever `bun run
-  // test` runs tests/unit, tests/api and tests/integration together.
+  // tests/security/login-enumeration.test.ts ("what the audit trail records"), not here.
 
   test("still returns 400 when the login_failure audit emit throws for a malformed body", async () => {
     const logSpy = spyOn(console, "log").mockImplementation(() => {
@@ -381,7 +431,7 @@ describe("POST /api/auth/login", () => {
   // Under governance the identity provider is the only way in (docs/GOVERNANCE.md#sign-in), so the password route
   // refuses every caller before it reads a credential, even when the boot check that refuses ADMIN_PASSWORD was
   // bypassed, as here.
-  describe("under governance", () => {
+  describe("control 1.10: under governance", () => {
     const DISABLED_MESSAGE = "Password sign-in is disabled: this server signs in through the identity provider only";
     type DisabledBody = { success: boolean; message: string };
     const savedSource = process.env.GOVERNANCE_SOURCE;
@@ -480,7 +530,7 @@ describe("POST /api/auth/login", () => {
   // Deployment, and every sign-in passes the sign-in review, both at the OIDC callback (docs/SEED_CONNECTIONS.md), so
   // the password route refuses every caller before it reads a credential, as under governance, even when the boot
   // check that refuses ADMIN_PASSWORD and USER_PASSWORD was bypassed, as here.
-  describe("with the Kubernetes access review on", () => {
+  describe("control 1.12: with the Kubernetes access review on", () => {
     const DISABLED_MESSAGE = "Password sign-in is disabled: this server signs in through the identity provider only";
     const savedSwitch = process.env.KUBERNETES_ACCESS_REVIEW;
     let logSpy: ReturnType<typeof spyOn<Console, "log">>;

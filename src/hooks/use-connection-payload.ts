@@ -25,8 +25,7 @@ export const SEED_CONFIG_UNREADABLE_REASON = "seed-config-unreadable";
  * failure. The load state is part of the value so that no caller can forget to ask.
  */
 export type ServedSeeds =
-  | { readonly loaded: true; readonly seeds: readonly ManagedConnectionPayload[] }
-  | { readonly loaded: false };
+  { readonly loaded: true; readonly seeds: readonly ManagedConnectionPayload[] } | { readonly loaded: false };
 
 /** The seed list before anything has been served: loaded, and genuinely empty. */
 export const NO_SERVED_SEEDS: ServedSeeds = { loaded: true, seeds: [] };
@@ -122,6 +121,8 @@ const CONNECTION_RELEVANCE: Record<keyof DatabaseConnection, FieldRelevance> = {
   readOnly: "cosmetic",
   // Who may list the connection over MCP, not which database it reaches or as whom.
   mcp: "cosmetic",
+  // What the agent's model is sent, not which database it reaches or as whom.
+  agentColumnValues: "cosmetic",
   type: "resolution",
   host: "resolution",
   port: "resolution",
@@ -240,6 +241,18 @@ export function connectionResolutionKey(conn: DatabaseConnection, declared: read
   return JSON.stringify(declared.length === 0 ? core : [...core, fields(conn, declared)]);
 }
 
+/**
+ * What rows read on `conn` are bound to (`ResultSource.connection`): its id and `connectionResolutionKey`.
+ *
+ * It is read from the browser's copy, while a request of a managed connection names only the seed. When the operator
+ * points that seed elsewhere, the open connection keeps its copy (`applyManagedRefresh` in
+ * src/hooks/use-connection-manager.ts) and so its key: rows read before can still be edited, and the edit is written at
+ * the new place.
+ */
+export function connectionReadKey(conn: DatabaseConnection, declared: readonly string[]): string {
+  return JSON.stringify([conn.id, connectionResolutionKey(conn, declared)]);
+}
+
 function reachesSameDatabase(
   conn: DatabaseConnection,
   served: ManagedConnectionPayload,
@@ -255,7 +268,7 @@ function reachesSameDatabase(
 
 /**
  * Whether a connection came from the operator's seed file: it carries a seedId. A stored record whose seedId is null
- * or empty is the user's own, read the same by the agent rail and the connection dialog's AI access panel (#3632).
+ * or empty is the user's own, read the same by the agent panel and the connection dialog's AI access panel (#3632).
  */
 export function hasSeedOrigin(conn: Pick<DatabaseConnection, "seedId">): boolean {
   return Boolean(conn.seedId);

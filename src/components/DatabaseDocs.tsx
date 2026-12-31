@@ -4,12 +4,15 @@ import { appFetch } from "@/lib/config/base-path";
 import React, { useState } from "react";
 import { FileText, LoaderCircle, Search, Sparkles, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { relationCountLabel, relationObjects, type DetailedObject } from "@/lib/db/detailed-object";
+import { knownRowCountText, relationCountLabel, relationObjects, type DetailedObject } from "@/lib/db/detailed-object";
 import { objectPathLabel, pathKey } from "@/lib/db/object-path";
-import type { ProviderCapabilities } from "@/lib/db/types";
-import { renderInline } from "@/components/rich-text";
+import type { ProviderCapabilities, ProviderLabels } from "@/lib/db/types";
+import { entityWords, rowNoun } from "@/lib/db/entity-words";
+import { renderProse } from "@/components/rich-text";
+import { SchemaReadFailure } from "@/components/SchemaReadFailure";
 import { downloadText } from "@/lib/export/download";
 import { MAX_SCHEMA_CONTEXT_CHARS } from "@/lib/llm/types";
+import { readTextStream } from "@/lib/llm/utils/read-text-stream";
 
 interface DatabaseDocsProps {
   schema: readonly DetailedObject[];
@@ -22,15 +25,40 @@ interface DatabaseDocsProps {
    * until it answers nothing has said any entry is not a relation (#789).
    */
   capabilities?: ProviderCapabilities;
+  /**
+   * The connected provider's own labels, read for what the engine calls the objects and rows documented below
+   * (`entityWords`). Absent while /api/db/provider-meta is in flight or after it failed, and then the page and its
+   * Markdown export speak of tables and rows.
+   */
+  labels?: ProviderLabels;
+  /**
+   * Whether AI Describe is drawn. Without `onDescribeSchema` it posts to Studio's own `/api/ai/describe-schema`, so a
+   * shell whose server does not serve that route and that has no description to give passes false, and the page sends no
+   * request (#3739).
+   */
+  offersAiDescribe: boolean;
+  /**
+   * Where given, AI Describe asks it for the description in place of Studio's route: the embedded workspace's host
+   * (#3750). Its text is drawn once it has answered whole, and a rejection's message where the route's error is.
+   */
+  onDescribeSchema?: (input: { schemaContext: string; databaseType?: string }) => Promise<string>;
+  /**
+   * Why the read behind `schema` failed, or null. The page then says so in place of the reference and its count, and
+   * offers neither AI Describe nor the export, which would document an empty database.
+   */
+  schemaError?: string | null;
 }
 
-interface ParsedSchemaTable {
-  name: string;
-  rowCount?: number;
-  columns?: { name: string; type: string; isPrimary?: boolean; isNullable?: boolean }[];
-}
-
-export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities }: DatabaseDocsProps) {
+export function DatabaseDocs({
+  schema,
+  schemaContext,
+  databaseType,
+  capabilities,
+  labels,
+  offersAiDescribe,
+  onDescribeSchema,
+  schemaError = null,
+}: DatabaseDocsProps) {
   const [search, setSearch] = useState("");
   const [aiDocs, setAiDocs] = useState("");
   const [isAiLoading, setIsAiLoading] = useState(false);
@@ -39,6 +67,7 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
   // By the declared ROLE and never by a kind id, so a new engine's relation kind is
   // documented without a change here (#789).
   const relations = relationObjects(schema, capabilities);
+  const words = entityWords(labels);
 
   // The search matches the label a person typed AND the address the card shows, so typing a
   // container narrows to it and typing a bare name still finds every namesake (#789).
@@ -58,7 +87,8 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
       let filteredSchemaStr = "";
       if (schemaContext) {
         try {
-          const tables = JSON.parse(schemaContext) as ParsedSchemaTable[];
+          // Read from the context and not from `schema`, whose sampled columns and read ranges no model may see.
+          const tables = relationObjects(JSON.parse(schemaContext) as DetailedObject[], capabilities);
           const TRUNCATION_NOTE = "\n\n[Note: Schema was truncated to fit model context limit]";
           const budget = MAX_SCHEMA_CONTEXT_CHARS - TRUNCATION_NOTE.length;
           let currentChars = 0;
@@ -66,14 +96,8 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
           let truncated = false;
 
           for (const t of tables.slice(0, 50)) {
-            const allCols =
-              t.columns
-                ?.map(
-                  (c) =>
-                    `${c.name} (${c.type}${c.isPrimary ? ", PK" : ""}${c.isNullable === false ? ", NOT NULL" : ""})`,
-                )
-                .join(", ") || "";
-            const fullTableText = `Table: ${t.name} (${t.rowCount || 0} rows)\nColumns: ${allCols}`;
+            const allCols = t.columns?.map((c) => `${c.name} (${c.type}${c.isPrimary ? ", PK" : ""})`).join(", ") || "";
+            const fullTableText = `Table: ${t.name}${knownRowCountText(t)}\nColumns: ${allCols}`;
             const separatorLen = tableEntries.length > 0 ? 2 : 0;
 
             if (currentChars + separatorLen + fullTableText.length <= budget) {
@@ -82,7 +106,7 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
             } else {
               truncated = true;
               const colCount = t.columns?.length || 0;
-              const summaryText = `Table: ${t.name} (${t.rowCount || 0} rows) - [${colCount} columns omitted for length]`;
+              const summaryText = `Table: ${t.name}${knownRowCountText(t)} - [${colCount} columns omitted for length]`;
               if (currentChars + separatorLen + summaryText.length <= budget) {
                 tableEntries.push(summaryText);
                 currentChars += separatorLen + summaryText.length;
@@ -99,6 +123,11 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
         } catch {
           filteredSchemaStr = schemaContext.substring(0, 5000);
         }
+      }
+
+      if (onDescribeSchema) {
+        setAiDocs(await onDescribeSchema({ schemaContext: filteredSchemaStr, databaseType }));
+        return;
       }
 
       const response = await appFetch("/api/ai/describe-schema", {
@@ -119,13 +148,7 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
       const reader = response.body?.getReader();
       if (!reader) throw new Error("No reader");
 
-      let full = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        full += new TextDecoder().decode(value);
-        setAiDocs(full);
-      }
+      await readTextStream(reader, setAiDocs);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unknown error");
     } finally {
@@ -142,14 +165,14 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
       md += `## AI Analysis\n\n${aiDocs}\n\n---\n\n`;
     }
 
-    md += `## Table Reference\n\n`;
+    md += `## ${words.entityTitle} Reference\n\n`;
 
     for (const table of relations) {
       // The ADDRESS, because this document is read away from the app: two objects in two
       // containers share a label, and two identical headings say nothing about which is
       // which (#789).
       md += `### ${objectPathLabel(table.path)}\n\n`;
-      if (table.rowCount !== undefined) md += `Rows: ${table.rowCount.toLocaleString()}\n\n`;
+      if (table.rowCount !== undefined) md += `${words.rowsTitle}: ${table.rowCount.toLocaleString()}\n\n`;
 
       if (table.columns && table.columns.length > 0) {
         md += `| Column | Type | Primary | Nullable |\n|--------|------|---------|----------|\n`;
@@ -163,46 +186,6 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
     downloadText(md, "text/markdown", "database-docs.md");
   };
 
-  // Simple markdown rendering for AI docs
-  const renderMarkdown = (text: string) => {
-    return text.split("\n").map((line, i) => {
-      if (line.startsWith("## "))
-        return (
-          <h2 key={i} className="text-xs font-medium text-fg mt-4 mb-2">
-            {line.slice(3)}
-          </h2>
-        );
-      if (line.startsWith("### "))
-        return (
-          <h3 key={i} className="text-xs font-medium text-fg-secondary mt-3 mb-1">
-            {line.slice(4)}
-          </h3>
-        );
-      if (line.startsWith("- ")) {
-        return (
-          <li key={i} className="text-xs text-fg-tertiary ml-4 leading-relaxed">
-            {renderInline(line.slice(2))}
-          </li>
-        );
-      }
-      if (line.match(/^\d+\.\s/)) {
-        return (
-          <li key={i} className="text-xs text-fg-tertiary ml-4 leading-relaxed list-decimal">
-            {renderInline(line)}
-          </li>
-        );
-      }
-      if (line.trim()) {
-        return (
-          <p key={i} className="text-xs text-fg-tertiary leading-relaxed">
-            {renderInline(line)}
-          </p>
-        );
-      }
-      return <div key={i} className="h-1.5" />;
-    });
-  };
-
   return (
     <div className="h-full flex flex-col bg-sunken">
       <div className="flex items-center justify-between px-4 py-2 border-b border-hairline bg-surface">
@@ -211,26 +194,33 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
             <FileText strokeWidth={1.5} className="w-3 h-3 text-hue-teal" />
           </div>
           <span className="text-xs font-medium text-hue-teal">Database Docs</span>
-          <span className="text-[0.625rem] text-fg-muted font-mono">{relationCountLabel(relations, capabilities)}</span>
+          {schemaError === null && (
+            <span className="text-[0.625rem] text-fg-muted font-mono">
+              {relationCountLabel(relations, capabilities)}
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            onClick={generateAiDocs}
-            disabled={isAiLoading}
-            className={cn(
-              "flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors",
-              isAiLoading
-                ? "bg-hue-teal-solid/20 text-hue-teal cursor-wait"
-                : "bg-hue-teal-solid hover:bg-hue-teal-solid-hover text-white",
-            )}
-          >
-            {isAiLoading && <LoaderCircle strokeWidth={1.5} className="w-3 h-3 animate-spin" />}
-            {!isAiLoading && <Sparkles strokeWidth={1.5} className="w-3 h-3" />}
-            {aiDocs ? "Regenerate" : "AI Describe"}
-          </button>
+          {offersAiDescribe && (
+            <button
+              onClick={generateAiDocs}
+              disabled={isAiLoading || schemaError !== null}
+              className={cn(
+                "flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium transition-colors disabled:opacity-50",
+                isAiLoading
+                  ? "bg-hue-teal-solid/20 text-hue-teal cursor-wait"
+                  : "bg-hue-teal-solid hover:bg-hue-teal-solid-hover text-white",
+              )}
+            >
+              {isAiLoading && <LoaderCircle strokeWidth={1.5} className="w-3 h-3 animate-spin" />}
+              {!isAiLoading && <Sparkles strokeWidth={1.5} className="w-3 h-3" />}
+              {aiDocs ? "Regenerate" : "AI Describe"}
+            </button>
+          )}
           <button
             onClick={exportMarkdown}
-            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-fill text-fg-tertiary text-xs font-medium hover:bg-fill-strong transition-colors"
+            disabled={schemaError !== null}
+            className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-fill text-fg-tertiary text-xs font-medium hover:bg-fill-strong transition-colors disabled:opacity-50"
           >
             <Download strokeWidth={1.5} className="w-3 h-3" /> Export MD
           </button>
@@ -263,18 +253,26 @@ export function DatabaseDocs({ schema, schemaContext, databaseType, capabilities
               <span className="text-xs font-medium text-hue-teal">AI-Generated Documentation</span>
               {isAiLoading && <LoaderCircle strokeWidth={1.5} className="w-3 h-3 animate-spin text-hue-teal" />}
             </div>
-            {aiDocs && <div className="prose prose-invert prose-xs max-w-none">{renderMarkdown(aiDocs)}</div>}
+            {aiDocs && <div className="space-y-1 text-fg-tertiary">{renderProse(aiDocs)}</div>}
           </div>
         )}
 
-        <h3 className="text-xs font-medium text-fg-tertiary">Table Reference</h3>
+        {schemaError === null ? (
+          <h3 className="text-xs font-medium text-fg-tertiary">{words.entityTitle} Reference</h3>
+        ) : (
+          <div data-testid="docs-schema-error" className="flex items-start gap-2 text-warning">
+            <SchemaReadFailure message={schemaError} />
+          </div>
+        )}
         {filteredSchema.map((table) => (
           <div key={pathKey(table.path)} className="bg-surface border border-hairline rounded-lg overflow-hidden">
             <div className="px-3 py-2 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-medium text-fg">{objectPathLabel(table.path)}</span>
                 {table.rowCount !== undefined && (
-                  <span className="text-xs text-fg-muted font-mono">{table.rowCount.toLocaleString()} rows</span>
+                  <span className="text-xs text-fg-muted font-mono">
+                    {table.rowCount.toLocaleString()} {rowNoun(table.rowCount, words)}
+                  </span>
                 )}
               </div>
               <span className="text-xs text-fg-subtle">{table.columns?.length || 0} columns</span>

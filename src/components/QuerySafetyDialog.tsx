@@ -1,6 +1,7 @@
 "use client";
 
 import { appFetch } from "@/lib/config/base-path";
+import { readTextStream } from "@/lib/llm/utils/read-text-stream";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import { ShieldAlert, ShieldCheck, TriangleAlert, LoaderCircle, Play, X, Info } from "lucide-react";
@@ -13,13 +14,17 @@ import {
 } from "@/components/ui/alert-dialog";
 import { TypedConfirmField } from "@/components/typed-confirm";
 import { useReturnFocus } from "@/hooks/use-return-focus";
+import { useStableCallback } from "@/hooks/use-stable-callback";
 import { QUERY_SAFETY_ANALYSIS_TIMEOUT_MS } from "@/lib/llm/query-safety";
 import { cn } from "@/lib/utils";
 import { vocabularySendsToModel } from "@/lib/db/destructive-commands";
+import { knownRowCountText } from "@/lib/db/detailed-object";
 import { engineOf, engineRefusal } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import type { TypedConfirmation } from "@/lib/editor/statement-analysis";
 import { hasUnreadableRun } from "@/lib/sql/dangerous-query";
+import type { MigrationPlan } from "@/lib/schema-diff/apply-migration";
+import { type MigrationSafetySummary, migrationWarningText } from "@/lib/schema-diff/migration-safety";
 import { unavailableConnectionNotice } from "@/lib/connection-availability";
 
 // The gate lives in `@/lib/sql/dangerous-query` so the VS Code extension's child, which bundles no component, asks
@@ -38,6 +43,12 @@ interface SafetyAnalysis {
   affectedRows: string;
   cascadeEffects: string;
   recommendation: string;
+}
+
+/** A schema migration to confirm: what is applied, and what it does to which tables. */
+interface MigrationConfirmation {
+  readonly plan: MigrationPlan;
+  readonly summary: MigrationSafetySummary;
 }
 
 interface QuerySafetyDialogProps {
@@ -70,6 +81,8 @@ interface QuerySafetyDialogProps {
    * drew none. The field compares exactly, so the value handed on is the expected value it matched.
    */
   onProceed: (typed?: string) => void;
+  /** Given, `query` is a generated schema migration: the dialog says what it changes and sends nothing to an AI. */
+  migrationConfirmation?: MigrationConfirmation;
   /**
    * Optional API adapter: when provided, bypasses the built-in /api/ai/query-safety fetch. `signal` aborts when the
    * dialog stops waiting (the person skipped the analysis, the wait ran out, or the dialog closed); an adapter that
@@ -162,6 +175,7 @@ export function QuerySafetyDialog({
   typedConfirmation,
   onClose,
   onProceed,
+  migrationConfirmation,
   onAnalyzeSafety,
 }: QuerySafetyDialogProps) {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -230,13 +244,30 @@ export function QuerySafetyDialog({
   // QUERY_SAFETY_ANALYSIS_TIMEOUT_MS ends it anyway, so a slow or hung model can no longer hold every write back.
   // A refused type never proceeds.
   const proceedBlocked = typeRefusal !== null || isAnalyzing || (typedAsk !== undefined && !typedMatches);
-  // False keeps the statement on this device (#1089, E10), and a refused type sends nothing either.
-  const sendsToModel = typeRefusal === null && vocabularySendsToModel(engine);
+  // False keeps the statement on this device (#1089, E10). A migration is described from its own diff, so it stays too.
+  const sendsToModel = typeRefusal === null && migrationConfirmation === undefined && vocabularySendsToModel(engine);
+
+  /**
+   * Stops waiting for `run`, the analysis in flight: aborts its request, drops what it streamed so far (half a
+   * verdict is not one) and says why Execute no longer waits for it. A run that already ended is left alone.
+   */
+  function stopWaiting(run: AbortController, why: AnalysisStopped) {
+    if (analysisRun.current !== run) return;
+    analysisRun.current = null;
+    run.abort();
+    // The Skip button leaves with the wait it ended. Focus that was on it goes to Cancel, where the dialog put it
+    // on opening, rather than to the Execute button this just enabled.
+    if (document.activeElement === skipButton.current) cancelButton.current?.focus();
+    setIsAnalyzing(false);
+    setRawResponse("");
+    setStopped(why);
+  }
 
   // Declared above the effect that calls it: react-compiler
   // (react-hooks/immutability) rejects reading a `const` binding from a position
-  // earlier than its declaration. Pure code motion - no hook order changes.
-  const analyzeQuery = async () => {
+  // earlier than its declaration. Stable, so the effect lists it and only an opening, a new statement or
+  // a changed `sendsToModel` asks: a schema or an `onAnalyzeSafety` that changes while the dialog is open does not.
+  const analyzeQuery = useStableCallback(async () => {
     const run = new AbortController();
     analysisRun.current = run;
     const { signal } = run;
@@ -258,7 +289,7 @@ export function QuerySafetyDialog({
                   ?.slice(0, 8)
                   .map((c) => `${c.name} (${c.type})`)
                   .join(", ") || "";
-              return `${t.name} (${t.rowCount || 0} rows): ${cols}`;
+              return `${t.name}${knownRowCountText(t)}: ${cols}`;
             })
             .join("\n");
         } catch {
@@ -290,18 +321,12 @@ export function QuerySafetyDialog({
         const reader = response.body?.getReader();
         if (!reader) throw new Error("No reader");
 
-        let fullResponse = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          // A run stopped while a chunk was on its way: what it streamed is no longer shown.
-          if (signal.aborted) return;
-          if (done) break;
-          fullResponse += new TextDecoder().decode(value);
-          setRawResponse(fullResponse);
-        }
+        const fullResponse = await readTextStream(reader, setRawResponse, () => !signal.aborted);
+        // A run stopped while its answer was on its way: what it streamed is no longer shown.
+        if (fullResponse === null) return;
 
         const parsed = parseSafetyResponse(fullResponse);
-        if (parsed && !signal.aborted) {
+        if (parsed) {
           setAnalysis(parsed);
         }
       }
@@ -317,23 +342,7 @@ export function QuerySafetyDialog({
         setIsAnalyzing(false);
       }
     }
-  };
-
-  /**
-   * Stops waiting for `run`, the analysis in flight: aborts its request, drops what it streamed so far (half a
-   * verdict is not one) and says why Execute no longer waits for it. A run that already ended is left alone.
-   */
-  function stopWaiting(run: AbortController, why: AnalysisStopped) {
-    if (analysisRun.current !== run) return;
-    analysisRun.current = null;
-    run.abort();
-    // The Skip button leaves with the wait it ended. Focus that was on it goes to Cancel, where the dialog put it
-    // on opening, rather than to the Execute button this just enabled.
-    if (document.activeElement === skipButton.current) cancelButton.current?.focus();
-    setIsAnalyzing(false);
-    setRawResponse("");
-    setStopped(why);
-  }
+  });
 
   const skipAnalysis = () => {
     if (analysisRun.current) stopWaiting(analysisRun.current, "skipped");
@@ -359,8 +368,7 @@ export function QuerySafetyDialog({
       setError(null);
       setStopped(null);
     };
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, query, sendsToModel]);
+  }, [isOpen, query, sendsToModel, analyzeQuery]);
 
   const risk = analysis ? RISK_CONFIG[analysis.riskLevel] || RISK_CONFIG.medium : null;
   const RiskIcon = risk?.icon || ShieldAlert;
@@ -384,7 +392,9 @@ export function QuerySafetyDialog({
         <div className="flex items-center justify-between px-5 py-3 border-b border-hairline">
           <div className="flex items-center gap-2">
             <ShieldAlert strokeWidth={1.5} className="w-3.5 h-3.5 text-warning" />
-            <AlertDialogTitle className="text-xs font-medium text-fg">Query Safety Check</AlertDialogTitle>
+            <AlertDialogTitle className="text-xs font-medium text-fg">
+              {migrationConfirmation !== undefined ? "Confirm Schema Migration" : "Query Safety Check"}
+            </AlertDialogTitle>
           </div>
           <button
             onClick={onClose}
@@ -444,7 +454,13 @@ export function QuerySafetyDialog({
               </div>
             )}
 
-            {!sendsToModel && <p className="mb-3 text-xs text-fg-tertiary">{LOCAL_CLASSIFICATION}</p>}
+            {migrationConfirmation !== undefined && (
+              <MigrationConfirmationSection connectionName={connectionName} {...migrationConfirmation} />
+            )}
+
+            {!sendsToModel && migrationConfirmation === undefined && (
+              <p className="mb-3 text-xs text-fg-tertiary">{LOCAL_CLASSIFICATION}</p>
+            )}
 
             {isAnalyzing && (
               <div className="flex items-center justify-center gap-2 py-8 text-fg-muted">
@@ -600,14 +616,74 @@ export function QuerySafetyDialog({
             )}
           >
             <Play strokeWidth={1.5} className="w-3 h-3 fill-current" />
-            {analysis?.riskLevel === "critical"
-              ? "Execute Anyway"
-              : analysis?.riskLevel === "high"
-                ? "Proceed with Caution"
-                : "Execute Query"}
+            {migrationConfirmation !== undefined
+              ? "Apply Migration"
+              : analysis?.riskLevel === "critical"
+                ? "Execute Anyway"
+                : analysis?.riskLevel === "high"
+                  ? "Proceed with Caution"
+                  : "Execute Query"}
           </button>
         </div>
       </AlertDialogContent>
     </AlertDialog>
+  );
+}
+
+/** What a schema migration changes, where, and what a failure leaves (#3595). */
+function MigrationConfirmationSection({
+  connectionName,
+  plan,
+  summary,
+}: MigrationConfirmation & { connectionName: string | undefined }) {
+  const lists = [
+    ["Creates", summary.createdTables],
+    ["Alters", summary.alteredTables],
+    ["Drops", summary.droppedTables],
+  ] as const;
+  return (
+    <div data-testid="migration-confirmation-details" className="mb-3 space-y-2.5 text-xs">
+      <dl className="rounded-lg border border-hairline bg-surface p-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        <dt className="text-fg-muted">Connection</dt>
+        <dd className="font-medium text-fg break-words min-w-0">{connectionName}</dd>
+        {plan.places.map(({ label, names }) => (
+          <React.Fragment key={label}>
+            <dt className="text-fg-muted">{label}</dt>
+            <dd className="font-mono text-fg-secondary break-words min-w-0">{names.join(", ")}</dd>
+          </React.Fragment>
+        ))}
+      </dl>
+
+      <div className="rounded-lg border border-hairline bg-surface p-3 space-y-1 text-fg-muted">
+        <p className="font-medium text-fg">
+          {`${plan.statementCount} ${plan.statementCount === 1 ? "statement" : "statements"}`}
+        </p>
+        {lists.map(([verb, tables]) => (
+          <p key={verb} className="break-words">{`${verb}: ${tables.length === 0 ? "none" : tables.join(", ")}`}</p>
+        ))}
+        {summary.warnings
+          .map((warning) => migrationWarningText(warning))
+          .map((warning) => (
+            <p key={warning} className="flex items-start gap-1.5 text-warning">
+              <TriangleAlert strokeWidth={1.5} className="w-3 h-3 mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{warning}</span>
+            </p>
+          ))}
+      </div>
+
+      <p
+        className={cn(
+          "rounded-lg border p-3",
+          plan.transactional
+            ? "border-hairline bg-surface text-fg-secondary"
+            : "border-warning-tint/20 bg-warning-tint/10 text-warning",
+        )}
+      >
+        {plan.transactional
+          ? "Runs in one transaction. If a statement fails, the transaction is rolled back."
+          : `Runs one ${plan.unit} at a time. If one fails, the ones before it stay applied.`}
+        {plan.wrapperNotSent && " The BEGIN and COMMIT shown in the SQL are not sent."}
+      </p>
+    </div>
   );
 }

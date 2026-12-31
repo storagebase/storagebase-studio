@@ -16,8 +16,9 @@ The first two files are submitted as a PR to
 [`caprover/one-click-apps`](https://github.com/caprover/one-click-apps)
 (`public/v4/apps/libredb-studio.yml` + `public/v4/logos/libredb-studio.png`) —
 the official listing, merged and live.
+The catalog keeps every app under `public/v5` since [caprover/one-click-apps#1390](https://github.com/caprover/one-click-apps/pull/1390), so both files are now at `public/v5/apps/` and `public/v5/logos/`.
 
-The auto-connect variant went upstream the same way, as `public/v4/apps/libredb-studio-autoconnect.yml` and `public/v4/logos/libredb-studio-autoconnect.png` ([caprover/one-click-apps#1346](https://github.com/caprover/one-click-apps/pull/1346)), and is listed there too (see [Auto-connect variant](#auto-connect-variant)).
+The auto-connect variant went upstream the same way ([caprover/one-click-apps#1346](https://github.com/caprover/one-click-apps/pull/1346)), as `public/v5/apps/libredb-studio-autoconnect.yml` and `public/v5/logos/libredb-studio-autoconnect.png`, and is listed there too (see [Auto-connect variant](#auto-connect-variant)).
 
 ## Install (official one-click apps catalog)
 
@@ -47,8 +48,8 @@ CapRover dashboard → **Apps → One-Click Apps/Databases** → select
   and redeploys.
 - Sets `TRUSTED_PROXY_HOPS=1`, because CapRover's nginx is one proxy hop in front of the app.
   With the default of 0 the login rate limiter keys on the leftmost `X-Forwarded-For` entry, which the client writes.
-- Exposes optional AI/LLM fields (Gemini, OpenAI, Ollama, custom) — leave blank
-  to disable.
+- Exposes optional AI/LLM fields (Gemini, OpenAI, Ollama, custom): leave them blank
+  to keep AI off, or to set the model on **Admin, Settings**.
 
 ## Auto-connect variant
 
@@ -83,7 +84,7 @@ What it adds to the plain template:
 - **Studio settings.**
   `SEED_DISCOVERY_PATH` turns the discovery source on, `SEED_CACHE_TTL_MS=5000` re-reads the export at most every 5 seconds, and both built-in samples are off, so only the CapRover databases are listed.
   Discovered connections are listed for the admin login only.
-  A non-admin handle of an engine whose grant reads the file-access posture opens with file access denied (control 3.17 in [`docs/SECURITY.md`](../../docs/SECURITY.md)); what such a handle can still read is that engine's own claim, so do not count on it to keep the export from the standard login.
+  A non-admin handle of an engine whose grant reads the file-access posture opens with file access denied (control 3.17 in [`docs/SECURITY_CONTROLS.md`](../../docs/SECURITY_CONTROLS.md)); what such a handle can still read is that engine's own claim, so do not count on it to keep the export from the standard login.
   The admin login can read it, so treat that login as holding every discovered database's password.
   Still give the standard login only to someone you trust: it reaches each connection's own database as the connection's DB user, and a connection that names a database file on the server is not limited to a directory (issue [#125](https://github.com/libredb/libredb-studio/issues/125)).
 - **Apps to skip.**
@@ -139,6 +140,8 @@ Set these under the app's **App Configs** tab to extend the deployment:
   `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_ROLE_CLAIM`, `OIDC_ADMIN_ROLES`.
 - **PostgreSQL storage backend** (multi-node) — `STORAGE_PROVIDER=postgres`,
   `STORAGE_POSTGRES_URL=...`.
+- **AI**: `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_MODEL` and `LLM_API_URL`.
+  From image 2.7.0 on, an administrator can set the model on **Admin, Settings** instead, without a restart; a variable that has a value wins and locks its field.
 
 ## Maintaining this template
 
@@ -187,6 +190,6 @@ Compare against the live template before you do.
 This folder leads and the catalog follows, but that order has been broken twice: [caprover/one-click-apps#1315](https://github.com/caprover/one-click-apps/pull/1315) bumped the catalog to 0.9.59 directly, and [#1335](https://github.com/caprover/one-click-apps/pull/1335) put the `AUTH_COOKIE_SECURE` override and other fixes straight into the catalog, none of which came back here until 0.17.0.
 
 ```bash
-curl -s https://raw.githubusercontent.com/caprover/one-click-apps/master/public/v4/apps/libredb-studio.yml \
+curl -s https://raw.githubusercontent.com/caprover/one-click-apps/master/public/v5/apps/libredb-studio.yml \
   | diff -u libredb-studio.yml -
 ```

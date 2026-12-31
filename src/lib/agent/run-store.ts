@@ -57,31 +57,45 @@
  *    retired, is refused by name (`AgentRunUnavailableError`), and the ledger is
  *    left as it was for a Studio that has the id. `stream` does not check the
  *    header: it relies on its caller having read the run first, as
- *    `AgentRunService.stream` does.
+ *    `AgentRunService.follow` does.
  */
 
 import { randomUUID } from "node:crypto";
+import { AGENT_ANSWER_TEXT_STREAM_PREFIX, type AgentTextStreamLine, isAnswerText } from "./answer-text";
+import type { AgentAttachment } from "./attachments";
+import type { AgentColumnValuesRequest } from "./column-values-request";
+import { AGENT_HISTORY_MAX_CONVERSATIONS } from "./execution-policy";
 import { getAgentRuntimeConfig } from "./config";
 import { AGENT_RUN_ID_PATTERN } from "./run-id";
 import {
   type AgentHistoryCursor,
   type AgentHistoryEntry,
+  type AgentHistoryLine,
+  type AgentHistoryOpening,
   type AgentHistoryPage,
+  type AgentHistoryQuery,
+  type AgentIndexedConversation,
   foldHistoryEntries,
   historyStreamName,
+  isListedBy,
   paginateHistory,
   parseHistoryEntry,
 } from "./history";
 import type { AgentStatementLanguageId } from "./agent-manifest";
 import type { AgentGoalVerifierId } from "./goal-verifier";
+import { type AgentFollowedEntry, followRun } from "./run-follow";
 import { readFlatDeclaredEvidence } from "./languages/server";
 import { type AgentRunHeaderRefusal, RUN_HEADER_REASON_VERB, runHeaderRefusal } from "./run-ledger-ids";
 import { assertPersistableState } from "./state-guard";
+import { streamedLedgerEntry } from "./streamed-entry";
 import {
+  type AgentChosenContainers,
   type AgentThreadHeader,
   type AgentRunActor,
   type AgentRunEvent,
+  type AgentPermission,
   type AgentRunMode,
+  type AgentRunNote,
   type AgentRunRecord,
   type AgentRunStatus,
   type AgentRunWorkflowReading,
@@ -159,6 +173,8 @@ export type AgentLedgerEntry =
       readonly atMs: number;
       readonly runId: string;
       readonly mode: AgentRunMode;
+      /** Absent on a run that was opened by mode and workflow; see `AgentRunRecord.permission`. */
+      readonly permission?: AgentPermission;
       /**
        * Optional, and only on the READ side: `openRun` always writes one. A header
        * written before this field existed folds to
@@ -181,13 +197,6 @@ export type AgentLedgerEntry =
        * other two answers could be read out of its absence without inventing one.
        */
       readonly workflowReading?: AgentRunWorkflowReading;
-      /**
-       * Optional on the READ side for the same reason `workflowType` is: `openRun`
-       * always writes one, and a header written before this field existed folds to
-       * `false` — which is what was true of it, since nothing then handed a
-       * statement anywhere.
-       */
-      readonly autoExecute?: boolean;
       /**
        * Optional for the same reason, and absent folds to `native`: every run written
        * before the prose path existed asked for tools natively, because there was no
@@ -228,7 +237,13 @@ export type AgentLedgerEntry =
       readonly connectionIdentity?: string;
       /** The database a server-level connection's run reads (#1530); see `AgentRunRecord.catalog`. */
       readonly catalog?: string;
+      /** Absent where the question was not limited; see `AgentRunRecord.chosen`. */
+      readonly chosen?: AgentChosenContainers;
       readonly objective: string;
+      /** Absent where the person attached nothing; see `AgentRunRecord.attachments`. */
+      readonly attachments?: readonly AgentAttachment[];
+      /** Absent where the question said nothing of them; see `AgentRunRecord.columnValues`. */
+      readonly columnValues?: AgentColumnValuesRequest;
     }
   | { readonly kind: "event"; readonly event: AgentRunEvent }
   | { readonly kind: "cancellation-requested"; readonly atMs: number; readonly bySessionId: string }
@@ -346,14 +361,14 @@ export interface AgentLedgerWorld {
 
 export interface AgentRunOpenInput {
   readonly mode: AgentRunMode;
+  /** The permission `mode` and `workflowType` come from; see `AgentRunRecord.permission`. */
+  readonly permission?: AgentPermission;
   /** Defaults to `DEFAULT_AGENT_WORKFLOW_TYPE`; see `AgentRunWorkflowType`. */
   readonly workflowType?: AgentRunWorkflowType;
   /** Defaults to `DEFAULT_AGENT_WORKFLOW_SOURCE`; see `AgentRunWorkflowSource`. */
   readonly workflowSource?: AgentRunWorkflowSource;
   /** Defaults to `DEFAULT_AGENT_WORKFLOW_READING`; see `AgentRunWorkflowReading`. */
   readonly workflowReading?: AgentRunWorkflowReading;
-  /** Defaults to `false`. Decided at start and never afterwards; see `AgentRunRecord`. */
-  readonly autoExecute?: boolean;
   /** Defaults to `native`. Decided by the capability gate at start; see `AgentRunRecord`. */
   readonly toolProtocol?: AgentToolProtocol;
   /** Defaults to `sql`. Decided from the manifest at start; see `AgentRunRecord`. */
@@ -370,7 +385,13 @@ export interface AgentRunOpenInput {
   readonly connectionIdentity?: string;
   /** The database a server-level connection's run reads; see `AgentRunRecord.catalog`. */
   readonly catalog?: string;
+  /** What the person limited the question to; see `AgentRunRecord.chosen`. */
+  readonly chosen?: AgentChosenContainers;
   readonly objective: string;
+  /** What the person attached to it; see `AgentRunRecord.attachments`. */
+  readonly attachments?: readonly AgentAttachment[];
+  /** What it said of the values of columns; see `AgentRunRecord.columnValues`. */
+  readonly columnValues?: AgentColumnValuesRequest;
   /**
    * Supplied when the run's identity is minted elsewhere — the workflow run id, so
    * the durable run and its ledger are one thing rather than two to correlate.
@@ -380,6 +401,10 @@ export interface AgentRunOpenInput {
 
 export function ledgerStreamName(runId: string): string {
   return `${AGENT_LEDGER_STREAM_PREFIX}${runId}`;
+}
+
+function answerTextStreamName(runId: string): string {
+  return `${AGENT_ANSWER_TEXT_STREAM_PREFIX}${runId}`;
 }
 
 const invalidRunIdMessage = (raw: string): string =>
@@ -474,6 +499,31 @@ function assertReadableHeader(runId: string, header: Extract<AgentLedgerEntry, {
   if (refusal !== null) throw new AgentRunUnavailableError(runId, header.actor, refusal);
 }
 
+const TEXT_STREAM_KINDS: ReadonlySet<unknown> = new Set(
+  Object.keys({
+    "answer-text": true,
+    "answer-text-end": true,
+    "schema-looked-up": true,
+    "text-before-call": true,
+    "request-shortened": true,
+    "column-values-unread": true,
+  } satisfies Record<AgentTextStreamLine["kind"], true>),
+);
+
+/** Reads one line of the answer's text back, null where a later release wrote a kind this one does not know. */
+function parseAnswerText(runId: string, line: string): AgentTextStreamLine | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw malformed(runId, "a line of its answer's text is not an object with a kind: it is not valid JSON");
+  }
+  if (!isRecord(parsed) || typeof parsed.kind !== "string") {
+    throw malformed(runId, "a line of its answer's text is not an object with a kind");
+  }
+  return TEXT_STREAM_KINDS.has(parsed.kind) ? (parsed as unknown as AgentTextStreamLine) : null;
+}
+
 function entryAtMs(entry: AgentLedgerEntry): number {
   return entry.kind === "event" ? entry.event.atMs : entry.atMs;
 }
@@ -528,10 +578,10 @@ function foldLedger(runId: string, entries: readonly AgentLedgerEntry[]): AgentR
     record: {
       runId,
       mode: header.mode,
+      ...(header.permission === undefined ? {} : { permission: header.permission }),
       workflowType: header.workflowType ?? DEFAULT_AGENT_WORKFLOW_TYPE,
       workflowSource: header.workflowSource ?? DEFAULT_AGENT_WORKFLOW_SOURCE,
       workflowReading: header.workflowReading ?? DEFAULT_AGENT_WORKFLOW_READING,
-      autoExecute: header.autoExecute ?? false,
       // Spread rather than defaulted: `native` is the absence, so writing it would put
       // a field on every record to say what its absence already says.
       ...(header.toolProtocol === undefined ? {} : { toolProtocol: header.toolProtocol }),
@@ -556,7 +606,10 @@ function foldLedger(runId: string, entries: readonly AgentLedgerEntry[]): AgentR
       // placeholder would be a claim about it.
       ...(header.connectionIdentity === undefined ? {} : { connectionIdentity: header.connectionIdentity }),
       ...(header.catalog === undefined ? {} : { catalog: header.catalog }),
+      ...(header.chosen === undefined ? {} : { chosen: header.chosen }),
       objective: header.objective,
+      ...(header.attachments === undefined ? {} : { attachments: header.attachments }),
+      ...(header.columnValues === undefined ? {} : { columnValues: header.columnValues }),
       createdAtMs: header.atMs,
       updatedAtMs: entryAtMs(lastEntry),
       events,
@@ -584,6 +637,9 @@ const closedStreams = new Set<string>();
  * history index is a handful of round trips rather than a hundred.
  */
 const STREAM_CHUNK_PAGE_SIZE = 1000;
+
+/** How many ledger entries `readCounted` holds as they were written: a capture of a large schema is over a megabyte. */
+const COUNTED_READ_PAGE_SIZE = 20;
 
 /**
  * The outcome of asking the ledger for the right to drive a run. The refusal
@@ -614,11 +670,12 @@ export class AgentRunStore {
   /** Opens a run. The header is the ledger's first entry and is written once. */
   async openRun(input: AgentRunOpenInput): Promise<AgentRunRecord> {
     const runId = input.runId === undefined ? mintRunId() : assertRunId(input.runId);
-    const entry: AgentLedgerEntry = {
+    const entry = {
       kind: "run-opened",
       atMs: this.clock(),
       runId,
       mode: input.mode,
+      ...(input.permission === undefined ? {} : { permission: input.permission }),
       // Written unconditionally, unlike the optional fields on `run-finished`: every
       // run HAS a workflow type, so there is no "ending that has neither" case whose
       // bytes an omission would keep identical. The compatibility is on the read side.
@@ -633,10 +690,6 @@ export class AgentRunStore {
       // writer whose runs a reader can say nothing certain about, and there is no
       // reason to produce another.
       workflowReading: input.workflowReading ?? DEFAULT_AGENT_WORKFLOW_READING,
-      // Written unconditionally too, and for the stronger reason: an omitted setting
-      // and a setting recorded as `false` must be the same run, so that no ledger
-      // generation can be read as having permitted something it did not.
-      autoExecute: input.autoExecute ?? false,
       ...(input.toolProtocol === undefined ? {} : { toolProtocol: input.toolProtocol }),
       ...(input.statementLanguage === undefined ? {} : { statementLanguage: input.statementLanguage }),
       ...(input.verifier === undefined ? {} : { verifier: input.verifier }),
@@ -652,12 +705,29 @@ export class AgentRunStore {
       ...(input.connectionIdentity === undefined ? {} : { connectionIdentity: input.connectionIdentity }),
       // Only on a server-level connection (#1530), so every other run writes the same bytes as before.
       ...(input.catalog === undefined ? {} : { catalog: input.catalog }),
+      ...(input.chosen === undefined ? {} : { chosen: input.chosen }),
       objective: input.objective,
-    };
+      ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+      ...(input.columnValues === undefined ? {} : { columnValues: input.columnValues }),
+    } satisfies AgentLedgerEntry;
     if ((await this.read(runId)) !== null) {
       throw new AgentRunStoreError("RUN_ALREADY_OPEN", `agent run "${runId}" already has a ledger`);
     }
     await this.world.streams.write(runId, AGENT_RUN_INDEX_STREAM, `${runId}\n`);
+    // Before the header for the reason the line above is: a run nobody can find is worse than an entry with no run,
+    // which the readers leave out.
+    await this.writeHistoryLine({
+      kind: "history-opened",
+      atMs: entry.atMs,
+      runId,
+      sessionId: input.actor.sessionId,
+      threadId: input.thread?.threadId ?? runId,
+      objective: input.objective,
+      workflowType: entry.workflowType,
+      mode: input.mode,
+      connectionId: input.connectionId,
+      ...(input.catalog === undefined ? {} : { catalog: input.catalog }),
+    });
     await this.append(runId, entry);
     return foldLedger(runId, [entry]).record;
   }
@@ -740,27 +810,93 @@ export class AgentRunStore {
   }
 
   /**
+   * The run as `read` answers it, except that a capture's objects are counted and not listed, as the browser is sent it
+   * (`streamedLedgerEntry`). The ledger is read a few entries at a time and each capture is let go as it is parsed, so
+   * a conversation of many questions on a large schema is never in memory whole.
+   */
+  async readCounted(runId: string): Promise<AgentRunLedgerView | null> {
+    const id = assertRunId(runId);
+    const entries: AgentLedgerEntry[] = [];
+    for await (const lines of this.streamLines(id, ledgerStreamName(id), COUNTED_READ_PAGE_SIZE)) {
+      for (const line of lines) {
+        const entry = parseEntry(id, line);
+        if (entries.length === 0 && entry.kind === "run-opened") assertReadableHeader(id, entry);
+        entries.push(streamedLedgerEntry(entry));
+      }
+    }
+    return entries.length === 0 ? null : foldLedger(id, entries);
+  }
+
+  /**
    * The run's entries, replayed from `startIndex` and then followed live. Ends
    * when the run is closed. Cancelling the returned stream releases the
    * backend's watcher, so a disconnected reader costs nothing. The header's ids
    * are not checked here: a caller reads the run first (`read`), which refuses a
-   * header this build cannot resolve, as `AgentRunService.stream` does.
+   * header this build cannot resolve, as `AgentRunService.follow` does.
    */
   async stream(runId: string, options?: { readonly startIndex?: number }): Promise<ReadableStream<AgentLedgerEntry>> {
     const id = assertRunId(runId);
-    const source = await this.world.streams.get(id, ledgerStreamName(id), options?.startIndex ?? 0);
+    return this.followLines(id, ledgerStreamName(id), options?.startIndex ?? 0, (line) => parseEntry(id, line));
+  }
+
+  /** The run as `stream` follows it, with the text of its answers from the beginning; see `followRun`. */
+  async follow(runId: string): Promise<ReadableStream<AgentFollowedEntry>> {
+    const id = assertRunId(runId);
+    return followRun({
+      ledger: await this.stream(id),
+      text: await this.followLines(id, answerTextStreamName(id), 0, (line) => parseAnswerText(id, line)),
+      storedText: () => this.readAnswerText(id),
+    });
+  }
+
+  /** Every line of the run's answer text so far, its notes too; none where the run wrote none. */
+  async readAnswerText(runId: string): Promise<readonly AgentTextStreamLine[]> {
+    const id = assertRunId(runId);
+    const lines = await this.readStreamLines(id, answerTextStreamName(id));
+    return lines.map((line) => parseAnswerText(id, line)).filter((line) => line !== null);
+  }
+
+  /** What the run said about its work so far, in the order it was written. */
+  async readNotes(runId: string): Promise<readonly AgentRunNote[]> {
+    return (await this.readAnswerText(runId)).filter((line) => !isAnswerText(line));
+  }
+
+  /**
+   * Appends to the text of the run's answer, or a note. A run that has ended takes no more of it, and says nothing: a drive whose
+   * run was stopped under it may still be reading its model, and nobody is waiting for those words.
+   */
+  async appendAnswerText(runId: string, entry: AgentTextStreamLine): Promise<void> {
+    const id = assertRunId(runId);
+    if (closedStreams.has(id)) return;
+    assertPersistableState(entry, "agent.run.answer-text");
+    await this.world.streams.write(id, answerTextStreamName(id), `${JSON.stringify(entry)}\n`);
+  }
+
+  /**
+   * A stream's lines, replayed from `startIndex` and then followed live until the stream is closed. A line that `parse`
+   * answers null for is left out.
+   */
+  private async followLines<Entry>(
+    runId: string,
+    name: string,
+    startIndex: number,
+    parse: (line: string) => Entry | null,
+  ): Promise<ReadableStream<Entry>> {
+    const source = await this.world.streams.get(runId, name, startIndex);
     const reader = source.getReader();
     const decoder = new TextDecoder();
     let buffered = "";
 
-    return new ReadableStream<AgentLedgerEntry>({
+    return new ReadableStream<Entry>({
       async pull(controller) {
         for (;;) {
           const newline = buffered.indexOf("\n");
           if (newline >= 0) {
             const line = buffered.slice(0, newline);
             buffered = buffered.slice(newline + 1);
-            controller.enqueue(parseEntry(id, line));
+            const entry = parse(line);
+            if (entry === null) continue;
+            controller.enqueue(entry);
             return;
           }
           const next = await reader.read();
@@ -778,7 +914,8 @@ export class AgentRunStore {
   }
 
   /**
-   * Ends the run's stream, so every live reader of its timeline completes.
+   * Ends the run's two streams, so every live reader of its timeline completes. The answer's text goes first: whoever
+   * is told that the run is over finds all of it.
    *
    * The closed marker is recorded BEFORE the backend close so that an append that
    * races this call fails loudly instead of resolving against a stream the backend
@@ -788,21 +925,27 @@ export class AgentRunStore {
   async close(runId: string): Promise<void> {
     const id = assertRunId(runId);
     closedStreams.add(id);
-    await this.world.streams.close(id, ledgerStreamName(id));
+    try {
+      await this.world.streams.close(id, answerTextStreamName(id));
+    } finally {
+      await this.world.streams.close(id, ledgerStreamName(id));
+    }
   }
 
   /**
    * Appends one finished run to the actor's history index (#830).
    *
    * Written by `run-service.ts`'s `finalize` — the single path every terminal
-   * run goes through — and never from `openRun`: a run that is still queued or
-   * running is the rail's live timeline, not history. The entry is inert and
-   * self-contained, so the listing below never opens the run's own ledger.
+   * run goes through. The entry is inert and self-contained, so the listing below
+   * never opens the run's own ledger.
    */
   async recordHistoryFinish(entry: Omit<AgentHistoryEntry, "kind">): Promise<void> {
+    await this.writeHistoryLine({ kind: "history-finished", ...entry });
+  }
+
+  private async writeHistoryLine(entry: AgentHistoryOpening | AgentHistoryEntry): Promise<void> {
     assertPersistableState(entry, "agent.history");
-    const line = `${JSON.stringify({ kind: "history-finished", ...entry })}\n`;
-    await this.world.streams.write(entry.runId, historyStreamName(entry.sessionId), line);
+    await this.world.streams.write(entry.runId, historyStreamName(entry.sessionId), `${JSON.stringify(entry)}\n`);
   }
 
   /**
@@ -815,12 +958,36 @@ export class AgentRunStore {
     sessionId: string,
     options?: { readonly limit?: number; readonly cursor?: AgentHistoryCursor },
   ): Promise<AgentHistoryPage> {
+    const entries = (await this.readHistory(sessionId)).filter((entry) => entry.kind === "history-finished");
+    return paginateHistory(foldHistoryEntries(entries), options ?? {});
+  }
+
+  /**
+   * The conversations of this actor, those being answered included, newest first (#3890). The retention cap applies to
+   * those asked for, so newer conversations about another database never crowd out the ones about this.
+   */
+  async listIndexedConversations(
+    sessionId: string,
+    { of, ...page }: AgentHistoryQuery,
+  ): Promise<AgentHistoryPage<AgentIndexedConversation>> {
+    const all = foldHistoryEntries(await this.readHistory(sessionId), Number.POSITIVE_INFINITY);
+    const wanted = of === undefined ? all : all.filter(isListedBy(of));
+    return paginateHistory(wanted.slice(0, AGENT_HISTORY_MAX_CONVERSATIONS), page);
+  }
+
+  /**
+   * One conversation of this actor by its id, also one the list no longer shows; null where this actor has none of
+   * that id, whoever else may.
+   */
+  async indexedConversation(sessionId: string, threadId: string): Promise<AgentIndexedConversation | null> {
+    const entries = (await this.readHistory(sessionId)).filter((entry) => entry.threadId === threadId);
+    return foldHistoryEntries(entries)[0] ?? null;
+  }
+
+  private async readHistory(sessionId: string): Promise<readonly AgentHistoryLine[]> {
     // A history stream holds many runs' entries; neither world reads the run id on a read, so none is named.
     const lines = await this.readStreamLines("", historyStreamName(sessionId));
-    const entries = lines
-      .map((line) => parseHistoryEntry(line))
-      .filter((entry): entry is AgentHistoryEntry => entry !== null);
-    return paginateHistory(foldHistoryEntries(entries), options ?? {});
+    return lines.map((line) => parseHistoryEntry(line)).filter((entry) => entry !== null);
   }
 
   /**
@@ -870,29 +1037,42 @@ export class AgentRunStore {
     return [head, ...rest.map((line) => parseEntry(runId, line))];
   }
 
-  /**
-   * Reads a stream back as whole lines, in chunk order.
-   *
-   * Decoded once over the concatenation: a multi-byte character may straddle a
-   * chunk boundary, so per-chunk decoding would corrupt an objective written in
-   * any non-ASCII script.
-   */
+  /** Reads a stream back as whole lines, in chunk order. */
   private async readStreamLines(runId: string, name: string): Promise<readonly string[]> {
-    const chunks: Uint8Array[] = [];
+    const all: string[] = [];
+    for await (const lines of this.streamLines(runId, name, STREAM_CHUNK_PAGE_SIZE)) {
+      for (const line of lines) all.push(line);
+    }
+    return all;
+  }
+
+  /**
+   * A stream's whole lines, one page of `pageSize` chunks at a time.
+   *
+   * One decoder runs over the whole stream: a multi-byte character may straddle a
+   * chunk boundary, so per-chunk decoding would corrupt an objective written in
+   * any non-ASCII script. A line that straddles a page waits for the next one, and
+   * a last line without its newline is yielded as it is.
+   */
+  private async *streamLines(runId: string, name: string, pageSize: number): AsyncGenerator<readonly string[]> {
+    const decoder = new TextDecoder();
+    let rest = "";
     let cursor: string | undefined;
     do {
       const page = await this.world.streams.getChunks(
         runId,
         name,
-        cursor === undefined ? { limit: STREAM_CHUNK_PAGE_SIZE } : { limit: STREAM_CHUNK_PAGE_SIZE, cursor },
+        cursor === undefined ? { limit: pageSize } : { limit: pageSize, cursor },
       );
-      for (const chunk of page.data) chunks.push(chunk.data);
+      const lines = (rest + page.data.map((chunk) => decoder.decode(chunk.data, { stream: true })).join("")).split(
+        "\n",
+      );
+      rest = lines.pop() ?? "";
+      yield lines.filter((line) => line.length > 0);
       cursor = page.hasMore && page.cursor !== null ? page.cursor : undefined;
     } while (cursor !== undefined);
-
-    const decoder = new TextDecoder();
-    const text = chunks.map((chunk) => decoder.decode(chunk, { stream: true })).join("") + decoder.decode();
-    return text.split("\n").filter((line) => line.length > 0);
+    rest += decoder.decode();
+    if (rest.length > 0) yield [rest];
   }
 }
 
@@ -901,14 +1081,16 @@ export class AgentRunStore {
  * `WORKFLOW_TARGET_WORLD`, reached through the SDK's own resolution so the
  * ledger, the queue and the workflow runtime all share one instance.
  *
- * Refuses while the runtime is unavailable — no model configured, or the operator
- * switched it off. Nothing may build a world for a server that has no agent, and
- * the import is dynamic (mirroring
+ * Refuses while the runtime is unavailable: no model configured, or the operator
+ * switched it off. It does not refuse while the switch or a setting of the model is
+ * unknown, since a run that began still has to be ended (`getAgentRuntimeConfig`), nor
+ * for a caller that opens it `toEndQuestions` while the switch is off or no model is set up.
+ * Nothing may build a world for a server that has no agent, and the import is dynamic (mirroring
  * `src/lib/llm/factory.ts` and `model-adapter.ts`) so the runtime stays out of
  * the static module graph of anything that merely imports this file.
  */
-export async function resolveAgentLedgerWorld(): Promise<AgentLedgerWorld> {
-  const config = getAgentRuntimeConfig();
+export async function resolveAgentLedgerWorld(toEndQuestions = false): Promise<AgentLedgerWorld> {
+  const config = getAgentRuntimeConfig(toEndQuestions);
   if (!config.enabled) {
     throw new AgentRunStoreError("RUNTIME_DISABLED", "the agent runtime is disabled, so no durable backend is built");
   }

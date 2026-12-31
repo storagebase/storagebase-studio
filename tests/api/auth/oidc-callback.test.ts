@@ -4,13 +4,11 @@ import type { OIDCState } from "@/lib/oidc";
 
 // ─── Mock dependencies ─────────────────────────────────────────────────────
 
-const mockDecryptState = mock(
-  async (): Promise<OIDCState> => ({
-    code_verifier: "test-verifier",
-    state: "test-state",
-    nonce: "test-nonce",
-  }),
-);
+const mockDecryptState = mock(async (): Promise<OIDCState> => ({
+  code_verifier: "test-verifier",
+  state: "test-state",
+  nonce: "test-nonce",
+}));
 
 /** OIDC_ISSUER, which openid-client has already matched with the `iss` of every ID token it hands over. */
 const ISSUER = "https://example.auth0.com";
@@ -141,7 +139,7 @@ async function mintedSession() {
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
-describe("GET /api/auth/oidc/callback", () => {
+describe("control 1.11: GET /api/auth/oidc/callback", () => {
   beforeEach(() => {
     mockDecryptState.mockClear();
     mockGetOIDCConfig.mockClear();
@@ -561,7 +559,7 @@ describe("GET /api/auth/oidc/callback", () => {
   // Under governance a session counts only with a subject (docs/GOVERNANCE.md#sign-in) and only for the identity
   // provider at OIDC_ISSUER. The callback mints no session that every request would refuse, because OIDC_AUTO_REDIRECT
   // would answer each refusal with the next sign-in, in a loop.
-  describe("under governance", () => {
+  describe("control 1.10: under governance", () => {
     const KEYS = ["GOVERNANCE_SOURCE", "OIDC_ISSUER"] as const;
     const saved: Record<string, string | undefined> = {};
     const callbackUrl = "http://localhost:3000/api/auth/oidc/callback?code=auth-code&state=test-state";

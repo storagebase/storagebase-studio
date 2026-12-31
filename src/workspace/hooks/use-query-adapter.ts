@@ -9,10 +9,12 @@ import { newLocalId } from "@/lib/ids";
 import { isDangerousQuery } from "@/components/QuerySafetyDialog";
 import { confirmationReadByServer, statementRefusal } from "@/lib/db/destructive-commands";
 import type { StatementVerdict, TypedConfirmation } from "@/lib/editor/statement-analysis";
+import { appendResultPage } from "@/lib/results/append-page";
 import { heldStatementVerdict, VERDICT_ELSEWHERE_SENTENCE, VERDICT_READER_FAILED } from "@/workspace/statement-verdict";
 import { servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
-import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
+import { storage } from "@/lib/storage";
+import { historyMaskOf, maskStatementForHistory } from "@/lib/history-mask";
 
 /**
  * The channels a host result carries beyond rows and counts (#285).
@@ -30,25 +32,20 @@ import { maybeInviteToStar } from "@/lib/community/star-prompt-toast";
  *
  * The host's vector columns ride the same channel (vector-family spec 3.10), so
  * every path that builds a tab result carries them: a run, a confirmed run and a
- * page. A page of the same statement names the same columns, so a
- * page that declares none keeps the declaration of the rows already on screen
- * (`previous`), which is what keeps a vector column from turning back into JSON
- * after Load More; a page that declares its own is believed.
+ * page. What a page keeps of the rows already on screen is `appendResultPage`'s rule.
  */
 function carriedChannels(
   result: WorkspaceQueryResult,
-  previous?: QueryTab["result"],
 ): Pick<QueryTab["result"] & object, "warnings" | "columnTypes" | "vectorColumns"> {
   // A column the host declared without a type contributes no entry rather than an
   // undefined one every reader would have to test for.
   const declared = (result.columns ?? []).filter((column) => column.type !== undefined);
-  const vectorColumns = result.vectorColumns ?? previous?.vectorColumns;
   return {
     ...(result.warnings && { warnings: result.warnings }),
     ...(declared.length > 0 && {
       columnTypes: Object.fromEntries(declared.map((column) => [column.name, column.type as string])),
     }),
-    ...(vectorColumns !== undefined && { vectorColumns }),
+    ...(result.vectorColumns !== undefined && { vectorColumns: result.vectorColumns }),
   };
 }
 
@@ -198,6 +195,42 @@ export function useQueryAdapter({
   const { toast } = useToast();
 
   /**
+   * Writes one run the host answered into the browser's query history, which the History tab reads, with the entry
+   * `use-query-execution.ts` writes for a run of the standalone editor: the statement, and a failure's text, through the
+   * history mask of the connection's dialect, and the row count of a run that succeeded. A statement refused before the
+   * host is asked and a page enter none, as in the standalone editor, and neither does a cancelled run or one a newer run
+   * superseded, whose answer this shell drops unread.
+   */
+  const recordRun = useCallback(
+    (
+      connection: DatabaseConnection,
+      tabName: string,
+      statement: string,
+      outcome: { executionTime: number } & ({ rowCount: number } | { errorMessage: string }),
+    ) => {
+      const engine = servedEngine(engineCatalog, connection.type);
+      const failure = "errorMessage" in outcome ? outcome.errorMessage : undefined;
+      storage.addToHistory({
+        id: newLocalId(),
+        connectionId: connection.id,
+        connectionName: connection.name,
+        tabName,
+        query: maskStatementForHistory(statement, historyMaskOf(engine.client.editor.dialect)),
+        executionTime: outcome.executionTime,
+        status: failure === undefined ? "success" : "error",
+        executedAt: new Date(),
+        ...("rowCount" in outcome && { rowCount: outcome.rowCount }),
+        errorMessage:
+          failure === undefined
+            ? undefined
+            : maskStatementForHistory(failure, historyMaskOf(engine.client.editor.dialect)),
+      });
+      setHistoryKey((prev) => prev + 1);
+    },
+    [engineCatalog],
+  );
+
+  /**
    * Shows a statement this connection type's editor refuses on the tab it was run in, and hands the host nothing.
    *
    * It counts as the tab's newest run, so `beginRun` disowns a run still in flight there and that run's late answer
@@ -232,6 +265,12 @@ export function useQueryAdapter({
     async (
       overrideQuery?: string,
       tabId?: string,
+      /**
+       * Not read: this shell offers no Explain. Studio's server builds a plan statement with the engine package's own
+       * function and draws the plan from its rows, and `onQueryExecute` carries no plan request, so `StudioWorkspace`
+       * withholds the Explain tab and hands the editor no `onExplain` (#3741). Kept in place so this function takes the
+       * tab manager's `RunTabStatement` arguments in their order.
+       */
       _isExplain: boolean = false,
       /**
        * Carried to the host verbatim (#816).
@@ -415,13 +454,11 @@ export function useQueryAdapter({
           }),
         );
 
-        setHistoryKey((prev) => prev + 1);
+        recordRun(activeConnection, tabToExec.name, queryToExecute, { executionTime, rowCount: result.rowCount });
 
-        // The embedded workspace runs its queries here rather than through
-        // `useQueryExecution`, so the one-shot star invitation has to be offered
-        // from both paths or it would exist for standalone users only. Last in
-        // the block and unable to throw: the result is already in the tab.
-        maybeInviteToStar();
+        // No star invitation from here: `maybeInviteToStar` is the standalone editor's. A host that mounts a sonner
+        // Toaster shows this package's toasts, and an invitation to star the project inside a host's product is not
+        // the workspace's to make (#3744).
         return true;
       } catch (error) {
         // Skip updates if cancelled, or if a newer run now owns the tab: clearing its
@@ -432,7 +469,7 @@ export function useQueryAdapter({
         // The failure REPLACES the previous result, as it does in `use-query-execution`: the
         // rows on screen were fetched by another statement, and a reader of one must never be
         // handed the other's (#881). This shell mounts no Toaster, so the inline block the
-        // results panel renders for `runError` is the only failure signal a host's user sees.
+        // results panel renders for `runError` is the failure signal every host's user sees.
         setTabs((prev) =>
           prev.map((t) =>
             t.id === targetTabId
@@ -452,6 +489,11 @@ export function useQueryAdapter({
 
         toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
         onFailure?.(errorMessage);
+        // After the failure's signals, so a history store that throws cannot swallow them.
+        recordRun(activeConnection, tabToExec.name, queryToExecute, {
+          executionTime: Date.now() - startTime,
+          errorMessage,
+        });
         return false;
       }
     },
@@ -467,6 +509,7 @@ export function useQueryAdapter({
       setTabs,
       beginRun,
       refuseRun,
+      recordRun,
     ],
   );
 
@@ -554,8 +597,7 @@ export function useQueryAdapter({
             }),
           );
 
-          setHistoryKey((prev) => prev + 1);
-          maybeInviteToStar();
+          recordRun(activeConnection, currentTab.name, query, { executionTime, rowCount: result.rowCount });
         })
         .catch((error) => {
           if (cancelledRef.current || !ownsTab()) return;
@@ -580,9 +622,22 @@ export function useQueryAdapter({
           );
 
           toast({ title: "Query Error", description: errorMessage, variant: "destructive" });
+          // After the toast, for the reason the catch in `executeQuery` states.
+          recordRun(activeConnection, currentTab.name, query, { executionTime: Date.now() - startTime, errorMessage });
         });
     },
-    [activeConnection, engineCatalog, activeTabId, toast, onQueryExecute, setTabs, beginRun, refuseRun],
+    [
+      activeConnection,
+      engineCatalog,
+      activeTabId,
+      currentTab,
+      toast,
+      onQueryExecute,
+      setTabs,
+      beginRun,
+      refuseRun,
+      recordRun,
+    ],
   );
 
   /**
@@ -733,35 +788,33 @@ export function useQueryAdapter({
         setTabs((prev) =>
           prev.map((t) => {
             if (t.id !== currentTab.id) return t;
+            // The tab was left for another connection and loaded again since, without its rows. On its own this page
+            // would pass for the whole result.
+            if (t.result === null) return { ...t, isLoadingMore: false };
 
-            const existingRows = t.allRows || t.result?.rows || [];
-            const newAllRows = [...existingRows, ...result.rows];
-
-            return {
-              ...t,
-              result: {
-                rows: newAllRows,
-                // THE SHAPE COMES FROM THE ROWS ON SCREEN, NOT FROM THE PAGE THAT ARRIVED.
-                //
-                // A page of the same statement cannot legitimately name different columns,
-                // and an empty page often names none at all: one embedded engine answers `... LIMIT 50
-                // OFFSET 100` on a hundred-row table with `rows: 0, fields: []`. Taking the
-                // page's own list left the grid holding its hundred rows under zero columns
-                // - the strip read "100 rows / 0 columns" and the table rendered
-                // header-less, cell-less stripes. The standalone hook applies the same
-                // guard, for the same reason (#816), through `appendResultPage` in
-                // `src/lib/results/append-page.ts`.
-                fields: result.fields.length > 0 ? result.fields : (t.result?.fields ?? []),
-                rowCount: newAllRows.length,
-                executionTime: t.result?.executionTime || 0,
+            const existingRows = t.allRows || t.result.rows;
+            // The append rule (rows, the fields and declarations they are rendered under, rowCount) is
+            // `appendResultPage` in `src/lib/results/append-page.ts`, the standalone hook's too.
+            const merged = appendResultPage(
+              { ...t.result, rows: existingRows },
+              {
+                rows: result.rows,
+                fields: result.fields,
+                rowCount: result.rowCount,
+                executionTime: t.result.executionTime,
                 pagination: result.pagination,
                 // The first-page commit above carries these, and this one did not: a
                 // paged result silently lost the engine warnings and the declared column
                 // types the first page had shown (#285's class, on the paging path).
-                ...carriedChannels(result, t.result),
+                ...carriedChannels(result),
               },
+            );
+
+            return {
+              ...t,
+              result: merged,
               resultQuery: pagedStatement,
-              allRows: newAllRows,
+              allRows: merged.rows,
               currentOffset: currentOffset + result.rows.length,
               isExecuting: false,
               isLoadingMore: false,

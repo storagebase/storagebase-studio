@@ -37,9 +37,10 @@ const mockFindCachedMetadataEntry = mock<(...args: unknown[]) => Promise<unknown
 // The real factory is evaluated before its mock below replaces it: a module the route loads imports members of it the
 // mock does not list, and they bind to the real module's.
 await import("@/lib/db/factory");
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // ─── Mock @/lib/auth BEFORE importing the route ─────────────────────────────
 mock.module("@/lib/auth", () => ({
@@ -137,15 +138,16 @@ const connections = [
 ];
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
-describe("POST /api/admin/fleet-health", () => {
+describe("control 0.7, 3.43: POST /api/admin/fleet-health", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetSession.mockClear();
     mockGetOrCreateProvider.mockClear();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
     (mockProvider.getHealth as ReturnType<typeof mock>).mockClear();
   });
@@ -535,9 +537,10 @@ describe("POST /api/admin/fleet-health billed compute", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
   });
 
@@ -636,9 +639,10 @@ describe("POST /api/admin/fleet-health fan-out cap", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetOrCreateMetadataProvider.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateMetadataProvider.mockImplementation(async () => mockProvider);
   });
 
@@ -670,10 +674,7 @@ describe("POST /api/admin/fleet-health fan-out cap", () => {
   });
 });
 
-// The role denial's audit line is asserted in tests/security/route-auth.test.ts, not here: this
-// file's process neighbours mock @/lib/audit process-wide (tests/api/db/maintenance.test.ts among
-// them), so an assertion on the authoritative stdout line would read whichever mock happened to
-// win the module registry. Nothing under tests/security mocks that module.
+// The role denial's audit line is asserted in tests/security/route-auth.test.ts, not here.
 
 /**
  * What fleet health answers today, at the provider's own `getHealth` and `getOverview`, which the host core keeps when
@@ -687,9 +688,10 @@ describe("what fleet health answers today, which the host core keeps", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     now = spyOn(Date, "now").mockImplementation(() => clock);
   });
 
@@ -799,9 +801,10 @@ describe("fleet health on the host core", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     now = spyOn(Date, "now").mockImplementation(() => clock);
   });
 
@@ -959,9 +962,10 @@ describe("fleet health on the metadata session", () => {
 
   beforeEach(() => {
     clearRateLimitState();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
     mockGetOrCreateProvider.mockClear();
     mockGetOrCreateMetadataProvider.mockClear();
   });
@@ -993,7 +997,7 @@ describe("fleet health on the metadata session", () => {
       expect([id, options]).toEqual([id, {}]);
       // The row's open reads no legacy provider declarations, which held the same posture before LibreDB's move into its
       // provider package (#3182; backlog PP398).
-      expect(execution).toEqual({ allowExternalFileAccess: true });
+      expect(execution).toEqual({ allowExternalFileAccess: false, confinedAdministrator: true });
       expect(metadata.has(id)).toBe(true);
       const provider = metadata.get(id) as DatabaseProvider;
       expect([id, (provider.getHealth as Mocked).mock.calls.length]).toEqual([id, 1]);

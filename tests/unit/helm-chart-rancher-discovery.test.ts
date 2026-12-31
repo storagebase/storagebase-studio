@@ -67,7 +67,7 @@ interface Manifest {
   };
 }
 
-function template(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function template(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", RELEASE, CHART_DIR, "--namespace", NAMESPACE, ...args], {
     stdout: "pipe",
     stderr: "pipe",
@@ -222,7 +222,7 @@ describe("the exporter's selector at a long name", () => {
   });
 });
 
-describe("the exporter's RBAC", () => {
+describe("control 3.32: the exporter's RBAC", () => {
   test("each discovered namespace gets a Role with list on clusters and get on secrets and services, bound to the exporter", () => {
     const docs = render(ON);
     for (const namespace of ["team-a", "team-b"]) {

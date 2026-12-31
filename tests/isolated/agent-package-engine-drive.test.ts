@@ -47,7 +47,7 @@ import { forgetHeldSnapshots } from "@/lib/agent/context-snapshot";
 import type { AgentModel } from "@/lib/agent/model-adapter";
 import type { AgentRunEvent, AgentRunMode, AgentRunWorkflowType, AgentToolProtocol } from "@/lib/agent/types";
 import type { AgentLedgerEntry } from "@/lib/agent/run-store";
-import { describeRunFailure, foldLedgerEntries } from "@/components/agent/timeline";
+import { foldLedgerEntries } from "@/components/agent/timeline";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import { ConnectionError, ExecutionProfileError, StudioProfileRefusal } from "@/lib/db/errors";
 import { languageDataSha256 } from "@libredb/provider-sdk/digests";
@@ -59,6 +59,7 @@ import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { PackageFunctionError } from "@/lib/provider-host/package-functions";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
 import { SeedConnectionError } from "@/lib/seed/resolve-connection";
+import { listedCapture } from "../helpers/captured-inventory";
 import { configureAgentModel, restoreAgentModel } from "../helpers/agent-model-env";
 import { offByOneByte } from "../helpers/agent-package-catalog";
 import { acmereadData } from "../helpers/declared-agent-language";
@@ -702,8 +703,7 @@ interface Driven {
 
 /**
  * A run planted in the ledger as the start route would record it on `on`, with the engine's id, and `catalog`,
- * `statementLanguage` and `toolProtocol` where one is named, and the hand-over consented where `autoExecute` is true,
- * then driven from its ledger by the composition root with `turns` as its model.
+ * `statementLanguage` and `toolProtocol` where one is named, then driven from its ledger by the composition root with `turns` as its model.
  */
 async function drive(
   on: EngineConnection,
@@ -713,7 +713,6 @@ async function drive(
   catalog?: string,
   statementLanguage?: string,
   toolProtocol?: AgentToolProtocol,
-  autoExecute?: boolean,
 ): Promise<Driven> {
   const service = await getAgentRunService();
   const { runId } = await service.start({
@@ -725,7 +724,6 @@ async function drive(
     ...(catalog === undefined ? {} : { catalog }),
     ...(statementLanguage === undefined ? {} : { statementLanguage: statementLanguage as never }),
     ...(toolProtocol === undefined ? {} : { toolProtocol }),
-    ...(autoExecute === undefined ? {} : { autoExecute }),
     objective: "Is the engine healthy?",
   });
   const script = scriptedModel(...turns);
@@ -816,7 +814,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(resolved).toHaveBeenCalledTimes(1);
     expect(resolved).toHaveBeenCalledWith({ connectionId: on.id }, { role: "user", username: "sess_1" });
     // The walk reads what the package answers under the read-only policy that sends no statement: one collection.
-    const captured = run.events.find((event) => event.kind === "context-captured");
+    const captured = await listedCapture(run.events);
     expect(captured).toMatchObject({ tableCount: 1, snapshot: { readVia: "provider-inventory" } });
     expect(JSON.stringify(captured)).toContain("orders");
     expect(JSON.stringify(captured)).not.toContain("users");
@@ -830,7 +828,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     // in the start route's sentence.
     const sentences: Record<string, (label: string) => string> = {
       [BARE]: (label) => noAdapterSentence(label, false, servedExecutingNames()),
-      [EXEC]: (label) => noStatementSessionSentence(label, false),
+      [EXEC]: (label) => noStatementSessionSentence(label),
     };
     for (const engine of [BARE, EXEC]) {
       const seen = hooksFor(engine);
@@ -924,7 +922,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     // The first model turn's system prompt states the declared investigation objective.
     expect(JSON.stringify(run.turns[0]?.body)).toContain(objective);
     // It grounds on the read-only metadata session, where the package withholds one collection.
-    expect(run.events.find((event) => event.kind === "context-captured")).toMatchObject({
+    expect(await listedCapture(run.events)).toMatchObject({
       tableCount: 1,
       snapshot: { readVia: "provider-inventory" },
     });
@@ -936,7 +934,7 @@ describe("an agent run's drive on a provider package's engine", () => {
   });
 
   test("a run on a package engine whose object model states an agent walk scope of none grounds nothing: its package never opens, and the run is told Studio's withheld sentence and its language's ungrounded text", async () => {
-    const withheld = `This server reads no inventory for a ${WITHHELD} connection: the engine withholds its object names from agent mode, so nothing is listed.`;
+    const withheld = `This server reads no inventory for a ${WITHHELD} connection: the engine withholds its object names from the agent, so nothing is listed.`;
     // The declared ungrounded text with its noun filled, built from the planted data, whose parts carry a run-time marker.
     const parts = (WITHHELD_DATA.agent as NonNullable<typeof WITHHELD_DATA.agent>).text.grounding.ungrounded;
     if (typeof parts === "string") throw new Error("acmeread's ungrounded text is written in parts");
@@ -947,7 +945,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     const firstMessages = (run: Driven) => {
       const messages = (run.turns[0]?.body.messages ?? []) as { role: string; content: unknown }[];
       const users = messages.filter((message) => message.role === "user");
-      return { system: String(messages[0]?.content), first: String(users[1]?.content) };
+      return { system: String(messages[0]?.content), first: String(users[0]?.content) };
     };
 
     for (const mode of ["agent", "planning"] as const) {
@@ -997,7 +995,7 @@ describe("an agent run's drive on a provider package's engine", () => {
   });
 
   test("a statement plan on a never-listed package engine whose language states ungrounded planning sentences is told them and the statement contract in place of the no-inventory refusal, and agent mode is told none of them", async () => {
-    const withheld = `This server reads no inventory for a ${PLANNED} connection: the engine withholds its object names from agent mode, so nothing is listed.`;
+    const withheld = `This server reads no inventory for a ${PLANNED} connection: the engine withholds its object names from the agent, so nothing is listed.`;
     const planningNote =
       "So nothing about this database has been established for you: not its collections, not its columns, not its relations, and not the size of anything. You have no tools and can read nothing further.";
     const toollessRule =
@@ -1042,8 +1040,8 @@ describe("an agent run's drive on a provider package's engine", () => {
         ]) {
           expect(system).not.toContain(refusal);
         }
-        // The first user message after the objective is still Studio's withheld sentence and its planning note.
-        expect(String(users[1]?.content)).toBe(`${withheld}\n${planningNote}`);
+        // The first user message, before the objective, is still Studio's withheld sentence and its planning note.
+        expect(String(users[0]?.content)).toBe(`${withheld}\n${planningNote}`);
       } else {
         // The sentences are a plan's alone: no prompt of an agent-mode run holds any of them.
         for (const sentence of PLANNED_SENTENCES) {
@@ -1103,7 +1101,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(opens.map(({ policy }) => policy)).toEqual([
       expect.objectContaining({ readOnly: true, sendsStatements: true }),
     ]);
-    expect(run.events.find((event) => event.kind === "context-captured")).toMatchObject({
+    expect(await listedCapture(run.events)).toMatchObject({
       tableCount: 2,
       snapshot: { readVia: "provider-inventory" },
     });
@@ -1343,7 +1341,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(finishedOf(run.events)).toMatchObject({ status: "succeeded" });
     const told = transcriptOf(run.turns);
     // The row text a legacy provider's Buffer of the same bytes is written as, never the value codec's tag.
-    expect(told).toContain(String.raw`{"blob":"\\xdeadbeef"}`);
+    expect(told).toContain(String.raw`\xdeadbeef (4 bytes)`);
     expect(told).not.toContain("3q2+7w==");
     expect(told).not.toContain('"$":"bytes"');
   });
@@ -1364,7 +1362,7 @@ describe("an agent run's drive on a provider package's engine", () => {
           pageApplied: false,
         }),
     });
-    // The run's artifacts are released with the run, so what it held is read as the run's store is handed it.
+    // What the run held is read as the run's store is handed it.
     const put = spyOn(ExecutionArtifactStore.prototype, "put");
     let run: Driven;
     let stored: unknown[][];
@@ -1588,7 +1586,7 @@ describe("an agent run's drive on a provider package's engine", () => {
       expect.objectContaining({ readOnly: true, sendsStatements: true }),
     ]);
     // The grounding walk read the read-only statement session, whose tree withholds one collection, not the editor's.
-    expect(run.events.find((event) => event.kind === "context-captured")).toMatchObject({
+    expect(await listedCapture(run.events)).toMatchObject({
       tableCount: 1,
       snapshot: { readVia: "provider-inventory" },
     });
@@ -1613,7 +1611,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(run.thrown).toBeUndefined();
     expect(finishedOf(run.events)).toMatchObject({ status: "succeeded" });
     // The walk reads what the package answers under the read-only policy that sends no statement: one collection.
-    const captured = run.events.find((event) => event.kind === "context-captured");
+    const captured = await listedCapture(run.events);
     expect(captured).toMatchObject({ tableCount: 1, snapshot: { readVia: "provider-inventory" } });
     expect(JSON.stringify(captured)).toContain("orders");
     expect(JSON.stringify(captured)).not.toContain("users");
@@ -1691,7 +1689,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     // The grounding walk read the package on a session opened in the run's database, never on a server session.
     expect(seen.filter((call) => call === "open")).toEqual(["open"]);
     expect(handed.map((connection) => [connection.host, connection.database])).toEqual([[on.host, "shop"]]);
-    expect(JSON.stringify(run.events.find((event) => event.kind === "context-captured"))).toContain("orders");
+    expect(JSON.stringify(await listedCapture(run.events))).toContain("orders");
   });
 
   test("the operations workflow reads a package engine's granted readings on its package's read-only metadata session, and refuses every other by name", async () => {
@@ -1916,158 +1914,42 @@ describe("an agent run's drive on a provider package's engine", () => {
     }
   });
 
-  test("an agent-mode data-analysis run opens with the hand-over consented on a package SQL engine", async () => {
-    // The start route's reading: the workflow opens on the engine, from the variant that may hand its answer over.
+  test("an agent-mode data-analysis run opens on a package SQL engine", async () => {
+    // The start route's reading: the workflow opens on the engine.
     const availability = workflowAvailability(
       "agent",
       "data-analysis",
       servedEngineRecord(SQL_ARM),
       servedAvailabilityTables(),
     );
-    expect(availability).toMatchObject({ open: true, variant: { canAutoExecute: true } });
-    for (const autoExecute of [true, false]) {
-      hooksFor(SQL_ARM, { execute: sqlArmAnswer, functions: sqlArmFunctions() });
-      // oxlint-disable-next-line no-await-in-loop -- one drive at a time, each reading the recorders the one before cleared.
-      const run = await drive(
-        connectionOf(SQL_ARM),
-        "agent",
-        "data-analysis",
-        [reportCitingWhatWasOffered("The engine holds two collections.")],
-        undefined,
-        undefined,
-        undefined,
-        autoExecute,
-      );
+    expect(availability).toMatchObject({ open: true });
+    hooksFor(SQL_ARM, { execute: sqlArmAnswer, functions: sqlArmFunctions() });
+    const run = await drive(connectionOf(SQL_ARM), "agent", "data-analysis", [
+      reportCitingWhatWasOffered("The engine holds two collections."),
+    ]);
 
-      // The run opens and reaches its model: no refusal of the engine before its first turn.
-      expect(run.thrown, `${autoExecute}`).toBeUndefined();
-      expect(createAgentModel, `${autoExecute}`).toHaveBeenCalledTimes(1);
-      expect(run.turns.length, `${autoExecute}`).toBeGreaterThan(0);
-      expect(finishedOf(run.events).reason, `${autoExecute}`).not.toBe("engine-unsupported");
-      // The model is told the hand-over is on exactly where the run was opened with it consented.
-      expect(promptText(run.turns[0] as Turn).includes("AUTO-EXECUTE IS ON for this run"), `${autoExecute}`).toBe(
-        autoExecute,
-      );
-      createAgentModel.mockClear();
-    }
+    // The run opens and reaches its model: no refusal of the engine before its first turn.
+    expect(run.thrown).toBeUndefined();
+    expect(createAgentModel).toHaveBeenCalledTimes(1);
+    expect(run.turns.length).toBeGreaterThan(0);
+    expect(finishedOf(run.events).reason).not.toBe("engine-unsupported");
   });
 
-  test("an agent-mode run on a package SQL engine reads its catalog through its declared composer, on its read-only statement session, as composed", async () => {
-    const budgets = AGENT_WORKFLOW_BUDGETS.investigation.policy.budgets;
-    const executes: { request: ExecuteRequest; policy: OpenContext["policy"] | undefined }[] = [];
-    const opened = new Map<string, OpenContext["policy"]>();
-    const folded: unknown[] = [];
-    const sqlArmHooks = (composer?: (kind: string) => (...args: unknown[]) => unknown) => ({
-      open: (ctx: OpenContext) => {
-        const handle = { session: randomUUID() };
-        opened.set(handle.session, ctx.policy);
-        return Promise.resolve({ handle });
-      },
-      execute: (request: ExecuteRequest, _ctx: CallContext, handle: unknown) => {
-        executes.push({ request, policy: opened.get((handle as { session: string }).session) });
-        return sqlArmAnswer();
-      },
-      functions: {
-        ...sqlArmFunctions(composer),
-        declaredSchema: (schema: unknown) => {
-          folded.push(schema);
-          return (schema as string).toLowerCase();
-        },
-      },
-    });
-    const schemaRead = callsTool("inspect_schema", { kind: "columns", schema: "MAIN" }, "call_schema");
-    const seen = hooksFor(SQL_ARM, sqlArmHooks());
+  test("an agent-mode run on a package SQL engine answers a schema question from the inventory it captured, and a call of the catalog read composes and sends nothing", async () => {
+    const seen = hooksFor(SQL_ARM, { execute: sqlArmAnswer, functions: sqlArmFunctions() });
     const run = await drive(connectionOf(SQL_ARM), "agent", "investigation", [
-      schemaRead,
+      callsTool("inspect_schema", { kind: "columns" }, "call_catalog"),
+      callsTool("describe_tables", { tables: ["orders"] }, "call_describe"),
       reportCitingWhatWasOffered("The engine holds one table."),
     ]);
 
     expect(run.thrown).toBeUndefined();
     expect(finishedOf(run.events)).toMatchObject({ status: "succeeded" });
-    // The composer wrote the read with the literal writer the engine's declared SQL writing names, and the selector's
-    // schema the policy target declares is its fold.
-    expect(seen.filter((call) => call === "catalogColumns" || call === "declaredSchema")).toEqual([
-      "catalogColumns",
-      "declaredSchema",
-    ]);
-    expect(folded).toEqual(["MAIN"]);
-    // Sent exactly as composed, as a read-only execute under the investigation's budget, on the read-only statement
-    // session; the walk read the tree on the read-only metadata session.
-    expect(executes).toEqual([
-      {
-        request: {
-          statement: "SELECT name, detail FROM acme_columns WHERE schema_name = 'MAIN'",
-          page: { limit: budgets.maxResultRows + 1, offset: 0 },
-          readOnly: { budget: { maxRows: budgets.maxResultRows, maxBytes: budgets.maxResultBytes } },
-        },
-        policy: expect.objectContaining({ readOnly: true, sendsStatements: true }),
-      },
-    ]);
-    expect([...opened.values()]).toEqual([
-      expect.objectContaining({ readOnly: true, sendsStatements: false }),
-      expect.objectContaining({ readOnly: true, sendsStatements: true }),
-    ]);
-    expect(run.events).toContainEqual(
-      expect.objectContaining({
-        kind: "tool-completed",
-        artifact: expect.objectContaining({ operationId: "sql.query.read" }),
-      }),
-    );
-    for (const recorder of [built, recorded]) expect(recorder).not.toHaveBeenCalled();
-
-    // A selector the composer refuses with a composed SQL deny code is the model's invalid input, carrying the code, and
-    // nothing is sent.
-    executes.length = 0;
-    const refusing = hooksFor(
-      SQL_ARM,
-      sqlArmHooks(() => () => {
-        throw Object.assign(new Error("no schemas here"), { reasonCode: "SELECTOR_UNSUPPORTED_BY_DIALECT" });
-      }),
-    );
-    const refused = await drive(connectionOf(SQL_ARM), "agent", "investigation", [
-      schemaRead,
-      reportCitingWhatWasOffered("The engine holds two collections."),
-    ]);
-    expect(refused.thrown).toBeUndefined();
-    expect(refusing).not.toContain("execute");
-    expect(executes).toEqual([]);
-    expect(refused.events).toContainEqual(
-      expect.objectContaining({
-        kind: "tool-refused",
-        refusal: { class: "not-sent", reasonCode: "INVALID_TOOL_INPUT", detail: "SELECTOR_UNSUPPORTED_BY_DIALECT" },
-      }),
-    );
-    expect(transcriptOf(refused.turns)).toContain("SELECTOR_UNSUPPORTED_BY_DIALECT");
-
-    // A composer that throws anything else ends the run failed in Studio's sentence, naming the engine and the slot,
-    // its words reaching neither the ledger, the model nor the log.
-    const marker = randomUUID();
-    const throwing = hooksFor(
-      SQL_ARM,
-      sqlArmHooks(() => () => {
-        throw new Error(`the composer lost ${marker}`);
-      }),
-    );
-    const error = spyOn(logger, "error").mockImplementation(() => undefined);
-    try {
-      const failed = await drive(connectionOf(SQL_ARM), "agent", "investigation", [
-        schemaRead,
-        reportCitingWhatWasOffered("The engine holds two collections."),
-      ]);
-      expect(throwing).not.toContain("execute");
-      expect(failed.thrown).toBeUndefined();
-      const thrown = failed.outcome?.kind === "failed" ? failed.outcome.error : undefined;
-      expect(thrown).toBeInstanceOf(PackageFunctionError);
-      expect((thrown as Error).message).toBe(
-        `The function the provider package engine "${SQL_ARM}" names for its catalog read of columns threw, so Studio composed nothing from it.`,
-      );
-      expect(finishedOf(failed.events)).toMatchObject({ status: "failed", reason: "internal" });
-      expect(JSON.stringify(failed.events)).not.toContain(marker);
-      expect(transcriptOf(failed.turns)).not.toContain(marker);
-      expect(JSON.stringify(error.mock.calls)).not.toContain(marker);
-    } finally {
-      error.mockRestore();
-    }
+    expect(promptText(run.turns[1] as Turn)).toContain(`There is no tool called "inspect_schema" in this run`);
+    expect(promptText(run.turns[2] as Turn)).toContain("operation describe_tables; reference ctx_");
+    expect(seen).not.toContain("catalogColumns");
+    expect(seen).not.toContain("execute");
+    expect(run.events.some((event) => event.kind === "tool-invoked" || event.kind === "tool-completed")).toBe(false);
   });
 
   test("a plan-mode run on a package SQL engine that states a capture grounds on its composed catalog read through its read-only statement session, and a builder whose answer is refused ends the run failed in Studio's sentence with no inventory recorded", async () => {
@@ -2111,7 +1993,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(finishedOf(run.events)).toMatchObject({ status: "succeeded" });
     expect(seen.filter((call) => call === "captureBuild")).toEqual(["captureBuild"]);
     expect([...(handedRows[0] ?? new Map())]).toEqual([["columns", [{ name: "orders", detail: "id int" }]]]);
-    const captured = run.events.find((event) => event.kind === "context-captured");
+    const captured = await listedCapture(run.events);
     expect(captured).toMatchObject({ tableCount: 1 });
     expect(JSON.stringify(captured)).toContain('"kind":"collection"');
     expect(JSON.stringify(captured)).not.toContain("provider-inventory");
@@ -2151,10 +2033,10 @@ describe("an agent run's drive on a provider package's engine", () => {
     }
   });
 
-  test("a package's declared planning rules are said to a plan run, and relations false withholds the relations block", async () => {
+  test("a package's declared planning rules are said to a plan run, and relations false withholds the note about foreign keys", async () => {
     const contract = "Produce ONE runnable statement";
-    // The relations block of agent mode's grounding, fenced under its label.
-    const relationsBlock = "schema relations";
+    // What agent mode's grounding says of an inventory in which no foreign key was read.
+    const relationsNote = "No foreign key was read, and that is not the same as there being none";
     const agentRun = (engine: string) => {
       hooksFor(engine, { functions: sqlArmFunctions(), execute: () => sqlArmAnswer() });
       return drive(connectionOf(engine), "agent", "investigation", [
@@ -2169,7 +2051,7 @@ describe("an agent run's drive on a provider package's engine", () => {
       ]);
     };
 
-    // Vacuity: an engine that states no planning is told its family's grounding, a relations block in agent mode
+    // Vacuity: an engine that states no planning is told its family's grounding, a note about foreign keys in agent mode
     // among it, and none of the rules.
     const familyPlan = await planRun(SQL_ARM);
     expect(finishedOf(familyPlan.events)).toMatchObject({ status: "succeeded" });
@@ -2177,7 +2059,7 @@ describe("an agent run's drive on a provider package's engine", () => {
     for (const rule of SQL_PLANNING_RULES) expect(transcriptOf(familyPlan.turns)).not.toContain(rule);
     const familyAgent = await agentRun(SQL_ARM);
     expect(familyAgent.turns.length).toBeGreaterThan(0);
-    expect(promptText(familyAgent.turns[0] as Turn)).toContain(relationsBlock);
+    expect(promptText(familyAgent.turns[0] as Turn)).toContain(relationsNote);
 
     // A plan run is told each rule after the statement contract's opening sentence, in order.
     const plan = await planRun(SQL_PLANNING);
@@ -2187,12 +2069,12 @@ describe("an agent run's drive on a provider package's engine", () => {
     expect(at.every((index) => index > planText.indexOf(contract))).toBe(true);
     expect(at).toEqual([...at].sort((a, b) => a - b));
 
-    // An agent run is grounded in the inventory and shown no relations block, as the legacy overlay's relations false.
+    // An agent run is grounded in the inventory and told nothing of foreign keys, as the legacy overlay's relations false.
     const agent = await agentRun(SQL_PLANNING);
     expect(agent.turns.length).toBeGreaterThan(0);
     const agentText = promptText(agent.turns[0] as Turn);
     expect(agentText).toContain("schema inventory");
-    expect(agentText).not.toContain(relationsBlock);
+    expect(agentText).not.toContain(relationsNote);
   });
 
   test("an agent-mode run whose package refuses its read-only session under a deny code, on rows that grant no words of its own, ends before its first model turn with that code's reason and repair sentence, and as an unsupported engine where the refusal states none", async () => {
@@ -2242,8 +2124,6 @@ describe("an agent run's drive on a provider package's engine", () => {
             [answersProse("No report.")],
             undefined,
             language,
-            undefined,
-            engine === SQL_ARM ? true : undefined,
           );
           opens = linesOf(error, "A provider package's open failed").length;
         } finally {
@@ -2344,21 +2224,9 @@ describe("an agent run's drive on a provider package's engine", () => {
       expect(transcriptOf(run.turns).includes(words), code).toBe(false);
       expect(opens, code).toBe(1);
 
-      // The rail folds the sentence beside the reason and describes the run by the reason's heading, never by the
-      // sentence the same ending reads without the package's words: each reason the drive records has a heading.
+      // The panel's fold carries the sentence beside the reason, for every reason the drive records one under.
       const timeline = foldLedgerEntries(run.events.map((event): AgentLedgerEntry => ({ kind: "event", event })));
       expect(timeline.packageRefusal, code).toBe(words);
-      const unspoken = foldLedgerEntries(
-        run.events.map(
-          (event): AgentLedgerEntry => ({
-            kind: "event",
-            event: event.kind === "run-finished" ? { ...event, packageSentence: undefined } : event,
-          }),
-        ),
-      );
-      expect(unspoken.packageRefusal, code).toBeNull();
-      expect(describeRunFailure(timeline), code).not.toBeNull();
-      expect(describeRunFailure(timeline), code).not.toBe(describeRunFailure(unspoken));
     }
 
     // Words holding a credential of the run's connection are recorded as the scrub's marker: the connection's own

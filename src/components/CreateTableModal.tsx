@@ -305,7 +305,7 @@ function CreateTableForm({
                 onChange={(e) => setTableName(e.target.value)}
                 aria-invalid={Boolean(tableName && tableNameError)}
                 aria-describedby={tableName && tableNameError ? "tableName-error" : undefined}
-                className="bg-raised border-hairline focus-visible:ring-brand-tint/50"
+                className="bg-raised dark:bg-raised border-hairline focus-visible:ring-brand-tint/50"
               />
               {tableName && tableNameError && (
                 <p id="tableName-error" role="alert" className="text-xs text-danger">
@@ -326,7 +326,7 @@ function CreateTableForm({
                 variant="ghost"
                 size="sm"
                 onClick={addColumn}
-                className="h-7 text-xs font-medium gap-2 hover:bg-success-tint/10 hover:text-success"
+                className="h-7 text-xs font-medium gap-2 hover:bg-success-tint/10 dark:hover:bg-success-tint/10 hover:text-success"
               >
                 <Plus strokeWidth={1.5} className="w-3 h-3" /> Add Column
               </Button>
@@ -346,7 +346,7 @@ function CreateTableForm({
                       aria-invalid={Boolean(columnNameErrors[index])}
                       aria-describedby={columnNameErrors[index] ? `columnName-error-${index}` : undefined}
                       placeholder="column_name"
-                      className="h-8 text-xs bg-surface border-hairline"
+                      className="h-8 text-xs bg-surface dark:bg-surface border-hairline"
                     />
                     {columnNameErrors[index] && (
                       <p id={`columnName-error-${index}`} role="alert" className="text-xs text-danger">
@@ -358,7 +358,7 @@ function CreateTableForm({
                   <div className="w-40 space-y-2">
                     <Label className="text-xs text-fg-muted font-medium">Type</Label>
                     <Select value={col.type} onValueChange={(val) => updateColumn(index, { type: val })}>
-                      <SelectTrigger className="h-8 text-xs bg-surface border-hairline">
+                      <SelectTrigger className="h-8 text-xs bg-surface dark:bg-surface border-hairline">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent className="bg-surface border-hairline-strong">
@@ -420,7 +420,7 @@ function CreateTableForm({
                   <Button
                     variant="ghost"
                     size="icon"
-                    className="h-8 w-8 text-fg-subtle hover:text-danger hover:bg-danger-tint/10 mb-0.5"
+                    className="h-8 w-8 text-fg-subtle hover:text-danger hover:bg-danger-tint/10 dark:hover:bg-danger-tint/10 mb-0.5"
                     onClick={() => removeColumn(index)}
                     aria-label={`Remove column ${index + 1}`}
                   >

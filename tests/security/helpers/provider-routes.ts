@@ -63,10 +63,22 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
     "reads the provider set versions and the replicas' reports from the app's own storage backend; no database or LLM provider and no package code (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/providers-rollout.test.ts)",
   "admin/seed-sources":
     "reads the operator seed sources' status for the admin Overview card: seed files on disk and the process environment, and never a database or LLM provider (GET, no POST export). It still calls guardRoute with the query bucket and answers 403 to a non-admin (tests/api/admin/seed-sources.test.ts)",
+  "admin/settings":
+    "lists the settings of this server for Admin, Settings and saves the ones the page edits, in the app's own storage backend (STORAGE_PROVIDER), and never opens a user database or asks an LLM provider. It calls guardRoute with the settings bucket and answers 403 to a non-admin (tests/api/admin/settings.test.ts, tests/api/admin/settings-save.test.ts)",
+  "admin/settings/copy":
+    "copies settings from the process environment into the app's own storage backend (STORAGE_PROVIDER), by name, and never opens a user database or asks an LLM provider. It calls guardRoute with the settings bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/settings-copy.test.ts)",
+  "admin/settings/revert":
+    "says what going back to an earlier version of the stored settings changes, and writes that version's values as a new one, in the app's own storage backend; no user database and no LLM provider. It calls guardRoute with the settings bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/settings-revert.test.ts)",
   "admin/storage-owners":
     "lists and decides who the storage rows of earlier releases belong to, in the app's own storage backend (STORAGE_PROVIDER), not a user database or LLM provider. It calls guardRoute with the query bucket, answers 401 without a session and 403 to a non-admin (tests/api/admin/storage-owners.test.ts)",
   "agent/config":
     "answers whether the agent runtime is enabled, from process.env alone; no database or LLM provider (GET, no POST export). It still requires a session — a bare getSession() like connections/managed, because metering a visibility probe out of the ai bucket would spend a run's budget on rendering a panel — and tests/api/agent/config.test.ts proves an unauthenticated caller learns nothing about the flag",
+  "agent/window":
+    "asks the configured model server how many tokens it serves the model with, a read of its model list that sends no prompt and never loads a model, and its answer is kept for five seconds per process; no database and no model call (GET, no POST export). It still requires a session, with a bare getSession() like agent/config, because the ai bucket would spend a person's questions on rendering a panel, and tests/api/agent/window.test.ts proves an unauthenticated caller gets 401 and no server is asked",
+  "agent/conversations":
+    "lists the caller's own conversations from their history index and the ledgers of the runs without an end; no database or LLM provider (GET, no POST export). It calls guardRoute with the query bucket and answers 401 without a session (tests/api/agent/conversations.test.ts)",
+  "agent/conversations/[conversationId]":
+    "reads the ledgers of one of the caller's own conversations; no database or LLM provider (GET, no POST export). It calls guardRoute with the query bucket, and another person's conversation and one that does not exist are one 404 byte for byte (tests/api/agent/conversations.test.ts)",
   "agent/runs/[runId]":
     "reads, cancels, pauses and resumes one run's own durable ledger; the resume action drives the run in-process, which reaches a provider, but the route still requires a session (guardRoute, through src/lib/api/agent-run-access.ts)",
   "agent/runs/[runId]/artifacts/[correlationId]":
@@ -104,7 +116,6 @@ export const ROUTES_WITHOUT_A_PROVIDER: Record<string, string> = {
   "storage/config": "publicly documents whether server storage is enabled; no session, no provider (GET only)",
   "storage/owner":
     "same storage backend as above: the caller's own earlier storage keys and what became of them (GET, no POST export)",
-  "storage/migrate": "same storage backend as above; its own 401 body differs from guardRoute's on purpose",
 };
 
 export const PROVIDER_ROUTES = ALL_ROUTES.filter(([key]) => !(key in ROUTES_WITHOUT_A_PROVIDER));
@@ -113,7 +124,7 @@ export const PROVIDER_ROUTES = ALL_ROUTES.filter(([key]) => !(key in ROUTES_WITH
  * The provider routes that pass the request body to `resolveServedConnection` (the one resolve, which Test Connection,
  * the query route, the transaction route, the multi-query route, the cancel and disconnect routes, the monitoring,
  * health and pool statistics routes, the maintenance and preview routes, fleet health, the provider metadata, column
- * profile and statement analysis routes, the agent classify, runs and hand-over routes, an agent run's drive and
+ * profile and statement analysis routes, the agent runs route, an agent run's drive and
  * `handleObjectRequest` call), directly or through `handleObjectRequest` in
  * src/lib/api/object-route.ts, each with a minimal well-formed body: the fields the route reads beside the connection.
  * A test adds a `connectionId` or an inline `connection` to it, so every route that turns a request into a connection
@@ -129,6 +140,7 @@ export const CONNECTION_ROUTES: Readonly<Record<string, Readonly<Record<string, 
   "db/monitoring": {},
   "db/multi-query": { sql: "SELECT 1; SELECT 2" },
   "db/objects/containers": {},
+  "db/objects/content": { path: ["public", "orders_view"], kind: "view", action: "stat" },
   "db/objects/counts": { container: ["public"] },
   "db/objects/describe": { path: ["public", "orders"], kind: "table" },
   "db/objects/edit-apply": { plan: { kind: "view" }, planToken: "governance-probe" },
@@ -138,10 +150,12 @@ export const CONNECTION_ROUTES: Readonly<Record<string, Readonly<Record<string, 
   "db/objects/request": { form: "table", path: ["public", "orders"] },
   "db/objects/search": { term: "orders" },
   "db/objects/source": { path: ["public", "orders_view"], kind: "view" },
+  "db/objects/upload": { path: ["public", "orders_view"], kind: "view", action: "look" },
   "db/pool-stats": {},
   "db/profile": { tablePath: ["public", "orders"], columns: ["id"] },
   "db/provider-meta": {},
   "db/query": { sql: "SELECT 1" },
+  "db/schema-migration": { sql: "CREATE TABLE _probe (id INTEGER)" },
   "db/sql-writing": { form: "bound-edit", edits: [] },
   "db/statement/analyze": { text: "SELECT 1", selection: { start: 0, end: 0 }, cursor: 0 },
   "db/test-connection": {},
@@ -149,18 +163,23 @@ export const CONNECTION_ROUTES: Readonly<Record<string, Readonly<Record<string, 
 };
 
 /**
- * Every other provider route, with the reason it passes no request body to `resolveServedConnection`. An entry needs
- * a reason, as `ROUTES_WITHOUT_A_PROVIDER` does, and the inventory test fails when an entry names no provider route.
+ * Every other provider route, with the reason it passes no request body to `resolveServedConnection`, or not one that
+ * names a stored connection. An entry needs a reason, as `ROUTES_WITHOUT_A_PROVIDER` does, and the inventory test
+ * fails when an entry names no provider route.
  */
 export const PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY: Readonly<Record<string, string>> = {
   "admin/fleet-health":
     "resolves each item of its `connections` list through resolveServedConnection on its own and reports a refusal as that item's error, so it never answers one connection's refusal for the whole request (tests/api/admin/fleet-health.test.ts)",
-  "agent/classify":
+  "admin/settings/model-test":
+    "asks the configured AI model one fixed question for Admin, Settings and takes no connection: its body holds only settings of the model, and it answers 403 to a non-admin (tests/api/admin/settings-model-test.test.ts)",
+  "agent/containers":
+    "takes only a connectionId, which it resolves as a seed id, never an inline connection; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
+  "agent/containers/counts":
     "takes only a connectionId, which it resolves as a seed id, never an inline connection; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
   "agent/runs":
     "takes only a connectionId, which it resolves as a seed id, never an inline connection; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
-  "agent/runs/[runId]/handover":
-    "resolves only the connectionId the run recorded, under the run's own actor, and reads no connection from the request; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
+  "agent/runs/[runId]/results/[resultId]/read":
+    "resolves only the connectionId the run recorded, as the person who is signed in, and reads neither a connection nor a statement from the request; under governance it answers as with the agent switched off (tests/security/governance-holds.test.ts)",
   "connections/import":
     "runs a provider package's connection importer on a pasted text and takes no connection: it opens no provider and resolves no connection, only the engine its body names, and with custom connections off, governance mode among them, it answers 403 before it reads the body (tests/api/connection-import.test.ts)",
   "connections/paste":
@@ -168,6 +187,8 @@ export const PROVIDER_ROUTES_WITHOUT_A_CONNECTION_BODY: Readonly<Record<string, 
   "ai/describe-schema": "reaches only an LLM: the schema it describes arrives as text, and no connection is resolved",
   "ai/explain": "reaches only an LLM: the statement and the plan arrive as text, and no connection is resolved",
   "ai/query-safety": "reaches only an LLM: the statement arrives as text, and no connection is resolved",
+  "db/connection-containers":
+    "opens only a connection typed in the dialog: it refuses a connectionId, and an inline id in the seed: or own: namespace, with 400 before it resolves anything, and passes the inline connection alone to resolveServedConnection, so under governance it answers 403 as every inline connection does (tests/api/db/connection-containers.test.ts)",
   "db/disconnect":
     "builds none, and under governance resolves no connection: it removes only the caller's own cached providers of the connection id it names, which needs no grant; without governance it resolves a connection of the user's own, of any engine, through resolveServedConnection only to name the cache entries it removes, a legacy provider's editor and execution-profile entries or a provider package's editor and metadata sessions of that record (tests/api/db/disconnect.test.ts)",
   "mcp/token":

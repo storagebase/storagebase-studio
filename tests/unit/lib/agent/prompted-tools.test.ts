@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
-import { promptedToolContract, readPromptedAction, readPromptedPayload } from "@/lib/agent/prompted-tools";
+import {
+  endsInArguments,
+  isOnlyArguments,
+  onlyObjectIn,
+  promptedToolContract,
+  readPromptedAction,
+  readPromptedPayload,
+} from "@/lib/agent/prompted-tools";
 import type { AgentToolDefinition } from "@/lib/agent/tools";
 
 /**
@@ -447,5 +454,56 @@ describe("what these models actually write, read off their ledgers", () => {
     });
 
     expect(readPromptedAction(ambiguous, [schema, report])).toBeNull();
+  });
+});
+
+describe("a reply that is one object and nothing else", () => {
+  const first = definition("first_tool", "one", z.strictObject({ sql: z.string() }));
+  const second = definition("second_tool", "two", z.strictObject({ sql: z.string(), why: z.string().optional() }));
+  const object = '{"sql": "SELECT \'}\'"}';
+
+  test("is read bare, fenced, and with closers left out or written twice", () => {
+    for (const reply of [
+      object,
+      ` ${object}\n`,
+      `\`\`\`json\n${object}\n\`\`\``,
+      `\`\`\`${object}\`\`\``,
+      `\`\`\`json // it\n${object}\n\`\`\``,
+      `${object}]}`,
+    ]) {
+      expect(onlyObjectIn(reply), reply).toBe(object);
+      expect(isOnlyArguments(reply, [first, second]), reply).toBe(true);
+    }
+    expect(isOnlyArguments(object.slice(0, -1), [first])).toBe(true);
+  });
+
+  test("is not found beside words, in a list or twice", () => {
+    for (const reply of [`Here: ${object}`, `${object} is it`, `[${object}]`, `${object}\n${object}`, "Done.", ""]) {
+      expect(onlyObjectIn(reply), reply).toBeNull();
+      expect(isOnlyArguments(reply, [first]), reply).toBe(false);
+    }
+  });
+
+  test("is found as the last fence behind words, and nowhere else", () => {
+    const fenced = `\`\`\`json\n${object}\n\`\`\``;
+    for (const reply of [`Let me run it:\n${fenced}`, `One:\n\`\`\`\n{}\n\`\`\`\nTwo:\n${fenced}\n`]) {
+      expect(endsInArguments(reply, [first, second]), reply).toBe(true);
+    }
+    for (const reply of [
+      `${fenced}\nThat is it.`,
+      `Here: ${object}`,
+      "Run it:\n```sql\nSELECT 1\n```",
+      "```",
+      "Done.",
+    ]) {
+      expect(endsInArguments(reply, [first, second]), reply).toBe(false);
+    }
+    expect(endsInArguments(`Let me run it:\n${fenced}`, [])).toBe(false);
+  });
+
+  test("is no tool's arguments where no schema takes it", () => {
+    expect(isOnlyArguments('{"headcount": 41}', [first, second])).toBe(false);
+    expect(isOnlyArguments("{sql: unquoted}", [first])).toBe(false);
+    expect(isOnlyArguments(object, [])).toBe(false);
   });
 });

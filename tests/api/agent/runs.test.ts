@@ -8,8 +8,6 @@
  */
 
 import { describe, test, expect, mock, spyOn, beforeEach, afterEach, beforeAll, afterAll } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { configureAgentModel, restoreAgentModel } from "../../helpers/agent-model-env";
 import { createMockRequest, parseResponseJSON } from "../../helpers/mock-next";
 import { AGENT_ENABLED_ENV } from "@/lib/agent/config";
@@ -24,9 +22,10 @@ import type { AgentDeclaredLanguageId } from "@/lib/agent/agent-manifest";
 import { servedAvailabilityTables } from "@/lib/agent/languages/server";
 import { LLMConfigError } from "@/lib/llm/types";
 import { AgentRunStoreError, AgentRunUnavailableError } from "@/lib/agent/run-store";
-import { agentPosture, noAdapterSentence } from "@/lib/agent/posture";
-import { bundledClientCatalog } from "../../helpers/engine-catalog";
-import { AGENT_WORKFLOW_SENDS_STATEMENTS, type AgentRunWorkflowType } from "@/lib/agent/types";
+import { noAdapterSentence } from "@/lib/agent/posture";
+import { AGENT_PERMISSIONS } from "@/lib/agent/permission";
+import { packSnapshot } from "@/lib/agent/packed-snapshot";
+import type { AgentPermission } from "@/lib/agent/types";
 import { craftedCatalog } from "../../helpers/package-catalog";
 import { servingCommittedPackages, withCatalogInPlaceOf } from "../../helpers/committed-package-catalog";
 import { servedResolveOver } from "../../helpers/served-resolve";
@@ -100,7 +99,7 @@ interface FakeRun {
   workflowType: string;
   workflowSource: string;
   workflowReading: string;
-  autoExecute: boolean;
+  permission?: string;
   status: string;
   actor: { sessionId: string; role: string };
   connectionId: string;
@@ -124,9 +123,6 @@ function fakeRun(overrides: Partial<FakeRun> = {}): FakeRun {
     // The store's default too: a header that carries no classifier outcome records
     // none, which is neither a reading that succeeded nor one that failed.
     workflowReading: "unrecorded",
-    // The store's default too: absent means off, so a body that asked for nothing
-    // opens a run that hands nothing anywhere.
-    autoExecute: false,
     status: "queued",
     actor: { sessionId: "ada", role: "user" },
     connectionId: "seed:sales",
@@ -148,7 +144,7 @@ const mockStart = mock(
     workflowType?: string;
     workflowSource?: string;
     workflowReading?: string;
-    autoExecute?: boolean;
+    permission?: string;
     statementLanguage?: string;
     actor: FakeRun["actor"];
     connectionId: string;
@@ -206,10 +202,8 @@ const realWorkflowAvailability = realManifest.workflowAvailability;
 const mockWorkflowAvailability = mock(realWorkflowAvailability);
 
 /**
- * Re-applied in `beforeEach` as well as at import time: `mock.module` replaces a
- * module process-wide, and another agent route test may mock the same runtime
- * module in the same process. Re-registering makes the file
- * that is currently running own the module, whatever order the runner loaded them in.
+ * Re-applied in `beforeEach` as well as at import time, so each test starts from the modules as this file
+ * registers them.
  */
 function installMocks(): void {
   // Spread over the real modules rather than listing their exports: a partial
@@ -239,13 +233,13 @@ function installMocks(): void {
       start: mockStart,
       status: mockStatus,
       cancel: mockCancel,
-      stream: mockStream,
+      conversationHead: async () => null,
+      follow: mockStream,
       pause: mockPause,
       unpause: mockUnpause,
     })),
     driveAgentRun: mockDriveAgentRun,
-    // Listed although this file's routes never call it: the replacement is
-    // process-wide, and `tests/api/agent/artifacts.test.ts` imports a route that does.
+    // Listed although this file's routes never call it: the stub stands in for the whole module.
     readAgentArtifact: mock(() => undefined),
   }));
 }
@@ -264,7 +258,7 @@ function startRequest(body: unknown): Request {
   return createMockRequest("/api/agent/runs", { method: "POST", body });
 }
 
-const VALID_BODY = { mode: "agent", objective: "why is checkout slow", connectionId: "seed:sales" };
+const VALID_BODY = { permission: "read-data", objective: "why is checkout slow", connectionId: "seed:sales" };
 
 beforeEach(() => {
   installMocks();
@@ -292,212 +286,7 @@ afterEach(() => {
   restoreAgentModel();
 });
 
-describe("POST /api/agent/runs", () => {
-  /*
-    A run may CONTINUE a conversation, and the context is derived SERVER-SIDE from the
-    predecessor's own ledger. The request only names the run; the route resolves it,
-    checks it is the caller's, on this connection and ended, and persists what it
-    derived on the new run's record.
-  */
-  test("a run that continues a conversation carries its steps and the derived text", async () => {
-    runs.set(
-      "arun_1",
-      fakeRun({
-        status: "succeeded",
-        events: [
-          {
-            kind: "report-composed",
-            atMs: 1,
-            claims: [{ claim: "A fact", evidence: [{ source: "artifact", correlationId: "corr_1" }] }],
-          },
-        ],
-      }),
-    );
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0]).toMatchObject({
-      thread: { threadId: "arun_1", steps: [{ runId: "arun_1", objective: "why is checkout slow" }] },
-    });
-    expect(mockStart.mock.calls.at(-1)?.[0].thread?.text).toContain("Claim 1: A fact");
-  });
-
-  /*
-    B68. A conversation was single-connection by INDUCTION: every link checked the
-    connection ID at its own open, which is an identity check on the RECORD. Editing a
-    saved connection to address another server keeps that id, so the follow-up below
-    used to be handed the earlier step's claims about the OLD database while reading the
-    NEW one — nothing refused, nothing wrong to look at, and a report about one database
-    resting on another. What the route writes now is which DATABASE the run read, and
-    what it checks is that.
-  */
-  test("a follow-up on a re-pointed connection declines rather than carrying the conversation", async () => {
-    const original = mockResolveConnection.getMockImplementation();
-    try {
-      // Run one, against the database the connection addressed then. Its identity is
-      // taken from what the route itself wrote, not restated here.
-      await POST(startRequest(VALID_BODY));
-      const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
-      expect(establishedIdentity).toEqual(expect.any(String));
-      runs.set(
-        "arun_1",
-        fakeRun({
-          status: "succeeded",
-          connectionIdentity: establishedIdentity,
-          events: [
-            {
-              kind: "report-composed",
-              atMs: 1,
-              claims: [{ claim: "A fact", evidence: [{ source: "artifact", correlationId: "corr_1" }] }],
-            },
-          ],
-        }),
-      );
-
-      // The user edits the connection to address staging. Same record, same id.
-      mockResolveConnection.mockImplementation(async (body: { connectionId?: string }) => ({
-        id: body.connectionId ?? "seed:sales",
-        name: "Sales",
-        type: "postgres",
-        database: "staging",
-      }));
-
-      const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-      expect(res.status).toBe(202);
-      const thread = mockStart.mock.calls.at(-1)?.[0].thread;
-      // Since #512 the re-pointed carry has its own code, because it is the only decline
-      // that is not a failure - every check above passed and the carry was refused on
-      // purpose, while the five under `unavailable` are the caller's own bug, transient,
-      // or another session's. How long it lasts is the next test's subject, not this one's.
-      expect(thread).toMatchObject({ steps: [], text: "", declined: "repointed" });
-      // Nothing of the earlier step survives: not its objective, and not its claim.
-      expect(thread?.steps).toEqual([]);
-      expect(thread?.text).toBe("");
-      // And the new run records the database it is actually reading, so the conversation
-      // it starts is checkable in its turn.
-      expect(mockStart.mock.calls.at(-1)?.[0].connectionIdentity).not.toBe(establishedIdentity);
-    } finally {
-      // Restored by hand: `mock.module` is re-applied per test with the SAME mock
-      // object, so an implementation left here would outlive this test.
-      if (original !== undefined) mockResolveConnection.mockImplementation(original);
-    }
-  });
-
-  // The same decline for a role edit: the role decides what every statement may read, so a conversation started
-  // under one role is not carried under another although the record and its address are unchanged.
-  test("a follow-up after the connection's role changed declines as re-pointed", async () => {
-    const original = mockResolveConnection.getMockImplementation();
-    const underRole = (role: string) => async (body: { connectionId?: string }) => ({
-      id: body.connectionId ?? "seed:sales",
-      name: "Sales",
-      type: "postgres",
-      database: "sales",
-      role,
-    });
-    try {
-      mockResolveConnection.mockImplementation(underRole("A"));
-      await POST(startRequest(VALID_BODY));
-      const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
-      expect(establishedIdentity).toEqual(expect.any(String));
-      runs.set(
-        "arun_1",
-        fakeRun({
-          status: "succeeded",
-          connectionIdentity: establishedIdentity,
-          events: [
-            {
-              kind: "report-composed",
-              atMs: 1,
-              claims: [{ claim: "A fact", evidence: [{ source: "artifact", correlationId: "corr_1" }] }],
-            },
-          ],
-        }),
-      );
-
-      mockResolveConnection.mockImplementation(underRole("B"));
-      const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-      expect(res.status).toBe(202);
-      expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ steps: [], text: "", declined: "repointed" });
-      expect(mockStart.mock.calls.at(-1)?.[0].connectionIdentity).not.toBe(establishedIdentity);
-    } finally {
-      if (original !== undefined) mockResolveConnection.mockImplementation(original);
-    }
-  });
-
-  /*
-    The SCOPE of the decline (#512), which is what the rail's sentence had wrong: it read
-    as a persisting condition, and the route makes it a one-question event. The run
-    opened by the declined question records the connection as it points NOW
-    (`connectionIdentity: connectionIdentityOfRun` in the `start` call below the check),
-    and an ordinary follow-up continues THAT run (`AgentRail.tsx`, `continueTarget`), so
-    the identity matches and the conversation carries. Three questions across one
-    re-point is the smallest shape that shows it.
-  */
-  test("the decline lasts one question: the follow-up after it carries on the re-pointed connection", async () => {
-    const original = mockResolveConnection.getMockImplementation();
-    try {
-      // Q1, against the database the connection addressed then.
-      await POST(startRequest(VALID_BODY));
-      const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
-      runs.set("arun_1", fakeRun({ status: "succeeded", connectionIdentity: establishedIdentity }));
-
-      // The user edits the connection to address staging. Same record, same id.
-      mockResolveConnection.mockImplementation(async (body: { connectionId?: string }) => ({
-        id: body.connectionId ?? "seed:sales",
-        name: "Sales",
-        type: "postgres",
-        database: "staging",
-      }));
-
-      // Q2 names Q1's run and is declined - the arm the test above pins.
-      await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-      const declinedStart = mockStart.mock.calls.at(-1)?.[0];
-      expect(declinedStart?.thread).toMatchObject({ declined: "repointed" });
-      const repointedIdentity = declinedStart?.connectionIdentity;
-      // Non-vacuous: the second run really is on a different database from the first,
-      // so what follows is about the decline's scope and not about nothing having moved.
-      expect(repointedIdentity).not.toBe(establishedIdentity);
-
-      // Q2's run ends. It is the one the rail names next, and it carries the identity
-      // the route just wrote - staging, not the production Q1 read.
-      runs.set(
-        "arun_new",
-        fakeRun({
-          runId: "arun_new",
-          status: "succeeded",
-          connectionIdentity: repointedIdentity,
-          objective: "why is checkout slow",
-        }),
-      );
-
-      // Q3, on the connection still pointed at staging.
-      await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_new" }));
-      const carried = mockStart.mock.calls.at(-1)?.[0].thread;
-
-      expect(carried?.declined).toBeUndefined();
-      expect(carried?.steps).toEqual([{ runId: "arun_new", objective: "why is checkout slow" }]);
-    } finally {
-      if (original !== undefined) mockResolveConnection.mockImplementation(original);
-    }
-  });
-
-  test("an unchanged connection still carries the conversation, so the check above ends no ordinary follow-up", async () => {
-    await POST(startRequest(VALID_BODY));
-    const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
-    runs.set("arun_1", fakeRun({ status: "succeeded", connectionIdentity: establishedIdentity }));
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({
-      threadId: "arun_1",
-      steps: [{ runId: "arun_1", objective: "why is checkout slow" }],
-    });
-  });
-
+describe("control 3.4, 3.42: POST /api/agent/runs", () => {
   // A user's own stored connection (#3632) resolves under its own: id, as the stored resolve answers it, and the run
   // records that id and the identity of what it reads, which each drive and hand-over hold it to.
   const OWN_BODY = { ...VALID_BODY, connectionId: "own:c1" };
@@ -513,86 +302,11 @@ describe("POST /api/agent/runs", () => {
     });
   });
 
-  test("a follow-up on the same own: connection is accepted, and one on another connection refused as today", async () => {
-    await POST(startRequest(OWN_BODY));
-    const establishedIdentity = mockStart.mock.calls.at(-1)?.[0].connectionIdentity;
-    runs.set(
-      "arun_1",
-      fakeRun({ status: "succeeded", connectionId: "own:c1", connectionIdentity: establishedIdentity }),
-    );
-
-    await POST(startRequest({ ...OWN_BODY, previousRunId: "arun_1" }));
-    const carried = mockStart.mock.calls.at(-1)?.[0].thread;
-    await POST(startRequest({ ...OWN_BODY, connectionId: "own:c2", previousRunId: "arun_1" }));
-    const elsewhere = mockStart.mock.calls.at(-1)?.[0].thread;
-
-    expect(carried).toMatchObject({
-      threadId: "arun_1",
-      steps: [{ runId: "arun_1", objective: "why is checkout slow" }],
-    });
-    expect(elsewhere).toMatchObject({ steps: [], text: "", declined: "unavailable" });
-  });
-
   test("a run that starts its own conversation writes no thread, so its ledger is the bytes it always was", async () => {
     const res = await POST(startRequest(VALID_BODY));
 
     expect(res.status).toBe(202);
     expect(mockStart.mock.calls.at(-1)?.[0].thread).toBeUndefined();
-  });
-
-  /*
-    Every RUNTIME condition below degrades rather than refusing, and that is the rule
-    this block exists to pin: `previousRunId` is attached by the rail on its own — the
-    user never typed it — so a conversation that cannot be reached must not take down
-    the question they DID type. The run opens, carries no conversation, and says so.
-
-    Nothing is leaked that refusing did not leak: the same reasons collapsed into one
-    refusal before and collapse into one `declined` now.
-  */
-  test.each([
-    ["naming no run", () => "arun_missing"],
-    [
-      "naming another session's run",
-      () => {
-        runs.set("arun_other", fakeRun({ actor: { sessionId: "grace", role: "user" }, status: "succeeded" }));
-        return "arun_other";
-      },
-    ],
-    [
-      "naming a run on another connection",
-      () => {
-        runs.set("arun_elsewhere", fakeRun({ connectionId: "seed:analytics", status: "succeeded" }));
-        return "arun_elsewhere";
-      },
-    ],
-    [
-      "naming a run that has not ended",
-      () => {
-        runs.set("arun_running", fakeRun({ status: "running" }));
-        return "arun_running";
-      },
-    ],
-  ])(
-    "a previousRunId %s opens the run anyway and records that the conversation was not reached",
-    async (_case, arrange) => {
-      const previousRunId = arrange();
-
-      const res = await POST(startRequest({ ...VALID_BODY, previousRunId }));
-
-      expect(res.status).toBe(202);
-      expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ steps: [], text: "", declined: "unavailable" });
-      // No thread id is written: a refused continuation starts a conversation of its
-      // OWN, and the fold names it after the run being opened. Naming it after the run
-      // it was refused would hand a follow-up of THIS run a root that was never in the
-      // conversation, and the derivation would carry that root forward.
-      expect(mockStart.mock.calls.at(-1)?.[0].thread?.threadId).toBeUndefined();
-    },
-  );
-
-  test("a previousRunId that is not a non-empty string is still refused: that is a client bug", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "" }));
-
-    expect(res.status).toBe(400);
   });
 
   test.each([[""], ["   "], [7], [null]])(
@@ -608,96 +322,6 @@ describe("POST /api/agent/runs", () => {
       expect(mockStart).not.toHaveBeenCalled();
     },
   );
-
-  test("a previousRunId the ledger cannot name opens the run anyway", async () => {
-    // The store refuses an id outside AGENT_RUN_ID_PATTERN before touching anything.
-    // It joins the same `unavailable`, because a caller guessing ids must not be able
-    // to tell "malformed" apart from "not yours" — and it does not stop the run.
-    mockStatus.mockImplementationOnce(async () => {
-      throw new AgentRunStoreError("INVALID_RUN_ID", 'agent run id "arun-1" is not usable as a ledger name');
-    });
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun-1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
-  });
-
-  test("an unreadable ledger is recorded as an error rather than as a refusal, and still opens the run", async () => {
-    // Not something the caller can fix by naming another run, and it says nothing about
-    // the id they sent — so it is recorded apart. Recorded rather than logged, because a
-    // fail-open decision has to carry its reason as data.
-    mockStatus.mockImplementationOnce(async () => {
-      throw new Error("ledger unavailable");
-    });
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "error" });
-  });
-
-  test("a predecessor whose ledger names an id this Studio does not have is declined as an error for its owner, and the run opens", async () => {
-    mockStatus.mockImplementationOnce(async (runId: string) => {
-      throw new AgentRunUnavailableError(
-        runId,
-        { sessionId: "ada", role: "user" },
-        {
-          field: "statementLanguage",
-          reason: "unknown",
-          id: "cobol",
-          named: 'the statement language "cobol"',
-          sentence: "This run was recorded in cobol.",
-        },
-      );
-    });
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "error" });
-  });
-
-  test("someone else's predecessor this Studio cannot read is declined as unavailable, as a run that is not theirs", async () => {
-    mockStatus.mockImplementationOnce(async (runId: string) => {
-      throw new AgentRunUnavailableError(
-        runId,
-        { sessionId: "bob", role: "user" },
-        {
-          field: "verifier",
-          reason: "unknown",
-          id: "agent-x.1",
-          named: 'the goal rule "agent-x.1"',
-          sentence: "This run is judged by agent-x.1.",
-        },
-      );
-    });
-
-    const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
-  });
-
-  test("with the operator switch off, previousRunId is ignored and the run says so", async () => {
-    const before = mockStatus.mock.calls.length;
-    process.env.LIBREDB_AGENT_THREAD_CONTEXT = "false";
-    runs.set("arun_1", fakeRun({ status: "succeeded" }));
-
-    try {
-      const res = await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_1" }));
-
-      expect(res.status).toBe(202);
-      expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ steps: [], text: "", declined: "disabled" });
-      // Measured as a DELTA rather than as "never called": these mocks accumulate
-      // across the file, so `not.toHaveBeenCalled()` would be a claim about the
-      // whole suite. Nothing was looked up here — the switch decides before the
-      // ledger is touched.
-      expect(mockStatus.mock.calls.length).toBe(before);
-    } finally {
-      delete process.env.LIBREDB_AGENT_THREAD_CONTEXT;
-    }
-  });
 
   /*
     A model that cannot call tools is refused BEFORE a run exists, which is the whole
@@ -733,18 +357,21 @@ describe("POST /api/agent/runs", () => {
   /*
     A configuration the model refuses (an `LLM_MODEL_EFFORT` the model does not take) is not
     a capability verdict: the gate throws the configuration error, and the route answers it
-    the way every route answers one, so the rail shows the sentence and offers no other mode.
+    the way every route answers one, so the panel shows the sentence and offers no other permission.
   */
-  test.each(["agent", "planning"])(
+  test.each([
+    ["read-data", "agent"],
+    ["suggest-only", "planning"],
+  ])(
     "a reasoning effort the model refuses is answered as a configuration error before a %s run opens",
-    async (mode) => {
+    async (permission, mode) => {
       const message =
         'LLM_MODEL_EFFORT "none" was refused for the model "gpt-6.1-sol" (openai). Change LLM_MODEL_EFFORT or unset it.';
       mockAdmitAgentModel.mockImplementation(async () => {
         throw new LLMConfigError(message, "openai", "effort_refused");
       });
 
-      const res = await POST(startRequest({ ...VALID_BODY, mode }));
+      const res = await POST(startRequest({ ...VALID_BODY, permission }));
       const body = await parseResponseJSON<{ error: string; code: string; missing?: unknown }>(res);
 
       // Planning is asked too, since it sends the same effort. This pins the route's half only: the
@@ -761,7 +388,7 @@ describe("POST /api/agent/runs", () => {
 
   /*
     What the probe WATCHED fail travels too, because `missing` alone cannot answer the
-    question the rail asks of it. An endpoint that refused the tool request establishes
+    question the panel asks of it. An endpoint that refused the tool request establishes
     nothing about streaming; one that answered a streamed request with a buffered body
     establishes that it does not stream, and a toolless run over the same endpoint would
     produce silence. Both arrive here as `missing: [… "streaming"]`, so the browser
@@ -802,7 +429,7 @@ describe("POST /api/agent/runs", () => {
     What the tests below pin is the pair, because either half alone is wrong: the
     statement-sending workflows are refused, and `operations` still opens on the SAME
     connection. A blanket refusal would withhold a workflow over a claim that is not
-    true of it (#411), which is exactly why the rail's amber card does not gate Start.
+    true of it (#411).
   */
   // No legacy engine lacks a read-only statement path since Snowflake, the last, moved into its provider package, so the
   // pair below holds on a crafted record only for the operations half (backlog PP392).
@@ -819,13 +446,13 @@ describe("POST /api/agent/runs", () => {
     const res = await withCatalogInPlaceOf(
       fileCatalog,
       craftedCatalog({ postgres: { agentReadings: [] } }, {}, fileCatalog()),
-      () => POST(startRequest({ ...VALID_BODY, workflowType: "operations" })),
+      () => POST(startRequest({ ...VALID_BODY, permission: "server-activity" })),
     );
     const body = await parseResponseJSON<{ error: string; refused?: string }>(res);
 
     expect(res.status).toBe(400);
     expect(body.error).toBe(
-      "Agent mode takes no operational reading on this engine: it offers agent mode none of the session, slow-query, table, index, storage or health readings, so the operations workflow's reading tool could only refuse. Plan mode drafts here.",
+      'The agent takes no operational reading on this engine: it is offered none of the session, slow-query, table, index, storage or health readings, so there is no server activity for it to read. Use "Can read data" or "Only suggests queries" here.',
     );
     expect(body.refused).toBe("engine-unsupported");
     expect(mockStart).not.toHaveBeenCalled();
@@ -848,25 +475,17 @@ describe("POST /api/agent/runs", () => {
     const res = await withCatalogInPlaceOf(
       fileCatalog,
       craftedCatalog({ postgres: { readRootsRequired: true } }, {}, fileCatalog()),
-      () => POST(startRequest({ ...VALID_BODY, workflowType: "investigation" })),
+      () => POST(startRequest(VALID_BODY)),
     );
     const body = await parseResponseJSON<{ error: string; refused?: string }>(res);
 
     expect(res.status).toBe(400);
     expect(body.error).toBe(
-      "This connection declares no read roots: agent mode reads its engine only beneath read roots an operator declares on its seed entry (agentReadRoots). Nothing was sent.",
+      "This connection declares no read roots: the agent reads its engine only beneath read roots an operator declares on its seed entry (agentReadRoots). Nothing was sent.",
     );
     expect(body.refused).toBe("read-roots-required");
     expect(mockStart).not.toHaveBeenCalled();
     expect(mockAdmitAgentModel).not.toHaveBeenCalled();
-  });
-
-  test("the refusal is the registry's engine-neutral sentence: the shared route imports nothing of a provider", () => {
-    const source = readFileSync(
-      join(import.meta.dir, "..", "..", "..", "src", "app", "api", "agent", "runs", "route.ts"),
-      "utf8",
-    );
-    expect(source.includes("@/lib/db/providers/")).toBe(false);
   });
 
   test("plan mode opens on a connection without read roots where the engine record requires them, and roots open the investigation", async () => {
@@ -877,29 +496,29 @@ describe("POST /api/agent/runs", () => {
       craftedCatalog({ postgres: { readRootsRequired: true, agentReadings: [] } }, {}, fileCatalog()),
       async () => {
         mockResolveConnection.mockResolvedValueOnce(rootless);
-        expect((await POST(startRequest({ ...VALID_BODY, mode: "planning" }))).status).toBe(202);
+        expect((await POST(startRequest({ ...VALID_BODY, permission: "suggest-only" }))).status).toBe(202);
         // The operations workflow is not opened here at all: the record offers agent mode no curated reading, roots or not.
         mockResolveConnection.mockResolvedValueOnce(rootless);
-        expect((await POST(startRequest({ ...VALID_BODY, workflowType: "operations" }))).status).toBe(400);
+        expect((await POST(startRequest({ ...VALID_BODY, permission: "server-activity" }))).status).toBe(400);
         mockResolveConnection.mockResolvedValueOnce({
           ...rootless,
           agentReadRoots: [`root-${crypto.randomUUID()}`],
         } as never);
-        expect((await POST(startRequest({ ...VALID_BODY, workflowType: "investigation" }))).status).toBe(202);
+        expect((await POST(startRequest(VALID_BODY))).status).toBe(202);
       },
     );
     expect(mockStart).toHaveBeenCalledTimes(2);
   });
 
-  test("a Postgres run is opened with its engine and no statement language or verifier, which absence reads as", async () => {
-    for (const mode of ["agent", "planning"]) {
+  test("a Postgres run is opened with its engine and no statement language, which absence reads as, and an agent run with its rule", async () => {
+    for (const permission of ["read-data", "suggest-only"]) {
       mockStart.mockClear();
-      const res = await POST(startRequest({ ...VALID_BODY, mode, workflowType: "query-optimization" }));
-      expect(res.status, mode).toBe(202);
+      const res = await POST(startRequest({ ...VALID_BODY, permission }));
+      expect(res.status, permission).toBe(202);
       const input = mockStart.mock.calls[0]?.[0] as Record<string, unknown>;
-      expect(Object.hasOwn(input, "statementLanguage"), mode).toBe(false);
-      expect(Object.hasOwn(input, "verifier"), mode).toBe(false);
-      expect(input.engine, mode).toBe("postgres");
+      expect(Object.hasOwn(input, "statementLanguage"), permission).toBe(false);
+      expect(input.verifier, permission).toBe(permission === "read-data" ? "agent-investigation.2" : undefined);
+      expect(input.engine, permission).toBe("postgres");
     }
   });
 
@@ -912,7 +531,7 @@ describe("POST /api/agent/runs", () => {
     const statementLanguage = "acmeread" as AgentDeclaredLanguageId;
     mockWorkflowAvailability.mockImplementationOnce(() => ({ open: true, statementLanguage, variant }));
 
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "investigation" }));
+    const res = await POST(startRequest(VALID_BODY));
 
     expect(res.status).toBe(202);
     expect(mockStart.mock.calls[0]?.[0]).toMatchObject({
@@ -921,51 +540,12 @@ describe("POST /api/agent/runs", () => {
     });
   });
 
-  test("a Postgres data-analysis run with auto-execute still opens", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "data-analysis", autoExecute: true }));
-
-    expect(res.status).toBe(202);
-    expect(mockStart).toHaveBeenCalledTimes(1);
-  });
-
-  test("auto-execute is refused on a data-analysis run whose engine's variant cannot auto-execute, before a run is opened", async () => {
-    // MongoDB's package states its own statement language with a data-analysis variant, whose answer is never run in
-    // the editor, so the engine's variant refuses the hand-over the workflow itself would allow.
-    const mongodb = () => servingCommittedPackages("provider-mongodb");
-    mockResolveConnection.mockResolvedValueOnce({ id: "seed:docs", name: "Docs", type: "mongodb", database: "docs" });
-
-    const { status, body, variant } = await withCatalogInPlaceOf(fileCatalog, mongodb(), async () => {
-      const res = await POST(
-        startRequest({ ...VALID_BODY, connectionId: "seed:docs", workflowType: "data-analysis", autoExecute: true }),
-      );
-      const availability = realManifest.workflowAvailability(
-        "agent",
-        "data-analysis",
-        servedEngineRecord("mongodb"),
-        servedAvailabilityTables(),
-      );
-      return {
-        status: res.status,
-        body: await parseResponseJSON<{ error: string }>(res),
-        variant: availability.open ? availability.variant : undefined,
-      };
-    });
-
-    // Vacuity: the workflow opens on the engine, and only its variant refuses the setting.
-    expect(variant?.canAutoExecute).toBe(false);
-    expect(status).toBe(400);
-    expect(body.error).toBe(
-      "autoExecute is not offered for this workflow on this engine: its answer is never run in the editor.",
-    );
-    expect(mockStart).not.toHaveBeenCalled();
-  });
-
   test.each(["no-variant", "requirement-unmet"] as const)(
     "a %s refusal answers its own sentence under the engine marker, before a run or a model call",
     async (cause) => {
       mockWorkflowAvailability.mockImplementationOnce(() => ({ open: false, cause, sentence: `refused: ${cause}` }));
 
-      const res = await POST(startRequest({ ...VALID_BODY, workflowType: "investigation" }));
+      const res = await POST(startRequest(VALID_BODY));
       const body = await parseResponseJSON<{ error: string; refused?: string }>(res);
 
       expect(res.status).toBe(400);
@@ -985,7 +565,7 @@ describe("POST /api/agent/runs", () => {
   test("a statement-sending run on an engine the review record does not list is refused by name before a run, a provider or a model probe exists", async () => {
     mockWorkflowAvailability.mockReturnValueOnce({ open: false, cause: "not-reviewed" });
 
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "investigation" }));
+    const res = await POST(startRequest(VALID_BODY));
     const body = await parseResponseJSON<{ error: string; refused?: string }>(res);
 
     expect(res.status).toBe(400);
@@ -996,13 +576,13 @@ describe("POST /api/agent/runs", () => {
     expect(mockAdmitAgentModel).not.toHaveBeenCalled();
   });
 
-  test("an engine that HAS a read-only statement path opens every workflow", async () => {
+  test("an engine that HAS a read-only statement path opens every permission", async () => {
     // The negative control: without it the refusal above could be refusing everything.
-    for (const workflowType of ["investigation", "operations", "data-analysis"]) {
+    for (const permission of ["read-data", "suggest-only", "server-activity"]) {
       mockStart.mockClear();
-      const res = await POST(startRequest({ ...VALID_BODY, workflowType }));
-      expect(res.status, workflowType).toBe(202);
-      expect(mockStart, workflowType).toHaveBeenCalledTimes(1);
+      const res = await POST(startRequest({ ...VALID_BODY, permission }));
+      expect(res.status, permission).toBe(202);
+      expect(mockStart, permission).toHaveBeenCalledTimes(1);
     }
   });
 
@@ -1011,11 +591,7 @@ describe("POST /api/agent/runs", () => {
     const body = await parseResponseJSON<{
       runId: string;
       status: string;
-      mode: string;
-      workflowType: string;
-      workflowSource: string;
-      workflowReading: string;
-      autoExecute: boolean;
+      permission: string;
       thread: { threadId: string; steps: unknown[]; text: string };
     }>(res);
 
@@ -1023,282 +599,25 @@ describe("POST /api/agent/runs", () => {
     expect(body).toEqual({
       runId: "arun_new",
       status: "queued",
-      mode: "agent",
-      workflowType: "investigation",
-      workflowSource: "chosen",
-      workflowReading: "unrecorded",
-      autoExecute: false,
+      permission: "read-data",
       // Echoed from the RECORD, so a run that started its own conversation reports
       // the thread of one the fold gave it rather than nothing at all.
       thread: { threadId: "arun_new", steps: [], text: "" },
     });
-    // No `workflowType` reaches the service when the body named none: the store's
-    // own default is the single place that answer is decided.
     expect(mockStart).toHaveBeenCalledWith({
       mode: "agent",
+      permission: "read-data",
+      workflowType: "investigation",
       actor: { sessionId: "ada", role: "user" },
       connectionId: "seed:sales",
       engine: "postgres",
+      verifier: "agent-investigation.2",
       // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
+      // presence here and by value in tests/api/agent/ask-in-conversation.test.ts.
       connectionIdentity: expect.any(String),
       objective: "why is checkout slow",
     });
   });
-
-  test("a named workflow type is persisted, and the response echoes what was PERSISTED", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "query-optimization" }));
-    const body = await parseResponseJSON<{ workflowType: string }>(res);
-
-    expect(res.status).toBe(202);
-    expect(body.workflowType).toBe("query-optimization");
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      workflowType: "query-optimization",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("every workflow type this server serves is accepted", async () => {
-    for (const workflowType of [
-      "investigation",
-      "query-optimization",
-      "database-assessment",
-      "operations",
-      "data-analysis",
-    ]) {
-      const res = await POST(startRequest({ ...VALID_BODY, workflowType }));
-      expect(res.status, workflowType).toBe(202);
-    }
-  });
-
-  test("auto-execute is persisted when asked for, and the response echoes what was PERSISTED", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "data-analysis", autoExecute: true }));
-    const body = await parseResponseJSON<{ autoExecute: boolean }>(res);
-
-    expect(res.status).toBe(202);
-    expect(body.autoExecute).toBe(true);
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      workflowType: "data-analysis",
-      autoExecute: true,
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("auto-execute is refused on every workflow that cannot present an answer", async () => {
-    // The hand-over IS `present_answer`'s, and that tool is offered to `data-analysis`
-    // alone. Accepting the field elsewhere would persist a run record claiming a
-    // hand-over nothing could perform and would have the system prompt tell the model
-    // to inspect the plan of a presentation it has no tool to make — the #350/#356
-    // shape. Refused rather than normalised to `false`, because a silent downgrade is
-    // how a user comes to believe a feature ran.
-    for (const workflowType of ["investigation", "query-optimization", "database-assessment", "operations"]) {
-      const res = await POST(startRequest({ ...VALID_BODY, workflowType, autoExecute: true }));
-      expect(res.status, workflowType).toBe(400);
-      const body = await parseResponseJSON<{ error: string }>(res);
-      expect(body.error, workflowType).toContain("data-analysis");
-    }
-    // Absent workflow means an investigation, which is one of the four above — so the
-    // default must be refused too rather than slipping past the named cases.
-    expect((await POST(startRequest({ ...VALID_BODY, autoExecute: true }))).status).toBe(400);
-  });
-
-  test("auto-execute is refused in planning mode, which is offered no tools at all", async () => {
-    const res = await POST(
-      startRequest({ ...VALID_BODY, mode: "planning", workflowType: "data-analysis", autoExecute: true }),
-    );
-
-    expect(res.status).toBe(400);
-    expect((await parseResponseJSON<{ error: string }>(res)).error).toContain("agent mode");
-  });
-
-  test("auto-execute false is accepted anywhere, because it asks for nothing", async () => {
-    // Only `true` claims a hand-over. An explicit `false` is a client saying the
-    // setting is off, which every workflow can honour.
-    for (const workflowType of ["investigation", "operations", "data-analysis"]) {
-      const res = await POST(startRequest({ ...VALID_BODY, workflowType, autoExecute: false }));
-      expect(res.status, workflowType).toBe(202);
-    }
-  });
-
-  test("a body that names no auto-execute reaches the service without the field at all", async () => {
-    // The store's own default is the single place the answer is decided, exactly as
-    // for `workflowType`: two defaults are two things to keep equal.
-    await POST(startRequest(VALID_BODY));
-
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test.each([["yes"], [1], [null], [{}]])("an auto-execute of %p is refused rather than defaulted", async (value) => {
-    // Not coerced: a caller whose serialiser turned a tick into "yes" has asked for
-    // something this route will not guess at, and guessing WRONG here gives away the
-    // editor's time limit on a statement nobody agreed to.
-    const res = await POST(startRequest({ ...VALID_BODY, autoExecute: value }));
-
-    expect(res.status).toBe(400);
-    expect(mockStart).not.toHaveBeenCalled();
-  });
-
-  test("an unknown workflow type is refused rather than defaulted", async () => {
-    // Silently running a different workflow is how a user reads a report about work
-    // nobody asked for.
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: "schema-migration" }));
-
-    expect(res.status).toBe(400);
-    expect(mockStart).not.toHaveBeenCalled();
-  });
-
-  test("a non-string workflow type is refused", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, workflowType: 7 }));
-
-    expect(res.status).toBe(400);
-    expect(mockStart).not.toHaveBeenCalled();
-  });
-
-  test("a body that names no workflow source reaches the service without the field at all", async () => {
-    // Same reason as `workflowType` and `autoExecute`: the store's default is the one
-    // place "nobody said" becomes an answer, and a request written before the field
-    // existed must still reach the store as exactly that request.
-    const res = await POST(startRequest(VALID_BODY));
-    const body = await parseResponseJSON<{ workflowSource: string }>(res);
-
-    expect(body.workflowSource).toBe("chosen");
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("an inferred workflow source is persisted, and the response echoes what was PERSISTED", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, workflowSource: "inferred" }));
-    const body = await parseResponseJSON<{ workflowSource: string }>(res);
-
-    expect(res.status).toBe(202);
-    expect(body.workflowSource).toBe("inferred");
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      workflowSource: "inferred",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("both workflow sources this server records are accepted", async () => {
-    for (const workflowSource of ["inferred", "chosen"]) {
-      const res = await POST(startRequest({ ...VALID_BODY, workflowSource }));
-      expect(res.status, workflowSource).toBe(202);
-    }
-  });
-
-  test.each([["guessed"], [7], [null], [{}]])(
-    "a workflow source of %p is refused rather than defaulted",
-    async (value) => {
-      // The field is the record of how the run's workflow was decided, and the rail
-      // reads it back to decide whether to offer "change". A value this server does
-      // not record, quietly folded to `"chosen"`, would have the surface tell the user
-      // they picked a workflow they never saw.
-      const res = await POST(startRequest({ ...VALID_BODY, workflowSource: value }));
-
-      expect(res.status).toBe(400);
-      expect(mockStart).not.toHaveBeenCalled();
-    },
-  );
-
-  test("a body that names no workflow reading reaches the service without the field at all", async () => {
-    // The third field to follow this rule, and for the third time the same reason: the
-    // store's default is the one place "nobody said" becomes an answer.
-    const res = await POST(startRequest(VALID_BODY));
-    const body = await parseResponseJSON<{ workflowReading: string }>(res);
-
-    expect(body.workflowReading).toBe("unrecorded");
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("a failed reading is persisted as one, and the response echoes what was PERSISTED", async () => {
-    const res = await POST(
-      startRequest({ ...VALID_BODY, workflowSource: "inferred", workflowReading: "unclassified" }),
-    );
-    const body = await parseResponseJSON<{ workflowReading: string }>(res);
-
-    expect(res.status).toBe(202);
-    // The point of persisting it: a rail that reloads reads THIS back, and a fallback
-    // read back as a verdict is the one thing the "opened as" sentence may not do.
-    expect(body.workflowReading).toBe("unclassified");
-    expect(mockStart).toHaveBeenCalledWith({
-      mode: "agent",
-      workflowSource: "inferred",
-      workflowReading: "unclassified",
-      actor: { sessionId: "ada", role: "user" },
-      connectionId: "seed:sales",
-      engine: "postgres",
-      // The database behind that record, fingerprinted by the route (B68). Asserted as a
-      // presence here and by value in the re-pointing test below.
-      connectionIdentity: expect.any(String),
-      objective: "why is checkout slow",
-    });
-  });
-
-  test("all three workflow readings this server records are accepted", async () => {
-    for (const workflowReading of ["classified", "unclassified", "unrecorded"]) {
-      const res = await POST(startRequest({ ...VALID_BODY, workflowReading }));
-      expect(res.status, workflowReading).toBe(202);
-    }
-  });
-
-  test.each([["read"], [7], [null], [{}]])(
-    "a workflow reading of %p is refused rather than defaulted",
-    async (value) => {
-      // Same rule as the source above: this field decides which of three sentences the
-      // surface says about the run, so an unrecognised value folded into one of them
-      // would have the UI report an outcome nobody recorded.
-      const res = await POST(startRequest({ ...VALID_BODY, workflowReading: value }));
-
-      expect(res.status).toBe(400);
-      expect(mockStart).not.toHaveBeenCalled();
-    },
-  );
 
   test("the run is driven without the caller waiting for it", async () => {
     await POST(startRequest(VALID_BODY));
@@ -1367,15 +686,8 @@ describe("POST /api/agent/runs", () => {
     }
   });
 
-  test("an unknown mode is refused", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, mode: "autonomous" }));
-
-    expect(res.status).toBe(400);
-    expect(mockStart).not.toHaveBeenCalled();
-  });
-
-  test("planning mode is accepted", async () => {
-    const res = await POST(startRequest({ ...VALID_BODY, mode: "planning" }));
+  test("the permission that only suggests is accepted", async () => {
+    const res = await POST(startRequest({ ...VALID_BODY, permission: "suggest-only" }));
 
     expect(res.status).toBe(202);
   });
@@ -1398,7 +710,7 @@ describe("POST /api/agent/runs", () => {
     // rebuilt by the process that resumes the run.
     const res = await POST(
       startRequest({
-        mode: "agent",
+        permission: "read-data",
         objective: "why is checkout slow",
         connection: { id: "local-1", type: "postgres" },
       }),
@@ -1410,7 +722,7 @@ describe("POST /api/agent/runs", () => {
   });
 
   test("a missing connectionId is refused", async () => {
-    const res = await POST(startRequest({ mode: "agent", objective: "why is checkout slow" }));
+    const res = await POST(startRequest({ permission: "read-data", objective: "why is checkout slow" }));
 
     expect(res.status).toBe(400);
     expect(mockStart).not.toHaveBeenCalled();
@@ -1438,7 +750,7 @@ describe("POST /api/agent/runs", () => {
   });
 });
 
-describe("agent runs of two subjects that share one display name", () => {
+describe("control 1.14: agent runs of two subjects that share one display name", () => {
   const FIRST = { role: "user", username: "chef", idpSubject: "s-1", idpIssuer: "https://idp.example.test" };
   const SECOND = { ...FIRST, idpSubject: "s-2" };
 
@@ -1467,14 +779,6 @@ describe("agent runs of two subjects that share one display name", () => {
     expect(mockStart.mock.calls.at(-1)?.[0]).toMatchObject({ actor: { role: "user", username: "chef" } });
   });
 
-  test("the other subject's run is no conversation to continue", async () => {
-    await startedByFirst();
-    mockGetSession.mockResolvedValue(SECOND);
-
-    expect((await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_first" }))).status).toBe(202);
-    expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
-  });
-
   test("the other subject is not told of a run this build cannot read", async () => {
     await startedByFirst();
     const { actor } = runs.get("arun_first") as FakeRun;
@@ -1484,8 +788,6 @@ describe("agent runs of two subjects that share one display name", () => {
     });
     try {
       mockGetSession.mockResolvedValue(SECOND);
-      expect((await POST(startRequest({ ...VALID_BODY, previousRunId: "arun_first" }))).status).toBe(202);
-      expect(mockStart.mock.calls.at(-1)?.[0].thread).toMatchObject({ declined: "unavailable" });
       expect((await GET(createMockRequest("/api/agent/runs/arun_first"), params("arun_first"))).status).toBe(404);
 
       mockGetSession.mockResolvedValue(FIRST);
@@ -1514,6 +816,51 @@ describe("GET /api/agent/runs/[runId]", () => {
     expect(res.status).toBe(200);
     expect(body.record.runId).toBe("arun_1");
     expect(body.cancellationRequested).toBe(false);
+  });
+
+  test("sends a capture as the stream does, with its objects counted and not listed", async () => {
+    const started = { kind: "run-started", atMs: 1, mode: "agent" };
+    const objects = [{ name: "orders", columns: [], indexes: [] }];
+    const snapshot = { connectionId: "seed:sales", fingerprint: "ctx_1", capturedAtMs: 2, objects };
+    const capture = { kind: "context-captured", atMs: 2, fingerprint: "ctx_1", tableCount: 1, snapshot };
+    runs.set("arun_1", fakeRun({ events: [started, capture] }));
+
+    const res = await GET(createMockRequest("/api/agent/runs/arun_1"), params("arun_1"));
+    const body = await parseResponseJSON<{ record: FakeRun; cancellationRequested: boolean }>(res);
+
+    expect(body).toEqual({
+      record: fakeRun({ events: [started, { ...capture, snapshot: { ...snapshot, objects: [], objectCount: 1 } }] }),
+      cancellationRequested: false,
+    });
+  });
+
+  test("sends a capture with its objects packed as the one that lists them, on this route and on the stream", async () => {
+    const snapshot = {
+      objects: [{ name: "orders", columns: [], indexes: [] }],
+      connectionId: "seed:sales",
+      fingerprint: "ctx_1",
+      capturedAtMs: 2,
+    };
+    const capture = { kind: "context-captured", atMs: 2, fingerprint: "ctx_1", tableCount: 1 };
+    const sent = async (event: Record<string, unknown>) => {
+      runs.set("arun_1", fakeRun({ events: [event] }));
+      const report = await GET(createMockRequest("/api/agent/runs/arun_1"), params("arun_1"));
+      mockStream.mockResolvedValueOnce(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue({ kind: "event", event });
+            controller.close();
+          },
+        }),
+      );
+      const stream = await STREAM(createMockRequest("/api/agent/runs/arun_1/stream"), params("arun_1"));
+      return [await report.text(), await stream.text()];
+    };
+
+    const packed = await sent({ ...capture, packedSnapshot: await packSnapshot(snapshot) });
+
+    expect(packed).toEqual(await sent({ ...capture, snapshot }));
+    for (const text of packed) expect(text).toContain('"objects":[],');
   });
 
   test("another session cannot read the run, and is not told it exists", async () => {
@@ -1770,6 +1117,53 @@ describe("GET /api/agent/runs/[runId]/stream", () => {
     expect(await res.text()).toBe('{"kind":"event","event":{"kind":"run-started","atMs":1,"mode":"agent"}}\n');
   });
 
+  test("sends a capture with an empty object list and the number of its objects, and every other member as recorded", async () => {
+    const capture = {
+      kind: "context-captured",
+      atMs: 2,
+      fingerprint: "ctx_1",
+      tableCount: 2,
+      charged: { statements: 3, elapsedMs: 9 },
+      snapshot: {
+        connectionId: "seed:orders",
+        fingerprint: "ctx_1",
+        capturedAtMs: 2,
+        kinds: [{ id: "table", role: "relation", label: "Table", labelPlural: "Tables" }],
+        unreadCatalogParts: [{ part: "indexes", reason: "refused" }],
+        objects: [
+          { name: "orders", columns: [], indexes: [] },
+          { name: "customers", columns: [], indexes: [] },
+        ],
+      },
+    };
+    const bare = { kind: "context-captured", atMs: 3, fingerprint: "ctx_2", tableCount: 1 };
+    const opened = { kind: "run-opened", atMs: 1, runId: "arun_1", mode: "agent" };
+    mockStream.mockResolvedValueOnce(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(opened);
+          controller.enqueue({ kind: "event", event: capture });
+          controller.enqueue({ kind: "event", event: bare });
+          controller.close();
+        },
+      }),
+    );
+
+    const res = await STREAM(createMockRequest("/api/agent/runs/arun_1/stream"), params("arun_1"));
+
+    const lines = (await res.text())
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    const { objects, ...rest } = capture.snapshot;
+    expect(lines).toEqual([
+      opened,
+      // The list stays, empty: a page of an earlier release, still open, reads its length.
+      { kind: "event", event: { ...capture, snapshot: { ...rest, objects: [], objectCount: objects.length } } },
+      { kind: "event", event: bare },
+    ]);
+  });
+
   test("another session cannot follow the run", async () => {
     mockGetSession.mockResolvedValue({ role: "user", username: "grace" });
 
@@ -1789,9 +1183,8 @@ describe("GET /api/agent/runs/[runId]/stream", () => {
   record (tests/helpers/agent-package-catalog.ts): plan mode opens on it, and every refusal names the engine by its
   record's display name before the capability gate and before a run is opened.
 */
-describe("POST /api/agent/runs on a provider package's engine", () => {
+describe("control 3.42: POST /api/agent/runs on a provider package's engine", () => {
   const { BARE, REQUESTING, EXECUTING } = AGENT_PACKAGE_ENGINES;
-  const STATEMENT_WORKFLOWS = ["investigation", "query-optimization", "database-assessment", "data-analysis"] as const;
 
   /** The status and body of a start on a connection of `type`, and the served executing engines, with the package catalog installed. */
   async function startOn(type: string, body: Record<string, unknown>) {
@@ -1808,7 +1201,7 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
   }
 
   test("a run on a package engine with no register row plans, and its execution is refused as not reviewed, by name", async () => {
-    const planned = await startOn(REQUESTING, { mode: "planning", workflowType: "investigation" });
+    const planned = await startOn(REQUESTING, { permission: "suggest-only" });
     expect(planned.status).toBe(202);
     const persisted = mockStart.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
     expect(persisted?.engine).toBe(REQUESTING);
@@ -1817,17 +1210,17 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
 
     mockStart.mockClear();
     mockAdmitAgentModel.mockClear();
-    const refused = await startOn(REQUESTING, { workflowType: "investigation" });
+    const refused = await startOn(REQUESTING, { permission: "read-data" });
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({
       error: realManifest.notReviewedSentence(refused.displayName, false),
       refused: "engine-unsupported",
     });
-    const operations = await startOn(REQUESTING, { workflowType: "operations" });
+    const operations = await startOn(REQUESTING, { permission: "server-activity" });
     expect(operations.status).toBe(400);
     expect(operations.body).toEqual({
       error:
-        "Agent mode takes no operational reading on this engine: it offers agent mode none of the session, slow-query, table, index, storage or health readings, so the operations workflow's reading tool could only refuse. Plan mode drafts here.",
+        'The agent takes no operational reading on this engine: it is offered none of the session, slow-query, table, index, storage or health readings, so there is no server activity for it to read. Use "Only suggests queries" here.',
       refused: "engine-unsupported",
     });
     expect(mockAdmitAgentModel).not.toHaveBeenCalled();
@@ -1840,15 +1233,12 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
     // Vacuity: the row grants the language and agent execution and reviews no grammar.
     expect(record.grants).toMatchObject({ statementLanguage: "sql", agentExecution: true, reviewedGrammar: false });
     expect(record.offers.readOnlyStatements).toBe(false);
-    for (const workflowType of STATEMENT_WORKFLOWS) {
-      // oxlint-disable-next-line no-await-in-loop -- one start at a time, each reading the mocks the one before left.
-      const refused = await startOn(EXECUTING, { workflowType });
-      expect(refused.status, workflowType).toBe(400);
-      expect(refused.body, workflowType).toEqual({
-        error: realManifest.noStatementSessionSentence(record.displayName, false),
-        refused: "engine-unsupported",
-      });
-    }
+    const refused = await startOn(EXECUTING, { permission: "read-data" });
+    expect(refused.status).toBe(400);
+    expect(refused.body).toEqual({
+      error: realManifest.noStatementSessionSentence(record.displayName),
+      refused: "engine-unsupported",
+    });
     expect(mockAdmitAgentModel).not.toHaveBeenCalled();
     expect(mockStart).not.toHaveBeenCalled();
     expect(mockDriveAgentRun).not.toHaveBeenCalled();
@@ -1856,7 +1246,7 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
 
   test("a catalog on a package engine's connection is refused as on a connection that names its own database, with no provider declaration read", async () => {
     mockForCatalog.mockClear();
-    const refused = await startOn(BARE, { mode: "planning", catalog: "shop" });
+    const refused = await startOn(BARE, { permission: "suggest-only", catalog: "shop" });
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({
       error: "catalog names a database only on a connection that reaches a whole server, and this one names its own",
@@ -1867,17 +1257,17 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
   });
 
   test("a package engine that requests no statement language is refused with the no-adapter sentence naming it, and names the operations workflow only where it opens", async () => {
-    const refused = await startOn(BARE, { workflowType: "investigation" });
+    const refused = await startOn(BARE, { permission: "read-data" });
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({
       error: noAdapterSentence(refused.displayName, false, refused.executing),
       refused: "engine-unsupported",
     });
-    expect(refused.body.error).toContain(`On ${refused.displayName} a run whose workflow sends a statement is refused`);
-    expect(refused.body.error).not.toContain("operations workflow");
-    // An engine with no language that offers a reading opens the operations workflow, and its refusal names it.
+    expect(refused.body.error).toContain(`On ${refused.displayName} a question that reads data is refused`);
+    expect(refused.body.error).not.toContain("Reads server activity");
+    // An engine with no language that offers a reading opens the operations workflow, and its refusal names it by its permission.
     expect(noAdapterSentence("Acme Store", true, servedExecutingNames())).toContain(
-      "The operations workflow still runs here",
+      '"Reads server activity" still works here',
     );
     expect(mockAdmitAgentModel).not.toHaveBeenCalled();
     expect(mockStart).not.toHaveBeenCalled();
@@ -1885,9 +1275,9 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
 
   /**
    * The status, body and persisted run of a start on the language's engine, with its catalog built of `options`
-   * installed, and the availability the start route reads of `body`'s workflow in agent mode under that catalog.
+   * installed, and the availability the start route reads of its permission's workflow in agent mode under that catalog.
    */
-  const startSpoken = (body: Record<string, unknown>, options: AgentPackageLanguageOptions = {}) =>
+  const startSpoken = (body: { readonly permission: AgentPermission }, options: AgentPackageLanguageOptions = {}) =>
     withCatalogInPlaceOf(fileCatalog, agentPackageLanguageCatalog(options), async () => {
       mockStart.mockClear();
       mockResolveConnection.mockResolvedValueOnce({ id: "seed:acme", name: "Acme", type: AGENT_PACKAGE_LANGUAGE });
@@ -1901,7 +1291,7 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
         record,
         availability: realManifest.workflowAvailability(
           "agent",
-          body.workflowType as AgentRunWorkflowType,
+          AGENT_PERMISSIONS[body.permission].workflowType,
           record,
           servedAvailabilityTables(),
         ),
@@ -1909,50 +1299,46 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
     });
 
   test("a run on a package engine granted its own declared language plans in that language, opens its operations workflow, and its statement workflows are refused by name where its package takes no read-only execute", async () => {
-    const planned = await startSpoken({ mode: "planning", workflowType: "investigation" });
+    const planned = await startSpoken({ permission: "suggest-only" });
     expect(planned.status).toBe(202);
     expect(planned.persisted?.engine).toBe(AGENT_PACKAGE_LANGUAGE);
     expect(planned.persisted?.statementLanguage).toBe("acmeread");
     expect(planned.persisted?.verifier).toBeUndefined();
 
-    const refused = await startSpoken({ workflowType: "investigation" });
+    const refused = await startSpoken({ permission: "read-data" });
     expect(refused.status).toBe(400);
     expect(refused.body).toEqual({
-      error: realManifest.noStatementSessionSentence(refused.displayName, true),
+      error: realManifest.noStatementSessionSentence(refused.displayName),
       refused: "engine-unsupported",
     });
     expect(refused.persisted).toBeUndefined();
 
     // The operations workflow sends no statement: it opens where the row grants a reading, in the engine's language.
-    const operations = await startSpoken({ workflowType: "operations" });
+    const operations = await startSpoken({ permission: "server-activity" });
     expect(operations.status).toBe(202);
     expect(operations.persisted?.engine).toBe(AGENT_PACKAGE_LANGUAGE);
     expect(operations.persisted?.statementLanguage).toBe("acmeread");
-    expect(operations.persisted).not.toHaveProperty("verifier");
+    expect(operations.persisted?.verifier).toBe("agent-operations.2");
   });
 
   test("a run on a package engine granted its own declared language opens its investigation in agent mode where its package honours readOnly, persisting the language", async () => {
-    const opened = await startSpoken({ workflowType: "investigation" }, { honours: ["readOnly"] });
+    const opened = await startSpoken({ permission: "read-data" }, { honours: ["readOnly"] });
     expect(opened.record.offers.readOnlyStatements).toBe(true);
     expect(opened.status).toBe(202);
     if (!opened.availability.open) throw new Error("the investigation is closed under the catalog");
     expect(opened.persisted).toMatchObject({
-      ...realManifest.persistedRunFacts("agent", "investigation", AGENT_PACKAGE_LANGUAGE, opened.availability),
+      ...realManifest.persistedRunFacts("agent", AGENT_PACKAGE_LANGUAGE, opened.availability),
       connectionId: "seed:acme",
       mode: "agent",
       workflowType: "investigation",
     });
     expect(opened.persisted?.engine).toBe(AGENT_PACKAGE_LANGUAGE);
     expect(opened.persisted?.statementLanguage).toBe("acmeread");
-    // Its language has no variant of another statement workflow.
-    const optimizing = await startSpoken({ workflowType: "query-optimization" }, { honours: ["readOnly"] });
-    expect(optimizing.status).toBe(400);
-    expect(optimizing.persisted).toBeUndefined();
   });
 
   test("a package engine whose row's language digest is off by one byte is served no language, refused by the not-reviewed sentence", async () => {
     const options = { honours: ["readOnly"], digest: offByOneByte };
-    const refused = await startSpoken({ workflowType: "investigation" }, options);
+    const refused = await startSpoken({ permission: "read-data" }, options);
     // Vacuity: the package takes a read-only execute, its row grants agent execution, and no language is granted.
     expect(refused.record.offers.readOnlyStatements).toBe(true);
     expect(refused.record.grants).toMatchObject({ agentExecution: true, statementLanguage: null });
@@ -1963,7 +1349,7 @@ describe("POST /api/agent/runs on a provider package's engine", () => {
     });
     expect(refused.persisted).toBeUndefined();
     // Plan mode opens on it with no language.
-    const planned = await startSpoken({ mode: "planning", workflowType: "investigation" }, options);
+    const planned = await startSpoken({ permission: "suggest-only" }, options);
     expect(planned.status).toBe(202);
     expect(planned.persisted?.engine).toBe(AGENT_PACKAGE_LANGUAGE);
     expect(planned.persisted?.statementLanguage).toBeUndefined();

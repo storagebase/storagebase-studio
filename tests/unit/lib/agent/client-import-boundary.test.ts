@@ -3,14 +3,12 @@
  * the client components that read them are walked through their VALUE imports (type-only imports are erased), and no
  * file reached may be a server module or a Node builtin.
  *
- * A server module is a Node or Bun builtin, one of the agent's named server modules, the provider factory, a
- * provider's `index.ts`, or a database driver package. Small constant files under `src/lib/db/providers/` (a host
- * pattern, a limit, a route table) are deliberately NOT on that list: the posture and the rail read them today, and
- * they import nothing a browser cannot hold. What matters is that no walk ever reaches the module that opens a
- * connection.
+ * A server module is a Node or Bun builtin, one of the agent's named server modules, the provider factory, or a
+ * database driver package. What matters is that no walk ever reaches the module that opens a connection.
  *
- * The scanner mirrors `tests/unit/agent-package-boundary.test.ts`: double-quoted specifiers only (`biome.json` sets
- * `quoteStyle: "double"`), comments stripped first, and a statement with a leading `type` keyword treated as erased.
+ * The scanner mirrors `tests/unit/agent-package-boundary.test.ts`: double-quoted specifiers only (the formatter
+ * writes double quotes, bun fmt's default, held by `bun run format`), comments stripped first, and a statement with a
+ * leading `type` keyword treated as erased.
  * It also treats `import { type A, type B } from "x"` as erased, since every name in that list is a type.
  */
 import { describe, expect, test } from "bun:test";
@@ -22,9 +20,15 @@ const ENTRIES = [
   "src/lib/agent/agent-manifest.ts",
   "src/lib/agent/posture.ts",
   "src/lib/agent/engine-support.ts",
-  "src/components/agent/AgentRail.tsx",
-  "src/components/agent/SafetyStrip.tsx",
-  "src/components/agent/ConsentCard.tsx",
+  "src/lib/agent/statement-tables.ts",
+  "src/components/agent/AgentPanel.tsx",
+  "src/components/agent/use-agent-shell.ts",
+  "src/components/agent/fold-turn.ts",
+  "src/components/agent/AnswerText.tsx",
+  "src/components/agent/ResultCard.tsx",
+  "src/components/agent/QueryCard.tsx",
+  "src/components/agent/StepsLine.tsx",
+  "src/components/agent/Notice.tsx",
 ];
 /** The database driver packages a provider opens a connection with. */
 const DRIVERS = [
@@ -56,7 +60,6 @@ const SERVER = [
   // A package's bound request reader and the binding of it to a granted language: server code only.
   /src\/lib\/provider-host\/package-functions\.ts$/,
   /src\/lib\/db\/operations\/served-language-data\.ts$/,
-  /src\/lib\/db\/providers\/.*\/index\.tsx?$/,
   new RegExp(`^(${DRIVERS.map((name) => name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|")})(/|$)`),
 ];
 
@@ -130,6 +133,13 @@ describe("client modules reach no server module", () => {
   test.each(ENTRIES)("%s", (entry) => {
     const reached = walk(entry);
     expect(reached.filter((file) => SERVER.some((pattern) => pattern.test(file)))).toEqual([]);
+  });
+
+  test("the reader of a statement's tables reaches neither the statement guard nor zod, which the page's policy blocks", () => {
+    const reached = walk("src/lib/agent/statement-tables.ts");
+    expect(reached).not.toContain("zod");
+    expect(reached).not.toContain("src/lib/db/operations/statement-guard.ts");
+    expect(walk("src/lib/agent/plan-statement.ts")).toContain("src/lib/db/operations/statement-guard.ts");
   });
 
   test("the walker sees a server import when one is there, the control", () => {

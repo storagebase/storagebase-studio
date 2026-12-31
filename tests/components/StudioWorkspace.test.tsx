@@ -2,6 +2,8 @@ import "../setup-dom";
 
 import { mock } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { setupFramerMotionMock } from "../helpers/mock-monaco";
 import { withSqlWritingFacts } from "../helpers/package-catalog";
 import { plantedEditorEngine } from "../helpers/planted-editor-engine";
@@ -240,34 +242,45 @@ mock.module("@/components/QueryEditor", () => {
   // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   const QueryEditor = React.forwardRef((props: Record<string, unknown>, ref: unknown) => {
+    // oxlint-disable-next-line react/globals -- the stand-in records each render's props for the test to read
     capturedQueryEditorProps = props;
-    return React.createElement("div", { "data-testid": "query-editor", ref }, "QueryEditor");
+    // The editor's run target, which the toolbar's RUN reads through the ref.
+    React.useImperativeHandle(ref, () => ({ getEffectiveQuery: () => "SELECT at the caret" }));
+    return React.createElement("div", { "data-testid": "query-editor" }, "QueryEditor");
   });
   QueryEditor.displayName = "QueryEditor";
   return { QueryEditor, QueryEditorRef: {} };
 });
 
-// Mock the studio sub-components barrel (same rationale as Studio.test.tsx:
-// StudioWorkspace imports from '@/components/studio/index').
-mock.module("@/components/studio/index", () => {
+// Mock the three studio parts StudioWorkspace imports, each from its own module.
+mock.module("@/components/studio/StudioTabBar", () => {
   // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   return {
-    StudioMobileHeader: () => null,
-    StudioDesktopHeader: () => null,
     StudioTabBar: (props: Record<string, unknown>) => {
       capturedTabBarProps = props;
       return React.createElement("div", { "data-testid": "tab-bar" }, "TabBar");
     },
+  };
+});
+mock.module("@/components/studio/QueryToolbar", () => {
+  // oxlint-disable-next-line typescript/no-require-imports
+  const React = require("react");
+  return {
     QueryToolbar: (props: Record<string, unknown>) => {
       capturedQueryToolbarProps = props;
       return React.createElement("div", { "data-testid": "query-toolbar" }, "QueryToolbar");
     },
+  };
+});
+mock.module("@/components/studio/BottomPanel", () => {
+  // oxlint-disable-next-line typescript/no-require-imports
+  const React = require("react");
+  return {
     BottomPanel: (props: Record<string, unknown>) => {
       capturedBottomPanelProps = props;
       return React.createElement("div", { "data-testid": "bottom-panel" }, "BottomPanel");
     },
-    BottomPanelMode: {},
   };
 });
 
@@ -358,7 +371,7 @@ mock.module("@/components/ui/resizable", () => {
 import { describe, test, expect, afterEach, beforeEach } from "bun:test";
 import { render, cleanup, act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import React from "react";
-import type { SavedQueryInput, StudioWorkspaceProps } from "@/workspace/types";
+import type { SavedQueryInput, StudioWorkspaceProps, WorkspaceFeatures } from "@/workspace/types";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
 import type { DatabaseObject, SqlWritingInput } from "@/lib/db/types";
 import { SQL_WRITER_UNAVAILABLE_SENTENCE } from "@/lib/export/sql-export-chunks";
@@ -368,7 +381,6 @@ import type { QueryTab } from "@/lib/types";
 import type { TreeRowActionHandlers } from "@/components/object-tree";
 import { generateTableQuery } from "@/lib/query-generators";
 import { writtenRequest } from "@/lib/db/query-generators/request-template";
-import { DEFAULT_MASKING_CONFIG } from "@/lib/data-masking";
 
 const { StudioWorkspace, IMPORT_WITHOUT_CONNECTION_SENTENCE } = await import("@/workspace/StudioWorkspace");
 
@@ -423,16 +435,12 @@ function renderWorkspace(props: Partial<StudioWorkspaceProps> = {}) {
   );
 }
 
-const ALL_FEATURES_OFF = {
+const ALL_FEATURES_OFF: Required<WorkspaceFeatures> = {
   charts: false,
   codeGenerator: false,
   testDataGenerator: false,
   schemaDiagram: false,
   dataImport: false,
-  inlineEditing: false,
-  transactions: false,
-  connectionManagement: false,
-  dataMasking: false,
 };
 
 // =============================================================================
@@ -576,9 +584,53 @@ describe("StudioWorkspace", () => {
     const style = document.getElementById("studio-workspace-theme");
     expect(style).not.toBeNull();
     expect(style?.textContent).toContain("[data-studio-workspace]");
-    expect(style?.textContent).toContain("--background: #09090b");
+    expect(style?.textContent).toContain("--background: var(--studio-shadcn-background);");
     unmount();
     expect(document.getElementById("studio-workspace-theme")).toBeNull();
+  });
+
+  /**
+   * The palette lives once, in src/styles/theme.css, which the package ships and standalone Studio imports: the scoped
+   * style writes no colour of its own and reads every shadcn/ui name from a `--studio-shadcn-*` token that both theme
+   * blocks declare, so a portal outside the workspace's subtree reads the same values through the package's mapping.
+   */
+  test("the scoped theme style reads the palette from the token stylesheet and writes no colour", () => {
+    const { unmount } = renderWorkspace();
+    const text = document.getElementById("studio-workspace-theme")?.textContent ?? "";
+    unmount();
+    expect(text.match(/#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|oklch|lab)a?\(/gi)).toBeNull();
+    const read = [...text.matchAll(/--([a-z0-9-]+): var\(--studio-shadcn-([a-z0-9-]+)\);/g)];
+    expect(read.map(([, name, token]) => name === token)).not.toContain(false);
+    const theme = readFileSync(join(import.meta.dir, "..", "..", "src", "styles", "theme.css"), "utf8");
+    const declaredIn = (selector: string) => {
+      const start = theme.indexOf(`\n${selector} {`);
+      const block = theme.slice(start, theme.indexOf("\n}", start));
+      return [...block.matchAll(/--studio-shadcn-([a-z0-9-]+):/g)].map(([, token]) => token).sort();
+    };
+    // Both ways: every name the style reads has a token in each theme block, and every token is read, so the
+    // workspace never takes the host's value for a name the style lost.
+    const tokensRead = read.map(([, , token]) => token).sort();
+    expect(declaredIn(":root")).toContain("popover");
+    for (const selector of [":root", ".dark"]) expect(tokensRead).toEqual(declaredIn(selector));
+  });
+
+  /**
+   * create-next-app and shadcn/ui name the host's sans-serif face `--font-sans`; Studio's own layout names it
+   * `--font-geist-sans`. The workspace follows the first one set, then the system stack.
+   */
+  test("the scoped theme style follows the host's --font-sans first, then --font-geist-sans", () => {
+    const { unmount } = renderWorkspace();
+    const text = document.getElementById("studio-workspace-theme")?.textContent ?? "";
+    unmount();
+    expect(text).toContain("font-family: var(--font-sans, var(--font-geist-sans, ui-sans-serif, system-ui,");
+  });
+
+  /** The same for the monospace face: create-next-app and shadcn/ui name it `--font-mono`, Studio's layout `--font-geist-mono`. */
+  test("the scoped theme style follows the host's --font-mono first, then --font-geist-mono", () => {
+    const { unmount } = renderWorkspace();
+    const text = document.getElementById("studio-workspace-theme")?.textContent ?? "";
+    unmount();
+    expect(text).toContain("font-family: var(--font-mono, var(--font-geist-mono, ui-monospace, SFMono-Regular,");
   });
 
   test("does not duplicate theme style when one already exists", () => {
@@ -1034,11 +1086,12 @@ describe("StudioWorkspace", () => {
     expect(mockHandleTableClick).not.toHaveBeenCalled();
   });
 
-  // --- objectActions: the four this shell lost, restored (U22, #789) ---
+  // --- objectActions: the ones this shell lost, restored (U22, #789) ---
   //
-  // Four, not six. `DataProfiler`, `CodeGenerator` and `TestDataGenerator` stayed mounted
-  // here with nothing able to set their table once the tree replaced the flat explorer,
-  // and `handleGenerateSelect` was left with no caller in this file at all. Per-table
+  // `CodeGenerator` and `TestDataGenerator` stayed mounted here with nothing able to set
+  // their table once the tree replaced the flat explorer, and `handleGenerateSelect` was
+  // left with no caller in this file at all. Profile is not offered (#3739): the profiler
+  // reads through Studio's own routes, which a host does not serve. Per-table
   // maintenance and creating a table were NOT lost here: this shell mounts neither
   // destination and passed `onOpenMaintenance={noop}` and `onCreateTableClick={undefined}`
   // to the explorer before any of it, so adding them now would be a new surface rather
@@ -1049,7 +1102,7 @@ describe("StudioWorkspace", () => {
     return capturedSidebarProps.objectActions as Record<string, ((object: DatabaseObject) => void) | undefined>;
   }
 
-  test("the four actions this shell mounts a destination for reach it", () => {
+  test("the actions this shell mounts a destination for reach it", () => {
     const { queryByTestId } = renderWorkspace();
 
     act(() => sidebarActions().onGenerateSelect?.(usersObject));
@@ -1057,9 +1110,6 @@ describe("StudioWorkspace", () => {
 
     act(() => sidebarActions().onGenerateCount?.(usersObject));
     expect(mockHandleGenerateCount).toHaveBeenCalledWith(["app", "users"]);
-
-    act(() => sidebarActions().onProfileObject?.(usersObject));
-    expect(queryByTestId("dataprofiler")).not.toBeNull();
 
     act(() => sidebarActions().onGenerateCode?.(usersObject));
     expect(queryByTestId("codegenerator")).not.toBeNull();
@@ -1079,23 +1129,18 @@ describe("StudioWorkspace", () => {
     expect(mockRunRowAction).toHaveBeenCalledWith(usersObject, "describe", mockExecuteQuery);
   });
 
-  test("the profiler keeps masking the built-in kinds, though this shell's grid masks nothing (#1421)", () => {
-    renderWorkspace();
-
-    act(() => sidebarActions().onProfileObject?.(usersObject));
-    // The summary a host's onDescribeSchema receives held emails, passwords and tokens masked
-    // before #1421; handing the profiler the grid's no-op configuration would send them in clear.
-    expect(capturedDataProfilerProps.maskingConfig).toBe(DEFAULT_MASKING_CONFIG);
-    expect(capturedDataProfilerProps.maskingEnabled).toBe(true);
+  test("offers no profile and no AI Describe with every feature on, since a host serves neither route (#3739)", () => {
+    renderWorkspace({ features: { codeGenerator: true, testDataGenerator: true } });
+    expect(sidebarActions().onProfileObject).toBeUndefined();
+    expect(capturedDataProfilerProps).toEqual({});
+    expect(capturedBottomPanelProps.offersAiDescribe).toBe(false);
+    // The control: the generator behind the same flag IS offered.
+    expect(sidebarActions().onGenerateCode).toBeDefined();
   });
 
   test("each modal opens on the object that was CLICKED, where two containers share one label", () => {
     connAdapterOverride = { schema: [otherUsersTable, usersTable] };
     renderWorkspace();
-
-    act(() => sidebarActions().onProfileObject?.(usersObject));
-    expect(capturedDataProfilerProps.tablePath).toEqual(["app", "users"]);
-    expect(capturedDataProfilerProps.tableSchema).toBe(usersTable);
 
     act(() => sidebarActions().onGenerateCode?.(usersObject));
     expect(capturedCodeGeneratorProps.tableSchema).toBe(usersTable);
@@ -1120,9 +1165,9 @@ describe("StudioWorkspace", () => {
     renderWorkspace();
     expect(sidebarActions().onOpenMaintenance).toBeUndefined();
     expect(sidebarActions().onCreateObject).toBeUndefined();
-    // The control: the four above ARE handed over, so this is the shell's own boundary and
+    // The control: the actions above ARE handed over, so this is the shell's own boundary and
     // not an empty object.
-    expect(sidebarActions().onProfileObject).toBeDefined();
+    expect(sidebarActions().onGenerateCode).toBeDefined();
   });
 
   test("a host that turned a feature off is offered no menu item for the modal it removed", () => {
@@ -1130,7 +1175,6 @@ describe("StudioWorkspace", () => {
     // way into a modal this render does not mount.
     renderWorkspace({ features: ALL_FEATURES_OFF });
     expect(sidebarActions().onGenerateCode).toBeUndefined();
-    expect(sidebarActions().onProfileObject).toBeUndefined();
     expect(sidebarActions().onGenerateTestData).toBeUndefined();
     // Generating a statement needs no modal, so it survives every flag.
     expect(sidebarActions().onGenerateSelect).toBeDefined();
@@ -1187,13 +1231,13 @@ describe("StudioWorkspace", () => {
     expect(mockDismissConnectionRefusal).toHaveBeenCalledTimes(1);
   });
 
-  test("sidebar noop callbacks and references are wired", () => {
+  test("the sidebar selects through the adapter and gets no add, edit or delete callback (#3743)", () => {
     renderWorkspace();
     expect(capturedSidebarProps.onSelectConnection).toBe(mockSetActiveConnection);
-    // noop callbacks do not throw
-    act(() => (capturedSidebarProps.onDeleteConnection as () => void)());
-    act(() => (capturedSidebarProps.onEditConnection as () => void)());
-    act(() => (capturedSidebarProps.onAddConnection as () => void)());
+    // The connections are the host's: a callback here draws a control that does nothing.
+    expect(capturedSidebarProps.onDeleteConnection).toBeUndefined();
+    expect(capturedSidebarProps.onEditConnection).toBeUndefined();
+    expect(capturedSidebarProps.onAddConnection).toBeUndefined();
   });
 
   // Awaited because the diagram is code-split: opening it resolves a dynamic import
@@ -1208,13 +1252,12 @@ describe("StudioWorkspace", () => {
   });
 
   /*
-    The data profiler, the code generator and the test data generator had their only
-    entry point in the sidebar's flat explorer, which the object tree replaced here
-    (#789). The tree has no row menu in Phase 1, so in THIS shell nothing opens them: the
-    three tests that drove them through `capturedSidebarProps` are gone rather than
-    rewritten, because a test that asserts a surface nobody can reach pins a defect.
-    The modals and their state stay mounted in `StudioWorkspace.tsx` for the consumer
-    task that re-homes them (Task 25).
+    The code generator and the test data generator had their only entry point in the
+    sidebar's flat explorer, which the object tree replaced here (#789). The tree has no
+    row menu in Phase 1, so in THIS shell nothing opens them: the tests that drove them
+    through `capturedSidebarProps` are gone rather than rewritten, because a test that
+    asserts a surface nobody can reach pins a defect. The modals and their state stay
+    mounted in `StudioWorkspace.tsx` for the consumer task that re-homes them (Task 25).
   */
 
   // =========================================================================
@@ -1230,6 +1273,7 @@ describe("StudioWorkspace", () => {
     expect(capturedQueryToolbarProps.onSaveQuery).toBeUndefined();
     expect(queryByTestId("dataimportmodal")).toBeNull();
     expect(queryByTestId("savequerymodal")).toBeNull();
+    expect(capturedBottomPanelProps.withholdsCharts).toBe(true);
   });
 
   // =========================================================================
@@ -1262,6 +1306,8 @@ describe("StudioWorkspace", () => {
     try {
       for (const features of [undefined, ALL_FEATURES_OFF, ALL_FEATURES_ON]) {
         capturedBottomPanelProps = {};
+        capturedQueryEditorProps = {};
+        capturedSidebarProps = {};
         const { baseElement, unmount } = renderWorkspace(features === undefined ? {} : { features });
 
         // Prefix-matched, not a list of today's ids: a surface added later would
@@ -1275,6 +1321,14 @@ describe("StudioWorkspace", () => {
         // `agentArtifact` assertion with nothing captured.
         expect(capturedBottomPanelProps.onSetMode).toBeDefined();
         expect(capturedBottomPanelProps.agentArtifact).toBeUndefined();
+        // Each entry point of the agent is drawn from a handler of its own (#3892), and this shell hands none.
+        expect(capturedQueryEditorProps.onContentChange).toBeDefined();
+        const handed = [
+          capturedBottomPanelProps,
+          capturedQueryEditorProps,
+          capturedSidebarProps.objectActions as Record<string, unknown>,
+        ].flatMap((props) => Object.keys(props));
+        expect(handed.filter((name) => /agent|onMakeFaster|onAskAbout/i.test(name))).toEqual([]);
 
         unmount();
       }
@@ -1289,10 +1343,11 @@ describe("StudioWorkspace", () => {
   // QueryToolbar callbacks
   // =========================================================================
 
-  test("toolbar onExecuteQuery triggers executeQuery", () => {
+  test("toolbar onExecuteQuery runs the editor's run target", () => {
     renderWorkspace();
     act(() => (capturedQueryToolbarProps.onExecuteQuery as () => void)());
     expect(mockExecuteQuery).toHaveBeenCalledTimes(1);
+    expect(mockExecuteQuery).toHaveBeenCalledWith("SELECT at the caret");
     expect(capturedQueryToolbarProps.onCancelQuery).toBe(mockCancelQuery);
     // Transaction, playground and editing are withheld, not noops, in embedded
     // mode — see "withholds every control the embedded shell cannot serve" (#427).
@@ -1420,6 +1475,11 @@ describe("StudioWorkspace", () => {
     expect(mockUpdateTabById).toHaveBeenCalledWith("tab-1", { query: "SELECT 2" });
   });
 
+  test("the editor's document is the open tab (#3880)", () => {
+    renderWorkspace();
+    expect(capturedQueryEditorProps.documentId).toBe("tab-1");
+  });
+
   test("editor language defaults to sql", () => {
     renderWorkspace();
     expect(capturedQueryEditorProps.language).toBe("sql");
@@ -1458,6 +1518,7 @@ describe("StudioWorkspace", () => {
       expect(capturedQueryToolbarProps.metadata).toBe(plantedMetadata);
       expect(capturedBottomPanelProps.metadata).toBe(plantedMetadata);
       expect(capturedQueryEditorProps.capabilities).toBe(plantedMetadata.capabilities);
+      expect(capturedQueryEditorProps.labels).toBe(plantedMetadata.labels);
     });
 
     test("a planted engine's connection here generates its own request, not SQL", () => {
@@ -1591,6 +1652,23 @@ describe("StudioWorkspace", () => {
       rerenderWorkspace(rerender);
       expect(tabWrites()).toHaveLength(2);
       expect(tabWrites()[1]([{ ...baseTab, type: ownTab }]).map((tab) => tab.type)).toEqual(["sql"]);
+    });
+
+    test("a fresh host object of the open connection reads no schema again, and another connection does", () => {
+      mockFetchSchema.mockClear();
+      connAdapterOverride = { activeConnection: ownTabConnection, metadata: ownTabMetadata };
+      const { rerender } = renderWorkspace();
+      expect(mockFetchSchema).toHaveBeenCalledTimes(1);
+
+      connAdapterOverride = { activeConnection: { ...ownTabConnection }, metadata: ownTabMetadata };
+      rerenderWorkspace(rerender);
+      expect(mockFetchSchema).toHaveBeenCalledTimes(1);
+
+      const other = { ...ownTabConnection, id: "c2" };
+      connAdapterOverride = { activeConnection: other, metadata: ownTabMetadata };
+      rerenderWorkspace(rerender);
+      expect(mockFetchSchema).toHaveBeenCalledTimes(2);
+      expect(mockFetchSchema).toHaveBeenLastCalledWith(other);
     });
 
     test("the host's connection types its tabs by its engine's entry", () => {

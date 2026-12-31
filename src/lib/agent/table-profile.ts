@@ -7,7 +7,7 @@
  * acceptable at all: every statistic is an aggregate — how many rows, how many are
  * present, how many are distinct, how many match a shape — so no name, address or
  * account number is ever written to the ledger, shown to the model, or rendered in
- * the rail. A `min`/`max` of a text column would return an actual value, which is
+ * the panel. A `min`/`max` of a text column would return an actual value, which is
  * why neither is here even though both are conventional in a profiler.
  *
  * Three further decisions:
@@ -15,7 +15,7 @@
  *  - **The model names a table; the server chooses the columns.** They come from the
  *    run's own captured inventory, so a profile cannot be aimed at a column the run
  *    never established exists, and the statement is composed rather than supplied —
- *    the same rule `inspect_schema` follows.
+ *    the same rule the catalog read follows.
  *  - **The findings are derived from the numbers, not asserted by the model.** Every
  *    one is a mechanical predicate over counts with a stated threshold. A model may
  *    interpret them; it cannot invent them.

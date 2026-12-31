@@ -68,7 +68,7 @@ function runInSandbox(
   sandbox: string,
   selectors: string[] = ["tests/unit/fixture.test.ts"],
   env: Record<string, string | undefined> = withoutRequirements(),
-): { exitCode: number; stdout: string; stderr: string } {
+): { exitCode: number | null; stdout: string; stderr: string } {
   const result = Bun.spawnSync([process.execPath, "tests/run-tests.ts", ...selectors], { cwd: sandbox, env });
   return { exitCode: result.exitCode, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
 }
@@ -351,7 +351,7 @@ async function runWithAReaderThatLeaves(
   return { exitCode, firstChunk: new TextDecoder().decode(value), stderr };
 }
 
-function runRunner(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function runRunner(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const result = Bun.spawnSync([process.execPath, RUNNER, ...args], { cwd: root });
   return {
     exitCode: result.exitCode,
@@ -573,12 +573,13 @@ describe("the test runner, end to end", () => {
 
   test("a file that registers no test but prints a count line is still a failure", () => {
     // Measured on 1.4.2 before the counts came from the junit report: this was PASS, exit 0.
+    // Since Bun 1.5.0 such a file writes a report that counts no test, where 1.4 wrote none.
     const sandbox = sandboxWith('console.log(" 1 pass");\n');
     const { exitCode, stdout, stderr } = runInSandbox(sandbox);
 
     expect(exitCode, `runner stderr: ${stderr}`).toBe(1);
     expect(stdout).toContain("FAIL");
-    expect(stdout).toContain("wrote no test report");
+    expect(stdout).toContain("registered no test");
   });
 
   test("a test that prints a whole summary on stderr and then exits 0 cannot turn the file green", () => {

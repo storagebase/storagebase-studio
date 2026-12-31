@@ -44,7 +44,7 @@ function fieldRefusal(field: string, expected: string): DatabaseConfigError {
 }
 
 /**
- * Decide a connection's SSH tunnel (FND-2 slice 5, docs/SECURITY.md control 3.46): the one place Studio decides
+ * Decide a connection's SSH tunnel (FND-2 slice 5, docs/SECURITY_CONTROLS.md control 3.46): the one place Studio decides
  * whether a tunnel is absent, refused or to be opened, so no provider decides any of it.
  *
  * WHERE IT RUNS. In a provider package's cached sessions (`openPackageEntry`) and in the one-shot tunnel scope
@@ -79,8 +79,8 @@ function fieldRefusal(field: string, expected: string): DatabaseConfigError {
  *    engine, before any forward is opened: the connection's `host` must pass the bare host rule (`validateBareHost`
  *    of ./http/endpoint, the same sentences the open check's host step answers, naming no provider; one `/` at its end is
  *    left off, and the far end is the host without it; an endpoint URL's host already passed the host form rule in its
- *    reader), and
- *    a link-local or instance metadata literal, or a zoned IPv6 literal (`isLinkLocalLiteral` of ./http/egress-policy),
+ *    reader), which refuses a zoned IPv6 literal, and
+ *    a link-local or instance metadata literal (`isLinkLocalLiteral` of ./http/egress-policy)
  *    is refused with the egress policy's `LINK_LOCAL_HOST`, the sentence a direct dial's refusal uses. The local
  *    forward a provider then dials is all the egress rules see, so this is where the far end meets them. A far end
  *    given as a name is resolved by the SSH server, where Studio cannot check the answer; the configured private-host

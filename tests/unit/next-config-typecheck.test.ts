@@ -9,7 +9,7 @@
  * What the removal actually buys is narrow and worth naming, because a future
  * reader will otherwise assume it is redundant with `bun run typecheck`: both
  * read the same tsconfig.json, but `next build` REGENERATES .next/types from the
- * current route tree before checking, while `tsc --noEmit` reads whatever the
+ * current route tree before checking, while `bun run typecheck` reads whatever the
  * last build left on disk. After a route is added, renamed or deleted, typecheck
  * can pass against stale generated types where the build would not.
  *
@@ -22,7 +22,7 @@
 import { describe, expect, test } from "bun:test";
 import nextConfig from "../../next.config";
 
-describe("next build type checking", () => {
+describe("control 2.3: next build type checking", () => {
   test("declares no typescript configuration at all", () => {
     // Not `ignoreBuildErrors === false` - the absent block IS the default, and
     // asserting absence also catches `tsconfigPath` being pointed somewhere

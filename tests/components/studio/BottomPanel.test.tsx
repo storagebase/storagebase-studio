@@ -29,7 +29,7 @@ mock.module("@/components/results-grid/ResultsGridView", () => ({
 let capturedVisualExplainProps: Record<string, unknown> = {};
 
 mock.module("@/components/VisualExplain", () => ({
-  VisualExplain: ({ onLoadQuery, ...rest }: Record<string, unknown>) => {
+  VisualExplainView: ({ onLoadQuery, ...rest }: Record<string, unknown>) => {
     // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     capturedVisualExplainProps = { onLoadQuery, ...rest };
@@ -137,12 +137,19 @@ const throwsOnSchema = (schema: unknown) =>
   Array.isArray(schema) && schema.some((object) => (object as { name?: string }).name === SCHEMA_THROWS);
 const TYPE_THROWS = "__type_throws__";
 
+let capturedDatabaseDocsProps: Record<string, unknown> = {};
+
 mock.module("@/components/DatabaseDocs", () => ({
   DatabaseDocs: (props: Record<string, unknown>) => {
+    capturedDatabaseDocsProps = props;
     // oxlint-disable-next-line typescript/no-require-imports
     const React = require("react");
     if (throwsOnSchema(props.schema) || props.databaseType === TYPE_THROWS) throw new Error("");
-    return React.createElement("div", { "data-testid": "databasedocs" }, "DatabaseDocs");
+    return React.createElement(
+      "div",
+      { "data-testid": "databasedocs", "data-offers-ai-describe": String(props.offersAiDescribe) },
+      "DatabaseDocs",
+    );
   },
 }));
 
@@ -244,6 +251,7 @@ function createDefaultProps(overrides: Partial<Record<string, unknown>> = {}) {
     schemaContext: "[]",
     activeConnection: null,
     metadata: null,
+    offersAiDescribe: true,
     historyKey: 0,
     savedKey: 0,
     maskingEnabled: false,
@@ -362,8 +370,8 @@ describe("BottomPanel", () => {
   });
 
   /**
-   * A failed run shows its failure where the rows were, and in both shells: the embedded
-   * workspace mounts no Toaster, so this block is the only failure signal a host's user
+   * A failed run shows its failure where the rows were, and in both shells: in a host that
+   * mounts no Toaster this block is the only failure signal the embedded workspace's user
    * gets. It replaces the empty state too, which would otherwise read as "nothing ran".
    */
   test("a failed run renders its error in place of the grid", () => {
@@ -882,10 +890,61 @@ describe("BottomPanel", () => {
     expect(capturedPivotTableProps.sqlWriting).toBeUndefined();
   });
 
+  test("the pivot is handed the one statement that produced its rows, read under the result's grammar (#3748)", () => {
+    const sourceFor = (resultQuery: string | undefined) => {
+      const props = createDefaultProps({ mode: "pivot", currentTab: { resultQuery } });
+      render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+      const source = capturedPivotTableProps.sourceStatement;
+      cleanup();
+      return source;
+    };
+    expect(sourceFor("SELECT dept FROM employees;")).toBe("SELECT dept FROM employees");
+    expect(sourceFor("SELECT 1; SELECT 2")).toBeUndefined();
+    expect(sourceFor(undefined)).toBeUndefined();
+  });
+
+  test("the pivot's source statement is read under the connected engine's own grammar (#3825)", () => {
+    // `#` starts a comment with no connection, and is an operator in PostgreSQL, where the `;` after it ends a statement.
+    const resultQuery = "SELECT dept FROM employees # one; two";
+    const sourceOn = (activeConnection: unknown) => {
+      const props = createDefaultProps({ mode: "pivot", currentTab: { resultQuery }, activeConnection });
+      render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />, {
+        catalog: defaultClientCatalog(),
+      });
+      const source = capturedPivotTableProps.sourceStatement;
+      cleanup();
+      return source;
+    };
+    expect(sourceOn(null)).toBe(resultQuery);
+    expect(sourceOn({ id: "pivot-g", name: "pivot", type: "postgres", createdAt: new Date(0) })).toBeUndefined();
+  });
+
   test('Docs tab renders DatabaseDocs when mode="docs"', () => {
     const props = createDefaultProps({ mode: "docs" });
     const { queryByTestId } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
     expect(queryByTestId("databasedocs")).not.toBeNull();
+  });
+
+  test("the Docs tab offers AI Describe exactly as the shell says (#3739)", () => {
+    for (const offersAiDescribe of [true, false]) {
+      const props = createDefaultProps({ mode: "docs", offersAiDescribe });
+      const { getByTestId } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+      expect(getByTestId("databasedocs").getAttribute("data-offers-ai-describe")).toBe(String(offersAiDescribe));
+      cleanup();
+    }
+  });
+
+  test("the Docs tab forwards provider labels to DatabaseDocs (#3866)", () => {
+    const labels = {
+      entityName: "Collection",
+      entityNamePlural: "Collections",
+      rowName: "document",
+      rowNamePlural: "documents",
+    };
+    capturedDatabaseDocsProps = {};
+    const props = createDefaultProps({ mode: "docs", metadata: { capabilities: {}, labels } });
+    render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+    expect(capturedDatabaseDocsProps.labels).toEqual(labels);
   });
 
   test('Diff tab renders SchemaDiff when mode="schemadiff"', () => {
@@ -894,11 +953,24 @@ describe("BottomPanel", () => {
     expect(queryByTestId("schemadiff")).not.toBeNull();
   });
 
+  test("Diff tab hands SchemaDiff the active database (#3811)", () => {
+    const props = createDefaultProps({ mode: "schemadiff", activeCatalog: "shop" });
+    render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+    expect(capturedSchemaDiffProps.activeCatalog).toBe("shop");
+  });
+
   test("Diff tab forwards onOpenMigrationInEditor to SchemaDiff as onOpenInEditor", () => {
     const onOpenMigrationInEditor = mock(() => {});
     const props = createDefaultProps({ mode: "schemadiff", onOpenMigrationInEditor });
     render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
     expect(capturedSchemaDiffProps.onOpenInEditor).toBe(onOpenMigrationInEditor);
+  });
+
+  test("Diff tab forwards what the shell applies a migration through (#3595)", () => {
+    const migration = { run: null, changes: 0, apply: mock(() => {}), dismiss: mock(() => {}) };
+    const props = createDefaultProps({ mode: "schemadiff", migration });
+    render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+    expect(capturedSchemaDiffProps.migration).toBe(migration);
   });
 
   test('Explain tab renders VisualExplain when mode="explain" even with result=null (real explain-run shape)', () => {
@@ -1009,6 +1081,21 @@ describe("BottomPanel", () => {
       expect(menu.queryByText("Copy as SQL INSERT")).toBeNull();
       expect(menu.queryByText("Export as CSV")).not.toBeNull();
       expect(menu.queryByText("Export as DDL (CREATE TABLE)")).not.toBeNull();
+    });
+
+    test("says nothing of a column the engine's exemption leaves unmasked", async () => {
+      const exemption = { column: "^email$", reason: "a register name" };
+      const props = maskedProps({
+        maskingEnabled: true,
+        metadata: { capabilities: { maskingExemptColumns: exemption } },
+      });
+      const { getByText } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+
+      await userEvent.click(getByText("Export"));
+      const menu = within(document.body as HTMLElement);
+
+      expect(menu.queryByTestId("export-masked")).toBeNull();
+      expect(menu.queryByText("Export as SQL INSERT")).not.toBeNull();
     });
 
     test("says nothing while masking is off", async () => {
@@ -1344,6 +1431,15 @@ describe("BottomPanel", () => {
       executionTime: 4,
     };
 
+    const RESULTS_ARTIFACT = {
+      runId: "arun_1",
+      correlationId: "corr_9",
+      operationId: "sql.query.read",
+      surface: "results",
+      result: ARTIFACT_RESULT,
+      explainPlan: null,
+    };
+
     function hydratedProps(overrides: Record<string, unknown> = {}) {
       return createDefaultProps({
         mode: "results",
@@ -1355,14 +1451,7 @@ describe("BottomPanel", () => {
           isExecuting: false,
           type: "sql" as const,
         },
-        agentArtifact: {
-          runId: "arun_1",
-          correlationId: "corr_9",
-          operationId: "sql.query.read",
-          surface: "results",
-          result: ARTIFACT_RESULT,
-          explainPlan: null,
-        },
+        agentArtifact: RESULTS_ARTIFACT,
         onDismissAgentArtifact: mock(() => {}),
         ...overrides,
       });
@@ -1380,6 +1469,14 @@ describe("BottomPanel", () => {
       expect(badge.textContent).toContain("corr_9");
       expect(getByTestId("resultsgrid")).toBeTruthy();
       expect(capturedResultsGridProps.result).toEqual(ARTIFACT_RESULT);
+    });
+
+    test("rows of an answer in the conversation are named by their question, without the run's ids", () => {
+      const provenance = 'Rows from the agent\'s answer to "Who?". Read-only.';
+      const props = hydratedProps({ agentArtifact: { ...RESULTS_ARTIFACT, provenance } });
+      const { getByTestId } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+      expect(getByTestId("agent-provenance").textContent).toContain(provenance);
+      expect(getByTestId("agent-provenance").textContent).not.toContain("arun_1");
     });
 
     test("a hydrated result still wins over the tab's own failed run", () => {
@@ -1557,6 +1654,79 @@ describe("BottomPanel", () => {
       expect(queryByTestId("datacharts")).toBeTruthy();
       expect(capturedDataChartsProps.result).toEqual(TAB_RESULT);
       expect(capturedDataChartsProps.spec).toBeNull();
+    });
+
+    test("a run's rows are masked by the exemption of the run's own engine, not of the open connection's", () => {
+      const open = { column: "^id$", reason: "the open connection's key" };
+      const own = { column: "^total$", reason: "the run engine's total" };
+      const shown = (mode: BottomPanelMode, surface: string, exemption: typeof own | undefined) => {
+        const props = hydratedProps({
+          mode,
+          metadata: { capabilities: { maskingExemptColumns: open } },
+          agentArtifact: { ...RESULTS_ARTIFACT, surface, maskingExemptColumns: exemption },
+        });
+        render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+        const drawn = mode === "charts" ? capturedDataChartsProps : capturedResultsGridProps;
+        cleanup();
+        return drawn.maskingExemptColumns;
+      };
+
+      for (const surface of ["results", "charts"] as const) {
+        expect(shown(surface, surface, own)).toEqual(own);
+        expect(shown(surface, surface, undefined)).toBeUndefined();
+      }
+      // The tab's own rows, on the surface the artifact is not on.
+      expect(shown("results", "charts", own)).toEqual(open);
+      expect(shown("charts", "results", own)).toEqual(open);
+    });
+
+    test("the export menu names a run's masked columns by the exemption of the run's own engine", async () => {
+      const pattern = { maskType: "full" as const, enabled: true, isBuiltin: false };
+      const props = hydratedProps({
+        maskingEnabled: true,
+        maskingConfig: {
+          enabled: true,
+          patterns: [
+            { ...pattern, id: "p-id", name: "Id", columnPatterns: ["id"] },
+            { ...pattern, id: "p-total", name: "Total", columnPatterns: ["total"] },
+          ],
+          roleSettings: {
+            admin: { canToggle: true, canReveal: true },
+            user: { canToggle: false, canReveal: false },
+          },
+        },
+        metadata: { capabilities: { maskingExemptColumns: { column: "^id$", reason: "the open connection's key" } } },
+        agentArtifact: {
+          ...RESULTS_ARTIFACT,
+          maskingExemptColumns: { column: "^total$", reason: "the run engine's total" },
+        },
+      });
+      const { getByText } = render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+
+      await userEvent.click(getByText("Export"));
+
+      const menu = within(document.body as HTMLElement);
+      expect(menu.getByTestId("export-masked").textContent).toContain("Masked columns (id)");
+    });
+
+    test("the tab's pending edits are not drawn over a run's rows", () => {
+      const pendingChanges = [
+        { rowIndex: 0, columnId: "id", originalValue: 7, newValue: "9", row: ARTIFACT_RESULT.rows[0] },
+      ];
+      const { rerender } = render(
+        <BottomPanel {...(hydratedProps({ pendingChanges }) as React.ComponentProps<typeof BottomPanel>)} />,
+      );
+      expect(capturedResultsGridProps.pendingChanges).toBeUndefined();
+
+      const own = hydratedProps({ pendingChanges, agentArtifact: null });
+      rerender(<BottomPanel {...(own as React.ComponentProps<typeof BottomPanel>)} />);
+      expect(capturedResultsGridProps.pendingChanges).toBe(pendingChanges);
+    });
+
+    test("the grid is told why the tab's rows cannot be edited", () => {
+      const props = hydratedProps({ agentArtifact: null, rowsEditRefusal: "Run the query again." });
+      render(<BottomPanel {...(props as React.ComponentProps<typeof BottomPanel>)} />);
+      expect(capturedResultsGridProps.rowsEditRefusal).toBe("Run the query again.");
     });
 
     test("without an artifact nothing about the panel changes", () => {

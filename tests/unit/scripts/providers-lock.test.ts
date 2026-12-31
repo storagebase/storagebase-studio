@@ -7,7 +7,7 @@
  * that `bun run` adds no line of its own to what the command prints, except the cases that plant a file system failure
  * by a spy on node:fs, which run `main` in this process (see the describe "an unwritable providers directory").
  */
-import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import path from "node:path";
 import { LEGACY_KEY, registerRefusals } from "@/lib/grant-register/parse";
@@ -32,6 +32,7 @@ import {
 import { packageRow } from "../../helpers/package-catalog";
 import { describeIf } from "../../helpers/posix-tools";
 import { main, moduleImports, parsedModule, writeLockWithSources } from "../../../scripts/providers-lock";
+import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const USAGE = [
@@ -53,6 +54,12 @@ interface NodeRun {
 /**
  * The command's `main` run under Node in a bounded child, over the providers directory its case names: the lines it
  * prints are collected from `console.log` and `console.error`, which are restored after the run.
+ *
+ * The two children's budgets are measured 2026-12-22 on linux-x64 (node 24.24.0, bun 1.5.0), from just before the case
+ * runs to just after it answers. Alone on one core (`taskset -c 0`), three runs of this file: a command case took at
+ * most 370 ms and the rule's case at most 810 ms. Four copies of this file at once under coverage on that one core,
+ * three times: at most 2.3 s and 4.2 s. The budgets, 15 s and 30 s, are about seven times that, since these cases are
+ * not measured on Windows, where a loaded runner has been far slower.
  */
 const nodeCommand = boundedChild({
   label: "providers-lock-node",
@@ -71,7 +78,7 @@ const nodeCommand = boundedChild({
     }
   },
   heapLimitMiB: 512,
-  timeoutMs: 60_000,
+  caseBudgetMs: 15_000,
 });
 
 /**
@@ -97,8 +104,11 @@ const ruleChild = boundedChild({
     return { count: loads.length, last: loads.at(-1)?.line ?? null };
   },
   heapLimitMiB: 512,
-  timeoutMs: 30_000,
+  caseBudgetMs: 30_000,
 });
+
+/** Many tests of this file run the lock command, a bun process that may run for 30 s, so its bound is above that. */
+setDefaultTimeout(60_000);
 
 beforeAll(async () => {
   await Promise.all([nodeCommand.build(), ruleChild.build()]);
@@ -124,8 +134,9 @@ function runCommand(...args: string[]): { exitCode: number | null; stdout: strin
     cwd: REPOSITORY_ROOT,
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 60_000,
+    timeout: 30_000,
   });
+  assertOwnExit(run, "bun run providers:lock");
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
 
@@ -909,9 +920,9 @@ describe("the lock command", () => {
   });
 
   test("the lock's rule judges a module of 200,000 runtime loads within its time", async () => {
-    // Each line is found once, so the work grows with the module's length; the child's 30 s timeout is about a hundred
-    // times what the rule needs over this 1.8 MB module, and a line count that walks the text from its start for every
-    // load needs minutes.
+    // Each line is found once, so the work grows with the module's length; the case's 30 s budget is over 35 times
+    // what the rule took alone over this 1.8 MB module (see nodeCommand), and a line count that walks the text from its
+    // start for every load needs minutes.
     expect(await ruleChild.run<{ count: number; last: number | null }>("200000")).toEqual({
       count: 200_000,
       last: 200_000,

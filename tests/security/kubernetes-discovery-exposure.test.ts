@@ -1,5 +1,5 @@
 /**
- * Kubernetes discovery exposure (docs/SECURITY.md rows 3.32 to 3.35).
+ * Kubernetes discovery exposure (docs/SECURITY_CONTROLS.md rows 3.32 to 3.35).
  *
  * The discovery exporter's token can get every Secret of the namespaces it discovers, and the editors of those
  * namespaces choose the resources it reads, their user names and their Services. One adversarial fake cluster holds
@@ -245,7 +245,7 @@ afterAll(async () => {
 
 const deps = { now: () => T0, fileSeedIds: async () => new Set<string>() };
 
-describe("Kubernetes discovery exposure", () => {
+describe("control 3.32, 3.33, 3.34, 3.35: Kubernetes discovery exposure", () => {
   test("no reserved or key-bearing Secret is requested, whatever the resource says (row 3.32)", () => {
     const requested = api.seen
       .map((seen) => seen.path)

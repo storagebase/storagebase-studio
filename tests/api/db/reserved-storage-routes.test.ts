@@ -27,7 +27,7 @@ import {
  * The button a user presses: a connection that names Studio's own storage database, sent inline to the real routes.
  *
  * Studio's provider factory refuses such a connection before it opens the engine's session (FND-2 slice 3,
- * docs/SECURITY.md control 3.45), so Test Connection answers with the reserved sentence as it did when the provider
+ * docs/SECURITY_CONTROLS.md control 3.45), so Test Connection answers with the reserved sentence as it did when the provider
  * refused at connect. `@/lib/db` is not mocked: the routes reach the real factory. Only the session is: an administrator,
  * whom the engine's file-access posture lets open a file, unless a test names the user role, whose posture the engine's
  * record refuses: the factory answers that role the record's refusal before it reads the path the connection names, so
@@ -125,7 +125,7 @@ afterAll(() => {
   rmSync(workDir, { recursive: true, force: true });
 });
 
-describe("the routes answer a connection to Studio's own storage database with the reserved sentence (FND-2 slice 3)", () => {
+describe("control 3.45: the routes answer a connection to Studio's own storage database with the reserved sentence (FND-2 slice 3)", () => {
   test("Test Connection answers a connection of an engine that opens a local file to the storage database with the reserved sentence and creates nothing", async () => {
     const response = await withCatalog(POSTURED, () =>
       testConnectionPost(
@@ -173,7 +173,7 @@ describe("the routes answer a connection to Studio's own storage database with t
   // reads no file (backlog PP398).
 });
 
-describe("the routes answer a connection whose file Studio cannot check or that names no file by name (FND-2 slice 3)", () => {
+describe("control 3.45: the routes answer a connection whose file Studio cannot check or that names no file by name (FND-2 slice 3)", () => {
   // POSIX reports a path through a regular file as ENOTDIR; Windows reports it as absent (ENOENT), so the factory admits
   // it there (measured in samples.test.ts, "a target through a regular file is refused as target-unreadable on POSIX
   // and admitted on Windows").

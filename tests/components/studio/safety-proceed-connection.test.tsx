@@ -198,6 +198,7 @@ mock.module("@/hooks/use-storage-sync", () => ({
     isServerMode: false,
     isSyncing: false,
     isReady: true,
+    hasServerRows: true,
     lastSyncedAt: null,
     syncError: null,
     hold: null,
@@ -284,7 +285,7 @@ mock.module("@/components/CodeGenerator", () => ({ CodeGenerator: () => null }))
 mock.module("@/components/TestDataGenerator", () => ({ TestDataGenerator: () => null }));
 mock.module("@/components/CreateTableModal", () => ({ CreateTableModal: () => null }));
 mock.module("@/components/SaveQueryModal", () => ({ SaveQueryModal: () => null }));
-mock.module("@/components/agent/AgentRail", () => ({ AgentRail: () => null }));
+mock.module("@/components/agent/AgentPanel", () => ({ AgentPanel: () => null, AgentNotSetUp: () => null }));
 
 mock.module("@/components/studio/index", () => {
   // oxlint-disable-next-line typescript/no-require-imports
@@ -309,7 +310,10 @@ mock.module("@/components/QueryEditor", () => {
   // oxlint-disable-next-line typescript/no-require-imports
   const React = require("react");
   const QueryEditor = React.forwardRef((_props: Record<string, unknown>, ref: unknown) => {
-    React.useImperativeHandle(ref, () => ({ getEffectiveQuery: () => STATEMENT }));
+    React.useImperativeHandle(ref, () => ({
+      getEffectiveQuery: () => STATEMENT,
+      getEffectiveTarget: () => ({ query: STATEMENT, range: null }),
+    }));
     return React.createElement("div", { "data-testid": "query-editor" });
   });
   QueryEditor.displayName = "QueryEditor";

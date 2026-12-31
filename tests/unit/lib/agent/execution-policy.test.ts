@@ -1,22 +1,23 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { agentModelTurnTimeoutMs } from "@/lib/agent/config";
 import {
-  AGENT_HANDOVER_BUDGET,
   AGENT_MAX_REPAIR_ATTEMPTS,
   AGENT_MINIMUM_CALL_MS,
   AGENT_MODEL_TURN_TIMEOUT_MS,
   AGENT_REPORT_RESERVE_MS,
   AGENT_REPORT_RESERVE_TURNS,
   AGENT_WORKFLOW_BUDGETS,
+  CATALOG_READ_LIMITS,
+  catalogReadPolicy,
 } from "@/lib/agent/execution-policy";
 import type { AgentRunWorkflowType } from "@/lib/agent/types";
 import { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
-import { assertReadOnlyBudget } from "@/lib/db/read-only-budget";
-import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
 import { createCanonicalOperationRegistry } from "@/lib/db/operations/descriptors";
 import type { ExecutionActor, ExecutionPolicy, OperationRequest } from "@/lib/db/operations/policy";
 import { createTargetScope, evaluateOperation } from "@/lib/db/operations/policy";
 import type { ProviderCapabilities } from "@/lib/db/types";
+import { controlOf } from "@/lib/settings/definitions";
+import { useStoredSettings } from "../../../helpers/stored-settings";
 
 /**
  * The agent programme's own per-workflow `ExecutionPolicy` records (#329 T6, and the
@@ -78,12 +79,13 @@ const DECIDED: Readonly<
     { turns: number; statements: number; runDeadlineMs: number; databaseMs: number; version: string }
   >
 > = {
+  // Raised by #3890, where one question stands in place of the four workflows that read data.
   investigation: {
-    turns: 36,
-    statements: 30,
-    runDeadlineMs: 450_000,
-    databaseMs: 90_000,
-    version: "agent-read-only.investigation.1",
+    turns: 60,
+    statements: 45,
+    runDeadlineMs: 900_000,
+    databaseMs: 180_000,
+    version: "agent-read-only.investigation.2",
   },
   "query-optimization": {
     turns: 36,
@@ -291,50 +293,6 @@ describe("the run-level constants the tool layer and the run service share", () 
 });
 
 /**
- * The editor hand-over's own budget (#373 review).
- *
- * The replay is what the auto-execute checkbox buys, and until this review it ran on
- * the editor's read-WRITE route with no engine boundary at all. It now runs through
- * `queryReadOnly` under its own profile, and this budget is what the checkbox's copy
- * promises: the editor's row limit, and no statement timeout.
- */
-describe("the budget the editor hand-over is replayed under", () => {
-  test("the agent's own workflow budgets are not widened to serve it", () => {
-    // The two bound different things: what a MODEL may spend on a run, and what a USER's replay may spend, so a shared
-    // row would have made a change to one move the other.
-    for (const workflow of workflowTypes) {
-      expect(AGENT_WORKFLOW_BUDGETS[workflow].policy.budgets.statementTimeoutMs, workflow).toBe(10_000);
-      expect(AGENT_WORKFLOW_BUDGETS[workflow].policy.budgets.maxResultRows, workflow).toBe(200);
-    }
-  });
-
-  test("the row limit is the editor's own default, so the copy and the enforcement are one number", () => {
-    expect(AGENT_HANDOVER_BUDGET.maxResultRows).toBe(DEFAULT_QUERY_LIMIT);
-  });
-
-  test('"no time limit" is the largest value the read-only check admits, and not one more', () => {
-    // The plumbing cannot express an absent timeout: PostgreSQL interpolates it into
-    // `SET LOCAL statement_timeout = N`, so `assertReadOnlyBudget` demands a positive
-    // integer. This pins that the constant is that ceiling by PROBING the check rather
-    // than by restating its number, so the two cannot drift apart.
-    expect(() => assertReadOnlyBudget(AGENT_HANDOVER_BUDGET, "postgres")).not.toThrow();
-    expect(() =>
-      assertReadOnlyBudget(
-        { ...AGENT_HANDOVER_BUDGET, statementTimeoutMs: AGENT_HANDOVER_BUDGET.statementTimeoutMs + 1 },
-        "postgres",
-      ),
-    ).toThrow();
-  });
-
-  test("every field is one the providers will accept, so the replay cannot be refused before it runs", () => {
-    // Both engines validate the whole budget before the statement leaves, and refuse
-    // the call outright on any field that is not a positive integer.
-    expect(() => assertReadOnlyBudget(AGENT_HANDOVER_BUDGET, "sqlite")).not.toThrow();
-    expect(Object.isFrozen(AGENT_HANDOVER_BUDGET)).toBe(true);
-  });
-});
-
-/**
  * The report reserve (the data-analyst design, §1.5). The figures are restated here
  * rather than read back, for the same reason the decision table is: a test that
  * renders a constant into its own expectation proves the constant agrees with itself.
@@ -428,6 +386,40 @@ describe("the per-turn ceiling reads its environment", () => {
     }
   });
 
+  test("a stored value applies after the environment, and an unknown one leaves the default", () => {
+    delete process.env[KEY];
+    let remove = useStoredSettings({ AGENT_MODEL_TURN_TIMEOUT_MS: "150000" });
+    try {
+      expect(agentModelTurnTimeoutMs()).toBe(150_000);
+      // A variable nobody can use is a value all the same, so the default applies and not the stored one.
+      for (const [raw, expected] of [
+        [" ", 150_000],
+        ["120000", 120_000],
+        ["90s", AGENT_MODEL_TURN_TIMEOUT_MS],
+      ] as const) {
+        process.env[KEY] = raw;
+        expect(agentModelTurnTimeoutMs(), raw).toBe(expected);
+      }
+      delete process.env[KEY];
+      for (const reason of ["unread", "refused", "invalid"] as const) {
+        remove();
+        remove = useStoredSettings(reason);
+        expect(agentModelTurnTimeoutMs(), reason).toBe(AGENT_MODEL_TURN_TIMEOUT_MS);
+      }
+    } finally {
+      remove();
+    }
+  });
+
+  test("both ends of what the page takes are used as typed", () => {
+    const control = controlOf("AGENT_MODEL_TURN_TIMEOUT_MS");
+    if (control.kind !== "number") throw new Error("the timeout is no number");
+    for (const bound of [control.min, Number(control.max)]) {
+      expect(agentModelTurnTimeoutMs(() => ({ from: "store", text: String(bound) }))).toBe(bound);
+    }
+    expect(agentModelTurnTimeoutMs(() => ({ from: "store", text: "180000" }))).toBe(Number(control.max));
+  });
+
   test("it is clamped below half the smallest run deadline, so the budget invariant holds", () => {
     /*
       The invariant asserted above — every workflow's `runDeadlineMs` exceeds twice the turn
@@ -439,5 +431,22 @@ describe("the per-turn ceiling reads its environment", () => {
     const smallest = Math.min(...Object.values(AGENT_WORKFLOW_BUDGETS).map((budget) => budget.runDeadlineMs));
 
     expect(agentModelTurnTimeoutMs() * 2).toBeLessThan(smallest);
+  });
+});
+
+describe("catalogReadPolicy, the limits of the server's own catalog reads (#3878)", () => {
+  test.each(workflowTypes)("%s: only the result limits and the name differ from the workflow's row", (workflow) => {
+    const { policy } = AGENT_WORKFLOW_BUDGETS[workflow];
+
+    const catalog = catalogReadPolicy(policy, CATALOG_READ_LIMITS);
+
+    expect(catalog.version).toBe(`${DECIDED[workflow].version}.catalog`);
+    expect(catalog).toEqual({
+      ...policy,
+      version: catalog.version,
+      budgets: { ...policy.budgets, maxResultRows: 50_000, maxResultBytes: 16_777_216 },
+    });
+    expect(Object.isFrozen(catalog) && Object.isFrozen(catalog.budgets)).toBe(true);
+    expect(decide(catalog, readRequest, { sessionId: "s-1", role: "user", mode: "agent" }).kind).toBe("allow");
   });
 });

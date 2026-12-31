@@ -17,6 +17,7 @@
 import type { StoredObject } from "@/lib/db/detailed-object";
 import type { ObjectSourceDocument } from "@/lib/db/types";
 import type { VectorColumn } from "@/lib/db/vector/types";
+import type { TextRange } from "@/lib/editor/text-range";
 
 export type ConnectionEnvironment = "production" | "staging" | "development" | "local" | "other";
 
@@ -323,6 +324,12 @@ export interface DatabaseConnection {
    * Never carried by a duplicate or an import: exposing is a deliberate act on one connection.
    */
   mcp?: boolean;
+  /**
+   * The values of the text columns that hold few different ones go to the agent's model with the schema, in a question
+   * that may read data: ticked by a user on a connection of their own in its AI access, or set by an operator on a seed
+   * connection. Absent is off, and like `mcp` it is never carried by a duplicate or an import.
+   */
+  agentColumnValues?: boolean;
 }
 
 export interface ForeignKeySchema {
@@ -454,6 +461,11 @@ export interface IndexSchema {
   name: string;
   columns: string[];
   unique: boolean;
+  /**
+   * The kind of the constraint that owns the index, where the engine built the index for one: an index statement does
+   * not manage it. Absent on an index that index statements create and drop.
+   */
+  constraint?: "primary-key" | "unique" | "foreign-key" | "exclusion";
 }
 
 /** An EXCLUDE constraint: its name and the definition the engine's catalog prints. */
@@ -688,6 +700,24 @@ export interface SourceTabState {
   readonly dirty?: boolean;
 }
 
+/** Where a result's rows were read from, beside the statement that read them (`QueryTab.resultQuery`). */
+export interface ResultSource {
+  /** The connection as it was then: its id and every field that decides what it reaches (`connectionReadKey`). */
+  readonly connection: string;
+  /** The database a server-level connection read them in (#1530); absent where the read named none. */
+  readonly catalog?: string;
+}
+
+/** A statement a tab ran, and where it stood then: the text is typed on after the run (#3892). */
+export interface StatementAtRun {
+  /** As it was sent. */
+  readonly statement: string;
+  /** The tab's whole text at that moment. */
+  readonly text: string;
+  /** Where the statement stood in it, where the run knew that. */
+  readonly range?: TextRange;
+}
+
 export interface QueryTab {
   id: string;
   name: string;
@@ -706,6 +736,12 @@ export interface QueryTab {
    */
   resultQuery?: string;
   /**
+   * The connection and the database `result` was read from, written with it by the standalone shell, so an edit and the
+   * next page go there and not to whichever became the open one since. Never persisted, as `result` is not. Absent in
+   * the embedded workspace, which writes no edit back and whose host reads every page.
+   */
+  resultSource?: ResultSource;
+  /**
    * Why the tab's last NEW run failed, in the words the failure arrived with.
    *
    * Set together with `result: null`, so the results panel shows the failure in place of the
@@ -715,6 +751,12 @@ export interface QueryTab {
    * optional because this type is part of the published package surface.
    */
   runError?: string;
+  /**
+   * The statement that failed, with the engine's own sentence about it: one of a script's where a script stopped, whose
+   * `runError` says more than that sentence. Written and cleared with `runError` by the standalone shell, never
+   * persisted, and absent in the embedded workspace.
+   */
+  failedRun?: StatementAtRun & { readonly message: string };
   isExecuting: boolean;
   /**
    * The tab's type as text: `sql`, or the tab type the engine it opened under states in its catalog entry, which names
@@ -724,6 +766,8 @@ export interface QueryTab {
   type: string;
   viewMode?: "results" | "explain" | "history" | "saved";
   explainPlan?: unknown;
+  /** The statement `explainPlan` is of, written with it by the standalone shell and never persisted. */
+  explainedRun?: StatementAtRun;
   // Pagination state
   currentOffset?: number;
   isLoadingMore?: boolean;

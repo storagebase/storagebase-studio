@@ -1,5 +1,5 @@
 /**
- * No provider dials past an SSH tunnel it was not given (FND-2 slice 5, docs/SECURITY.md control 3.46).
+ * No provider dials past an SSH tunnel it was not given (FND-2 slice 5, docs/SECURITY_CONTROLS.md control 3.46).
  *
  * Core opens a connection's tunnel before it builds the provider, and hands the provider the tunnel's far end under
  * `TUNNEL_FAR_END`, which only core sets. A connection whose tunnel is on and which carries no far end therefore had no
@@ -86,7 +86,7 @@ const TUNNELLED = "acmepkgtunnel";
 /** A package with no tunnel grant, under the same row otherwise. */
 const UNTUNNELLED = "acmepkgnotunnel";
 
-describe("a provider package engine's SSH tunnel", () => {
+describe("control 3.46: a provider package engine's SSH tunnel", () => {
   const providers = scratchDirectory("studio-provider-package-tunnel-");
   let engines: Map<string, EngineRecord>;
 

@@ -11,6 +11,8 @@ let capturedReorderHandler: unknown;
 let capturedGroupProps: Record<string, unknown> = {};
 /** The row menu's Browse Keys item, as the tree received it from the sidebar. */
 let capturedBrowseKeys: ((object: { name: string; path: readonly string[] }) => void) | undefined;
+/** The tree's row activation, as the tree received it from the sidebar. */
+let capturedObjectClick: ((object: DatabaseObject) => void) | undefined;
 /** The tree's `refresh`, as the sidebar reaches it through the tree's ref (#1986). */
 const treeRefresh = mock(() => {});
 
@@ -57,6 +59,7 @@ mock.module("@/components/object-tree", () => ({
           }
         | undefined
     )?.onBrowseKeys;
+    capturedObjectClick = props.onObjectClick as typeof capturedObjectClick;
     React.useImperativeHandle(props.ref, () => ({ refresh: treeRefresh }));
     return React.createElement(
       "div",
@@ -100,6 +103,15 @@ mock.module("@/components/key-browser", () => ({
         "data-request": String(request?.pattern ?? "none"),
         "data-request-database": String(request?.database ?? "none"),
         "data-level": String(level?.label ?? "none"),
+        "data-row-actions": JSON.stringify(props.rowActions ?? null),
+        "data-has-row-action": String(props.onRowAction !== undefined),
+        "data-has-download": String(props.onDownload !== undefined),
+        "data-has-upload": String(props.onUpload !== undefined),
+        "data-rewritten": props.rewritten === undefined ? undefined : JSON.stringify(props.rewritten),
+        onKeyDown: () =>
+          (props.onUpload as ((folder: string, written: () => void) => void) | undefined)?.("a/", () => {}),
+        onDoubleClick: () => (props.onDownload as ((key: string) => void) | undefined)?.("a/b"),
+        onClick: () => (props.onRowAction as ((key: string, id: string) => void) | undefined)?.("a/b", "describe"),
       },
       "KeyBrowser Mock",
     );
@@ -151,7 +163,9 @@ import React from "react";
 import { mockPostgresConnection, mockMySQLConnection } from "../../fixtures/connections";
 import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
 import { plantedClientCatalog } from "../../helpers/planted-client-catalog";
+import type { TreeRowActionHandlers } from "@/components/object-tree/row-actions";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
+import type { DatabaseObject } from "@/lib/db/types";
 import type { DatabaseConnection } from "@/lib/types";
 import { connectionPulseTitle } from "@/hooks/use-connection-pulse";
 
@@ -205,9 +219,7 @@ function walkMetadata(): ProviderMetadata {
 }
 
 describe("Sidebar", () => {
-  // The version tests mutate a process-wide value. The file happens to run alone
-  // in its group today, but that isolation is incidental - restore it explicitly
-  // so a later regrouping cannot turn this into an order-dependent flake.
+  // The version tests change a process-wide value, so each test restores it.
   const originalAppVersion = process.env.NEXT_PUBLIC_APP_VERSION;
 
   afterEach(() => {
@@ -653,6 +665,13 @@ describe("Sidebar", () => {
     }
   });
 
+  // The embedded workspace with its schemaDiagram feature off mounts no diagram and hands no handler (#3743).
+  test("draws no ERD button where the shell offers no diagram", () => {
+    const { container } = render(<Sidebar {...createDefaultProps({ onShowDiagram: undefined })} />);
+
+    expect(container.querySelector('[title="Show ERD Diagram"]')).toBeNull();
+  });
+
   test("clicking ERD button calls onShowDiagram", () => {
     const onShowDiagram = mock(() => {});
     const props = createDefaultProps({
@@ -832,6 +851,8 @@ describe("Sidebar", () => {
       metadata: walkMetadata(),
     });
     const { getByRole, queryByTestId } = render(<Sidebar {...props} />);
+    const tree = queryByTestId("object-tree");
+    expect(tree).not.toBeNull();
 
     fireEvent.click(getByRole("tab", { name: "Keys" }));
 
@@ -841,13 +862,155 @@ describe("Sidebar", () => {
     // panel decides what a batch is from the declaration rather than from a number here.
     expect(panel?.getAttribute("data-connection")).toBe(mockPostgresConnection.id);
     expect(panel?.getAttribute("data-default-count")).toBe("500");
-    expect(queryByTestId("object-tree")).toBeNull();
+    // HIDDEN rather than gone: the tree keeps its expanded folders, filter, scroll offset and loaded
+    // lists across a trip to Keys (#3860), and only the Keys panel is visible.
+    expect(queryByTestId("object-tree")).toBe(tree);
+    expect(queryByTestId("object-tree-panel")?.className).toContain("hidden");
+    expect(queryByTestId("object-tree-panel")?.hidden).toBe(true);
+    expect(queryByTestId("key-browser-panel")?.className).not.toContain("hidden");
 
     fireEvent.click(getByRole("tab", { name: "Objects" }));
-    expect(queryByTestId("object-tree")).not.toBeNull();
+    expect(queryByTestId("object-tree")).toBe(tree);
+    expect(queryByTestId("object-tree-panel")?.className).not.toContain("hidden");
+    expect(queryByTestId("object-tree-panel")?.hidden).toBe(false);
     // HIDDEN rather than gone: a walk costs round trips over the whole key space, so the reader's
     // sample survives a look at the object tree (#3).
     expect(queryByTestId("key-browser-panel")?.className).toContain("hidden");
+  });
+
+  test("drops the hidden object tree when the connection changes, and never mounts one for a Keys-only start", () => {
+    const { getByRole, queryByTestId, rerender } = render(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    const firstTree = queryByTestId("object-tree");
+    expect(firstTree).not.toBeNull();
+
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+    expect(queryByTestId("object-tree")).toBe(firstTree);
+    expect(queryByTestId("object-tree-panel")?.hidden).toBe(true);
+
+    // Switching to another connection while Keys stays chosen must unmount the old connection's
+    // hidden tree and must not mount a tree nobody asked for on the new connection.
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockMySQLConnection,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    expect(queryByTestId("key-browser")).not.toBeNull();
+    expect(queryByTestId("object-tree")).toBeNull();
+
+    // Opening Objects on the new connection mounts a fresh tree instance.
+    fireEvent.click(getByRole("tab", { name: "Objects" }));
+    const secondTree = queryByTestId("object-tree");
+    expect(secondTree).not.toBeNull();
+    expect(secondTree).not.toBe(firstTree);
+  });
+
+  test("remounts a fresh object tree when switching directly to another connection without a key scan", () => {
+    const { getByRole, queryByTestId, rerender } = render(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    const firstTree = queryByTestId("object-tree");
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+    expect(queryByTestId("object-tree")).toBe(firstTree);
+
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockMySQLConnection,
+        })}
+      />,
+    );
+    const secondTree = queryByTestId("object-tree");
+    expect(secondTree).not.toBeNull();
+    expect(secondTree).not.toBe(firstTree);
+    expect(secondTree?.getAttribute("data-connection")).toBe(mockMySQLConnection.id);
+    expect(queryByTestId("object-tree-panel")?.hidden).toBe(false);
+  });
+
+  test("clears retained object tree state if the session stops offering the tree or metadata disappears", () => {
+    const { getByRole, queryByTestId, rerender } = render(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    expect(queryByTestId("object-tree")).not.toBeNull();
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+    expect(queryByTestId("object-tree")).not.toBeNull();
+
+    // Metadata cleared (disconnect or re-read): hidden tree unmounts and its retention flag clears.
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: null,
+        })}
+      />,
+    );
+    expect(queryByTestId("object-tree")).toBeNull();
+
+    // When metadata returns as an engine that opens on Keys, the cleared retention flag must not
+    // eagerly mount a hidden tree.
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: enumeratesNothingMetadata(),
+        })}
+      />,
+    );
+    expect(queryByTestId("key-browser")).not.toBeNull();
+    expect(queryByTestId("object-tree")).toBeNull();
+  });
+
+  test("does not retain the object tree when the active connection is cleared", () => {
+    const { getByRole, queryByTestId, rerender } = render(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+    expect(queryByTestId("object-tree")).not.toBeNull();
+
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: null,
+          metadata: walkMetadata(),
+        })}
+      />,
+    );
+    expect(queryByTestId("object-tree")).toBeNull();
+
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: enumeratesNothingMetadata(),
+        })}
+      />,
+    );
+    expect(queryByTestId("key-browser")).not.toBeNull();
+    expect(queryByTestId("object-tree")).toBeNull();
   });
 
   test("keeps the same panel mounted across a trip to the tree and back", () => {
@@ -911,7 +1074,9 @@ describe("Sidebar", () => {
     // panel is what shows it.
     expect(queryByTestId("key-browser")?.getAttribute("data-request")).toBe("user:*");
     expect(getByRole("tab", { name: "Keys" }).getAttribute("aria-selected")).toBe("true");
-    expect(queryByTestId("object-tree")).toBeNull();
+    expect(queryByTestId("object-tree")).not.toBeNull();
+    expect(queryByTestId("object-tree-panel")?.className).toContain("hidden");
+    expect(queryByTestId("object-tree-panel")?.hidden).toBe(true);
   });
 
   test("hands the row's OWN database over with its pattern", () => {
@@ -1307,6 +1472,67 @@ describe("Sidebar", () => {
     expect(getByRole("tab", { name: "Keys" }).getAttribute("aria-selected")).toBe("true");
   });
 
+  /** Metadata of an engine with one kind, `shelf`, which its walk names as its root kind unless `capabilities` differs. */
+  function rootedMetadata(role: string, capabilities: Record<string, unknown> = {}): ProviderMetadata {
+    return {
+      capabilities: {
+        queryLanguage: "json",
+        containerLevels: [],
+        objectKinds: [{ id: "shelf", role, label: "Shelf", labelPlural: "Shelves", hasSource: true }],
+        keyScan: {
+          defaultCount: 500,
+          maxCount: 1000,
+          separator: "/",
+          cursor: "opaque",
+          pattern: "prefix",
+          totalScope: "none",
+          levels: { rootKind: "shelf" },
+        },
+        ...capabilities,
+      },
+    } as unknown as ProviderMetadata;
+  }
+  const SHELF: DatabaseObject = { path: ["sales"], name: "sales", kind: "shelf" };
+
+  test("a click on a root kind's row opens its keys and never reaches the shell", () => {
+    const onObjectClick = mock<(object: DatabaseObject) => void>(() => {});
+    const props = createDefaultProps({ metadata: rootedMetadata("config"), onObjectClick });
+    const { queryByTestId, getByRole } = render(<Sidebar {...props} />);
+
+    act(() => capturedObjectClick?.(SHELF));
+
+    expect(queryByTestId("key-browser")?.getAttribute("data-request")).toBe("sales/");
+    expect(getByRole("tab", { name: "Keys" }).getAttribute("aria-selected")).toBe("true");
+    expect(onObjectClick).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["a root kind that is a relation", { metadata: rootedMetadata("relation") }],
+    [
+      "a root kind with an activating row action",
+      {
+        metadata: rootedMetadata("config", {
+          rowActions: [{ id: "logs", label: "Logs", kinds: ["shelf"], activates: true }],
+        }),
+      },
+    ],
+    ["a kind of an engine with no key scan", { metadata: rootedMetadata("config", { keyScan: undefined }) }],
+    // The embedded shell answers the reads itself and has no Keys panel: its click must stay the shell's.
+    [
+      "a root kind in a shell with no Keys panel",
+      { metadata: rootedMetadata("config"), objectSource: async () => ({}) },
+    ],
+  ])("a click on %s is the shell's", (_case, overrides) => {
+    const onObjectClick = mock<(object: DatabaseObject) => void>(() => {});
+    const { queryByTestId } = render(<Sidebar {...createDefaultProps({ ...overrides, onObjectClick })} />);
+
+    act(() => capturedObjectClick?.(SHELF));
+
+    expect(onObjectClick.mock.calls).toEqual([[SHELF]]);
+    expect(queryByTestId("key-browser")).toBeNull();
+    expect(queryByTestId("object-tree")).not.toBeNull();
+  });
+
   /**
    * The panel is not offered to a shell that answers the reads itself.
    *
@@ -1444,6 +1670,152 @@ describe("Sidebar", () => {
     // to open, and what a key's type means — exactly as it joins neither for the object tree's own
     // row handlers.
     expect(queryByTestId("key-browser")?.getAttribute("data-has-open-key")).toBe("true");
+  });
+
+  test("hands the panel a download only for keys whose kind states content, and asks for the key as an object", () => {
+    const walked = walkMetadata();
+    const metadataWith = (kind: Record<string, unknown>) =>
+      ({
+        ...walked,
+        capabilities: {
+          ...walked.capabilities,
+          objectKinds: [
+            {
+              id: "entry",
+              label: "Entry",
+              labelPlural: "Entries",
+              role: "config",
+              enumeratedBy: "key-browser",
+              ...kind,
+            },
+          ],
+        },
+      }) as unknown as ProviderMetadata;
+    const downloaded: DatabaseObject[] = [];
+    const onDownloadObject = (object: DatabaseObject) => downloaded.push(object);
+    const panelFor = (overrides: Record<string, unknown>) => {
+      const view = render(
+        <Sidebar {...createDefaultProps({ activeConnection: mockPostgresConnection, ...overrides })} />,
+      );
+      fireEvent.click(view.getByRole("tab", { name: "Keys" }));
+      return { ...view, panel: view.getByTestId("key-browser") };
+    };
+    for (const without of [
+      { metadata: metadataWith({}), onDownloadObject },
+      { metadata: metadataWith({ hasContent: true }) },
+      { metadata: walked, onDownloadObject },
+    ]) {
+      const { panel, unmount } = panelFor(without);
+      expect(panel.getAttribute("data-has-download")).toBe("false");
+      unmount();
+    }
+    const { panel } = panelFor({ metadata: metadataWith({ hasContent: true }), onDownloadObject });
+    fireEvent.doubleClick(panel);
+    expect(downloaded).toEqual([{ path: ["a/b"], kind: "entry", name: "a/b" }]);
+  });
+
+  test("hands the panel an upload only for keys whose kind takes a file, and asks for one in the folder it names", () => {
+    const walked = walkMetadata();
+    const metadataWith = (kind: Record<string, unknown>) =>
+      ({
+        ...walked,
+        capabilities: {
+          ...walked.capabilities,
+          objectKinds: [
+            { id: "entry", label: "E", labelPlural: "Es", role: "config", enumeratedBy: "key-browser", ...kind },
+          ],
+        },
+      }) as unknown as ProviderMetadata;
+    const takes = { takesUpload: { maxBytes: 1024 } };
+    const asked: unknown[] = [];
+    const onUploadObject = (upload: unknown) => asked.push(upload);
+    for (const [has, overrides] of [
+      ["false", { metadata: metadataWith({ hasContent: true }), onUploadObject }],
+      ["false", { metadata: metadataWith(takes) }],
+      ["true", { metadata: metadataWith(takes), onUploadObject }],
+    ] as const) {
+      const view = render(
+        <Sidebar {...createDefaultProps({ activeConnection: mockPostgresConnection, ...overrides })} />,
+      );
+      fireEvent.click(view.getByRole("tab", { name: "Keys" }));
+      const panel = view.getByTestId("key-browser");
+      expect(panel.getAttribute("data-has-upload")).toBe(has);
+      fireEvent.keyDown(panel, { key: "u" });
+      view.unmount();
+    }
+    expect(asked).toEqual([{ kind: "entry", target: { folder: "a/" }, onWritten: expect.any(Function) }]);
+  });
+
+  test("tells the panel of a replaced object only where it is a key", () => {
+    const walked = walkMetadata();
+    const metadata = {
+      ...walked,
+      capabilities: {
+        ...walked.capabilities,
+        objectKinds: [{ id: "entry", label: "E", labelPlural: "Es", role: "config", enumeratedBy: "key-browser" }],
+      },
+    } as unknown as ProviderMetadata;
+    const replaced = { connectionId: "c1", kind: "entry", path: ["a/b"] };
+    for (const [told, replacedObject] of [
+      [JSON.stringify({ connectionId: "c1", key: "a/b" }), replaced],
+      ["", { ...replaced, kind: "bucket" }],
+      ["", undefined],
+    ] as const) {
+      const props = createDefaultProps({ activeConnection: mockPostgresConnection, metadata, replacedObject });
+      const view = render(<Sidebar {...props} />);
+      fireEvent.click(view.getByRole("tab", { name: "Keys" }));
+      expect(view.getByTestId("key-browser").getAttribute("data-rewritten") ?? "").toBe(told);
+      view.unmount();
+    }
+  });
+
+  test("hands the panel the row actions declared for the keys' kind, and runs one on the key as an object", () => {
+    const walked = walkMetadata();
+    const metadata = {
+      ...walked,
+      capabilities: {
+        ...walked.capabilities,
+        objectKinds: [
+          ...(walked.capabilities.objectKinds ?? []),
+          { id: "entry", label: "Entry", labelPlural: "Entries", role: "config", enumeratedBy: "key-browser" },
+        ],
+        rowActions: [
+          { id: "describe", label: "Describe", kinds: ["entry"] },
+          { id: "logs", label: "Logs", kinds: ["table"] },
+        ],
+      },
+    } as unknown as ProviderMetadata;
+    const ran: unknown[] = [];
+    const objectActions: TreeRowActionHandlers = { onRowAction: (object, id) => ran.push([object, id]) };
+    const { getByRole, getByTestId, rerender } = render(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata,
+          objectActions,
+        })}
+      />,
+    );
+    fireEvent.click(getByRole("tab", { name: "Keys" }));
+    const panel = getByTestId("key-browser");
+    expect(JSON.parse(panel.getAttribute("data-row-actions") ?? "")).toMatchObject([{ id: "describe" }]);
+    fireEvent.click(panel);
+    expect(ran).toEqual([[{ path: ["a/b"], kind: "entry", name: "a/b" }, "describe"]]);
+
+    // A shell that runs no row action hands the panel none to run, and an engine whose keys are no declared kind has
+    // none to offer.
+    rerender(<Sidebar {...createDefaultProps({ activeConnection: mockPostgresConnection, metadata })} />);
+    expect(getByTestId("key-browser").getAttribute("data-has-row-action")).toBe("false");
+    rerender(
+      <Sidebar
+        {...createDefaultProps({
+          activeConnection: mockPostgresConnection,
+          metadata: walked,
+          objectActions,
+        })}
+      />,
+    );
+    expect(getByTestId("key-browser").getAttribute("data-has-row-action")).toBe("false");
   });
 
   test("falls back to the tree when the next connection declares no walk", () => {

@@ -17,6 +17,7 @@ import { cancelEditorRunOnEach, checkEditorQuery, openWithinBudget, runEditorQue
 import { databaseErrorBody, internalErrorBody, withWithheldText } from "@/lib/api/error-body";
 import { type ObjectTree, objectTree } from "@/lib/api/object-tree";
 import { type PackageCall, packageFailureAnswer } from "@/lib/api/package-errors";
+import { VALUE_ROWS } from "@/lib/api/page-rows";
 import {
   entryConsoleTarget,
   entryTreeTarget,
@@ -355,7 +356,7 @@ export function createHandlers(
   registry: ConnectionRegistry = new ConnectionRegistry(),
 ): BackendHandlers {
   // The run confirmation's issuer: this child's own secret and session, drawn once and held only in its memory, so a
-  // token from another child or from before a restart is not verifiable (docs/VSCODE_EXTENSION.md section 7).
+  // token from another child or from before a restart is not verifiable (vscode-extension/ARCHITECTURE.md section 7).
   const issuer = runConfirmationIssuerForProcess(RUN_CONFIRMATION_USER);
   /**
    * The run gate's request for a statement on an open record, with the server catalog's record of its engine, as the
@@ -706,6 +707,7 @@ export function createHandlers(
           const { body, resultSetCount } = await runEditorQuery(target, {
             statement,
             options,
+            rows: VALUE_ROWS,
             queryId,
             signal: controller.signal,
             route: RUN_ROUTE,

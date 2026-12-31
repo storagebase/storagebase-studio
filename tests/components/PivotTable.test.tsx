@@ -31,6 +31,9 @@ import type { QueryResult } from "@/lib/types";
 /** The SQL writing of a planted package engine that quotes names in backticks and escapes a literal's backslash. */
 const backtickWriting = () => sqlWritingOf(plantedSqlEngine({ edit: withBacktickSqlWriting }).engine);
 
+/** The statement the pivot's rows came from, which its Generate SQL reads FROM as a derived table (#3748). */
+const SOURCE = "SELECT dept, status, salary FROM employees WHERE salary > 0";
+
 const result: QueryResult = {
   rows: [
     { dept: "Engineering", status: "active", salary: 90000 },
@@ -101,6 +104,27 @@ describe("PivotTable", () => {
     expect(JSON.parse(mockDownloadText.mock.calls[1][0])).toEqual([
       { dept: "Engineering", active: "90000.00", inactive: "85000.00" },
       { dept: "Sales", active: "145000.00", inactive: "0" },
+    ]);
+  });
+
+  test("a row without a column called constructor is counted under NULL, as a row and as a column", () => {
+    const sparse: QueryResult = {
+      rows: [{ id: "a", constructor: "Lotus" }, { id: "b" }],
+      fields: ["id", "constructor"],
+      rowCount: 2,
+      executionTime: 1,
+    };
+    const { container, getByText } = render(<PivotTable result={sparse} />);
+    const [rowSelect, columnSelect] = container.querySelectorAll("select");
+    fireEvent.change(columnSelect!, { target: { value: "constructor" } });
+    fireEvent.click(getByText("Export as CSV"));
+    expect(mockDownloadText.mock.calls[0][0].split("\n")[0]).toBe("id,Lotus,NULL");
+
+    fireEvent.change(columnSelect!, { target: { value: "" } });
+    fireEvent.change(rowSelect!, { target: { value: "constructor" } });
+    expect([...container.querySelectorAll("tbody tr")].map((row) => row.querySelector("td")?.textContent)).toEqual([
+      "Lotus",
+      "NULL",
     ]);
   });
 
@@ -204,7 +228,7 @@ describe("PivotTable", () => {
 
   test("Generate SQL button appears when onLoadQuery provided and row selected", () => {
     const onLoadQuery = mock(() => {});
-    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
     expect(queryByText("Generate SQL")).not.toBeNull();
   });
 
@@ -221,15 +245,19 @@ describe("PivotTable", () => {
    */
   test("Generate SQL is withheld where the engine does not read SQL", () => {
     const onLoadQuery = mock(() => {});
-    const json = render(<PivotTable result={result} onLoadQuery={onLoadQuery} offersGeneratedSql={false} />);
+    const json = render(
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} offersGeneratedSql={false} />,
+    );
     expect(json.queryByText("Generate SQL")).toBeNull();
     json.unmount();
 
-    const sql = render(<PivotTable result={result} onLoadQuery={onLoadQuery} offersGeneratedSql={true} />);
+    const sql = render(
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} offersGeneratedSql={true} />,
+    );
     expect(sql.queryByText("Generate SQL")).not.toBeNull();
     sql.unmount();
 
-    const unknown = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const unknown = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
     expect(unknown.queryByText("Generate SQL")).not.toBeNull();
   });
 
@@ -237,7 +265,7 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
     fireEvent.click(queryByText("Generate SQL")!);
     expect(onLoadQuery).toHaveBeenCalledTimes(1);
     const sql = onLoadQuery.mock.calls[0][0];
@@ -246,11 +274,39 @@ describe("PivotTable", () => {
     expect(sql).toContain("dept");
   });
 
+  // The pivot is built from the rows a statement produced, which may filter, project or compute its fields, so the
+  // statement itself is the source, as a derived table; `FROM your_table` named no table at all (#3748).
+  test("Generate SQL reads FROM the statement that produced the rows, as a derived table (#3748)", () => {
+    const onLoadQuery = mock((sql: string) => {
+      void sql;
+    });
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
+    fireEvent.click(queryByText("Generate SQL")!);
+    const sql = onLoadQuery.mock.calls[0][0];
+    expect(sql).toContain(`FROM (\n${SOURCE}\n) pivot_source\nGROUP BY`);
+    expect(sql).not.toContain("your_table");
+  });
+
+  // Measured on SQL Server 2022: Msg 1033 for ORDER BY inside the derived table and Msg 156 for WITH.
+  test("Generate SQL says some engines refuse ORDER BY or WITH in the derived table it writes (#3825)", () => {
+    const { getByRole } = render(<PivotTable result={result} onLoadQuery={mock(() => {})} sourceStatement={SOURCE} />);
+    expect(getByRole("button", { name: "Generate SQL" }).getAttribute("title")).toBe(
+      "Writes a SELECT that reads this result's own statement as a derived table. Some engines refuse a statement with ORDER BY or a leading WITH there.",
+    );
+  });
+
+  test("Generate SQL is withheld where the statement that produced the rows is not known (#3748)", () => {
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={mock(() => {})} />);
+    expect(queryByText("Generate SQL")).toBeNull();
+  });
+
   test("Generate SQL with column field uses CASE WHEN", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { container, queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { container, queryByText } = render(
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />,
+    );
     // Set column field
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
@@ -277,7 +333,7 @@ describe("PivotTable", () => {
       void sql;
     });
     const { container, queryByText } = render(
-      <PivotTable result={hostile} onLoadQuery={onLoadQuery} sqlWriting={backtickWriting()} />,
+      <PivotTable result={hostile} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} sqlWriting={backtickWriting()} />,
     );
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
@@ -304,7 +360,9 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { container, queryByText } = render(<PivotTable result={hostile} onLoadQuery={onLoadQuery} />);
+    const { container, queryByText } = render(
+      <PivotTable result={hostile} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />,
+    );
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
     fireEvent.click(queryByText("Generate SQL")!);
@@ -325,7 +383,7 @@ describe("PivotTable", () => {
       void sql;
     });
     const { container, queryByText } = render(
-      <PivotTable result={result} onLoadQuery={onLoadQuery} sqlWriting={backtickWriting()} />,
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} sqlWriting={backtickWriting()} />,
     );
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
@@ -343,7 +401,7 @@ describe("PivotTable", () => {
       void sql;
     });
     const { container, queryByText } = render(
-      <PivotTable result={result} onLoadQuery={onLoadQuery} sqlWriting={writing} />,
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} sqlWriting={writing} />,
     );
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
@@ -382,7 +440,9 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { container, queryByText } = render(<PivotTable result={withBackslash} onLoadQuery={onLoadQuery} />);
+    const { container, queryByText } = render(
+      <PivotTable result={withBackslash} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />,
+    );
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
     fireEvent.click(queryByText("Generate SQL")!);
@@ -435,6 +495,24 @@ describe("PivotTable", () => {
     expect(queryByText("Select row and value fields to build pivot")).not.toBeNull();
   });
 
+  test("a row field the reader cleared stays cleared when new rows of the same fields arrive", () => {
+    const { container, rerender } = render(<PivotTable result={result} />);
+    const rowSelect = () => container.querySelectorAll("select")[0]!;
+    fireEvent.change(rowSelect(), { target: { value: "" } });
+
+    rerender(<PivotTable result={{ ...result, rows: [...result.rows], fields: [...result.fields] }} />);
+    expect(rowSelect().value).toBe("");
+  });
+
+  test("a result with another number of fields has its fields detected while none is picked", () => {
+    const single: QueryResult = { rows: [{ id: 1 }], fields: ["id"], rowCount: 1, executionTime: 1 };
+    const { container, rerender } = render(<PivotTable result={single} />);
+    expect(container.querySelectorAll("select")[0]!.value).toBe("");
+
+    rerender(<PivotTable result={result} />);
+    expect(container.querySelectorAll("select")[0]!.value).toBe("dept");
+  });
+
   // --- New tests ---
 
   test("aggregate sum returns correct total", () => {
@@ -475,7 +553,9 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { container, queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { container, queryByText } = render(
+      <PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />,
+    );
     // Set column field to 'status'
     const colSelect = container.querySelectorAll("select")[1];
     fireEvent.change(colSelect!, { target: { value: "status" } });
@@ -495,13 +575,13 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
     fireEvent.click(queryByText("Generate SQL")!);
     expect(onLoadQuery).toHaveBeenCalledTimes(1);
     const sql: string = onLoadQuery.mock.calls[0][0];
     // Should be valid SQL structure
     expect(sql).toMatch(/^SELECT\n/);
-    expect(sql).toContain("FROM your_table");
+    expect(sql).toContain(`FROM (\n${SOURCE}\n) pivot_source`);
     expect(sql).toContain("GROUP BY");
     expect(sql).toContain("ORDER BY");
     expect(sql.endsWith(";")).toBe(true);
@@ -580,7 +660,7 @@ describe("PivotTable", () => {
     const onLoadQuery = mock((sql: string) => {
       void sql;
     });
-    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} />);
+    const { queryByText } = render(<PivotTable result={result} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} />);
     // Default: no colField set, auto-detected rowField=dept, valueField=salary, aggFunction=count
     fireEvent.click(queryByText("Generate SQL")!);
     const sql: string = onLoadQuery.mock.calls[0][0];
@@ -704,7 +784,7 @@ describe("display masking (#1939)", () => {
   test("withholds Generate SQL while a masked column would supply its literals", () => {
     const onLoadQuery = mock(() => {});
     const { container, queryByText, getByText } = render(
-      <PivotTable result={emailResult} onLoadQuery={onLoadQuery} {...maskingProps} />,
+      <PivotTable result={emailResult} onLoadQuery={onLoadQuery} sourceStatement={SOURCE} {...maskingProps} />,
     );
 
     // A masked ROW field reaches the statement only as an identifier, so the control stays.

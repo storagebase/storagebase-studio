@@ -20,7 +20,7 @@
  * transitively (what the `dts` rollup can pull into `dist/*.d.ts`).
  *
  * The scanner reads double-quoted specifiers only, which is exact here rather than
- * lucky: `biome.json` sets `quoteStyle: "double"` and `bun run format` is a
+ * lucky: the formatter writes double quotes (bun fmt's default) and `bun run format` is a
  * mandatory gate, so a single-quoted specifier cannot survive a commit. A
  * template-literal dynamic import (`` import(`@/…/${name}`) `` ) would be missed —
  * there is none in `src/`, and it would defeat the bundler's own static analysis
@@ -219,7 +219,7 @@ const declared = walkFrom("values-and-types");
  * Path-shaped rather than a hand-listed inventory, so a file added later is
  * covered without anyone remembering to list it: any path segment that STARTS
  * with `agent` or `use-agent`, case-insensitively, so `src/lib/agent.ts` and an
- * `AgentRail.tsx` filed outside an `agent/` directory both match. Deliberately
+ * `AgentPanel.tsx` filed outside an `agent/` directory both match. Deliberately
  * over-broad — a false positive here is a conversation, a false negative is the
  * hole this file exists to close — and it costs nothing today: no module under
  * `src/` matches it except the agent modules themselves.
@@ -228,10 +228,6 @@ function isAgentModule(file: string): boolean {
   const name = relative(file);
   return /(^|\/)(agent|use-agent)/i.test(name);
 }
-
-// The false positives that conversation settled, provider code under src/lib/db/providers/ whose file name starts with
-// `agent` and which imports nothing from src/lib/agent, left with that directory's last files in M18a (#3204): every
-// provider's read-only profile ships in its provider package, outside src/.
 
 // ---------------------------------------------------------------------------
 // The scanner itself, before anything is concluded from it
@@ -309,13 +305,13 @@ describe("the scanner reads what it claims to read", () => {
   test("an agent module is recognised wherever it lives", () => {
     for (const agentFile of [
       "src/lib/agent/runtime.ts",
-      "src/components/agent/AgentRail.tsx",
+      "src/components/agent/AgentPanel.tsx",
       "src/app/api/agent/runs/route.ts",
       "src/lib/api/agent-run-access.ts",
       "src/hooks/use-agent-capability.ts",
       // Filed beside its neighbours instead of under `agent/`, and capitalized:
       // the shape the directory-based half of this predicate would miss.
-      "src/components/studio/AgentRail.tsx",
+      "src/components/studio/AgentPanel.tsx",
       "src/lib/agent.ts",
     ]) {
       expect(isAgentModule(path.join(ROOT, agentFile))).toBe(true);
@@ -324,6 +320,9 @@ describe("the scanner reads what it claims to read", () => {
       "src/components/studio/BottomPanel.tsx",
       "src/lib/db/operations/execution.ts",
       "src/workspace/StudioWorkspace.tsx",
+      // The prompt fence's home: the package's `describeSchema` fences with it, so it is no agent module (#3750).
+      "src/lib/ai/untrusted-content.ts",
+      "src/lib/ai/prompt-fence.ts",
     ]) {
       expect(isAgentModule(path.join(ROOT, ordinaryFile))).toBe(false);
     }
@@ -399,29 +398,23 @@ describe("no agent module is reachable from the published package", () => {
 
 describe("the embedded workspace declares no agent capability", () => {
   /**
-   * Deliberate, and the reason is in `src/workspace/types.ts` beside the fields:
+   * Deliberate, and the reason is in `src/workspace/types.ts` above the interface:
    * Phase 1 is standalone-only, so an agent flag here would be declared and never
-   * read — the state the deprecated `inlineEditing` note records this repository
-   * as avoiding (#288). Pinned as an exact key set so adding one goes red here and
-   * sends the reader to that note.
+   * read, the state #3702 removed four flags for. Pinned as an exact key set so
+   * adding one goes red here and sends the reader to that note.
    *
-   * Nine since #331 T2: `ai` gated the NL2SQL panel's open state and nothing else,
-   * so deleting the panel left the flag reading nowhere. It was removed rather than
-   * deprecated — the same note in `types.ts` says why it is not the `inlineEditing`
-   * case — which is a breaking change for any consumer of the published package that
-   * sets the flag.
+   * Five since #3702: `inlineEditing`, `transactions`, `connectionManagement` and
+   * `dataMasking` were declared and never read, and went away in 2.6.0,
+   * where `charts` became real. `ai` went earlier (#331 T2), with the NL2SQL
+   * panel it gated.
    */
-  test("the published feature flags are exactly the nine that exist today", () => {
+  test("the published feature flags are exactly the five that exist today", () => {
     expect(Object.keys(DEFAULT_WORKSPACE_FEATURES).sort()).toEqual([
       "charts",
       "codeGenerator",
-      "connectionManagement",
       "dataImport",
-      "dataMasking",
-      "inlineEditing",
       "schemaDiagram",
       "testDataGenerator",
-      "transactions",
     ]);
   });
 });

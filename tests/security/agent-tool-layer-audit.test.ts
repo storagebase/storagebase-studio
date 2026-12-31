@@ -54,12 +54,6 @@ afterAll(forgetHostCore);
  * so without its own audit event a run that stopped on its own deadline would leave
  * no trace at all — which is exactly the silent-decision failure mode the M1 layer
  * was built to avoid.
- *
- * It lives in tests/security rather than beside the tool unit tests because
- * `tests/api/db/maintenance.test.ts` replaces `@/lib/audit` process-wide via
- * `mock.module`, and `bun run test` runs tests/unit, tests/api and tests/integration
- * in one process. tests/security is its own invocation with no such stub, so these
- * assertions are deterministic here and would be file-order-dependent there.
  */
 
 const SQL_SENTINEL = "zt7q_salary_column_sentinel";
@@ -143,7 +137,7 @@ afterEach(() => {
   consoleSpy.mockRestore();
 });
 
-describe("a run that stops on its own deadline is auditable", () => {
+describe("control 3.5: a run that stops on its own deadline is auditable", () => {
   test("an exhausted deadline records an agent_operation failure with its own reason code", async () => {
     const outcome = await runReadQueryTool(context(), { sql: `SELECT ${SQL_SENTINEL} FROM staff` });
 
@@ -198,7 +192,7 @@ describe("a run that stops on its own deadline is auditable", () => {
   });
 });
 
-describe("the tool layer records no content it is not allowed to record", () => {
+describe("control 3.5: the tool layer records no content it is not allowed to record", () => {
   test("a deadline refusal records neither the statement nor the session identifier", async () => {
     await runReadQueryTool(context(), { sql: `SELECT ${SQL_SENTINEL} FROM staff` });
 
@@ -245,7 +239,7 @@ describe("the tool layer records no content it is not allowed to record", () => 
   });
 });
 
-describe("a plan run's statistics read is audited under the profile it grounds under", () => {
+describe("control 3.5: a plan run's statistics read is audited under the profile it grounds under", () => {
   /** The `action` of every agent_operation line the audit stream wrote, in order. */
   function auditedActions(): string[] {
     return consoleSpy.mock.calls

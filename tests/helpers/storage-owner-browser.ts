@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, expect, mock } from "bun:test";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { WorkspaceOwnerGate } from "@/components/auth/WorkspaceOwnerGate";
 import { useStorageSync } from "@/hooks/use-storage-sync";
 import { holdWorkspaceOwner } from "@/lib/config/base-path";
 import { storage } from "@/lib/storage";
@@ -17,6 +18,14 @@ export const EARLIER_KEY = "ada@example.com";
 export const HELD_KEY = "libredb_owner_hold";
 export const UNSAVED_KEY = "libredb_unsaved_collections";
 export const MIGRATED_KEY = "libredb_server_migrated";
+export const OWNER_KEY = "libredb_workspace_owner";
+
+/** Makes the browser copy one that has already pulled the account's server rows, as an earlier load left it. */
+export function heldCopy(username = USERNAME): void {
+  localStorage.setItem(OWNER_KEY, username);
+  localStorage.setItem(MIGRATED_KEY, "2026-12-01");
+  localStorage.setItem("libredb_server_rows_held", username);
+}
 
 export const query = (id: string) => ({
   id,
@@ -41,11 +50,13 @@ interface Server {
   /** What GET /api/storage/owner answers in place of `owner`, such as a failure. */
   ownerAnswer: (() => MockFetchResponse | Promise<MockFetchResponse>) | null;
   /** What PUT /api/storage/<collection> answers in place of saving. */
-  pushAnswer: (() => MockFetchResponse) | null;
+  pushAnswer: (() => MockFetchResponse | Promise<MockFetchResponse>) | null;
   /** What GET /api/storage answers in place of the rows. */
   pullAnswer: (() => MockFetchResponse | Promise<MockFetchResponse>) | null;
   username: string;
   rows: Record<string, unknown>;
+  /** The seed connections GET /api/connections/managed serves. */
+  seeds: unknown[];
   /** The storage requests it was sent, in order. */
   requests: string[];
 }
@@ -59,6 +70,8 @@ async function answer(req: Request): Promise<MockFetchResponse> {
   const { pathname } = new URL(req.url);
   if (pathname === "/api/storage/config") return { json: { provider: "sqlite", serverMode: true } };
   if (pathname === "/api/auth/me") return { json: { user: { username: server.username, role: "user" } } };
+  if (pathname === "/api/connections/managed") return { json: { connections: server.seeds } };
+  if (pathname === "/api/db/health") return { json: { status: "healthy" } };
   server.requests.push(`${req.method} ${pathname}`);
   if (pathname === "/api/storage/owner") return server.ownerAnswer?.() ?? { json: server.owner };
   if (server.owner.state !== "ready") {
@@ -67,10 +80,6 @@ async function answer(req: Request): Promise<MockFetchResponse> {
   }
   if (pathname === "/api/storage" && server.pullAnswer !== null) return server.pullAnswer();
   if (pathname === "/api/storage") return { json: server.rows };
-  if (pathname === "/api/storage/migrate") {
-    Object.assign(server.rows, await req.json());
-    return { json: { ok: true } };
-  }
   if (server.pushAnswer !== null) return server.pushAnswer();
   const { data } = (await req.json()) as { data: unknown };
   server.rows[pathname.slice("/api/storage/".length)] = data;
@@ -85,7 +94,7 @@ export async function load() {
   cleanup();
   holdWorkspaceOwner(null);
   server.requests = [];
-  const { result } = renderHook(() => useStorageSync());
+  const { result } = renderHook(() => useStorageSync(), { wrapper: WorkspaceOwnerGate });
   await waitFor(() => expect(result.current.isReady).toBe(true));
   return result;
 }
@@ -119,6 +128,7 @@ export function openOwnerServer(): void {
       pushAnswer: null,
       username: USERNAME,
       rows: {},
+      seeds: [],
       requests: [],
     };
     mockGlobalFetch({ "/api/": answer });

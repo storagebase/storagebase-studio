@@ -17,7 +17,6 @@ import {
   ChevronDown,
   ChevronRight,
   Database,
-  EllipsisVertical,
   Folder,
   Key,
   Layers,
@@ -25,8 +24,9 @@ import {
   Table2,
   TriangleAlert,
 } from "lucide-react";
-import type { DatabaseObject } from "@/lib/db/types";
+import type { DatabaseObject, ProviderLabels } from "@/lib/db/types";
 import type { TreeRowModel } from "./flatten";
+import { RowMenuTrigger } from "./RowMenuTrigger";
 import type { TreeReadFailure } from "./use-tree-nodes";
 
 /** Fixed, because the window is a slice and a slice needs one arithmetic for every row. */
@@ -148,6 +148,8 @@ export interface TreeRowProps {
   readonly row: TreeRowModel;
   /** The object an object row was built from, for `status` and `rowCount`, which the model omits. */
   readonly object?: DatabaseObject;
+  /** The provider's wording, whose noun titles the count. Absent while none is loaded and where the engine states none. */
+  readonly labels?: ProviderLabels;
   /** This row holds the tree's single tab stop. */
   readonly active: boolean;
   /**
@@ -196,6 +198,7 @@ export interface TreeRowProps {
 export function TreeRow({
   row,
   object,
+  labels,
   active,
   selected,
   current = false,
@@ -488,7 +491,7 @@ export function TreeRow({
         <span
           id={rowNameId("count", row.id)}
           data-testid="tree-row-count"
-          title={formatRowCountTitle(object.rowCount)}
+          title={formatRowCountTitle(object.rowCount, labels)}
           aria-label={object.rowCount.toLocaleString("en-US")}
           className="ml-auto shrink-0 pl-2 text-[10px] text-muted-foreground tabular-nums"
         >
@@ -521,36 +524,14 @@ export function TreeRow({
         change here. A kind that declares neither still shows nothing.
       */}
       {hasActions === true && (
-        <button
-          type="button"
-          data-testid="tree-row-menu-trigger"
-          // Named after its row rather than "More", because a screen reader reads a list of
-          // these and "More" repeated forty times names nothing.
-          aria-label={`Actions for ${row.label}`}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen === true}
-          // The tree is one composite widget with a roving tabindex, so only the row that
-          // holds the tab stop offers its trigger to Tab. Every mounted row offering one
-          // would put thirty tab stops inside a widget the pattern gives one.
-          tabIndex={active ? 0 : -1}
-          onClick={(event) => {
-            // The tree delegates click AND keydown at its root. Without stopping here a
-            // press would also activate the row, opening the object in a tab behind the
-            // menu it just opened, or collapsing the folder the menu belongs to.
-            event.stopPropagation();
-            onOpenMenu(row, event.currentTarget);
-          }}
-          onKeyDown={(event) => event.stopPropagation()}
-          className={`absolute right-1 flex h-5 w-5 items-center justify-center rounded-sm text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-1 focus-visible:ring-brand ${
-            menuOpen === true
-              ? "opacity-100"
-              : // Shown on hover, on focus anywhere in the row, and always where there is no
-                // hover to have: a touch reader cannot reveal anything by pointing at it.
-                "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
-          }`}
-        >
-          <EllipsisVertical aria-hidden="true" strokeWidth={1.5} className="w-3.5 h-3.5" />
-        </button>
+        <RowMenuTrigger
+          label={row.label}
+          open={menuOpen === true}
+          // The tree is one composite widget with a roving tabindex, so the row that holds the tab stop is the one
+          // whose trigger Tab reaches.
+          tabbable={active}
+          onOpen={(element) => onOpenMenu(row, element)}
+        />
       )}
     </div>
   );

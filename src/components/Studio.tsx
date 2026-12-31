@@ -2,7 +2,7 @@
 
 import type { CsvDelimiter } from "@/lib/export/csv";
 
-import { appFetch } from "@/lib/config/base-path";
+import { appFetch, currentAppPath } from "@/lib/config/base-path";
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { Sidebar, ConnectionsList } from "@/components/sidebar";
 import { type TreeRowActionHandlers } from "@/components/object-tree";
@@ -20,19 +20,25 @@ import { cancelControlMode } from "@/components/studio/QueryToolbar";
 import { StudioModals } from "@/components/studio/StudioModals";
 import { StorageOwnerNotice } from "@/components/studio/StorageOwnerNotice";
 import { StudioOverlays } from "@/components/studio/StudioOverlays";
-import { AgentRail } from "@/components/agent/AgentRail";
+import { AgentNotSetUp, AgentPanel } from "@/components/agent/AgentPanel";
 import { DatabaseConnection, type ColumnSchema, SavedQuery } from "@/lib/types";
 import type { DatabaseObject } from "@/lib/db/types";
+import type { MaskingRules } from "@/lib/agent/column-values-masking";
 import { splitMaskedColumns } from "@/lib/db/masking-exemption";
 import {
   activationRowActionForKind,
   catalogOfPath,
+  declaresCatalogSessions,
   findKind,
   keyBrowserKind,
+  kindHasContent,
+  kindTakesUpload,
   kindHasSource,
   relationKindIds,
 } from "@/lib/db/object-kinds";
 import { httpSourceApplier, ObjectSourceView, type ObjectSourcePatch } from "@/components/object-source";
+import { downloadObject } from "@/components/object-source/download-object";
+import type { ObjectUploadRequest } from "@/components/object-upload";
 import { ChunkBoundary, ViewLoading } from "@/components/LazyView";
 import { lazyRetry } from "@/lib/lazy";
 import { useStableCallback } from "@/hooks/use-stable-callback";
@@ -52,11 +58,19 @@ import { downloadText } from "@/lib/export/download";
 import { writeToClipboard } from "@/components/copy-button";
 import { newLocalId } from "@/lib/ids";
 import { buildConnectionPayload, catalogField, resolveAgentRunConnectionId } from "@/hooks/use-connection-payload";
-import { isMobileViewport, useIsMobile } from "@/hooks/use-mobile";
+import { useStudioMigration } from "@/hooks/use-studio-migration";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { useAgentCapability } from "@/hooks/use-agent-capability";
 import type { AgentArtifactHydration } from "@/components/agent/hydration";
 import { useAgentArtifact } from "@/components/agent/use-agent-artifact";
-import { useAgentPrefill } from "@/components/agent/use-agent-prefill";
+import { namesOwnDatabase, serverIdOf } from "@/components/agent/agent-target";
+import type { ConversationPlace } from "@/components/agent/conversation-wire";
+import { rowsNotAppliedOn, transactionOpenOn } from "@/components/agent/copy";
+import type { AgentTurnResult } from "@/components/agent/turn-types";
+import { useAgentEntries } from "@/components/agent/use-agent-entries";
+import { useAgentShell } from "@/components/agent/use-agent-shell";
+import { signInPath } from "@/lib/api/session-ended";
+import { relationObjects } from "@/lib/db/detailed-object";
 import { useToast } from "@/hooks/use-toast";
 import { useProviderMetadata } from "@/hooks/use-provider-metadata";
 import { useConnectionPulse } from "@/hooks/use-connection-pulse";
@@ -83,6 +97,7 @@ import { useQueryExecution } from "@/hooks/use-query-execution";
 import { useInlineEditing } from "@/hooks/use-inline-editing";
 import { useStorageSync } from "@/hooks/use-storage-sync";
 import { useFavoriteConnections } from "@/hooks/use-favorite-connections";
+import { sessionPrincipal } from "@/lib/session-principal";
 import { storage } from "@/lib/storage";
 import { applyConnectionOrder } from "@/lib/connection-order";
 import { connectionAllowed, connectionsUnderPolicy, mergeVisibleOrder } from "@/lib/connection-policy";
@@ -95,7 +110,6 @@ import {
   saveMaskingConfig,
   shouldMask,
   canToggleMasking,
-  detectSensitiveColumnsFromConfig,
   applyMaskingToRows,
 } from "@/lib/data-masking";
 import { useRouter } from "next/navigation";
@@ -136,6 +150,9 @@ const STATEMENT_CAPTURE_NOTICE = "Statements you run are recorded in full in thi
 const REQUEST_ANSWERED_WHILE_APPLYING_SENTENCE =
   "The request was answered while an object apply was in flight, so no tab was opened.";
 
+/** The agent's panel beside the editor. A bare number is pixels: its text needs the width, whatever the window has. */
+const AGENT_WIDTH_PX = 400;
+
 export default function Studio() {
   const queryEditorRef = useRef<QueryEditorRef>(null);
   const shortcutsDialogRef = useRef<ShortcutsDialogRef>(null);
@@ -143,11 +160,12 @@ export default function Studio() {
   const { toast } = useToast();
 
   // 1. Auth
-  const { user, isAdmin, handleLogout } = useAuth();
+  const { user, isUserUnread, isAdmin, handleLogout } = useAuth();
 
   // 1.5. Storage sync (write-through cache for server mode)
   const {
     isReady: storageReady,
+    hasServerRows,
     syncError: storageSyncError,
     hold: storageHold,
     refusedKeys,
@@ -301,9 +319,9 @@ export default function Studio() {
    *   outside its branch, and `BottomPanel.tsx` wires that one prop to both `QueryHistory`'s
    *   and `SavedQueries`' `onSelectQuery`. That makes it the plainest desktop gesture in the
    *   class: open a Source tab, open History in the bottom panel, click a past query.
-   * - the AGENT RAIL's `onApplyStatement` and its `onRunStatement`. The second is the only
-   *   entry point here that both WRITES and EXECUTES, so over a Source tab it ran a statement
-   *   while the pane showed a read-only definition and nothing on screen said what ran.
+   *
+   * The AGENT was on this list and is not any more (#3881): its queries open tabs of their
+   * own, so they address no tab that is open and work over a Source tab too.
    *
    * MEASURED before this existed: `updateCurrentTab({ query })` leaves a Source tab a Source
    * tab, so a statement loaded from the palette landed on a tab whose pane shows a read-only
@@ -432,7 +450,7 @@ export default function Studio() {
    * because an unmeasured "nothing else can reach this" is the mistake D82 was filed over. The
    * dialog refuses every exit IT owns: while `applying` it withholds its close button and prevents
    * Escape, a press outside and every other interaction outside. What it cannot refuse is a global
-   * listener, and `grep -rE 'addEventListener\(\s*"keydown' src` answers SIX, of which TWO can
+   * listener, and `grep -rE 'addEventListener\(\s*"keydown' src` answers six, of which TWO can
    * move the active tab here:
    *
    * - `src/components/studio/StudioTabBar.tsx`, on `document`: the new-tab shortcut (#745).
@@ -449,8 +467,9 @@ export default function Studio() {
    * - `src/components/ShortcutsDialog.tsx`, on `document` (#746), and MOUNTED BY THIS SHELL. It
    *   answers `?` alone (guarded against the editor and every text input), opens a dialog that
    *   reads shortcut labels and closes itself, and moves no tab.
-   * - `src/components/ui/sidebar.tsx`, on `window`, toggling a sidebar. An unused shadcn primitive
-   *   with no importer anywhere in `src` (P5), so it is mounted nowhere.
+   * - `src/components/TestDataGenerator.tsx`, on `document`, and MOUNTED BY THIS SHELL. It is bound
+   *   only while the generator is open, answers an unhandled Escape alone, closes only that modal
+   *   and moves no tab (#3748).
    *
    * The palette door was measured item by item, with the real palette rendered over a held apply:
    * Cmd/Ctrl+K opens it, focus moves into its input, and of the ten entries it offered exactly one
@@ -462,8 +481,10 @@ export default function Studio() {
    * the router is a double in the harness. They leave the page rather than reshuffle it, which is
    * an act with its own confirmation and is not this guard's to intercept.
    *
-   * So the guard is bound to the two handlers that OPEN AND ACTIVATE A TAB, and the message is one
-   * string for both: a gesture and its keyboard twin refusing on different words is the drift this
+   * The AGENT opens tabs too (#3881). Its button takes this refusal.
+   *
+   * So the guard is bound to the handlers that OPEN AND ACTIVATE A TAB, and the message is one
+   * string for all: a gesture and its keyboard twin refusing on different words is the drift this
    * helper exists to prevent.
    *
    * REFUSED IS NOT SWALLOWED, which is the cost of this shape and is paid rather than accepted.
@@ -516,17 +537,32 @@ export default function Studio() {
     addTab();
   }, [addTab, applyInFlight, refuseWhileApplying]);
 
-  /** Schema Diff's "Open in Editor" (#3592). It opens and activates a tab, so it is refused on the same rule. */
-  const openMigrationInEditor = useCallback(
-    (sql: string) => {
+  /**
+   * Schema Diff's "Open in Editor" (#3592) and the agent's "Open in new tab" (#3881). It opens and activates a tab, so
+   * it is refused on the same rule. Answers whether the tab was opened.
+   */
+  const openInNewTab = useCallback(
+    (sql: string): boolean => {
       if (applyInFlight) {
         refuseWhileApplying();
-        return;
+        return false;
       }
       openQueryTab(sql);
+      return true;
     },
     [openQueryTab, applyInFlight, refuseWhileApplying],
   );
+
+  /** Schema Diff's Apply Migration (#3595). */
+  const migration = useStudioMigration({
+    connection: conn.activeConnection,
+    activeCatalog: conn.activeCatalog,
+    onSchemaChanged: (changed) => {
+      void conn.fetchSchema(changed);
+      objectsChanged();
+    },
+    onTransactionLeftOpen: txn.markTransactionOpened,
+  });
 
   // 5. Query Execution
   const queryExec = useQueryExecution({
@@ -546,7 +582,7 @@ export default function Studio() {
     readRunControls,
     queryEditorRef,
   });
-  const { executeQuery, cancelQuery } = queryExec;
+  const { executeQuery, cancelQuery, setBottomPanelMode, setSafetyCheckQuery } = queryExec;
   const runEditorQuery = useCallback(() => executeQuery(), [executeQuery]);
   const cancelEditorQuery = useCallback(() => cancelQuery(), [cancelQuery]);
   // Closing a tab stops its run as Stop does (SF-023): the tab's Stop button goes with it, and the statement used to
@@ -557,21 +593,22 @@ export default function Studio() {
     if (tabMgr.closeTab(id, e)) void cancelQuery(id, { silent: true });
   });
 
+  const { updateCurrentTab } = tabMgr;
   // The mobile header is drawn OUTSIDE the query/source branch below, so its RUN, EXPLAIN and
   // clear gate on the active tab themselves; the toolbar's counterparts are inside the branch
   // and the branch is the gate. Each is a `useCallback` over values that do not change on a
   // keystroke (`runsTheActiveTab` is a boolean, `executeQuery` reads refs, `updateCurrentTab`
   // depends only on the active tab id), so the memoized header is handed the SAME handlers a
   // keystroke later (X5).
-  const handleClearQuery = useCallback(() => tabMgr.updateCurrentTab({ query: "" }), [tabMgr.updateCurrentTab]);
+  const handleClearQuery = useCallback(() => updateCurrentTab({ query: "" }), [updateCurrentTab]);
   const handleMobileExecuteQuery = useCallback(() => {
     if (!runsTheActiveTab) return;
-    queryExec.executeQuery();
-  }, [runsTheActiveTab, queryExec.executeQuery]);
+    executeQuery();
+  }, [runsTheActiveTab, executeQuery]);
   const handleMobileExplain = useCallback(() => {
     if (!runsTheActiveTab) return;
-    queryExec.executeQuery(undefined, undefined, true);
-  }, [runsTheActiveTab, queryExec.executeQuery]);
+    executeQuery(undefined, undefined, true);
+  }, [runsTheActiveTab, executeQuery]);
 
   // 6. Inline Editing
   const editing = useInlineEditing({
@@ -631,27 +668,27 @@ export default function Studio() {
   // is not enough here. The tab-type update below reads the active engine's catalog entry and is
   // keyed on the connection's id and that entry's tab type, so it is its own effect, as in
   // `StudioWorkspace.tsx`.
+  const { activeConnection } = conn;
+  const startOnConnection = useStableCallback((connection: DatabaseConnection) => {
+    txn.resetTransactionState();
+    editing.setEditingEnabled(false);
+    editing.handleDiscardChanges();
+    conn.fetchSchema(connection);
+  });
   useEffect(() => {
-    if (conn.activeConnection) {
-      txn.resetTransactionState();
-      editing.setEditingEnabled(false);
-      editing.handleDiscardChanges();
-      conn.fetchSchema(conn.activeConnection);
-    } else {
-      conn.setSchema([]);
-    }
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn.activeConnection]);
+    // With no connection open there is nothing to clear: the hook hands out only the open connection's objects (#3762).
+    if (activeConnection) startOnConnection(activeConnection);
+  }, [activeConnection, startOnConnection]);
 
   // The tab type the active engine's catalog entry states, so a tab is typed before provider-meta answers.
   const tabType = tabTypeOf(activeEngine);
+  const activeConnectionId = activeConnection?.id;
   useEffect(() => {
-    if (!conn.activeConnection) return;
-    tabMgr.setTabs((prev) =>
+    if (activeConnectionId === undefined) return;
+    setTabs((prev) =>
       prev.some((t) => t.type !== tabType) ? prev.map((t) => (t.type === tabType ? t : { ...t, type: tabType })) : prev,
     );
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [conn.activeConnection?.id, tabType]);
+  }, [activeConnectionId, tabType, setTabs]);
 
   // === Modal state ===
   const [isConnectionModalOpen, setIsConnectionModalOpen] = useState(false);
@@ -667,6 +704,8 @@ export default function Studio() {
       managed: false,
       // A copy starts unexposed: exposing a connection to MCP is a deliberate act on that one connection.
       mcp: undefined,
+      // Sending values to the model is such an act too.
+      agentColumnValues: undefined,
     });
     setIsConnectionModalOpen(true);
   }, []);
@@ -715,19 +754,11 @@ export default function Studio() {
 
   const [pendingDeleteConnectionId, setPendingDeleteConnectionId] = useState<string | null>(null);
   const deleteConnectionReturnFocus = useReturnFocus();
-  const [isCreateTableModalOpen, setIsCreateTableModalOpen] = useState(false);
-  // The container a Create Table was asked for in, `[]` when it was asked for nowhere in
-  // particular (the flat explorer's button), which leaves the statement unqualified (#1391).
-  const [createTableContainer, setCreateTableContainer] = useState<readonly string[]>([]);
-  const openCreateTable = useCallback((container: readonly string[]) => {
-    setCreateTableContainer(container);
-    setIsCreateTableModalOpen(true);
-  }, []);
   const [showDiagram, setShowDiagram] = useState(false);
   const handleShowDiagram = useCallback(() => setShowDiagram(true), []);
   const handleHideDiagram = useCallback(() => setShowDiagram(false), []);
   // The diagram draws a failed catalog read with Try again, which reads the active connection again.
-  const { activeConnection, fetchSchema } = conn;
+  const { fetchSchema } = conn;
   const handleRetrySchema = useCallback(() => {
     if (activeConnection) void fetchSchema(activeConnection);
   }, [activeConnection, fetchSchema]);
@@ -746,48 +777,65 @@ export default function Studio() {
   );
   /** What the panel group may hold: below the breakpoint, only the body panel. */
   const isMobile = useIsMobile();
-  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
-  const openImport = useCallback(() => setIsImportModalOpen(true), []);
   // The three modal targets are ADDRESSES, not labels (#789, Task 35). A label is not
   // unique - two containers hold one `customers` on the server this was measured on -
   // so a target spelled as a name opened whichever object the flat list held first.
-  const [profilerPath, setProfilerPath] = useState<readonly string[] | null>(null);
-  const [codeGenPath, setCodeGenPath] = useState<readonly string[] | null>(null);
-  const [testDataPath, setTestDataPath] = useState<readonly string[] | null>(null);
+  /** What the data profiler is open on: the object's path and the id of the connection open then, or null while closed. */
+  const [profilerOpenedOn, setProfilerOpenedOn] = useState<{
+    path: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
+  /** What the code generator is open on, as the profiler's. */
+  const [codeGenOpenedOn, setCodeGenOpenedOn] = useState<{
+    path: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
+  /** What the Test Data dialog is open on, as the profiler's. */
+  const [testDataOpenedOn, setTestDataOpenedOn] = useState<{
+    path: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
+  /**
+   * What Create Table is open on: the container it was asked for in, `[]` when it was asked for nowhere in particular
+   * (the flat explorer's button), which leaves the statement unqualified (#1391), and the id of the connection open then.
+   */
+  const [createTableOpenedOn, setCreateTableOpenedOn] = useState<{
+    container: readonly string[];
+    connectionId: string | undefined;
+  } | null>(null);
+  /** What Import was opened on: the id of the connection open then, undefined where none was; null while it is closed. */
+  const [importOpenedOn, setImportOpenedOn] = useState<{ connectionId: string | undefined } | null>(null);
+  // What a dialog was opened for belongs to its connection, so each of these closes when another one becomes the open
+  // one: the command palette opens over a dialog, and a managed refresh can withdraw the open connection. Left open,
+  // Test Data and Import would run their statements on the new connection (#3805). While rendering and not in an effect:
+  // the profiler's own effect would run first and ask the new connection for the old one's object, with the old one's
+  // columns, which `conn.schema` still holds until the new reading answers, and Create Table would render before the new
+  // connection's capabilities are read, which it refuses with a throw.
+  const openConnectionId = conn.activeConnection?.id;
+  if (profilerOpenedOn !== null && profilerOpenedOn.connectionId !== openConnectionId) setProfilerOpenedOn(null);
+  if (codeGenOpenedOn !== null && codeGenOpenedOn.connectionId !== openConnectionId) setCodeGenOpenedOn(null);
+  if (testDataOpenedOn !== null && testDataOpenedOn.connectionId !== openConnectionId) setTestDataOpenedOn(null);
+  if (createTableOpenedOn !== null && createTableOpenedOn.connectionId !== openConnectionId) {
+    setCreateTableOpenedOn(null);
+  }
+  if (importOpenedOn !== null && importOpenedOn.connectionId !== openConnectionId) setImportOpenedOn(null);
+  const openCreateTable = useCallback(
+    (container: readonly string[]) => setCreateTableOpenedOn({ container, connectionId: openConnectionId }),
+    [openConnectionId],
+  );
+  const openImport = useCallback(() => setImportOpenedOn({ connectionId: openConnectionId }), [openConnectionId]);
 
-  // === Agent rail (#329 T10a) ===
-  // Server-side flag, discovered at runtime the way the storage mode is: the pages
-  // are statically prerendered, so a build-time read would answer for the build
-  // rather than for the operator's container. Off (and absent) until it answers.
-  const agentEnabled = useAgentCapability();
-  const [isAgentSheetOpen, setIsAgentSheetOpen] = useState(false);
+  // === The agent ===
+  // Discovered at runtime the way the storage mode is: the pages are statically prerendered, so a build-time read would
+  // answer for the build rather than for the operator's container. Off, and absent, until it answers. Without a model, or
+  // while its settings are not known, an administrator is told so, and nobody else sees anything (#3891).
+  const agentCapability = useAgentCapability();
+  const agentEnabled = agentCapability.enabled;
+  const agentMissing = isAdmin ? agentCapability.missing : null;
+  const showsAgent = agentEnabled || agentMissing !== null;
 
-  /*
-    The prefill seam (#331 T1). The shell owns the ask because a shortcut can be
-    anywhere in the shell — the command palette, the mobile header, a bottom-panel tab —
-    while the rail is ONE instance behind both of its presentations; the rail applies it
-    as a prop, the direction `isAgentSheetOpen` already runs in. T2 and T3 hand
-    `agentPrefill.requestPrefill` to those entry points; a prefill fills the rail and
-    starts nothing when they do.
-  */
-  const agentPrefill = useAgentPrefill();
-
-  // Artifact hydration (#329 T11). The rail cites what a run stored; showing it puts
-  // the rows into the bottom panel that already renders rows, and applying a drafted
-  // statement puts it into the editor that already holds statements. There is no
-  // second grid, no second chart component and no second editor. Which surface opens
-  // is the hydration's answer, and it comes from what the run recorded — the operation
-  // for a read or a plan, the composed answer for a chart — never from the shape of
-  // the rows.
-  //
-  // HYDRATION happens on a user action — a click on a citation. The HAND-OVER below
-  // does not, and this comment used to claim otherwise. The rail's handover effect
-  // calls `onApplyStatement` (for `handover: "applied"`) and `onRunStatement` (for
-  // `"auto-executed"`) from a `useEffect` over ledger entries, so an auto-execute run
-  // writes `currentTab.query` with no click at that moment. The consent was given
-  // once, when the run was opened with the checkbox ticked, and it is the whole of
-  // what makes this acceptable — so anything added here that would lose unsaved
-  // editor content must guard it rather than trusting a click to have happened.
+  // The rows of an answer open in the bottom panel that already draws rows, always by a press. Which of its surfaces is
+  // the hydration's answer, from what was recorded and never from the shape of the rows.
   const agentArtifact = useAgentArtifact({
     onShown: (surface) => queryExec.setBottomPanelMode(surface),
     onError: (message) => toast({ title: "The agent result could not be shown", description: message }),
@@ -796,7 +844,8 @@ export default function Studio() {
   /*
     A hydrated artifact is a view of what a RUN produced, so the user's own work takes
     the panel back: a new result on this tab, a new plan on it, or a different tab
-    altogether ends the view.
+    altogether ends the view, and so does another connection or another database, which can
+    leave the same tab in front.
 
     Keyed on the identity of what a run PRODUCES rather than on the calls that produce
     it, because the paths that execute a statement — the toolbar, the command palette,
@@ -809,82 +858,81 @@ export default function Studio() {
   const agentArtifactDismiss = agentArtifact.dismiss;
   useEffect(() => {
     agentArtifactDismiss();
-  }, [tabMgr.activeTabId, tabMgr.currentTab.result, tabMgr.currentTab.explainPlan, agentArtifactDismiss]);
+  }, [
+    conn.activeConnection?.id,
+    conn.activeCatalog,
+    tabMgr.activeTabId,
+    tabMgr.currentTab.result,
+    tabMgr.currentTab.explainPlan,
+    agentArtifactDismiss,
+  ]);
 
   // A run persists a connection ID and no credential, so the process that resumes it
   // re-resolves the connection server-side. Only a connection the server can rebuild
   // to the SAME database has an id that survives that, which is why anything else
-  // reaches the rail as null: the rail says why instead of posting a request the route
+  // reaches the panel as null: the panel says why instead of posting a request the route
   // could only refuse — or, worse, accept while meaning a different database.
   //
-  // Memoized because the resolver answers a new object on every call, and the rail is
-  // memoized: a fresh one per keystroke re-rendered the whole rail (X5).
+  // Memoized because the resolver answers a new object on every call, and the panel is
+  // memoized: a fresh one per keystroke re-rendered the whole panel (X5).
+  const agentConnectionOf = useCallback(
+    (connection: DatabaseConnection) =>
+      resolveAgentRunConnectionId(
+        connection,
+        conn.servedSeeds,
+        declaredFieldNames(engineCatalog, connection.type),
+        conn.ownConnections,
+      ),
+    [conn.servedSeeds, engineCatalog, conn.ownConnections],
+  );
   const agentConnectionId = useMemo(
-    () =>
-      conn.activeConnection === null
-        ? null
-        : resolveAgentRunConnectionId(
-            conn.activeConnection,
-            conn.servedSeeds,
-            declaredFieldNames(engineCatalog, conn.activeConnection.type),
-            conn.ownConnections,
-          ),
-    [conn.activeConnection, conn.servedSeeds, engineCatalog, conn.ownConnections],
+    () => (conn.activeConnection === null ? null : agentConnectionOf(conn.activeConnection)),
+    [conn.activeConnection, agentConnectionOf],
   );
 
-  /*
-    What the two standalone AI entry points do now (#331 T3). The in-editor chat is
-    gone; the command palette's item and the mobile header's button open the RAIL on
-    the statement the editor is holding. Both go through this one handler, because a
-    decision made at each caller is a decision made twice.
+  // Read from the storage at each call, because the server's rules arrive there after the first render.
+  const readMasking = useCallback((): MaskingRules => {
+    if (!storageReady || !hasServerRows || storageHold !== null) return "unread";
+    return loadMaskingConfig();
+  }, [storageReady, hasServerRows, storageHold]);
 
-    The workflow is INVESTIGATION, not query-optimization, and that is deliberate.
-    The control being replaced was a general assistant, not an optimizer, so choosing
-    the optimizer would commit the user to a goal they never asked for: that
-    workflow's verifier requires the run to PROPOSE a change and back it with a plan
-    it read — a comparison, or an index citing the plan it diagnosed
-    (`src/lib/agent/goal-verifier.ts`) — and a run that perfectly explained what the
-    statement does proposes nothing, so it would still be recorded as "did not
-    answer". The workflow control is one click away in the rail, and investigation is
-    the general one.
+  const agent = useAgentShell({
+    enabled: agentEnabled,
+    person: user?.username === undefined ? null : sessionPrincipal({ ...user, username: user.username }),
+    connection: conn.activeConnection,
+    resolved: agentConnectionId,
+    catalog: conn.activeCatalog,
+    connections: conn.connections,
+    engineCatalog,
+    saveOwnConnections: flushStorage,
+    readMasking,
+  });
 
-    The objective is the statement and nothing composed around it. Writing prose like
-    "why is this slow?" on the user's behalf would put words in a box that is theirs
-    and stays editable. It is read from the tab this shell already owns rather than
-    from the editor handle: `QueryEditor`'s `onContentChange` writes every keystroke
-    into that tab through `updateTabById` (see the mount below), and `use-tab-manager`
-    derives `currentTab` from the tabs it writes to — so the tab is current, and
-    `getEditorValue` was the AI hook's private callback rather than a second source of
-    truth. The seam bounds the length; nothing here has to.
-
-    An empty editor mints no ask. An objective saying nothing would still be recorded
-    as APPLIED by the rail, so it would clear a standing offer and overwrite nothing
-    to no purpose. The entry point still opens the rail — which below `md` means
-    opening the sheet here, since the seam only opens it when it has an ask to apply,
-    and above `md` means nothing at all: the rail is already the panel, and arming the
-    sheet flag there would pop a sheet open the first time the window narrows.
-  */
-  /*
-    The statement is passed as the user wrote it, minus the whitespace around it. That
-    trim is not a liberty taken with their text: the rail sends `objective.trim()` when
-    Start is pressed, so anything this kept would be dropped a moment later anyway, and
-    keeping it would only spend the seam's length budget on blanks. What is deliberately
-    NOT done is composing anything around the statement — no "Why is this query slow?"
-    written on the user's behalf. Raised in review on #351, where "verbatim" read as a
-    promise this makes about bytes rather than about authorship.
-  */
-  const { requestPrefill } = agentPrefill;
-  // One identity for the memoized header and palette (X5): the statement is read at the point
-  // of use, the button press, so a keystroke that only rewrites the tab's query must not mint
-  // a new handler and re-render the header.
-  const askAgentAboutStatement = useStableCallback(() => {
-    const statement = tabMgr.currentTab.query.trim();
-    if (statement.length === 0) {
-      if (isMobileViewport()) setIsAgentSheetOpen(true);
+  const setAgentSheetOpen = agent.sheet.onOpenChange;
+  const { setActiveTabId } = tabMgr;
+  /** The tab an answer is written into, with the editor in view: on a phone the sheet covers it. */
+  const bringTabToFront = useStableCallback((tabId: string) => {
+    if (applyInFlight) {
+      refuseWhileApplying();
       return;
     }
-    requestPrefill("investigation", statement);
+    setActiveTabId(tabId);
+    setAgentSheetOpen(false);
+    setActiveMobileTab("editor");
   });
+  // What leads to the agent from everywhere else, absent where it cannot open the connection (#3892).
+  const agentEntries = useAgentEntries({
+    offered: agent.place !== null,
+    tabs: tabMgr.tabs,
+    currentTab: tabMgr.currentTab,
+    engine: activeEngine,
+    catalog: engineCatalog,
+    editor: queryEditorRef,
+    toast,
+    show: agent.show,
+    bringToFront: bringTabToFront,
+  });
+  const { askAboutObject, panel: agentPanelRef } = agentEntries;
 
   // Data Masking
   const [maskingConfig, setMaskingConfig] = useState<MaskingConfig>(() => loadMaskingConfig());
@@ -910,9 +958,9 @@ export default function Studio() {
   const handleLoadQuery = useCallback(
     (q: string) => {
       if (!runsTheActiveTab) return;
-      tabMgr.updateCurrentTab({ query: q });
+      updateCurrentTab({ query: q });
     },
-    [runsTheActiveTab, tabMgr.updateCurrentTab],
+    [runsTheActiveTab, updateCurrentTab],
   );
 
   /*
@@ -961,15 +1009,15 @@ export default function Studio() {
   // Each is a trivial `useCallback` so the extracted surface keeps one identity where it can
   // (X5); the dialogs themselves are closed by default and render nothing, so the stabilisation
   // is hygiene, not a keystroke budget item.
-  const closeCreateTable = useCallback(() => setIsCreateTableModalOpen(false), []);
+  const closeCreateTable = useCallback(() => setCreateTableOpenedOn(null), []);
   const closeSaveQuery = useCallback(() => setIsSaveQueryModalOpen(false), []);
-  const closeImport = useCallback(() => setIsImportModalOpen(false), []);
-  const closeSafety = useCallback(() => queryExec.setSafetyCheckQuery(null), [queryExec.setSafetyCheckQuery]);
+  const closeImport = useCallback(() => setImportOpenedOn(null), []);
+  const closeSafety = useCallback(() => setSafetyCheckQuery(null), [setSafetyCheckQuery]);
   // Bound to the connection the statement was confirmed for: the hook runs nothing on another one.
   const proceedSafety = queryExec.proceedSafetyCheck;
-  const closeProfiler = useCallback(() => setProfilerPath(null), []);
-  const closeCodeGen = useCallback(() => setCodeGenPath(null), []);
-  const closeTestData = useCallback(() => setTestDataPath(null), []);
+  const closeProfiler = useCallback(() => setProfilerOpenedOn(null), []);
+  const closeCodeGen = useCallback(() => setCodeGenOpenedOn(null), []);
+  const closeTestData = useCallback(() => setTestDataOpenedOn(null), []);
   // A modal's statement runs in its object's database (#1530); an import runs in the active one.
   const catalogOfObject = useCallback(
     (path: readonly string[] | null) =>
@@ -979,52 +1027,57 @@ export default function Studio() {
   // Both dialogs stay open on a failure and show its message (#1396, #3316), so each is handed the failure channel.
   const runTestData = useCallback(
     (sql: string, onFailure?: (message: string) => void) =>
-      executeQuery(sql, undefined, false, { ...catalogField(catalogOfObject(testDataPath)), onFailure }),
-    [executeQuery, catalogOfObject, testDataPath],
+      executeQuery(sql, undefined, false, {
+        ...catalogField(catalogOfObject(testDataOpenedOn?.path ?? null)),
+        onFailure,
+      }),
+    [executeQuery, catalogOfObject, testDataOpenedOn],
   );
   const runCreateTable = useCallback(
-    (sql: string) => executeQuery(sql, undefined, false, catalogField(catalogOfObject(createTableContainer))),
-    [executeQuery, catalogOfObject, createTableContainer],
+    (sql: string) =>
+      executeQuery(sql, undefined, false, catalogField(catalogOfObject(createTableOpenedOn?.container ?? null))),
+    [executeQuery, catalogOfObject, createTableOpenedOn],
   );
   // The import dialog stays open on a failure and shows its message (#1396), so it is handed both.
   const runImport = useCallback(
-    (sql: string, onFailure: (message: string) => void) => queryExec.executeQuery(sql, undefined, false, { onFailure }),
-    [queryExec.executeQuery],
+    (sql: string, onFailure: (message: string) => void) => executeQuery(sql, undefined, false, { onFailure }),
+    [executeQuery],
   );
 
+  const { connections, setConnections, setActiveConnection } = conn;
   const handleConnect = useCallback(
     (c: DatabaseConnection) => {
       storage.saveConnection(c);
       const userConns = storage.getConnections();
-      const managedConns = conn.connections.filter((mc) => mc.managed && !userConns.some((uc) => uc.id === mc.id));
-      conn.setConnections([...managedConns, ...userConns]);
-      conn.setActiveConnection(c);
+      const managedConns = connections.filter((mc) => mc.managed && !userConns.some((uc) => uc.id === mc.id));
+      setConnections([...managedConns, ...userConns]);
+      setActiveConnection(c);
       closeConnectionModal();
     },
-    [conn.connections, conn.setConnections, conn.setActiveConnection, closeConnectionModal],
+    [connections, setConnections, setActiveConnection, closeConnectionModal],
   );
 
   const handleNavigateMonitoring = useCallback(() => router.push("/monitoring"), [router]);
   const handleFormatQuery = useCallback(() => queryEditorRef.current?.format(), []);
   const handleShowShortcuts = useCallback(() => shortcutsDialogRef.current?.open(), []);
-  const openAgentSheet = useCallback(() => setIsAgentSheetOpen(true), []);
   const handleLoadSavedQuery = useCallback(
     (q: string) => {
       if (!runsTheActiveTab) return;
-      tabMgr.updateCurrentTab({ query: q });
-      queryExec.setBottomPanelMode("results");
+      updateCurrentTab({ query: q });
+      setBottomPanelMode("results");
     },
-    [runsTheActiveTab, tabMgr.updateCurrentTab, queryExec.setBottomPanelMode],
+    [runsTheActiveTab, updateCurrentTab, setBottomPanelMode],
   );
   const handleLoadHistoryQuery = useCallback(
     (q: string) => {
       if (!runsTheActiveTab) return;
-      tabMgr.updateCurrentTab({ query: q });
-      queryExec.setBottomPanelMode("results");
+      updateCurrentTab({ query: q });
+      setBottomPanelMode("results");
     },
-    [runsTheActiveTab, tabMgr.updateCurrentTab, queryExec.setBottomPanelMode],
+    [runsTheActiveTab, updateCurrentTab, setBottomPanelMode],
   );
 
+  const maskingExemptColumns = metadata?.capabilities.maskingExemptColumns;
   /**
    * Write what is on screen to a file.
    *
@@ -1047,11 +1100,9 @@ export default function Studio() {
       // The same split the grid makes, from the same function: a column this engine excused must
       // not arrive starred out in the rows a run is handed, or the grid would draw it open over
       // values that are already asterisks.
-      const { masked: sensitiveColumns } = splitMaskedColumns(
-        fields,
-        maskingConfig,
-        metadata?.capabilities.maskingExemptColumns,
-      );
+      // A run's rows are read by the exemption of the engine that answered them, not of the open connection's.
+      const exemption = hydrated === null ? maskingExemptColumns : hydrated.maskingExemptColumns;
+      const { masked: sensitiveColumns } = splitMaskedColumns(fields, maskingConfig, exemption);
       const rows = effectiveMasking ? applyMaskingToRows(source.rows, fields, sensitiveColumns) : source.rows;
       return {
         rows,
@@ -1074,6 +1125,7 @@ export default function Studio() {
       tabMgr.currentTab.name,
       tabMgr.currentTab.resultQuery,
       maskingConfig,
+      maskingExemptColumns,
       effectiveMasking,
       activeEngine,
     ],
@@ -1247,6 +1299,37 @@ export default function Studio() {
   // A Source tab opener with one identity, for the same reason: `openSourceTab` depends on the tabs.
   const openSourceTab = useStableCallback((object: DatabaseObject) => tabMgr.openSourceTab(object));
 
+  /** Save an object's bytes as a file (#3855): the reader's own use of the connection, and no tab. */
+  const onDownloadObject = useStableCallback((object: DatabaseObject) => {
+    if (conn.activeConnection === null) return;
+    conn.markActiveUsed();
+    void downloadObject(conn.activeConnection, object);
+  });
+
+  /**
+   * The upload whose dialog is open (#3874), on the connection it was asked for. Once its file is stored, or may be,
+   * every open Source tab is told that something changed, and the place that asked shows what is there now.
+   */
+  const [uploadRequest, setUploadRequest] = useState<ObjectUploadRequest | null>(null);
+  /** The object a file last took the place of, for the row of the Keys panel that shows it. */
+  const [replacedObject, setReplacedObject] = useState<React.ComponentProps<typeof Sidebar>["replacedObject"]>();
+  const onUploadObject = useStableCallback(({ onWritten, ...upload }: Omit<ObjectUploadRequest, "connection">) => {
+    if (conn.activeConnection === null) return;
+    conn.markActiveUsed();
+    const connection = conn.activeConnection;
+    setUploadRequest({
+      ...upload,
+      connection,
+      onWritten: (name) => {
+        objectsChanged();
+        if ("path" in upload.target) {
+          setReplacedObject({ connectionId: connection.id, kind: upload.kind, path: upload.target.path });
+        }
+        onWritten(name);
+      },
+    });
+  });
+
   /**
    * Run a row action the provider declared on the row's kind (Describe, Logs), in a tab of its own.
    * It opens and activates a tab, so it is refused while an apply is in flight on the rule and with the
@@ -1341,6 +1424,8 @@ export default function Studio() {
    *
    * THREE ARMS, in this order, each gated on a declaration: a relation kind previews its rows; else
    * a kind with an activating row action runs it; else a kind with source opens its Source tab.
+   * A key space root the first two arms would not take never arrives: the sidebar opens its keys
+   * (`activationBrowsesKeys`).
    */
   const onObjectClick = useCallback(
     (object: DatabaseObject) => {
@@ -1406,18 +1491,21 @@ export default function Studio() {
       statementsRefused,
       onGenerateSelect: (object) => handleGenerateSelect(object.path),
       onGenerateCount: (object) => handleGenerateCount(object.path),
-      onProfileObject: (object) => setProfilerPath(object.path),
-      onGenerateCode: (object) => setCodeGenPath(object.path),
-      onGenerateTestData: (object) => setTestDataPath(object.path),
+      onProfileObject: (object) => setProfilerOpenedOn({ path: object.path, connectionId: openConnectionId }),
+      onGenerateCode: (object) => setCodeGenOpenedOn({ path: object.path, connectionId: openConnectionId }),
+      onGenerateTestData: (object) => setTestDataOpenedOn({ path: object.path, connectionId: openConnectionId }),
       onOpenMaintenance: isAdmin ? (object) => openMaintenance("tables", object.path) : undefined,
       onCreateObject: openCreateTable,
       onViewSource: openSourceTab,
       onRowAction: runRowAction,
+      onAskAgent: askAboutObject,
     }),
     [
+      askAboutObject,
       statementsRefused,
       handleGenerateSelect,
       handleGenerateCount,
+      openConnectionId,
       openSourceTab,
       runRowAction,
       isAdmin,
@@ -1467,71 +1555,99 @@ export default function Studio() {
     setPendingDeleteConnectionId(null);
   };
 
-  /**
-   * One rail, two mounts: a panel of the group above the breakpoint, a bare child of
-   * the shell below it. Declared once so the two placements cannot drift apart.
-   */
-  const { updateCurrentTab } = tabMgr;
+  /** The agent's query in a tab of its own, where the person reads it and runs it. */
   const handleApplyStatement = useCallback(
     (sql: string) => {
-      if (!runsTheActiveTab) return;
-      updateCurrentTab({ query: sql });
+      if (!openInNewTab(sql)) return;
+      // On a phone the sheet covers the editor, and the editor may not be the view under it.
+      setAgentSheetOpen(false);
+      setActiveMobileTab("editor");
     },
-    [runsTheActiveTab, updateCurrentTab],
+    [openInNewTab, setAgentSheetOpen],
   );
 
-  // Stable: `executeHandedOverStatement` depends on the tabs (X5). The rail calls this from
-  // its hand-over effect, which `useStableCallback` keeps current for.
-  const handleRunStatement = useStableCallback((sql: string, runId: string) => {
-    if (!runsTheActiveTab) return;
-    updateCurrentTab({ query: sql });
-    void queryExec.executeHandedOverStatement(runId, sql);
+  const showAgentRows = useStableCallback(async (result: AgentTurnResult, question: string) => {
+    if (!(await agentArtifact.show(agent.rows.forPanel(result, question)))) return;
+    setAgentSheetOpen(false);
+    setActiveMobileTab("editor");
   });
 
-  const agentRail = useMemo(
-    () => (
-      <AgentRail
-        connectionId={agentConnectionId}
-        connectionName={conn.activeConnection?.name ?? null}
-        flushStorage={flushStorage}
-        catalog={conn.activeCatalog}
-        sheetOpen={isAgentSheetOpen}
-        onSheetOpenChange={setIsAgentSheetOpen}
-        prefill={agentPrefill.request}
-        connectionType={conn.activeConnection?.type ?? null}
-        onApplyStatement={handleApplyStatement}
-        /*
-          The handover a run's answer can record (§2.1): the statement goes
-          into the editor AND is run there. Through the hook's own entry point
-          rather than `executeQuery`, and the difference is the boundary
-          (#373 review): `executeQuery` goes to the editor's read-WRITE route,
-          where a `SELECT` calling a VOLATILE function that writes would
-          succeed. `executeHandedOverStatement` asks the run's own hand-over
-          route instead, which runs the ledger's statement under the engine's
-          read-only session at the editor's default row limit and with no
-          statement timeout.
+  /**
+   * Makes the database of a conversation the open one, as a click on it does, and answers null. Where that would end
+   * something the person began, it answers what they have to do first. Where no connection here opens that database, the
+   * open one stays and the conversation can only be read.
+   */
+  const openAgentPlace = useStableCallback(({ connectionId, catalog }: ConversationPlace): string | null => {
+    // More than one can open it: the server's own connection and a copy of it that nobody changed.
+    const opening = conn.connections.filter(
+      (connection) =>
+        engineRefusal(engineCatalog, connection.type) === null &&
+        serverIdOf(connection, agentConnectionOf(connection)) === connectionId,
+    );
+    const openId = conn.activeConnection?.id;
+    const connection =
+      opening.find(({ id }) => id === openId) ?? opening.find(({ managed }) => managed) ?? opening.at(0);
+    if (connection === undefined) return null;
+    const isOpen = connection.id === openId;
+    if (isOpen) {
+      // The conversation names none of its databases, or the connection names its own now.
+      if (catalog === undefined) return null;
+      if (metadata !== null && !declaresCatalogSessions(metadata.capabilities)) return null;
+    } else if (catalog !== undefined && namesOwnDatabase(connection, engineCatalog)) return null;
 
-          The statement is put in the editor first so the user reads what is
-          running while it runs; the RUN is what is sent, because the text the
-          server executes is the ledger's, not this component's copy of it.
-        */
-        onRunStatement={handleRunStatement}
-        onShowArtifact={agentArtifact.show}
-      />
-    ),
-    [
-      agentConnectionId,
-      conn.activeConnection?.name,
-      flushStorage,
-      conn.activeCatalog,
-      conn.activeConnection?.type,
-      isAgentSheetOpen,
-      agentPrefill.request,
-      handleApplyStatement,
-      handleRunStatement,
-      agentArtifact.show,
-    ],
+    const open = agent.target?.name;
+    if (open !== undefined && txn.transactionActive) return transactionOpenOn(open);
+    if (open !== undefined && editing.pendingChanges.length > 0) return rowsNotAppliedOn(open);
+    if (!isOpen) conn.setActiveConnection(connection, catalog);
+    else if (catalog !== undefined) {
+      conn.setActiveCatalog(catalog);
+      // A connection the page opened by itself may wait for its first use before it reads anything.
+      conn.markActiveUsed();
+    }
+    return null;
+  });
+  const signInAgain = useCallback(() => router.push(signInPath(currentAppPath())), [router]);
+
+  const agentDesk = agentEntries.desk;
+  const agentHost = useMemo(
+    () => ({
+      editor: agentDesk,
+      masking: effectiveMasking ? maskingConfig : null,
+      onOpenInTab: handleApplyStatement,
+      onShowRows: (result: AgentTurnResult, question: string) => void showAgentRows(result, question),
+    }),
+    [agentDesk, effectiveMasking, maskingConfig, handleApplyStatement, showAgentRows],
   );
+  const agentTable = useMemo(
+    () => relationObjects(conn.schema, metadata?.capabilities)[0]?.name ?? null,
+    [conn.schema, metadata?.capabilities],
+  );
+
+  /** One panel, two places: beside the editor, and under 768 px a sheet. What it holds is above both. */
+  const agentSheet = isMobile ? agent.sheet : undefined;
+  const agentPanel =
+    agentMissing === null ? (
+      <AgentPanel
+        conversation={agent.conversation}
+        rows={agent.rows}
+        target={agent.target}
+        open={agent.open}
+        place={agent.place}
+        table={agentTable}
+        host={agentHost}
+        nameOf={agent.nameOf}
+        ref={agentPanelRef}
+        asks={agentEntries.asks}
+        columnValues={agent.columnValues}
+        onAttach={agentEntries.askAboutEditor}
+        sheet={agentSheet}
+        isPersonUnread={isUserUnread}
+        openPlace={openAgentPlace}
+        onSignIn={signInAgain}
+      />
+    ) : (
+      <AgentNotSetUp cause={agentMissing.cause} details={agentMissing.details} sheet={agentSheet} />
+    );
 
   const tabBarTabs = useTabSummaries(tabMgr.tabs);
 
@@ -1539,7 +1655,7 @@ export default function Studio() {
     <div className="flex h-screen w-full bg-canvas text-fg overflow-hidden font-sans select-none">
       <ResizablePanelGroup id="studio-main" orientation="horizontal" className="h-full">
         {/* A stable `id` is what keeps the layout attached to the right panel once
-            a sibling is conditional (the agent rail); it replaces v3's `order`,
+            a sibling is conditional (the agent); it replaces v3's `order`,
             since v4 keys its layout by panel id. Sizes are strings on purpose:
             v4 reads a bare number as pixels and a unitless string as a percentage. */}
         {/*
@@ -1571,6 +1687,9 @@ export default function Studio() {
                 unavailableSamples={conn.unavailableSamples}
                 onObjectClick={onObjectClick}
                 onOpenKey={onOpenKey}
+                onDownloadObject={onDownloadObject}
+                onUploadObject={onUploadObject}
+                replacedObject={replacedObject}
                 objectActions={objectActions}
                 onShowDiagram={handleShowDiagram}
                 metadata={metadata}
@@ -1588,7 +1707,7 @@ export default function Studio() {
             <ResizableHandle className="w-1 bg-transparent hover:bg-brand-tint/30 transition-colors" />
           </>
         )}
-        <ResizablePanel id="studio-body" defaultSize={agentEnabled ? "54" : "78"}>
+        <ResizablePanel id="studio-body" defaultSize={showsAgent ? undefined : "78"}>
           <div className="flex-1 flex flex-col min-w-0 h-full bg-surface pb-16 md:pb-0">
             <StudioMobileHeader
               connections={conn.connections}
@@ -1616,8 +1735,8 @@ export default function Studio() {
               onExplain={metadata?.capabilities.supportsExplain ? handleMobileExplain : undefined}
               offersFormat={metadata?.capabilities.supportsSqlFormat !== false}
               // Absent while the runtime is off, so the header carries no control
-              // that would open a rail that does not exist.
-              onAskAgent={agentEnabled ? askAgentAboutStatement : undefined}
+              // that would open a panel that does not exist.
+              onAskAgent={agentEntries.askAboutTab}
             />
 
             <StudioDesktopHeader
@@ -1699,7 +1818,7 @@ export default function Studio() {
                       <Button
                         variant="outline"
                         size="sm"
-                        className="h-8 text-xs border-hairline-strong hover:bg-fill"
+                        className="h-8 text-xs border-hairline-strong dark:border-hairline-strong hover:bg-fill dark:hover:bg-fill"
                         onClick={addConnectionAction}
                       >
                         <Plus strokeWidth={1.5} className="w-3 h-3 mr-1" /> Add
@@ -1758,9 +1877,9 @@ export default function Studio() {
                           onOpenMaintenance={openMaintenance}
                           databaseType={conn.activeConnection?.type}
                           metadata={metadata}
-                          onProfileTable={(path) => setProfilerPath(path)}
-                          onGenerateCode={(path) => setCodeGenPath(path)}
-                          onGenerateTestData={(path) => setTestDataPath(path)}
+                          onProfileTable={(path) => setProfilerOpenedOn({ path, connectionId: openConnectionId })}
+                          onGenerateCode={(path) => setCodeGenOpenedOn({ path, connectionId: openConnectionId })}
+                          onGenerateTestData={(path) => setTestDataOpenedOn({ path, connectionId: openConnectionId })}
                         />
                       </React.Suspense>
                     </ChunkBoundary>
@@ -1819,6 +1938,9 @@ export default function Studio() {
                                 value={tabMgr.currentTab.query}
                                 documentId={tabMgr.currentTab.id}
                                 onContentChange={(val) => tabMgr.updateTabById(tabMgr.currentTab.id, { query: val })}
+                                onExecute={queryExec.runEditorStatement}
+                                onAskAgent={agentEntries.askAboutEditor}
+                                onSelectionChange={agentDesk.changed}
                                 onExplain={
                                   metadata?.capabilities.supportsExplain
                                     ? () => queryExec.executeQuery(undefined, undefined, true)
@@ -1829,6 +1951,7 @@ export default function Studio() {
                                 schemaContext={conn.schemaContext}
                                 defaultContainer={conn.defaultContainer}
                                 capabilities={metadata?.capabilities}
+                                labels={metadata?.labels}
                               />
                               <DryRunBadge estimate={dryRun} />
                             </div>
@@ -1839,6 +1962,33 @@ export default function Studio() {
                               connection={conn.activeConnection}
                               readHeld={billedComputeHold}
                               onUse={conn.markActiveUsed}
+                              onDownload={
+                                metadata !== null && kindHasContent(metadata.capabilities, sourceTab.kind)
+                                  ? () =>
+                                      onDownloadObject({
+                                        path: sourceTab.path,
+                                        kind: sourceTab.kind,
+                                        name: objectPathLabel(sourceTab.path),
+                                      })
+                                  : undefined
+                              }
+                              onReplace={
+                                metadata !== null && kindTakesUpload(metadata.capabilities, sourceTab.kind)
+                                  ? () =>
+                                      onUploadObject({
+                                        kind: sourceTab.kind,
+                                        target: { path: sourceTab.path },
+                                        // As `handleApplied` clears it: the tab that asked, whichever is active by then.
+                                        onWritten: () =>
+                                          onSourceChange({
+                                            document: undefined,
+                                            failure: undefined,
+                                            readAtToken: undefined,
+                                            readAt: undefined,
+                                          }),
+                                      })
+                                  : undefined
+                              }
                               path={sourceTab.path}
                               kind={sourceTab.kind}
                               /*
@@ -1911,8 +2061,11 @@ export default function Studio() {
                         runError={tabMgr.currentTab.runError}
                         schema={conn.schema}
                         schemaContext={conn.schemaContext}
+                        schemaError={conn.schemaError}
                         activeConnection={conn.activeConnection}
+                        activeCatalog={conn.activeCatalog}
                         metadata={metadata}
+                        offersAiDescribe
                         historyKey={queryExec.historyKey}
                         savedKey={savedKey}
                         maskingEnabled={effectiveMasking}
@@ -1920,6 +2073,7 @@ export default function Studio() {
                         userRole={user?.role}
                         maskingConfig={maskingConfig}
                         editingEnabled={editingEnabled}
+                        rowsEditRefusal={editing.rowsEditRefusal}
                         pendingChanges={editing.pendingChanges}
                         onCellChange={editing.handleCellChange}
                         onApplyChanges={editing.handleApplyChanges}
@@ -1933,7 +2087,11 @@ export default function Studio() {
                         onCopyResults={copyResults}
                         agentArtifact={agentArtifact.artifact}
                         onDismissAgentArtifact={agentArtifact.dismiss}
-                        onOpenMigrationInEditor={openMigrationInEditor}
+                        onOpenMigrationInEditor={openInNewTab}
+                        onFixWithAgent={agentEntries.fixError}
+                        onMakeFaster={agentEntries.makeFaster}
+                        onAskAboutResult={agentEntries.askAboutResult}
+                        migration={migration}
                       />
                     </ResizablePanel>
                   </ResizablePanelGroup>
@@ -1943,49 +2101,27 @@ export default function Studio() {
           </div>
         </ResizablePanel>
 
-        {/*
-          The agent rail. Absent — not hidden, not disabled — while the server says
-          the runtime is off, which is the default. One instance serves both
-          presentations: this panel above `md`, and a sheet below it, where the panel
-          is display:none and the mobile nav is what opens the rail.
-
-          The imports above are static, so with the flag off the rail's modules and the
-          two hydration modules beside them are still in the standalone bundle — as is
-          `execution-policy.ts`,
-          which the rail and the timeline import as VALUES for the budget meter's
-          ceilings. What does NOT reach a browser is any agent RUNTIME module (the
-          ledger, the run service, the tool layer, the model adapter — those are
-          server-only and the rail imports nothing from them but types), and no agent
-          request is made beyond the discovery probe. `docs/AGENT.md` states the same
-          boundary for a reader who never opens this file.
-          The rail is NOT one of the views split out with `React.lazy` (the diagram,
-          the connection dialog, the schema explorer and the bottom panel's views), so
-          its modules load with the shell. The package boundary is pinned separately
-          in T12.
-        */}
-        {agentEnabled && !isMobile && (
+        {/* The agent, absent and not only hidden while this server has none to show. No request but the discovery is
+            made then. */}
+        {showsAgent && !isMobile && (
           <>
             <ResizableHandle className="w-1 bg-transparent hover:bg-brand-tint/30 transition-colors" />
-            <ResizablePanel id="studio-agent" defaultSize="24" minSize="18" maxSize="45">
-              {agentRail}{" "}
+            <ResizablePanel id="studio-agent" defaultSize={AGENT_WIDTH_PX} minSize={300} maxSize="45">
+              {agentPanel}
             </ResizablePanel>
           </>
         )}
       </ResizablePanelGroup>
 
-      {/*
-        Below the breakpoint the rail is not a panel — see the sidebar's note above —
-        but it must still be MOUNTED: its mobile presentation is a sheet it renders
-        itself, and `MobileNav`'s Agent control is what opens it. Dropping it with the
-        panel would take the phone's only agent surface with it.
-      */}
-      {agentEnabled && isMobile && agentRail}
+      {/* Under the breakpoint the panel is a sheet that `MobileNav` opens. */}
+      {showsAgent && isMobile && agentPanel}
 
       {/* The modal surface both shells draw, in `StudioModals`. */}
       <StudioModals
         activeConnection={conn.activeConnection}
         schema={conn.schema}
         schemaContext={conn.schemaContext}
+        schemaError={conn.schemaError}
         capabilities={metadata?.capabilities}
         databaseType={conn.activeConnection?.type}
         connectionName={conn.activeConnection?.name}
@@ -1995,21 +2131,19 @@ export default function Studio() {
         onSaveQuery={handleSaveQuery}
         defaultQuery={tabMgr.currentTab.query}
         showImport
-        importModalOpen={isImportModalOpen}
+        importModalOpen={importOpenedOn !== null}
         onCloseImport={closeImport}
         onImport={runImport}
         safetyCheckQuery={queryExec.safetyCheckQuery}
         safetyCheckTypedConfirmation={queryExec.safetyCheckTypedConfirmation}
         onCloseSafety={closeSafety}
         onProceedSafety={proceedSafety}
+        profiler={{ path: profilerOpenedOn?.path ?? null, onClose: closeProfiler, masking: profilerMasking }}
         showCodeGenerator
-        profilerPath={profilerPath}
-        onCloseProfiler={closeProfiler}
-        profilerMasking={profilerMasking}
-        codeGenPath={codeGenPath}
+        codeGenPath={codeGenOpenedOn?.path ?? null}
         onCloseCodeGen={closeCodeGen}
         showTestDataGenerator
-        testDataPath={testDataPath}
+        testDataPath={testDataOpenedOn?.path ?? null}
         onCloseTestData={closeTestData}
         onExecuteTestData={runTestData}
         writeTestDataRequest={writeTestDataRequest}
@@ -2021,13 +2155,15 @@ export default function Studio() {
         activeConnection={conn.activeConnection}
         schema={conn.schema}
         capabilities={metadata?.capabilities}
+        labels={metadata?.labels}
         connectionModalOpen={isConnectionModalOpen}
         editingConnection={editingConnection}
         onCloseConnectionModal={closeConnectionModal}
         onConnectConnection={handleConnect}
         ownConnections={conn.ownConnections}
-        createTableModalOpen={isCreateTableModalOpen}
-        createTableContainer={createTableContainer}
+        readMasking={readMasking}
+        createTableModalOpen={createTableOpenedOn !== null}
+        createTableContainer={createTableOpenedOn?.container}
         onCloseCreateTable={closeCreateTable}
         onTableCreated={runCreateTable}
         pendingDeleteConnectionId={pendingDeleteConnectionId}
@@ -2046,14 +2182,16 @@ export default function Studio() {
         onShowDiagram={handleShowDiagram}
         onFormatQuery={handleFormatQuery}
         onOpenSaveQuery={openSaveQuery}
-        onAskAgent={agentEnabled ? askAgentAboutStatement : undefined}
+        onAskAgent={agentEntries.ask}
         onShowShortcuts={handleShowShortcuts}
         onLogout={handleLogout}
         shortcutsDialogRef={shortcutsDialogRef}
         activeMobileTab={activeMobileTab}
         onMobileTabChange={changeMobileTab}
         hasResult={!!tabMgr.currentTab.result}
-        onOpenAgent={agentEnabled ? openAgentSheet : undefined}
+        onOpenAgent={showsAgent ? agent.show : undefined}
+        uploadRequest={uploadRequest}
+        onCloseObjectUpload={() => setUploadRequest(null)}
       />
     </div>
   );

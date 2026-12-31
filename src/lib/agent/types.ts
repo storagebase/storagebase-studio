@@ -52,9 +52,13 @@ import type { AgentChartSpec, ColumnSchema, ForeignKeySchema, IndexSchema } from
 import type { ObjectRole } from "@/lib/db/types";
 import type { EditorLanguage } from "@/lib/db/editor-language";
 import type { AgentStatementLanguageId } from "./agent-manifest";
+import type { AgentAttachment } from "./attachments";
+import type { AgentColumnValuesRequest } from "./column-values-request";
+import type { ModelWindow } from "./context/window/model-window";
 import type { AgentContextCharge, AgentContextRowBudget, AgentContextUnavailableCode } from "./context-snapshot";
 import type { AgentPackReadingDenyCode } from "./languages/pack";
 import type { AgentGoalShortfall, AgentGoalVerifierId } from "./goal-verifier";
+import type { AgentSchemaToolName } from "./schema-tools";
 import type { AgentToolName } from "./tools";
 import type { AgentInventoryNoun } from "./inventory-noun";
 import type { PlanDraftRequestCheck, PlanStatementIdentifiers } from "./plan-statement";
@@ -106,7 +110,7 @@ export type AgentDeclaredCardChange = string & { readonly [declaredCardChange]: 
  * and `GET /api/agent/runs/[runId]` serves that record — with its events — to the run's OWNER, who
  * is an ordinary user: `agent-run-access.ts` matches on `actor.sessionId` and asks for no role. An
  * absolute server path here would be topology handed to every user who starts a run, and hiding it
- * in the rail would not help, because the API is where it would leak. The digest identifies WHICH
+ * in the panel would not help, because the API is where it would leak. The digest identifies WHICH
  * version drove the run without saying where the file lives, and which file that is belongs to
  * `GET /api/agent/config`, which is admin-only and says so.
  */
@@ -131,6 +135,12 @@ export type AgentRunTuningProvenance =
 export type AgentRunMode = "planning" | "agent";
 
 /**
+ * What a person lets a question do: read data, suggest a query and run none, or read what the server reports about
+ * itself (#3890). It decides the mode and the workflow (`AGENT_PERMISSIONS` in `permission.ts`).
+ */
+export type AgentPermission = "read-data" | "suggest-only" | "server-activity";
+
+/**
  * WHAT a run is for, which is a different axis from HOW it executes (#325, #330 T2).
  *
  * The epic pins three independent axes — `executionMode`, `workflowType`,
@@ -145,11 +155,7 @@ export type AgentRunMode = "planning" | "agent";
  * but because there is no parameter through which a workflow could arrive twice.
  */
 export type AgentRunWorkflowType =
-  | "investigation"
-  | "query-optimization"
-  | "database-assessment"
-  | "operations"
-  | "data-analysis";
+  "investigation" | "query-optimization" | "database-assessment" | "operations" | "data-analysis";
 
 /**
  * What a run is for when nothing said.
@@ -167,10 +173,10 @@ export const DEFAULT_AGENT_WORKFLOW_TYPE: AgentRunWorkflowType = "investigation"
  *
  * Not a second way to say what the workflow IS — nothing downstream branches on this,
  * and `selectAgentTools` never sees it. It exists because the surface owes the user a
- * different sentence in each case. A workflow the user chose needs no explanation; a
+ * different sentence in each case, which the panel up to #3891 showed. A workflow the user chose needs no explanation; a
  * workflow inferred from their objective needs both the claim ("opened as Optimize")
  * and the way out of it ("change"), and that affordance has to survive a page reload,
- * which is only possible if the provenance is on the run rather than in the rail's
+ * which is only possible if the provenance is on the run rather than in the panel's
  * memory of the request it sent.
  */
 export type AgentRunWorkflowSource = "inferred" | "chosen";
@@ -201,14 +207,14 @@ export const DEFAULT_AGENT_WORKFLOW_SOURCE: AgentRunWorkflowSource = "chosen";
  *  - `"classified"` — a classifier read the objective and named this workflow.
  *  - `"unclassified"` — a classifier was asked and reached its documented fallback: a
  *    model failure, a timeout, an empty reply, or a reply naming no workflow this
- *    build serves (`workflow-classifier.ts`).
+ *    build served. Only runs of an earlier Studio carry it: a question names its permission.
  *  - `"unrecorded"` — no classifier outcome is recorded for this run. That is the
  *    truth for every run somebody CHOSE the workflow of, since nothing classified
  *    anything, and it is also the only honest answer for a header written before this
  *    field existed.
  *
- * Nothing downstream branches on it; like `workflowSource` it exists so the surface can
- * say a true sentence about a run it did not itself open.
+ * Nothing downstream branches on it, and no surface shows it today: a question names its
+ * permission, so nothing is inferred any more. It is kept for the runs that recorded it.
  */
 export type AgentRunWorkflowReading = "classified" | "unclassified" | "unrecorded";
 
@@ -219,14 +225,14 @@ export type AgentRunWorkflowReading = "classified" | "unclassified" | "unrecorde
  * Both alternatives are claims the record cannot support. `"classified"` would present
  * a fallback as a verdict on every run written by a writer that had a classifier and
  * did not record its outcome — the exact defect this field was added to end, since a
- * rail that reloads reads the record and nothing else. `"unclassified"` is the mirror
+ * panel that reloads reads the record and nothing else. `"unclassified"` is the mirror
  * error and is worse where it is visible: it asserts that a reading FAILED, and it can
  * contradict the very workflow beside it, saying "your objective could not be
  * classified, so the run investigates" over a run whose header says `operations`.
  *
  * So the absent case is folded to the one answer that is true of it: nothing here
  * records how the workflow was read. A surface owes such a run a third sentence rather
- * than one of the two it has, and `AgentRail` writes one.
+ * than one of the two it has.
  *
  * Note what this does NOT cost. A ledger written before the classifier existed folds
  * its SOURCE to `"chosen"` (`DEFAULT_AGENT_WORKFLOW_SOURCE`), and a chosen run is owed
@@ -236,28 +242,10 @@ export type AgentRunWorkflowReading = "classified" | "unclassified" | "unrecorde
 export const DEFAULT_AGENT_WORKFLOW_READING: AgentRunWorkflowReading = "unrecorded";
 
 /**
- * Which workflows can hand a user an answer — and therefore which ones auto-execute
- * is a meaningful setting for.
+ * Which workflows present an answer: `tools.ts` offers `present_answer` to a run of one of these and to no other.
  *
- * ONE fact, read by four layers that would otherwise each decide for themselves: the
- * rail decides whether to offer the checkbox, `POST /api/agent/runs` decides whether
- * to accept the field, `investigation.ts` decides whether to state
- * `AUTO_EXECUTE_RULE` to the model, and `tools.ts` decides whether to offer
- * `present_answer` at all. It lives HERE rather than in `tools.ts` because the rail
- * is a client component and `tools.ts` is the server's database seam; a total record
- * of booleans is the part both sides can hold.
- *
- * The binding to the tool set is not left to prose. `tools.test.ts` asserts, over
- * every workflow, that `selectAgentTools` offers `present_answer` exactly when this
- * record says true — so a workflow that gains the tool without gaining the flag, or
- * the reverse, fails rather than shipping the mismatch.
- *
- * The mismatch is worth naming because it shipped once: the checkbox rendered for
- * every workflow while `present_answer` was offered to one, so ticking it on an
- * Investigate run promised the user a hand-over that could not happen and told the
- * model to `inspect_plan` before a presentation it had no tool to make. That is the
- * #350/#356 shape — a rule stated to a model whose tool set cannot satisfy it — and
- * a total record is what stops it recurring silently.
+ * A total record of booleans, because the browser reads it too and `tools.ts` is the server's database seam. The
+ * binding to the tool set is held by `tools.test.ts`, over every workflow.
  */
 export const AGENT_WORKFLOW_PRESENTS_ANSWER: Readonly<Record<AgentRunWorkflowType, boolean>> = Object.freeze({
   investigation: false,
@@ -368,7 +356,7 @@ export function isStudioRecommendation(
  * and on the follow-up path that is a legitimate conversation refused with a message
  * that names nothing — the caller is told only that the run may not be continued.
  *
- * The rail's `OPEN_STATUSES` is deliberately NOT derived from this: `queued |
+ * The panel's `OPEN_STATUSES` is deliberately NOT derived from this: `queued |
  * running | paused` is drift-safe on its own, since a new terminal status correctly
  * reads as not open. This one is the direction that needed pinning.
  */
@@ -382,13 +370,48 @@ export const AGENT_TERMINAL_STATUSES: ReadonlySet<AgentRunStatus> = new Set(
   Object.keys(TERMINAL_STATUS_MEMBERS) as AgentRunTerminalStatus[],
 );
 
+/** The parts of a request to the model, as `context/assemble.ts` counts them (#3887). */
+export type RequestPart = "instructions" | "schema" | "conversation" | "notes" | "attachments" | "question" | "steps";
+
+/** What the model's server said of its own failure, each part only where it stated one. */
+export interface AgentModelError {
+  readonly status?: number;
+  /** The server's own name for the error, as `invalid_api_key`. */
+  readonly code?: string;
+  readonly message: string;
+}
+
+/**
+ * What is known of the model's context window at the end of a run, in tokens. Each member is present only where it was
+ * stated: an absent one is unknown, never zero.
+ */
+export interface AgentModelWindow {
+  /** The window: as the provider's refusal states it, or as Studio read it before a run it did not start. */
+  readonly limitTokens?: number;
+  /** The size of the refused request, as the provider counted it. */
+  readonly requestedTokens?: number;
+  /** The largest part of a request that could not be made smaller (#3887), by Studio's estimate. */
+  readonly largest?: { readonly part: RequestPart; readonly tokens: number };
+}
+
+/** What the last request of a drive took of the model's window (#3887). */
+export interface AgentContextUse {
+  readonly usedTokens: number;
+  /** As the server or the setting states it, or the limit a refusal stated. Absent where nobody did. */
+  readonly windowTokens?: number;
+  /** Whether the model server counted `usedTokens`. Otherwise it is Studio's estimate. */
+  readonly measured: boolean;
+  /** How many earlier questions of the conversation were not sent in full (#3888). Absent where all were. */
+  readonly earlierShortened?: number;
+}
+
 /**
  * Why a drive could not carry a run, in terms a user can act on.
  *
  * A closed union rather than the error's own message, and that is the point: the
  * text of a failure is written by a model provider, a driver or a connection
  * resolver, and none of them promise to keep a credential, a host name or an
- * internal path out of it. What reaches the rail is one of these labels, chosen
+ * internal path out of it. What reaches the panel is one of these labels, chosen
  * from the error's TYPE; the message stays in the server log where the operator
  * who can act on it already looks. The one exception is a provider package's own
  * profile refusal sentence, recorded beside the label under the engine's grant of
@@ -409,6 +432,17 @@ export type AgentRunFailureReason =
   | "model-rate-limited"
   /** The provider rejected the credentials. An operator fixes this; retrying does not. */
   | "model-unauthorized"
+  /**
+   * The provider answered that the request holds more tokens than the model's context window. The question, or the way
+   * the model is served, has to change. `run-finished.modelWindow` holds the numbers the provider stated.
+   */
+  | "context-overflow"
+  /**
+   * The model is served with fewer tokens than the agent starts with (`AGENT_MINIMUM_WINDOW`), so the drive sent no
+   * turn. `run-finished.modelWindow.limitTokens` holds the window, and the drive's `driver-resolved.window` what
+   * decided it.
+   */
+  | "context-window-too-small"
   /**
    * The connection's engine has no read-only statement path under a declared boundary,
    * or is not on Studio's review record of the engines agent statements run on
@@ -541,16 +575,22 @@ export type AgentRunFailureReason =
  * This is the run's own account of itself, and it is what makes the difference between
  * "succeeded" and "answered" legible. A run that stops because the model composed a
  * cited report and a run that stops because the model simply had nothing more to say
- * are both `succeeded`; only this says which. Recording it is what lets a reader — the
- * rail, or a later verifier — tell a finished investigation from an abandoned one.
+ * are both `succeeded`; only this says which. Recording it is what lets a reader, the
+ * panel, or a later verifier, tell a finished investigation from an abandoned one.
  */
 export type AgentRunStopReason =
   /** The model called `compose_report`; the run answered with citations. */
   | "report-composed"
+  /** The model answered in text and called no tool: how a run under `agent-investigation.2` ends (#3889). */
+  | "answered-in-text"
   /** The model stopped calling tools. A planning run's normal end; an agent run's silence. */
   | "model-stopped"
   /** A cancellation was requested and observed between turns. */
   | "cancelled"
+  /** The agent's switch was off when the run came to its next request or statement, or when a drive took it up. */
+  | "agent-switched-off"
+  /** The same of the switch for AI on people's own connections, on a run that reads one. */
+  | "own-connections-switched-off"
   /** The wall-clock budget ran out. */
   | "deadline-exceeded"
   /** One model call did not return within its own ceiling. Retrying is reasonable. */
@@ -594,8 +634,8 @@ export interface AgentResultSummary {
 
 /**
  * A pointer to a result the run produced. The rows themselves stay in the
- * run-scoped artifact store (`src/lib/db/operations/artifacts.ts`, process
- * memory, released with the run); `correlationId` is the same audit join key the
+ * artifact store (`src/lib/db/operations/artifacts.ts`, process memory, for up to
+ * an hour after the run); `correlationId` is the same audit join key the
  * execution layer minted, so a reference is also how an operator finds the audit
  * line for the statement that produced it.
  */
@@ -694,7 +734,7 @@ export interface AgentInventoryObject {
    * `name` is the ADDRESS a statement can be written against, qualified wherever the
    * object surface supplied segments, because four consumers resolve a model's spelling
    * against it: `planTableProfile` reads a bare name as an unqualified target and lets the
-   * engine's search path choose the relation (#345), and `er-diagram.ts` compares it to
+   * engine's search path choose the relation (#345), and `context/tables.ts` compares it to
    * still-qualified foreign key targets. Ruling 2 of #789 lets the two differ - an
    * overloaded routine's last path segment carries its overload form while its label is
    * the bare name - so the label is carried beside the address rather than instead of it.
@@ -711,6 +751,11 @@ export interface AgentInventoryObject {
    * the walk derives this from them and copies none of them (E13).
    */
   readonly partlyReadable?: true;
+  /**
+   * Its kind may have columns and no description of it was kept, so the empty `columns`, `indexes` and `foreignKeys`
+   * say nothing about it. Absent on an object that was described and has none.
+   */
+  readonly columnsUnread?: true;
 }
 
 /**
@@ -760,6 +805,8 @@ export interface AgentUnreadPartRead {
   readonly read: "containers" | "count" | "list" | "describeMany";
   /** The declared kind id the read was of: `list` and `describeMany` only. */
   readonly kind?: string;
+  /** How many objects of the folder were described before its description failed. Absent where none was. */
+  readonly described?: number;
   /**
    * Studio's answer of the failure: the package's sentence through core's scrub where the engine's record grants it
    * its own words, and Studio's sentence naming the code where it does not; on one line and cut as
@@ -768,14 +815,79 @@ export interface AgentUnreadPartRead {
   readonly reason: string;
 }
 
+/** One kind of a container a walk left something out of (`AgentLeftOutContainer`), by its declared words. */
+export interface AgentLeftOutKind {
+  /** "Table" and "Tables". */
+  readonly label: string;
+  readonly labelPlural: string;
+  /** How many the container has. Absent where the engine gave no count and the walk did not get to list them. */
+  readonly count?: number;
+  /** The count is a floor, because the provider counted from a bounded read. */
+  readonly atLeast?: true;
+  /** How many of them the inventory holds: none, a part, or all of a kind that stands beside one that was left out. */
+  readonly held: number;
+}
+
+/** A container a walk reached and did not read whole, with every kind it holds. */
+export interface AgentLeftOutContainer {
+  /** Its dotted path. Absent where the engine has no container level. */
+  readonly container?: string;
+  readonly kinds: readonly AgentLeftOutKind[];
+}
+
+/** Containers of one level a walk only counted, by the level's own words: "Schema" and "Schemas". */
+export interface AgentLeftOutCount {
+  readonly count: number;
+  readonly label: string;
+  readonly labelPlural: string;
+}
+
+/**
+ * What a walk left out because an inventory holds no more (`src/lib/db/inventory-bounds.ts`) or because its time ended.
+ * Names, numbers and declared words only, never a sentence of a provider.
+ */
+export interface AgentInventoryLeftOut {
+  /** The time the walk was granted, present where it ended before the walk did. */
+  readonly endedAfterMs?: number;
+  /** The words of the containers' level. Absent where the engine has none, and `containers` then holds one at most. */
+  readonly level?: { readonly label: string; readonly labelPlural: string };
+  /**
+   * The first `AGENT_LEFT_OUT_NAMED_MAX` containers that were reached and whose names are not all in the inventory:
+   * those that miss relations, then those that miss only other kinds, each group in reading order.
+   */
+  readonly containers: readonly AgentLeftOutContainer[];
+  /** How many more of them there are of which the inventory holds nothing. */
+  readonly notNamed?: number;
+  /** How many more of them there are of which it holds a part. */
+  readonly notNamedInPart?: number;
+  /** The containers the walk never came to, by level: those it did not count and those whose children it did not list. */
+  readonly notReached?: readonly AgentLeftOutCount[];
+  /**
+   * How many objects of the inventory stand by name only (`AgentInventoryObject.columnsUnread`) because the bound or the
+   * time left no room for their columns. Those of a failed description are an unread part and not counted here.
+   */
+  readonly columnsOf?: number;
+}
+
 /**
  * One part of an inventory its reading did not read, in Studio's words (`inventoryGaps` in inventory-objects.ts): a kind
- * whose count was refused, a parent a scoped walk could not list, or a read the walk could not make (`AgentUnreadPart`).
+ * whose count was refused, a parent a scoped walk could not list, a read the walk could not make (`AgentUnreadPart`), or
+ * the foreign keys or the indexes of a composed catalog reading (`AgentUnreadCatalogPart`).
  */
 export interface AgentInventoryGap {
   /** The part, named from the declared labels with a container's path quoted: `the Function Libraries of the Database "0"`. */
   readonly part: string;
   /** The sentence the part was not read with, as the inventory carries it. */
+  readonly reason: string;
+}
+
+/**
+ * One part of a composed catalog reading that was not read while its tables were (#3878): the statement that reads
+ * every foreign key, or every index, of the database did not complete.
+ */
+export interface AgentUnreadCatalogPart {
+  readonly part: "foreign-keys" | "indexes";
+  /** Why, on one line and cut as `AgentUnlistedParent.reason` is, with no full stop at its end. */
   readonly reason: string;
 }
 
@@ -846,14 +958,17 @@ export interface AgentInventoryKind {
 }
 
 /**
+ * Why the values of columns could not be read: the statement did not complete, its rows are gone, or the provider
+ * package's own function failed or answered what Studio refuses.
+ */
+export type AgentColumnValuesUnread = "READ_REFUSED" | "RESULT_UNAVAILABLE" | "PACKAGE_ANSWER_REFUSED";
+
+/**
  * The inventory itself: what was read, what the kinds MEAN, and whether it is all of it.
  *
- * `truncated` is the field that stops an absence being read as an absence in the database.
- * The bulk inventory route bounds both the number of listings it issues and the number of
- * objects it returns, and a saturated slice handed over as a complete inventory makes its
- * reader treat a missing table as one that does not exist. It carries the same shape the
- * route reports (`src/lib/api/object-route.ts`), so there is one incompleteness shape in
- * the product rather than two.
+ * `leftOut`, `truncated` and the unread fields stop an absence being read as an absence in the
+ * database: a part of a schema handed over as the whole makes its reader treat a missing table
+ * as one that does not exist.
  */
 export interface AgentInventory {
   readonly objects: readonly AgentInventoryObject[];
@@ -866,12 +981,22 @@ export interface AgentInventory {
    * such an entry rather than trusting it, and it must be able to parse it to decide that.
    */
   readonly kinds?: readonly AgentInventoryKind[];
-  /** Present only where a bound actually bit. Absent is a claim of completeness. */
+  /**
+   * The first bound a provider package reported on a description of its own. A record of a release up to 2.7.0 also
+   * says here where the walk itself stopped, which is `leftOut` now.
+   */
   readonly truncated?: { readonly limit: number; readonly reason: string };
+  /** What the walk left out. Absent where it read everything it was to read. */
+  readonly leftOut?: AgentInventoryLeftOut;
+  /**
+   * The chosen containers the reading was limited to (`AgentChosenContainers.containers`). Then a name it does not hold
+   * may exist in another one. Absent where the reading was of everything.
+   */
+  readonly onlyIn?: readonly (readonly string[])[];
   /**
    * The containers a scoped walk did not read (`ProviderCapabilities.agentWalkScope`), counted and named by the
    * deepest container level's own words, beside the dotted paths of the ones it did read: a read that lists no
-   * object names no container through its entries. Absent means every container was read.
+   * object names no container through its entries. Absent means the scope left no container out.
    */
   readonly unreadContainers?: {
     readonly count: number;
@@ -880,7 +1005,7 @@ export interface AgentInventory {
     readonly read: readonly string[];
     /**
      * Each parent the walk could not list and that the scope reads nothing below, in walk order, the first
-     * `UNLISTED_PARENTS_NAMED_MAX` (tools.ts) it met. Its children were never listed, so none of them is in `count`,
+     * `UNLISTED_PARENTS_NAMED_MAX` (inventory-walk.ts) it met. Its children were never listed, so none of them is in `count`,
      * which is 0 where they are all the walk left out. Absent where every listing answered.
      */
     readonly unlistedParents?: readonly AgentUnlistedParent[];
@@ -892,12 +1017,21 @@ export interface AgentInventory {
   };
   /**
    * The reads of the walk its provider package refused or failed, in walk order, the first `UNREAD_PARTS_NAMED_MAX`
-   * (tools.ts) it met: what each would have answered is not among the objects, and that absence is no absence in the
+   * (inventory-walk.ts) it met: what each would have answered is not among the objects, and that absence is no absence in the
    * database. Absent where every read answered.
    */
   readonly unreadParts?: readonly AgentUnreadPart[];
   /** How many reads past the first `UNREAD_PARTS_NAMED_MAX` failed as well, counted. Absent where it named every one. */
   readonly unreadPartsNotNamed?: number;
+  /**
+   * The parts of a composed catalog reading that were not read, in the order they were asked for. Absent where every
+   * one was, and on an inventory the provider described itself. Where the indexes are here, every object's `indexes`
+   * says it is unavailable; where the foreign keys are here, no object carries one, which states nothing about the
+   * database.
+   *
+   * A field of its own and not a value of `unreadParts`, whose `read` is a closed list an older release throws on.
+   */
+  readonly unreadCatalogParts?: readonly AgentUnreadCatalogPart[];
   /**
    * The container the session is IN, where the reading that produced this knew it (#789).
    *
@@ -942,6 +1076,19 @@ export interface AgentContextSnapshot extends AgentInventory {
   readonly readVia?: "composed-catalog" | "provider-inventory";
 }
 
+/** The objects of an inventory in one text: a JSON line for each, deflated without a header, in base64. */
+export interface AgentPackedObjects {
+  readonly count: number;
+  readonly deflated: string;
+}
+
+/**
+ * A snapshot as a run's record and the process hold keep it: everything about the reading as it is, and its objects
+ * packed, because a schema of 5,000 wide tables is over 30 MB as JSON and every step of a run reads its record again
+ * (`packed-snapshot.ts`).
+ */
+export type AgentPackedSnapshot = Omit<AgentContextSnapshot, "objects"> & { readonly objects: AgentPackedObjects };
+
 /**
  * Why a curated reading that sends no statement was refused. Each is decided INSIDE
  * the call, after the pipeline allowed it and the provider was acquired, which is
@@ -961,10 +1108,7 @@ export interface AgentContextSnapshot extends AgentInventory {
  * package's own (`AgentDeclaredReadingDenyCode`), stored bare and read by the run's language.
  */
 export type AgentReadingDenyCode =
-  | "KIND_UNSUPPORTED_BY_PROVIDER"
-  | "READING_OVER_BUDGET"
-  | AgentPackReadingDenyCode
-  | AgentDeclaredReadingDenyCode;
+  "KIND_UNSUPPORTED_BY_PROVIDER" | "READING_OVER_BUDGET" | AgentPackReadingDenyCode | AgentDeclaredReadingDenyCode;
 
 /**
  * Why a tool call produced no result. The four variants are distinct in TYPE,
@@ -988,7 +1132,7 @@ export type AgentReadingDenyCode =
  * span against `maxTotalRunMs` on the failure path exactly as it does on the success
  * one; a policy denial and an approval requirement return before `beginExecution` and
  * are charged nothing at all, so a duration on either would be a spend nobody made.
- * It was absent, and the consequence was concrete: the rail folds its database-time
+ * It was absent, and the consequence was concrete: the panel folds its database-time
  * meter out of this ledger, so a run whose statement failed reported LESS than the
  * tracker had already charged it — and under-reporting a spend a bound has taken is
  * the direction that misleads, since it reads as room the run does not have.
@@ -1016,15 +1160,9 @@ export type AgentToolRefusal =
        * Whether this server ANSWERED the failure — and therefore whether it consumed one of the
        * three repair attempts. `true` means it did not.
        *
-       * Here because the answer is not derivable by a reader of the ledger, and the gauge it
-       * explains is on screen. Whether the inventory that answers a `no such column` is in hand is
-       * decided by `heldSnapshots`, a process-wide map of sixteen with insertion-order eviction: a
-       * burst of traffic on other connections can evict this connection's reading between one
-       * statement and the next. So two runs with the same objective, the same connection and the
-       * same failing statement can spend a different number of attempts, and nothing the run can
-       * observe says why. A `used / 3` sitting still through three failures, or moving through
-       * three that look identical to the previous run's, is otherwise inferable only from cache
-       * pressure nobody records.
+       * Here because the gauge it explains is on screen, and a reader of the ledger could only
+       * derive it by unpacking the run's inventory and looking the column up again. A `used / 3`
+       * sitting still through three failures is otherwise unexplained.
        *
        * Optional, like `elapsedMs` and for the same reason: every refusal written before this
        * field existed carries none, and absent means unrecorded rather than `false`.
@@ -1095,9 +1233,9 @@ interface AgentRunEventBase {
  *  - a notice delivered as a TOOL RESULT, instead of running the call, is the `notice`
  *    field of the `call-held` entry that already records the hold. A second entry for one
  *    delivery would be the only place in this ledger where one thing writes twice, and the
- *    rail would render both.
+ *    panel would render both.
  *
- * The rail's own reading of these ids is `GUIDANCE_HEADLINE`; the wording lives in
+ * The panel's own reading of these ids is `GUIDANCE_HEADLINE`; the wording lives in
  * `models/notices.ts` and in `investigation.ts` for the two that name artifact ids.
  */
 export type AgentGuidanceNotice =
@@ -1123,6 +1261,12 @@ export type AgentGuidanceNotice =
    * PASSING run took 183s.
    */
   | "turn-cut-off"
+  /**
+   * A reply this server stopped because it wrote in circles (`writesInCircles`). Delivered as a
+   * `user` message and the turn is taken again; once per drive, and only where there is a turn and
+   * the time for that, so a reply that only looked like it is taken when it comes again.
+   */
+  | "reply-repeats"
   /**
    * A turn the ENDPOINT stopped at its output limit, on a run that still has turns and time.
    * Delivered as a `user` message and the turn is taken again, with the sentence naming the reason
@@ -1187,7 +1331,21 @@ export type AgentGuidanceNotice =
    * Delivered as a TOOL RESULT instead of running the call; once per run.
    */
   | "compare-before-report"
-  | "tool-call-as-text";
+  | "tool-call-as-text"
+  /**
+   * A run that ends in text, asked for its answer (#3889): after a turn that held neither a text nor a call, or because
+   * it has made as many calls as its model is given. Delivered as a `user` message; what is left of its bound is
+   * counted off the ledger.
+   */
+  | "answer-due"
+  /**
+   * The three replies of such a run that hold a text and are no answer yet: one that only announces a call, one that
+   * writes a read query out in a run that read nothing, and one that is only JSON or a pair of brackets. Each is asked
+   * about once per run, with a count of its own, so no other ask uses it up.
+   */
+  | "announced-call"
+  | "query-not-run"
+  | "json-reply";
 
 /**
  * The billed reads the whole run had spent when a step settled (`RunReadAllowance` in `src/lib/db/read-allowance.ts`),
@@ -1198,7 +1356,39 @@ export type AgentGuidanceNotice =
 export type AgentRunReadsSpent = number;
 
 /**
- * The semantic events one run emits, in the vocabulary a user reads in the rail
+ * What a person who waits is told beside the calls (#3890): a line of the run's text stream (`answer-text.ts`), not of
+ * its ledger, because an older release refuses a ledger with a kind it does not know. None of them goes into a request
+ * to the model or counts as evidence.
+ *
+ * Its place among the ledger's entries is its time: a note stands after a step that ended at that very time
+ * (`tool-completed`, `tool-refused`), and before every other entry of that time and every entry of a later one.
+ */
+export type AgentRunNote = AgentRunEventBase &
+  (
+    | {
+        /** A look into the inventory the run holds. It reaches no database, so it settles no step. */
+        readonly kind: "schema-looked-up";
+        readonly tool: AgentSchemaToolName;
+        /** The tables that were described, spelled as the inventory has them. */
+        readonly tables: readonly string[];
+        /** How many tables were found, the described ones included. */
+        readonly found: number;
+      }
+    /** What the model wrote before the tools it called in the same turn, scrubbed as the answer's text is. */
+    | { readonly kind: "text-before-call"; readonly text: string }
+    | {
+        /** Older messages are sent short. Written before the request that is the first to send more of them so. */
+        readonly kind: "request-shortened";
+        /** How many results are one line now, and how many steps are lines of the work so far. */
+        readonly results: number;
+        readonly steps: number;
+      }
+    /** A drive that went on could not read the values of columns again, so the model worked without them from here. */
+    | { readonly kind: "column-values-unread"; readonly reason: AgentColumnValuesUnread }
+  );
+
+/**
+ * The semantic events one run emits, in the vocabulary a user reads in the panel
  * and a resumed run replays. Deliberately coarse: one entry per thing that
  * HAPPENED, not per token or per SDK stream chunk.
  *
@@ -1243,6 +1433,11 @@ export type AgentRunEvent =
        * read `bundled` here, and for why no path is carried.
        */
       readonly tuning: AgentRunTuningProvenance;
+      /**
+       * How many tokens the model was served with when this stretch started, and what decided it (#3883).
+       * An absent field means that it was not recorded; a window nobody stated is recorded as `assumed`.
+       */
+      readonly window?: ModelWindow;
     })
   | (AgentRunEventBase & {
       readonly kind: "context-captured";
@@ -1261,8 +1456,16 @@ export type AgentRunEvent =
        * warns about drift. The reuse path therefore RE-DERIVES both from `snapshot`
        * and refuses the entry if either disagrees, so the duplication is a checked
        * invariant instead of a second source of truth.
+       *
+       * Releases up to 2.7.0 wrote it and it is still read. A later release writes `packedSnapshot` in its place.
        */
       readonly snapshot?: AgentContextSnapshot;
+      /**
+       * The same inventory with its objects packed, written by every release after 2.7.0. A field of its own, so that a
+       * release up to 2.7.0 finds an entry without `snapshot`, which it already reads as "read the schema again",
+       * instead of a `snapshot` whose objects are no list.
+       */
+      readonly packedSnapshot?: AgentPackedSnapshot;
       /**
        * What this engine called the rows of that inventory when they were READ
        * (#414). Two plain strings, so the entry stays as inert as everything else
@@ -1275,7 +1478,7 @@ export type AgentRunEvent =
        * reading of its history, while `useProviderMetadata` answers `null` for the
        * whole of an in-flight fetch and for every failed one, which would render the
        * default noun and then change it under the reader. The prompt this same
-       * capture produced already carries the word (`packContextForTask`), so
+       * capture produced already carries the word (`schemaBlock`), so
        * recording it is what keeps the sentence the model was given and the sentence
        * the user reads one decision instead of two that can disagree.
        *
@@ -1289,7 +1492,7 @@ export type AgentRunEvent =
        * What the reading COST this run, measured off the tracker around the capture
        * (B13).
        *
-       * The capture's catalog reads are charged against exactly the ceilings the rail
+       * The capture's catalog reads are charged against exactly the ceilings the panel
        * shows and go through `executeAuditedOperation` rather than the run loop's
        * `runStep`, which is the only writer of `tool-completed` — so a run that had
        * spent three statements before its first model turn folded to a meter reading
@@ -1306,6 +1509,11 @@ export type AgentRunEvent =
        * (#477). A reader folds an entry without one exactly as it always folded it.
        */
       readonly charged?: AgentContextCharge;
+      /**
+       * How many columns had values the model could be shown, or why they could not be read; never a value. Absent where
+       * none were asked for (`column-values.ts`).
+       */
+      readonly columnValues?: { readonly columns: number } | { readonly unread: AgentColumnValuesUnread };
     })
   | (AgentRunEventBase & {
       /**
@@ -1344,10 +1552,14 @@ export type AgentRunEvent =
       readonly ageMs: number;
       /**
        * What that inventory's reading did not read (#3377), since the entry carries no snapshot: the reused reading's
-       * gaps through core's scrub, so the rail can say which parts the run was not given. Absent where it read every
+       * gaps through core's scrub, so the panel can say which parts the run was not given. Absent where it read every
        * part.
        */
       readonly unread?: AgentInventoryGaps;
+      /** What that reading left out (`AgentInventory.leftOut`), for the same reason. */
+      readonly leftOut?: AgentInventoryLeftOut;
+      /** What that reading was limited to (`AgentInventory.onlyIn`), for the same reason. */
+      readonly onlyIn?: AgentInventory["onlyIn"];
       /**
        * What this engine calls the rows of that inventory, from the same source the
        * capture entry takes it from (#414) and optional for the same reason.
@@ -1398,6 +1610,11 @@ export type AgentRunEvent =
       /** Present only when the row budget is what refused it. */
       readonly rowBudget?: AgentContextRowBudget;
       /**
+       * The reading was refused for its size, in rows or in bytes, so a question about a smaller part can be read. Absent
+       * on every other refusal, and on one that an earlier release recorded.
+       */
+      readonly tooLarge?: true;
+      /**
        * The execution profile's own deny code, present only when the profile is what
        * refused the capture. `reasonCode` stays `CATALOG_READ_REFUSED` for it, as it was
        * written before this field existed, and `detail` carries the code's advice; this is
@@ -1433,6 +1650,17 @@ export type AgentRunEvent =
       readonly stepId: string;
       readonly artifact: AgentArtifactReference;
       readonly readsSpent?: AgentRunReadsSpent;
+      /**
+       * What the model calls this result, `r7` (#3886). Absent in a ledger written before the field, where the name
+       * follows from the order of the events (`result-ids.ts`).
+       */
+      readonly resultId?: string;
+      /**
+       * How many of the stored rows the model was shown whole by this step's own answer. What it read later with
+       * `read_result` is not counted here. Absent where the rows are not what the model was shown, as for a profile,
+       * and in a ledger written before the field.
+       */
+      readonly rowsShown?: number;
     })
   | (AgentRunEventBase & {
       readonly kind: "tool-refused";
@@ -1639,7 +1867,7 @@ export type AgentRunEvent =
        * The editor language this connection's statements render in: the Monaco id the served
        * records state for the tab type the engine's record states (`servedEditorLanguageOf`, #1089).
        *
-       * Recorded because the rail renders the answer card with no engine, so without it the
+       * Recorded because the panel renders the answer card with no engine, so without it the
        * card had only `guardApplicable` to go on and drew every key-value command or metrics query draft as "unknown".
        * OPTIONAL for the reason `guardApplicable` is: a ledger recorded before it carries none.
        */
@@ -1696,8 +1924,8 @@ export type AgentRunEvent =
        *
        * `statement` is DDL or SQL that is never executed by anything in this
        * runtime — no tool maps onto a write, and this event reaches no database at
-       * all. It exists so the rail can offer it to the user, who owns the decision;
-       * "apply to editor" hands them the statement, and nothing else happens.
+       * all. It exists so the panel can offer it to the user, who owns the decision;
+       * "Open in new tab" hands them the statement, and nothing else happens.
        *
        * `evidence` is non-empty by type for the same reason a claim's is: a
        * recommendation nothing backs is a recommendation the run invented.
@@ -1789,7 +2017,7 @@ export type AgentRunEvent =
        */
       readonly kind: "answer-composed";
       /**
-       * The statement the answer rests on — what "Apply to editor" hands over.
+       * The statement the answer rests on, which the surface offers to open in the editor.
        *
        * Read from this run's own ledger, never supplied by the model: a statement the
        * model described about its own work could name a read that produced something
@@ -1805,24 +2033,12 @@ export type AgentRunEvent =
        */
       readonly presentation: { readonly kind: "table" } | { readonly kind: "chart"; readonly spec: AgentChartSpec };
       /**
-       * Whether the run also sent the statement to the editor, and how far.
-       *
-       * The OUTCOME of the setting, not the setting: a run opened with auto-execute
-       * whose gate declined records `applied`, so a reader can see both that the
-       * setting was on and that the gate said no — which is exactly what someone
-       * asking "why didn't it run" needs. `none` is a run that was never opened with
-       * it at all.
-       *
-       * `auto-executed` records that the run HANDED THE STATEMENT OVER. What the
-       * editor then did with it is the editor's own business, against a route this
-       * runtime does not own, and it produces no ledger event because it cannot.
+       * Whether the run also sent the statement to the editor, and how far. A run sends nothing since #3891 and
+       * records `none`; a run opened before with the setting ticked recorded `applied` where the statement was only put
+       * in the editor and `auto-executed` where it was run there, and those entries still read.
        */
       readonly handover: "none" | "applied" | "auto-executed";
-      /**
-       * Why the gate declined, in the run's own words. Present exactly when
-       * `handover` is `applied`: a refusal that says nothing is indistinguishable
-       * from the feature being broken.
-       */
+      /** Why an earlier run only put its statement in the editor. Present exactly when `handover` is `applied`. */
       readonly handoverWarning?: string;
     })
   | (AgentRunEventBase & {
@@ -1850,6 +2066,22 @@ export type AgentRunEvent =
        * before it existed.
        */
       readonly packageSentence?: string;
+      /**
+       * The model's context window at a `context-overflow` or `context-window-too-small` ending. Absent on every other,
+       * and when nothing was stated.
+       */
+      readonly modelWindow?: AgentModelWindow;
+      /**
+       * What the model's server said when it ended the run by failing, scrubbed and bounded (`modelErrorOf`). For an
+       * administrator: the routes leave it out for anyone else (`readerEvent`). Absent on every other ending and on
+       * every ledger written before it existed.
+       */
+      readonly modelError?: AgentModelError;
+      /**
+       * What the last request took of the model's window. Written where the drive itself ended the run after a request
+       * was answered, and absent on every other ending and on every ledger written before it existed.
+       */
+      readonly contextUse?: AgentContextUse;
       /**
        * Whether the run met the goal its workflow was opened for (ratified 2026-08-13
        * in #347).
@@ -1890,7 +2122,49 @@ export type AgentRunEvent =
        * mutually exclusive by construction rather than by convention.
        */
       readonly stopReason?: AgentRunStopReason;
+      /**
+       * What the model answered, on a run that ends in text (#3889): its last turn, without the result markers it
+       * wrote. It is what is shown, what the next question is told, and what the goal rule reads. Absent on every other
+       * run, and on one that ended without an answer.
+       *
+       * What the answer rests on is not written here: every completed read is on its own `tool-completed` event.
+       */
+      readonly answerText?: string;
+      /** The result the answer opens with, which can be one of an earlier question. Absent where there is none. */
+      readonly answerResult?: AgentAnswerResult;
+      /** What the server knows about the answer and its text does not say. Absent where there is nothing to say. */
+      readonly answerFacts?: readonly AgentAnswerFact[];
+      /** The queries the answer's text holds in fenced blocks, in order. None of them was run. */
+      readonly suggestedQueries?: readonly AgentSuggestedQuery[];
     });
+
+/** A stored result of the conversation: its short name, and where its rows are. */
+export interface AgentAnswerResult {
+  readonly resultId: string;
+  readonly artifact: AgentArtifactReference;
+}
+
+/** One fact the server states beside an answer in text (#3889). Each is written only where it is true. */
+export type AgentAnswerFact =
+  /** No query was run: the text rests on the schema, on a plan or on what the conversation already held. */
+  | { readonly kind: "no-query" }
+  /** The opened result holds as many rows as one read may answer, so there may be more. */
+  | { readonly kind: "row-limit"; readonly rowCount: number }
+  /** The model was shown `shown` different rows of the opened result, in all the parts it asked for. */
+  | { readonly kind: "part-read"; readonly shown: number; readonly rowCount: number }
+  /** The text named a result this conversation does not hold. */
+  | { readonly kind: "unknown-result" }
+  /** The model server ended the reply at its length limit, so the text stops early. */
+  | { readonly kind: "reply-cut" };
+
+/**
+ * A query the model wrote into its answer, which nothing ran. `effect` is what the engine's own classifier says: `read`
+ * and `change` are what it recognised, and `unknown` is everything else, a block that was cut off included.
+ */
+export interface AgentSuggestedQuery {
+  readonly sql: string;
+  readonly effect: "read" | "change" | "unknown";
+}
 
 /**
  * One step of the conversation a run belongs to, as the SURFACE needs it.
@@ -1905,19 +2179,11 @@ export interface AgentThreadStep {
 }
 
 /**
- * What a run is told about the conversation it belongs to.
+ * The conversation a run belongs to, as its header names it.
  *
- * Two consumers, two fields. `steps` serves the RAIL, which renders the
- * conversation from the header with no additional request. `text` serves the
- * MODEL, and holds inert content only: the instruction lines and the fence are
- * added when the prompt is built, so improving that wording never requires
- * rewriting a stored ledger, and the server's own voice never enters one.
- *
- * `text` is derived once, at open, rather than re-derived at drive time. A resumed
- * drive must reason from byte-identical context to the first drive, and a
- * predecessor's ledger going unreadable in between must not silently shrink what
- * the run was told — the same instinct the held context snapshot follows by
- * having no TTL.
+ * `steps` is what the panel draws the conversation from with no further request, and where the runs are found again when
+ * the model is told of them: that is read from their own ledgers when the run is driven (`context/history.ts`, #3888).
+ * `text` is empty since then. A release before it wrote a note for the model there, which nothing reads any more.
  *
  * `declined` is set only when continuing a conversation was ASKED for and did not
  * happen. It is persisted rather than answered once, so a reload still shows the
@@ -1943,7 +2209,7 @@ export interface AgentThreadContext {
   /**
    * Why continuing did not happen, in codes a surface can say something specific about.
    *
-   * `"disabled"` is the operator's switch (`LIBREDB_AGENT_THREAD_CONTEXT`), `"error"` an
+   * `"disabled"` is the switch (`LIBREDB_AGENT_THREAD_CONTEXT`), off or not known, `"error"` an
    * unreadable ledger, and `"repointed"` a predecessor established against another
    * database than this connection now addresses.
    *
@@ -1951,9 +2217,8 @@ export interface AgentThreadContext {
    * remedy. It was written as one — the decline was said to persist until the connection
    * is pointed back — and that was false: the route writes the CURRENT identity onto the
    * run this question opens (`route.ts`, the `connectionIdentity` field of its `start`
-   * call), and an ordinary follow-up continues THAT run (`AgentRail.tsx`,
-   * `continueTarget`), so the next question matches and carries. The decline is exactly
-   * one question long, and pointing the connection back afterwards does not restore the
+   * call), and the next question of the conversation continues THAT run, so it matches and
+   * carries. The decline is exactly one question long, and pointing the connection back afterwards does not restore the
    * old conversation either — it declines once more, in the other direction.
    *
    * What earns the split is that this is the only code here that does not report a
@@ -1965,18 +2230,16 @@ export interface AgentThreadContext {
    * user must not go hunting for a fault that does not exist, and they must learn that
    * their own saved connection has moved, which nothing else tells them. That last is
    * mechanical, not a guess: no client module computes `connectionIdentity` at all, and
-   * the rail's own connection sentence (`AgentRail.tsx`, `connectionDropped`) compares
-   * the connection's ID, which re-pointing a saved record does not change. This code is
-   * the only channel the operator has for learning it moved.
+   * the panel compares the connection's ID, which re-pointing a saved record does not change.
+   * This code is the only channel the operator has for learning it moved.
    *
    * The five left under `"unavailable"` are failures and are alike as failures — the
    * predecessor does not exist, is not this session's, is on another connection, has not
    * ended, or is named by an id the ledger refuses. Two are the caller's own bug (no such
    * run, malformed id), one is transient and resolves by itself (not ended yet), one is
    * session-scoped and cannot be fixed from this session at all (another session's run),
-   * and the last is a case the rail never reaches, because it withholds `previousRunId`
-   * itself when the editor has moved and owns a specific sentence for it (`AgentRail.tsx`,
-   * `connectionDropped`). Splitting them would also start telling a caller guessing ids
+   * and the last is a case the panel never reaches, because it sends no question to a
+   * conversation of another connection. Splitting them would also start telling a caller guessing ids
    * which of its guesses were wrong, which is the leak `"repointed"` does not have
    * (#512).
    */
@@ -1995,12 +2258,31 @@ export interface AgentThreadContext {
 export type AgentThreadHeader = Omit<AgentThreadContext, "threadId"> & { readonly threadId?: string };
 
 /**
+ * What a question was limited to, as the listing before the run answered it.
+ *
+ * A browser is told `containers` alone (`readerRecord`): the panel has no use for the others, and a large server has
+ * thousands of them.
+ */
+export interface AgentChosenContainers {
+  /** The chosen containers, each path 1 to the engine's depth long. */
+  readonly containers: readonly (readonly string[])[];
+  /** The containers listed beside them and not chosen. Absent where no listing was read. */
+  readonly others?: readonly (readonly string[])[];
+  /** How many more there are than `others` names. */
+  readonly othersNotNamed?: number;
+  /** The container the session is in, as deep as a listing marked one. */
+  readonly session?: readonly string[];
+}
+
+/**
  * One run, whole. Everything a restarted process needs to continue, and nothing
  * a restarted process could not read: no client, no credential, no result set.
  */
 export interface AgentRunRecord {
   readonly runId: string;
   readonly mode: AgentRunMode;
+  /** The permission the run was opened with; absent on a run that was opened by mode and workflow. */
+  readonly permission?: AgentPermission;
   /**
    * Required HERE and optional on the ledger header, which is the whole
    * compatibility story in one sentence: the fold always produces a workflow type,
@@ -2025,9 +2307,9 @@ export interface AgentRunRecord {
    * How the reading that produced that workflow went, when one was made.
    *
    * On the record for the reason `workflowSource` is, and it is the same reason twice:
-   * the sentence the surface owes has to survive a reload, and a rail that rehydrates
+   * the sentence the surface owes has to survive a reload, and a panel that rehydrates
    * from the ledger holds no memory of the classify request it never made. Without it
-   * the provenance was durable and its OUTCOME was not, so a reloaded rail read a
+   * the provenance was durable and its OUTCOME was not, so a reloaded panel read a
    * fallback back to the user as a verdict.
    *
    * Required here and optional on the ledger header, the same compatibility story the
@@ -2036,24 +2318,10 @@ export interface AgentRunRecord {
    */
   readonly workflowReading: AgentRunWorkflowReading;
   /**
-   * Whether this run may hand its answer's statement to the editor to be RUN there,
-   * subject to the gate in `auto-execute.ts`.
-   *
-   * On the RECORD, beside `mode` and `workflowType`, for the two reasons those are:
-   * a resumed drive must behave the same as the drive that died, and no later
-   * request may widen a run after it has opened. The route is the only place it is
-   * decided, and there is no route that changes it.
-   *
-   * Required here and optional on the ledger header, the same compatibility story
-   * `workflowType` has: a header written before the field existed folds to `false`,
-   * which is what was true of every run written then.
-   */
-  readonly autoExecute: boolean;
-  /**
    * How this run asks its model for a tool call.
    *
    * Decided once, by the capability gate on the start path, and carried here for the
-   * reason `autoExecute` is: a resumed drive must ask the same way the drive that died
+   * reason `mode` is: a resumed drive must ask the same way the drive that died
    * asked, and a model's answer to "can you call tools" is not something a later turn
    * should re-decide mid-run.
    *
@@ -2096,8 +2364,9 @@ export interface AgentRunRecord {
    * measured against the bar the run was opened under, read from the ledger rather than re-derived from a
    * manifest that may have changed since.
    *
-   * Optional, and absent reads as the verifier of the run's variant (for a ledger written before this field,
-   * the SQL workflow's verifier), which is what judged every run written then. An agent-mode header naming a
+   * Written on every agent run. Absent on a plan, and on an agent run opened while the rule was left out where it was
+   * the SQL workflow's, which `UNWRITTEN_GOAL_RULES` reads. The run's tools follow the rule too (`selectAgentTools`),
+   * so an unfinished run still holds what its rule asks for. An agent-mode header naming a
    * verifier with no rule, or a retired one, or a workflow with no variant on its language, is refused when the
    * ledger is read (`runHeaderRefusal`), so a folded agent-mode record only ever resolves to a rule `goalOf`
    * judges, with one exception: a rule a provider package's curated reading stated and no longer states is read
@@ -2145,8 +2414,14 @@ export interface AgentRunRecord {
   readonly connectionIdentity?: string;
   /** The database a run on a server-level connection reads, fixed when it opens (#1530). */
   readonly catalog?: string;
+  /** What the person limited the question to; absent, it is about everything the connection reads. */
+  readonly chosen?: AgentChosenContainers;
   /** The user's own question, in their words. */
   readonly objective: string;
+  /** What the person attached to the question, as it was when it was sent (#3890); absent where nothing was. */
+  readonly attachments?: readonly AgentAttachment[];
+  /** What the question said of the columns whose values may not go to the model; absent, no values are read for it. */
+  readonly columnValues?: AgentColumnValuesRequest;
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
   /** The run's ledger, in order. The only history there is. */
@@ -2178,6 +2453,8 @@ export interface AgentConversationStep {
   readonly answered: boolean | null;
   /** The connection the step was opened on; single-connection by thread induction. */
   readonly connectionId: string;
+  /** Its database where the connection reaches a whole server, absent on a step an earlier Studio recorded. */
+  readonly catalog?: string;
   readonly createdAtMs: number;
   /** When the step finished, not when it was opened. */
   readonly updatedAtMs: number;

@@ -13,6 +13,7 @@ import {
   resetFakePackage,
 } from "../helpers/fake-package-provider";
 import { discoverRoutes } from "./helpers/discover-routes";
+import { PROVIDER_OPENERS, ROUTE_HELPER_OPENERS } from "./helpers/provider-openers";
 
 /**
  * Threat: a signed-in account opening a connection to a host the operator never seeded.
@@ -32,23 +33,38 @@ import { discoverRoutes } from "./helpers/discover-routes";
  * reason a caller's connection cannot reach the factory through it, and the modules under src/lib
  * that build a provider outside the factory are pinned to a known set the same way.
  *
- * The detector is the factory's own announcement: `createDatabaseProvider` logs `[DB] Creating <type> provider` for
- * every provider it builds, and `getOrCreateProvider`, `getOrCreateMetadataProvider` and
- * `acquireExecutionProfileProvider` all build through it. The control at the bottom proves the detector sees a build,
- * so a zero above it is a measurement and not a blind spot. The connection is of a legacy engine the fake legacy
- * provider of tests/helpers/fake-package-provider.ts is mounted on, so a build is a real factory build of a provider
- * that connects without a network, and the databases it connected to are a second witness.
+ * A route or module builds a provider when its source calls a provider opener: PROVIDER_OPENERS in
+ * tests/security/helpers/provider-openers.ts lists every exported function under src/lib/db,
+ * src/lib/provider-host and src/lib/ssh that opens a provider, a package session or an SSH tunnel for
+ * a connection its caller hands it, and tests/security/kubernetes-access-callers.test.ts gates the same list and holds it complete. In a
+ * route, the src/lib/api helpers ROUTE_HELPER_OPENERS lists beside it count too; the helpers of ROUTE_HELPER_LOOKUPS
+ * there do not, since each only looks up a session the cache already holds. The planted cases in the census section
+ * plant a route and a src/lib module that call each opener and expect this census to fail on them.
+ *
+ * This census matches an opener's name followed by a call in the comment-stripped source, so it
+ * sees a call by that name only. The Kubernetes access caller census reads the import forms, and it
+ * is the one that sees an opener imported under another name, called with type arguments, taken
+ * as a value or re-exported under another name; no form passes both.
+ *
+ * The detector is the fake package's own count: the connection is of the engine the fake package
+ * provider of tests/helpers/fake-package-provider.ts serves, so every session the factory opens for
+ * it is one of the fake's, counted from the start of each case, and the databases those sessions
+ * connected to are a second witness. The control at the bottom proves the detector sees a build, so
+ * a zero above it is a measurement and not a blind spot.
  *
  * The agent runtime and the MCP endpoint are not sent a connection here because neither accepts
- * one at all: an agent run is opened on a seed id and refuses an inline connection with 400
- * (`tests/api/agent/runs.test.ts`), and an MCP tool reaches only the seeds that opted in
- * (`src/lib/mcp/context.ts`). Both are in the known set of src/lib modules below, which catches a
- * new module that builds a provider; what each of the two opens is pinned by its own tests.
+ * one at all: an agent run is opened on a connection id and refuses an inline connection with 400
+ * (`tests/api/agent/runs.test.ts`), which PROVIDER_ROUTES_OUTSIDE_DB records for the catalog it
+ * admits, and an MCP tool reaches only the listing `src/lib/mcp/context.ts` builds: the seeds that
+ * opted in, and the caller's own stored connections ticked for MCP, which are listed only while
+ * custom connections are on (`ownConnectionsAvailability`). What each of the two opens is pinned by
+ * its own tests and by the Kubernetes access caller census.
  */
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 // Before any route loads the factory, so a provider it builds for the stand-in's type is the fake.
 beforeAll(async () => installServerCatalog(await fakePackageCatalog()));
@@ -97,6 +113,12 @@ const PROVIDER_ROUTES = DB_ROUTES.filter(([key]) => !(key in ROUTES_THAT_BUILD_N
 const PROVIDER_ROUTES_OUTSIDE_DB: Record<string, string> = {
   "admin/fleet-health":
     "resolves every item through resolveServedConnection before the factory sees it; the fleet health case below sends it a caller's connection",
+  "agent/containers":
+    "answerContainerLists (src/lib/api/agent-container-lists.ts) lists only on the connection it resolved from the request's connectionId through resolveServedConnection, and refuses a connection supplied inline with 400 before it resolves anything (tests/api/agent/containers.test.ts)",
+  "agent/containers/counts":
+    "answerContainerCounts (src/lib/api/agent-container-lists.ts) counts only on the connection it resolved from the request's connectionId through resolveServedConnection, and refuses a connection supplied inline with 400 before it resolves anything (tests/api/agent/containers.test.ts)",
+  "agent/runs":
+    "admits a run's catalog through admitAgentDatabase only on the connection it resolved from the request's connectionId through resolveServedConnection, and refuses a connection supplied inline with 400 before it resolves anything (tests/api/agent/runs.test.ts)",
 };
 
 /**
@@ -104,54 +126,36 @@ const PROVIDER_ROUTES_OUTSIDE_DB: Record<string, string> = {
  * its connection comes from. Paths are relative to src/lib.
  */
 const PROVIDER_MODULES_IN_LIB: Record<string, string> = {
+  "api/agent-database.ts":
+    "admitAgentDatabase admits a catalog on the connection its caller hands it, and its callers, POST /api/agent/runs and the two container routes of the agent (tests/security/kubernetes-access-callers.test.ts), resolved it through resolveServedConnection first",
   "api/editor-provider.ts":
-    "editorProvider, editorTarget, metadataTreeTarget, metadataMonitoringTarget, editorMonitoringTarget, editorCancelTargets, editorSourceTarget, editorMaintenanceOpening and metadataMaintenanceOpening build for the connection their caller hands them, and every caller is a route this census reaches or the maintenance route helper, handleMaintenanceRequest, which every maintenance route reaches, each having resolved it through resolveServedConnection first",
-  "api/test-connection.ts":
-    "testConnection opens the connection its caller hands it, and its one caller in src is POST /api/db/test-connection (pinned by the caller test below), which resolved it through resolveServedConnection first",
+    "its helpers in ROUTE_HELPER_OPENERS build for the connection their caller hands them, and REVIEWED_CALLERS in tests/security/kubernetes-access-callers.test.ts lists every caller of each with where its connection comes from: resolveServedConnection, or MCP's own listing (src/lib/mcp/context.ts): the seeds that opted in and the caller's own stored connections ticked for MCP, which ownConnectionsAvailability keeps off while custom connections are off or the access review is on",
+  "api/one-shot-session.ts":
+    "withOneShotSession opens the connection its caller hands it, and its callers are testConnection and connectionContainers (tests/security/kubernetes-access-callers.test.ts), whose one caller each in src is POST /api/db/test-connection (pinned by the caller test below) and POST /api/db/connection-containers, which resolved it through resolveServedConnection first",
+  "provider-host/library-admission.ts":
+    "the published library's entry points open the connection an embedder hands them through its session-backed providers, after the library's admission, with no Studio session; nothing in the app imports it (tests/security/kubernetes-access-callers.test.ts)",
+  "provider-host/open-engine.ts":
+    "openEngine, the one open function, opens a package session through openContractSession for the connection its caller hands it, and its callers are the factory's opens in src/lib/db (tests/security/kubernetes-access-callers.test.ts)",
   "provider-host/session-backed-provider.ts":
     "the published library's session-backed provider opens the connection an embedder hands it, with no Studio session; nothing in the app imports it (tests/security/kubernetes-access-callers.test.ts)",
 };
 
-const PROVIDER_BUILDERS = [
-  "createDatabaseProvider",
-  "getOrCreateProvider",
-  "getOrCreateMetadataProvider",
-  "getOrCreateEditorSession",
-  "getOrCreateMetadataSession",
-  "acquireExecutionProfileProvider",
-  "withOneShotTunnel",
-  "openEngineOnce",
-];
-
 /**
- * In a route, `handleObjectRequest` builds too: it is the shared body of the object routes. So do `editorProvider`,
- * which every editor route but the query, multi-query, transaction and profile routes opens its provider through
- * (#1530), `editorTarget`, which the query, multi-query, transaction and profile routes open every engine through,
- * `metadataMonitoringTarget` and `editorMonitoringTarget`, which the monitoring, health and fleet health routes open
- * every engine's metadata session through and the pool statistics route its editor session, `editorCancelTargets`,
- * which the cancel route opens every engine's editor session through, `handleMaintenanceRequest`, the shared path the
- * maintenance and preview routes open every engine's editor session through, and a kill its metadata session, by
- * `editorMaintenanceOpening` and `metadataMaintenanceOpening`, and so does `testConnection`, the Test Connection core,
- * which opens the connection it is handed.
+ * Every function that opens a provider or a package session for the connection its caller hands it, from
+ * PROVIDER_OPENERS (tests/security/helpers/provider-openers.ts), which the Kubernetes access caller census gates too.
  */
+const PROVIDER_BUILDERS = [...new Set(Object.values(PROVIDER_OPENERS).flat())];
+
+/** In a route, a call of a src/lib/api helper that opens, from ROUTE_HELPER_OPENERS beside them, builds too. */
 const ROUTE_BUILDS = new RegExp(
-  `\\b(${[
-    ...PROVIDER_BUILDERS,
-    "handleObjectRequest",
-    "handleMaintenanceRequest",
-    "editorProvider",
-    "editorTarget",
-    "metadataMonitoringTarget",
-    "editorMonitoringTarget",
-    "editorCancelTargets",
-    "editorMaintenanceOpening",
-    "metadataMaintenanceOpening",
-    "testConnection",
-  ].join("|")})\\s*\\(`,
+  `\\b(${[...PROVIDER_BUILDERS, ...Object.values(ROUTE_HELPER_OPENERS).flat()].join("|")})\\s*\\(`,
 );
 
-/** In src/lib, where `handleObjectRequest` is declared, only the factory's entry points count. */
-const LIB_BUILDS = new RegExp(`\\b(${PROVIDER_BUILDERS.join("|")})\\s*\\(`);
+/**
+ * In src/lib, where `handleObjectRequest` is declared, only the openers count, and an opener's own declaration is no
+ * call of it.
+ */
+const LIB_BUILDS = new RegExp(`(?<!\\bfunction\\s+)\\b(${PROVIDER_BUILDERS.join("|")})\\s*\\(`);
 
 /** Blanks out comments the way `route-auth.test.ts` does, so a mention in prose is not a call. */
 function withoutComments(source: string): string {
@@ -162,6 +166,56 @@ function withoutComments(source: string): string {
 
 function calls(file: string, pattern: RegExp): boolean {
   return pattern.test(withoutComments(readFileSync(file, "utf8")));
+}
+
+/** Every route.ts under src/app/api, by its route key, with its text. */
+const API_ROUTES: ReadonlyMap<string, string> = new Map(
+  discoverRoutes(API_DIR).map(([key]) => [key, readFileSync(join(API_DIR, key, "route.ts"), "utf8")]),
+);
+
+/** Every TypeScript module under src/lib outside the factory's src/lib/db, by its path relative to src/lib, with its text. */
+const LIB_MODULES: ReadonlyMap<string, string> = new Map(
+  readdirSync(LIB_DIR, { recursive: true })
+    .map((path) => String(path).split(sep).join("/"))
+    .filter((path) => /\.tsx?$/.test(path) && !path.startsWith("db/"))
+    .map((path) => [path, readFileSync(join(LIB_DIR, path), "utf8")]),
+);
+
+/**
+ * What the census of the API tree finds wrong in `routes` (route key -> route.ts text): a route outside src/app/api/db
+ * whose source calls a provider builder and is not in PROVIDER_ROUTES_OUTSIDE_DB, a db route exempted as building no
+ * provider that calls one, and a stale or unexplained entry of PROVIDER_ROUTES_OUTSIDE_DB.
+ */
+function routeCensus(routes: ReadonlyMap<string, string>): string[] {
+  const problems: string[] = [];
+  const builders = [...routes].filter(([, source]) => ROUTE_BUILDS.test(withoutComments(source))).map(([key]) => key);
+
+  for (const key of builders) {
+    if (key.startsWith("db/")) {
+      if (key.slice("db/".length) in ROUTES_THAT_BUILD_NO_PROVIDER) {
+        problems.push(`"${key}" is exempted as building no provider, but its route.ts calls a provider builder`);
+      }
+    } else if (!(key in PROVIDER_ROUTES_OUTSIDE_DB)) {
+      problems.push(
+        `"${key}" builds a database provider outside src/app/api/db: resolve its connection through resolveServedConnection, add a case above that sends it a caller's connection, and record the reason in PROVIDER_ROUTES_OUTSIDE_DB`,
+      );
+    }
+  }
+  for (const [key, reason] of Object.entries(PROVIDER_ROUTES_OUTSIDE_DB)) {
+    if (!builders.includes(key)) {
+      problems.push(`"${key}" is listed in PROVIDER_ROUTES_OUTSIDE_DB but no longer builds a provider: drop its entry`);
+    }
+    if (reason.length <= 20) problems.push(`"${key}" in PROVIDER_ROUTES_OUTSIDE_DB needs a reason`);
+  }
+  return problems;
+}
+
+/** The modules among `modules` (path relative to src/lib -> text) that call a provider opener, sorted. */
+function libBuilders(modules: ReadonlyMap<string, string>): string[] {
+  return [...modules]
+    .filter(([, source]) => LIB_BUILDS.test(withoutComments(source)))
+    .map(([path]) => path)
+    .sort();
 }
 
 const scratch = mkdtempSync(join(tmpdir(), "libredb-custom-connections-"));
@@ -209,7 +263,7 @@ afterAll(() => {
 beforeAll(() => installHostCore(createHostCore(), "test"));
 afterAll(forgetHostCore);
 
-describe("with ALLOW_CUSTOM_CONNECTIONS=false, no route builds a provider from a connection the caller supplied", () => {
+describe("control 0.7: with ALLOW_CUSTOM_CONNECTIONS=false, no route builds a provider from a connection the caller supplied", () => {
   beforeEach(() => {
     clearRateLimitState();
     process.env.ALLOW_CUSTOM_CONNECTIONS = "false";
@@ -281,45 +335,69 @@ describe("with ALLOW_CUSTOM_CONNECTIONS=false, no route builds a provider from a
   });
 });
 
-describe("the census reaches the whole API tree, not only src/app/api/db", () => {
+describe("control 0.7: the census reaches the whole API tree, not only src/app/api/db", () => {
   test("a route outside src/app/api/db builds a provider only with a recorded reason, and the db exemptions build none", () => {
-    const problems: string[] = [];
-    const builders = discoverRoutes(API_DIR)
-      .map(([key]) => key)
-      .filter((key) => calls(join(API_DIR, key, "route.ts"), ROUTE_BUILDS));
-
-    for (const key of builders) {
-      if (key.startsWith("db/")) {
-        if (key.slice("db/".length) in ROUTES_THAT_BUILD_NO_PROVIDER) {
-          problems.push(`"${key}" is exempted as building no provider, but its route.ts calls a provider builder`);
-        }
-      } else if (!(key in PROVIDER_ROUTES_OUTSIDE_DB)) {
-        problems.push(
-          `"${key}" builds a database provider outside src/app/api/db: resolve its connection through resolveServedConnection, add a case above that sends it a caller's connection, and record the reason in PROVIDER_ROUTES_OUTSIDE_DB`,
-        );
-      }
-    }
-    for (const [key, reason] of Object.entries(PROVIDER_ROUTES_OUTSIDE_DB)) {
-      if (!builders.includes(key)) {
-        problems.push(
-          `"${key}" is listed in PROVIDER_ROUTES_OUTSIDE_DB but no longer builds a provider: drop its entry`,
-        );
-      }
-      if (reason.length <= 20) problems.push(`"${key}" in PROVIDER_ROUTES_OUTSIDE_DB needs a reason`);
-    }
-
-    expect(problems).toEqual([]);
+    expect(routeCensus(API_ROUTES)).toEqual([]);
   });
 
   test("outside the factory, only the known src/lib modules build a provider", () => {
-    const builders = readdirSync(LIB_DIR, { recursive: true })
-      .map((path) => String(path).split(sep).join("/"))
-      .filter((path) => /\.tsx?$/.test(path) && !path.startsWith("db/"))
-      .filter((path) => calls(join(LIB_DIR, path), LIB_BUILDS))
-      .sort();
-
     // A new name here is a module that builds a provider from a connection nobody has classified.
-    expect(builders).toEqual(Object.keys(PROVIDER_MODULES_IN_LIB).sort());
+    expect(libBuilders(LIB_MODULES)).toEqual(Object.keys(PROVIDER_MODULES_IN_LIB).sort());
+  });
+
+  /** What the route census answers the planted route `name` outside src/app/api/db that builds a provider. */
+  const plantedProblem = (name: string): string =>
+    `"${name}" builds a database provider outside src/app/api/db: resolve its connection through resolveServedConnection, add a case above that sends it a caller's connection, and record the reason in PROVIDER_ROUTES_OUTSIDE_DB`;
+
+  /** For each opener the lists name, a source that calls it with its request's connection, under a name of its own. */
+  const plantedCallers = (lists: Readonly<Record<string, readonly string[]>>): (readonly [string, string])[] =>
+    Object.entries(lists).flatMap(([origin, openers], file) =>
+      openers.map((fn) => {
+        const source = [
+          `import { ${fn} } from "@/${origin.slice("src/".length, -".ts".length)}";`,
+          "export async function POST(req: Request) {",
+          "  const { connection } = await req.json();",
+          `  return Response.json(await ${fn}(connection));`,
+          "}",
+        ].join("\n");
+        return [`probe-${file}-${fn}`, source] as const;
+      }),
+    );
+
+  test("the src/lib detector reads an opener's own declaration as no call of it", () => {
+    expect(LIB_BUILDS.test("export async function openContractSession(impl, ctx) {}")).toBe(false);
+    expect(LIB_BUILDS.test("const record = await openContractSession(impl, ctx);")).toBe(true);
+  });
+
+  test("a planted route that opens a provider for its request's connection through cachedSessionBackedProvider fails the census", () => {
+    const route = [
+      'import { cachedSessionBackedProvider } from "@/lib/provider-host/session-backed-provider";',
+      'import { servedEngineRecord } from "@/lib/db/server-catalog";',
+      "export async function POST(req: Request) {",
+      "  const { connection } = await req.json();",
+      "  const provider = await cachedSessionBackedProvider(connection, servedEngineRecord(connection.type), {});",
+      "  return Response.json(await provider.getHealth());",
+      "}",
+    ].join("\n");
+
+    expect(routeCensus(new Map([...API_ROUTES, ["probe-schema", route]]))).toEqual([plantedProblem("probe-schema")]);
+  });
+
+  test("a planted route or src/lib module that calls any provider opener fails the census", () => {
+    // Planted together: a census reads the whole tree, so one census for each opener would read it that many times.
+    const planted = plantedCallers(PROVIDER_OPENERS);
+    const modules = planted.map(([name, source]) => [`census-probe/${name}.ts`, source] as const);
+
+    expect(routeCensus(new Map([...API_ROUTES, ...planted]))).toEqual(planted.map(([name]) => plantedProblem(name)));
+    expect(libBuilders(new Map([...LIB_MODULES, ...modules]))).toEqual(
+      [...Object.keys(PROVIDER_MODULES_IN_LIB), ...modules.map(([path]) => path)].sort(),
+    );
+  });
+
+  test("a planted route outside src/app/api/db that opens through any src/lib/api helper fails the census", () => {
+    const planted = plantedCallers(ROUTE_HELPER_OPENERS);
+
+    expect(routeCensus(new Map([...API_ROUTES, ...planted]))).toEqual(planted.map(([name]) => plantedProblem(name)));
   });
 
   test("the route detector sees a route that builds only through testConnection", () => {
@@ -331,7 +409,7 @@ describe("the census reaches the whole API tree, not only src/app/api/db", () =>
   test("the route detector sees a route that builds only through the metadata session", () => {
     const routes = [
       "const opened = await metadataMaintenanceOpening(guard.session, connection, engine, catalog);",
-      "const provider = await getOrCreateMetadataProvider(resolved, {}, execution);",
+      "const entry = await getOrCreateMetadataSession(resolved, engine, execution);",
       "const target = await metadataMonitoringTarget(guard.session, connection, engine, requestCatalog(body));",
     ];
 

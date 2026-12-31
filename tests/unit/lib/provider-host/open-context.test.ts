@@ -36,6 +36,7 @@ import { DEFAULT_POOL_CONFIG } from "@/lib/db/types";
 import { setExtraCaCerts } from "../../../helpers/extra-ca-certs";
 import {
   METADATA_HOST_REFUSED,
+  packageConfirmationConnection,
   packageConnectBudget,
   packageEnvironment,
   packageOpenContext,
@@ -53,12 +54,14 @@ import {
   packageRow,
   PLANTED_HOST_PATH_FIELDS,
   withCatalog,
+  withDeclaredFields,
   withEngineRecord,
   withHostPathFields,
   withMetadataEndpoint,
   withOperatorOnlyFields,
   withStateDirectory,
 } from "../../../helpers/package-catalog";
+import { namingConfirmationReader } from "../../../helpers/planted-confirmation-readers";
 import { committedPackageEngine } from "../../../helpers/committed-package-catalog";
 import { takeReservedScratch } from "../../../helpers/reserved-file-paths";
 import { nonEmptySubjects } from "../../../helpers/served-subjects";
@@ -507,45 +510,6 @@ describe("the open context of a provider package's engine", () => {
     expect(open({})).toEqual({ ...DEFAULT_POOL_CONFIG, min: 0, max: 2 });
     expect(open({ owner: "sub-1", ownerPoolMax: 7 })).toEqual({ ...DEFAULT_POOL_CONFIG, min: 0, max: 2 });
   });
-
-  test("the policy is read-only where the caller's execution context asks for readOnly, and a read-only statement session's exactly where it asks for both readOnly and sendsStatements", () => {
-    // `plain`'s grant requires read roots, without which its read-only statement session is refused before the policy.
-    const policy = (execution: Record<string, unknown>) => {
-      const { readOnly, sendsStatements, refuseWrites } = packageOpenContext({
-        connection: connectionOf(plain, { agentReadRoots: [randomUUID()] }),
-        engine: plain,
-        execution,
-        deadline: Date.now() + 1000,
-        signal,
-      }).policy;
-      return { readOnly, sendsStatements, refuseWrites };
-    };
-    expect(policy({ readOnly: true, sendsStatements: true })).toEqual({
-      readOnly: true,
-      sendsStatements: true,
-      refuseWrites: false,
-    });
-    // readOnly without sendsStatements is the read-only metadata session's policy: read-only, sending no statement.
-    for (const execution of [{ readOnly: true }, { readOnly: true, sendsStatements: false }]) {
-      expect({ execution, policy: policy(execution) }).toEqual({
-        execution,
-        policy: { readOnly: true, sendsStatements: false, refuseWrites: false },
-      });
-    }
-    // sendsStatements without readOnly, or neither, is the editor's policy: a statement-sending session is read-only
-    // here.
-    const editorLike: Record<string, unknown>[] = [
-      { sendsStatements: true },
-      {},
-      { readOnly: false, sendsStatements: true },
-    ];
-    for (const execution of editorLike) {
-      expect({ execution, policy: policy(execution) }).toEqual({
-        execution,
-        policy: { readOnly: false, sendsStatements: false, refuseWrites: false },
-      });
-    }
-  });
 });
 
 describe("a declared path variable the environment reader hands a package", () => {
@@ -633,7 +597,46 @@ describe("a declared path variable the environment reader hands a package", () =
   });
 });
 
-describe("the read-only switch a package's open is handed", () => {
+describe("control 3.8: the read-only policy a package's open is handed", () => {
+  test("the policy is read-only where the caller's execution context asks for readOnly, and a read-only statement session's exactly where it asks for both readOnly and sendsStatements", () => {
+    // `plain`'s grant requires read roots, without which its read-only statement session is refused before the policy.
+    const policy = (execution: Record<string, unknown>) => {
+      const { readOnly, sendsStatements, refuseWrites } = packageOpenContext({
+        connection: connectionOf(plain, { agentReadRoots: [randomUUID()] }),
+        engine: plain,
+        execution,
+        deadline: Date.now() + 1000,
+        signal,
+      }).policy;
+      return { readOnly, sendsStatements, refuseWrites };
+    };
+    expect(policy({ readOnly: true, sendsStatements: true })).toEqual({
+      readOnly: true,
+      sendsStatements: true,
+      refuseWrites: false,
+    });
+    // readOnly without sendsStatements is the read-only metadata session's policy: read-only, sending no statement.
+    for (const execution of [{ readOnly: true }, { readOnly: true, sendsStatements: false }]) {
+      expect({ execution, policy: policy(execution) }).toEqual({
+        execution,
+        policy: { readOnly: true, sendsStatements: false, refuseWrites: false },
+      });
+    }
+    // sendsStatements without readOnly, or neither, is the editor's policy: a statement-sending session is read-only
+    // here.
+    const editorLike: Record<string, unknown>[] = [
+      { sendsStatements: true },
+      {},
+      { readOnly: false, sendsStatements: true },
+    ];
+    for (const execution of editorLike) {
+      expect({ execution, policy: policy(execution) }).toEqual({
+        execution,
+        policy: { readOnly: false, sendsStatements: false, refuseWrites: false },
+      });
+    }
+  });
+
   test("the policy refuses writes exactly where the connection's read-only switch is on, whatever the session", () => {
     // `plain`'s grant requires read roots, without which its read-only statement session is refused before the policy.
     const refuseWrites = (fields: Record<string, unknown>, execution: Record<string, unknown>) =>
@@ -769,7 +772,7 @@ describe("the socket egress service of a package's open", () => {
   });
 });
 
-describe("the metadata egress service of a package's open", () => {
+describe("control 3.40: the metadata egress service of a package's open", () => {
   const suffix = randomUUID().replaceAll("-", "_").toUpperCase();
   const OPT_IN = `ACME_OC_IDENTITY_${suffix}`;
   const HOST = `ACME_OC_METADATA_${suffix}`;
@@ -901,7 +904,7 @@ describe("the metadata egress service of a package's open", () => {
   });
 });
 
-describe("the SSH tunnel a package's open runs through", () => {
+describe("control 3.50: the SSH tunnel a package's open runs through", () => {
   test("a tunnelled package open is handed the local end and the far end, never the record's address as the far end", () => {
     const password = randomUUID();
     const privateKey = randomUUID();
@@ -962,7 +965,7 @@ describe("the SSH tunnel a package's open runs through", () => {
   });
 });
 
-describe("the local file a package's open is handed", () => {
+describe("control 3.45: the local file a package's open is handed", () => {
   /** `engine` opening a local file by its database alone: it leaves its connection string record out (#3253). */
   const opensFileByDatabase = (engine: EditableEngine): void => {
     opensLocalFile(engine);
@@ -1238,7 +1241,7 @@ describe("the fields a package's open is handed that only the operator's seed fi
   });
 });
 
-describe("the host files a package's open is handed", () => {
+describe("control 3.45: the host files a package's open is handed", () => {
   test("a record that offers host files is handed the files core admitted for its host path fields, and never their raw values", async () => {
     const hosted = admittedFor("acme-ochost", admittedManifest("acmeochost", withHostPathFields()));
     const register = STUDIO_GRANT_REGISTER.withPackageRows([packageRow(hosted, "acmeochost", hostPathGrants())]);
@@ -1481,5 +1484,145 @@ describe("the connection string a shipped package's open is handed", () => {
     expect(unhanded).toEqual([]);
     // Vacuity: more than one shipped package engine lists a connection string.
     expect(accepting.length).toBeGreaterThan(1);
+  });
+});
+
+describe("the connection context a package confirmation reader is handed", () => {
+  test("returns undefined for engines whose confirmation reader is not a package function, without validating declared values", () => {
+    // Plain engine has no statementLanguageData; also test names-no-operation.
+    expect(
+      packageConfirmationConnection(connectionOf(plain, { host: "db.local", readOnly: true }), plain),
+    ).toBeUndefined();
+
+    const namesNone = engineOf("acmeocnamesnone", (engine) => {
+      (engine as Record<string, unknown>).statementLanguageData = {
+        name: "acmenone",
+        confirmation: { operations: [], reader: "names-no-operation", maxTextBytes: null },
+        agent: null,
+      };
+      withDeclaredFields([{ name: "writes", class: "public", cacheKey: true }])(engine);
+    });
+    // Even an invalid declared value is untouched because no confirmation context is built for non-package readers.
+    expect(
+      packageConfirmationConnection(connectionOf(namesNone, { writes: { invalid: true } }), namesNone),
+    ).toBeUndefined();
+  });
+
+  test("builds a deep-frozen ConfirmationConnection from granted field classes only, withholding secrets, downgrades, and host paths", () => {
+    const manifest = admittedManifest("acmeocconfirm", (engine) => {
+      namingConfirmationReader(engine);
+      withHostPathFields()(engine);
+      const hostPathDeclared = [...(engine.connection.declaredFields as unknown[])];
+      withDeclaredFields([
+        { name: "writes", class: "public", cacheKey: true },
+        { name: "region", class: "identity", cacheKey: false },
+        { name: "scopes", class: "public", cacheKey: false },
+        { name: "downgraded", class: "public", cacheKey: false },
+        { name: "apiSecret", class: "secret", cacheKey: true },
+        { name: "unsetPublic", class: "public", cacheKey: false },
+        { name: "unsetSecret", class: "secret", cacheKey: true },
+      ])(engine);
+      engine.connection.declaredFields = [...(engine.connection.declaredFields as unknown[]), ...hostPathDeclared];
+    });
+    const [certificatePath, keyPath] = PLANTED_HOST_PATH_FIELDS;
+    const admitted = admittedFor("acme-occonfirm", manifest);
+    const register = STUDIO_GRANT_REGISTER.withPackageRows([
+      packageRow(admitted, "acmeocconfirm", {
+        ...hostPathGrants(),
+        connectionFieldClasses: [
+          { field: "writes", class: "public" },
+          { field: "region", class: "identity" },
+          { field: "scopes", class: "public" },
+          { field: "unsetPublic", class: "public" },
+          // `downgraded` is intentionally omitted here so the host downgrades it to secret.
+          { field: certificatePath, class: "identity" },
+          { field: keyPath, class: "identity" },
+        ],
+      }),
+    ]);
+    const engine = composeServerCatalog([admitted], [], register).engines.get("acmeocconfirm") as EngineRecord;
+    const secret = randomUUID();
+    const scopes = ["read", "list"];
+    const regular = connectionOf(engine, {
+      id: "conn-regular",
+      name: "My Connection",
+      host: "secret.internal",
+      port: 9000,
+      user: "admin",
+      password: secret,
+      privateKey: secret,
+      privateKeyPassphrase: secret,
+      connectionString: `acme://admin:${secret}@secret.internal`,
+      allowInsecureAuth: true,
+      database: "internal",
+      warehouse: "wh",
+      apiPath: "/api",
+      schema: "priv",
+      role: "owner",
+      sshTunnel: { enabled: true, host: "bastion.internal", port: 22, username: "ops", password: secret },
+      writes: "refuse",
+      region: "eu-west-1",
+      scopes,
+      downgraded: "should-not-leak",
+      apiSecret: secret,
+      [certificatePath]: "/etc/ssl/client.pem",
+      [keyPath]: "/etc/ssl/client.key",
+      seedId: "forged-seed-id",
+      readOnly: true,
+    });
+
+    const regularContext = packageConfirmationConnection(regular, engine);
+    if (regularContext === undefined) throw new Error("expected confirmation connection");
+    expect(regularContext).toStrictEqual({
+      readOnly: true,
+      fields: { writes: "refuse", region: "eu-west-1", scopes: ["read", "list"] },
+      withheld: ["downgraded", "apiSecret", "unsetSecret", certificatePath, keyPath],
+    });
+    expect(Object.hasOwn(regularContext, "seedId")).toBe(false);
+    expect([
+      Object.isFrozen(regularContext),
+      Object.isFrozen(regularContext.fields),
+      Object.isFrozen(regularContext.fields.scopes),
+      Object.isFrozen(regularContext.withheld),
+    ]).toEqual([true, true, true, true]);
+    expect(Object.isFrozen(scopes)).toBe(false);
+    const serialized = JSON.stringify(regularContext);
+    for (const forbidden of [
+      secret,
+      "secret.internal",
+      "bastion.internal",
+      "admin",
+      "conn-regular",
+      "My Connection",
+      "forged-seed-id",
+      "should-not-leak",
+      "/etc/ssl/client.pem",
+      "/etc/ssl/client.key",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    // Operator seed includes seedId and strictly converts readOnly via `=== true`.
+    const seeded = connectionOf(engine, {
+      id: "seed:prod-1",
+      seedId: "prod-1",
+      writes: "allow",
+      readOnly: false,
+    });
+    const seededContext = packageConfirmationConnection(seeded, engine);
+    expect(seededContext).toStrictEqual({
+      readOnly: false,
+      seedId: "prod-1",
+      fields: { writes: "allow" },
+      withheld: ["downgraded", "apiSecret", "unsetSecret", certificatePath, keyPath],
+    });
+
+    // Absent or non-boolean readOnly reads as false (never undefined or truthy string).
+    const unflagged = packageConfirmationConnection(connectionOf(engine, { writes: "allow" }), engine);
+    expect(unflagged?.readOnly).toBe(false);
+    expect(Object.hasOwn(unflagged ?? {}, "seedId")).toBe(false);
+    expect(
+      packageConfirmationConnection(connectionOf(engine, { readOnly: "true", writes: "allow" }), engine)?.readOnly,
+    ).toBe(false);
   });
 });

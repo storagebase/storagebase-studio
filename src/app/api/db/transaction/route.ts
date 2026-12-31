@@ -15,7 +15,6 @@ import { assertEditorFieldsOffered, cachedEditorConsoleTarget, editorTarget } fr
 import type { ConsoleTarget } from "@/lib/api/session-target";
 import { editorExecutionContext } from "@/lib/api/execution-context";
 import { readBoundParams } from "@/lib/api/bound-params";
-import { rowsWithNonFiniteWords } from "@/lib/non-finite";
 import { countCodeStatements, splitExecutionUnits, type ExecutionUnit } from "@/lib/sql/statement-splitter";
 import { isDatabaseError, NO_ACTIVE_TRANSACTION, NO_TRANSACTION_OPENED, QueryError } from "@/lib/db/errors";
 import { errorOutcome } from "@/lib/db/error-record";
@@ -24,6 +23,8 @@ import { type PackageAnswers, packageAnswers } from "@/lib/api/package-errors";
 import { packageConnectBudget } from "@/lib/provider-host/open-context";
 import { consoleTextOverLimit, rowTextByteLimit } from "@/lib/db/statement-language-row";
 import { openTransactionScript, type TransactionScript } from "@/lib/api/editor-script";
+import type { HeldRows } from "@/lib/api/held-rows";
+import { type RowAnswer, rowAnswer } from "@/lib/api/row-answer";
 import {
   beginInTransaction,
   type CredentialRollback,
@@ -39,9 +40,8 @@ import {
   transactionOffered,
   type UnansweredCall,
 } from "@/lib/api/editor-transaction";
-import { withoutJsonTexts } from "@/lib/api/json-texts";
+import { scriptStatements, type StatementResult } from "@/lib/api/script-answer";
 import { logger } from "@/lib/logger";
-import type { JsonCellText, QueryWarning } from "@/lib/types";
 import {
   connectionTextScrub,
   type ProviderTextScrub,
@@ -63,6 +63,7 @@ import {
   endTransactionEvent,
   finishOwnerCall,
   markTransaction,
+  MIGRATION_RUNNING,
   OWNERSHIP_IDLE_MS,
   type OwnerCall,
   recordChangedSince,
@@ -84,23 +85,6 @@ import {
 
 /** The label every log line of this route is written under. */
 const ROUTE = "api/db/transaction";
-
-/** One statement's entry in a script's answer. */
-interface ScriptStatement {
-  readonly index: number;
-  readonly sql: string;
-  readonly startLine: number;
-  readonly status: "success" | "error";
-  readonly rows?: Record<string, unknown>[];
-  readonly fields?: string[];
-  readonly rowCount?: number;
-  /** The texts of its rows' JSON documents (`QueryResult.jsonTexts`), which the answer states in its main result alone. */
-  readonly jsonTexts?: readonly JsonCellText[];
-  /** Studio's word that its rows go without those texts (`rowsHeldWithTexts`), absent otherwise. */
-  readonly warnings?: readonly QueryWarning[];
-  readonly executionTime: number;
-  readonly error?: string;
-}
 
 /**
  * Run a script's statements in order on the transaction's connection, stopping at the first one
@@ -125,40 +109,42 @@ interface ScriptStatement {
  * is the one `stopped` carries.
  */
 async function runScriptInTransaction(
-  script: TransactionScript,
+  script: TransactionScript<HeldRows>,
   units: ExecutionUnit[],
   scrub: ProviderTextScrub,
   answers: PackageAnswers,
 ) {
-  const statements: ScriptStatement[] = [];
-  // The last successful statement is the script's own outcome (#2271): a write or an empty
-  // SELECT is shown as itself, not by the last result that happened to carry rows.
-  let shown: ScriptStatement | undefined;
+  const statements = scriptStatements();
   let totalExecutionTime = 0;
   let stopped: UnansweredCall | undefined;
   for (const [index, unit] of units.entries()) {
     const startTime = performance.now();
     const identity = { index, sql: unit.sql, startLine: unit.startLine };
+    statements.next();
     // Each unit runs after the one before it settled.
     // oxlint-disable-next-line no-await-in-loop -- a script's order is its meaning.
-    const outcome = await script.runUnit(index, (result) => ({
-      rows: rowsWithNonFiniteWords(result.rows),
-      fields: result.fields,
-      rowCount: result.rowCount,
-      ...(result.jsonTexts && { jsonTexts: result.jsonTexts }),
-      ...(result.warnings && { warnings: result.warnings }),
+    const outcome = await script.runUnit(index, (result, textBytes) => ({
+      page: {
+        rows: result.rows,
+        fields: result.fields,
+        rowCount: result.rowCount,
+        pagination: result.pagination,
+        ...(result.jsonTexts && { jsonTexts: result.jsonTexts }),
+        ...(result.warnings && { warnings: result.warnings }),
+      },
+      textBytes,
     }));
     const executionTime = Math.round(performance.now() - startTime);
     totalExecutionTime += executionTime;
     if (outcome.kind === "answered") {
-      shown = { ...identity, status: "success", ...outcome.value, executionTime };
+      const answered = { ...identity, status: "success" as const, ...outcome.value.page, executionTime };
       // Its JSON texts are sent once, in the main result, as `/api/db/multi-query` sends a script's.
-      statements.push(withoutJsonTexts(shown));
+      statements.answered(answered, outcome.value.textBytes);
       continue;
     }
     const failure = answers.answer("execute", outcome.error);
     const answered = withholdProviderError(scrub, failure);
-    statements.push({
+    statements.failed({
       ...identity,
       status: "error",
       executionTime,
@@ -167,18 +153,22 @@ async function runScriptInTransaction(
     if (outcome.kind === "unanswered") stopped = { ...outcome, error: failure as Error };
     break;
   }
+  // The last successful statement is the script's own outcome (#2271): a write or an empty
+  // SELECT is shown as itself, not by the last result that happened to carry rows.
+  const { entries, shown } = statements.end();
   const answer = {
     rows: shown?.rows ?? [],
     fields: shown?.fields ?? [],
     rowCount: shown?.rowCount ?? 0,
+    ...(shown?.pagination && { pagination: shown.pagination }),
     ...(shown?.jsonTexts && { jsonTexts: shown.jsonTexts }),
     ...(shown?.warnings && { warnings: shown.warnings }),
     executionTime: totalExecutionTime,
     multiStatement: true,
     statementCount: units.length,
-    executedCount: statements.length,
-    hasError: statements.some((r) => r.status === "error"),
-    statements,
+    executedCount: entries.length,
+    hasError: entries.some((r) => r.status === "error"),
+    statements: entries,
   };
   return { answer, stopped };
 }
@@ -363,6 +353,8 @@ interface ScriptCall {
   /** The script's one `open` event as the query action records it, the text the user submitted. */
   readonly event: Pick<TransactionEventDetail, "statement" | "started">;
   readonly confirmation: { readonly confirmation?: "unconfirmed" };
+  /** What the request answers its rows in. */
+  readonly response: RowAnswer;
 }
 
 /**
@@ -374,10 +366,11 @@ interface ScriptCall {
  * host, and the statements ran, so a read that fails answers `unknown`, logged, as after a failure: the record stays,
  * unresolved, and the answer still reports their results.
  */
-async function answerScriptInTransaction(call: ScriptCall): Promise<NextResponse> {
+async function answerScriptInTransaction(call: ScriptCall): Promise<Response> {
   const script = openTransactionScript(call.target, {
     units: call.units,
     options: call.options,
+    rows: call.response.rows,
     signal: call.caller.signal,
     route: ROUTE,
   });
@@ -391,14 +384,14 @@ async function answerScriptInTransaction(call: ScriptCall): Promise<NextResponse
       { ...call.event, status: "error", ...eventError(call.scrub, stopped.error) },
       "unknown",
     );
-    return NextResponse.json({ ...answer, inTransaction: null, ...call.confirmation });
+    return call.response.json({ ...answer, inTransaction: null, ...call.confirmation });
   }
   if (call.owner !== null) {
     recordTransactionStatement(call.owner, { ...call.event, status: answer.hasError ? "error" : "success" });
   }
   const stillOpen = await readTransactionStateOrUnknown(call.target, call.caller);
   recordEndFound(settleTransaction(call.owned, stillOpen, call.ownCall.mark));
-  return NextResponse.json({ ...answer, inTransaction: inTransactionAnswer(stillOpen), ...call.confirmation });
+  return call.response.json({ ...answer, inTransaction: inTransactionAnswer(stillOpen), ...call.confirmation });
 }
 
 export async function POST(req: NextRequest) {
@@ -415,6 +408,8 @@ export async function POST(req: NextRequest) {
   // The session state a statement, COMMIT or ROLLBACK that failed left, held out here for the `catch` below: until one
   // fails there is none to answer.
   let stateAfterFailure: SessionState | undefined;
+  // The rows this request reads, held as text and sent a piece at a time.
+  const response = rowAnswer(req.signal, ROUTE);
   try {
     // A body that is not a JSON object is a malformed request, refused before any connection resolves.
     const body = await readJsonObject(req);
@@ -494,8 +489,7 @@ export async function POST(req: NextRequest) {
       unlimited: action === "query" && options.unlimited === true,
     });
     let query:
-      | { readonly sql: string; readonly params: unknown[] | undefined; readonly unconfirmed: boolean }
-      | undefined;
+      { readonly sql: string; readonly params: unknown[] | undefined; readonly unconfirmed: boolean } | undefined;
     if (checked !== undefined) {
       const gate = await gateHttpRun({
         route: "transaction",
@@ -615,6 +609,16 @@ export async function POST(req: NextRequest) {
     const principal = sessionPrincipal(guard.session);
     const ownedByYou = owner !== null && owner.principal === principal;
     const heldByAnother = owner !== null && !ownedByYou;
+
+    // A schema migration holds the connection while it runs (`claimMigration`), its owner's other tabs included: a
+    // COMMIT or ROLLBACK sent now would end it half done, and a statement would run inside it. The refusals below speak
+    // of a transaction somebody can end, which this is not.
+    if (owner !== null && owner.migrating && action !== "status") {
+      return NextResponse.json(
+        { error: MIGRATION_RUNNING, code: ApiErrorCode.TRANSACTION_CALL_RUNNING },
+        { status: 409 },
+      );
+    }
 
     if (owner !== null && !ownedByYou && action !== "status") {
       // 409, not 403: the caller's credentials are fine, the connection is busy. The body carries
@@ -816,6 +820,7 @@ export async function POST(req: NextRequest) {
               owner,
               event: { statement: sql, started },
               confirmation,
+              response,
             });
           }
           if (units.length === 1) {
@@ -833,6 +838,7 @@ export async function POST(req: NextRequest) {
             inRequest: (position) => statementStart + position,
             params: bound.params,
             options,
+            rows: response.rows,
             scrub: connectionScrub,
           },
           caller,
@@ -874,7 +880,7 @@ export async function POST(req: NextRequest) {
         // `pagination.hasMore` has one meaning wherever it is produced, and it is read
         // outside the grid as well — `lib/export/scope.ts` swings the export dialog's
         // copy on it.
-        return NextResponse.json({
+        return response.json({
           ...ran.body,
           inTransaction: inTransactionAnswer(ran.sessionState),
           ...confirmation,
@@ -920,5 +926,6 @@ export async function POST(req: NextRequest) {
     );
   } finally {
     if (counted !== undefined) finishOwnerCall(counted);
+    response.end();
   }
 }

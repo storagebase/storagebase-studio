@@ -26,7 +26,8 @@
  *     construction, and that case this does cover.
  *  3. **Cancellation is enforced here, not by a driver.** `cancel` records a
  *     request; the run's own loop honours it at its next step checkpoint and ends
- *     the run, releasing its budget and its artifacts together. Nothing relies on
+ *     the run, releasing its budget. Where this process drives the run, the model
+ *     call under way is aborted too (`run-stops.ts`). Nothing relies on
  *     a cancel propagating out of a database driver — after the tool layer's own
  *     commit it does not.
  *
@@ -47,22 +48,46 @@ import { releaseExecutionRun } from "@/lib/db/operations/execution";
 import { logger } from "@/lib/logger";
 import { AGENT_WORKFLOW_BUDGETS } from "./execution-policy";
 import type { AgentStatementLanguageId } from "./agent-manifest";
+import type { AgentAttachment } from "./attachments";
+import type { AgentColumnValuesRequest } from "./column-values-request";
 import { type AgentGoalVerifierId, verifyRunGoal, withheldGoalRule } from "./goal-verifier";
-import type { AgentHistoryCursor, AgentHistoryPage } from "./history";
+import type { AgentHistoryCursor, AgentHistoryPage, AgentHistoryQuery } from "./history";
 import { servedClientPacks } from "./languages/server";
 import type { ExecutionArtifactStore } from "@/lib/db/operations/artifacts";
 import type { RunReadAllowance } from "@/lib/db/read-allowance";
 import type { ExecutionBudgetTracker } from "@/lib/db/operations/budgets";
+import type { ProviderTextScrub } from "@/lib/db/operations/provider-text";
 import type { QueryResult } from "@/lib/types";
+import { holdsUnnumbered, lastResultNumber, numberedEvents, resultId } from "./result-ids";
+import { oneAtATime } from "./one-at-a-time";
+import { registerDrive, stopDrive, unregisterDrive } from "./run-stops";
 import { AgentRunStoreError } from "./run-store";
-import type { AgentLedgerEntry, AgentRunLedgerView, AgentRunStore, AgentSettledStepEvent } from "./run-store";
+import type { AgentRunLedgerView, AgentRunStore, AgentRunStoreReason, AgentSettledStepEvent } from "./run-store";
+import { isSameDatabase } from "./thread-context";
+import { AnswerTextWriter, isAnswerText } from "./answer-text";
+import {
+  type AgentConversationPage,
+  type AgentConversationHead,
+  type AgentConversationView,
+  listConversationStates,
+  readConversation,
+  readConversationHead,
+} from "./conversations";
+import type { AgentFollowedEntry } from "./run-follow";
 import type { AgentOperationId, AgentToolName } from "./tools";
+import { AGENT_TERMINAL_STATUSES } from "./types";
 import type {
+  AgentChosenContainers,
   AgentArtifactReference,
+  AgentContextUse,
+  AgentModelError,
+  AgentModelWindow,
   AgentThreadHeader,
   AgentRunActor,
   AgentRunEvent,
+  AgentPermission,
   AgentRunMode,
+  AgentRunNote,
   AgentRunRecord,
   AgentRunFailureReason,
   AgentRunStopReason,
@@ -79,12 +104,25 @@ import type {
  * x)` is exactly the call site that eventually passes one in the other's place.
  * `packageSentence` goes only beside `reason`: the provider package's own sentence for the profile refusal it names,
  * already scrubbed by the caller (the `run-finished` member of the same name says when one is written).
+ * `modelWindow` goes only beside the reasons `context-overflow` and `context-window-too-small`: the token counts that
+ * are known.
  */
 export interface AgentRunEnding {
   readonly reason?: AgentRunFailureReason;
   readonly stopReason?: AgentRunStopReason;
   readonly packageSentence?: string;
+  readonly modelWindow?: AgentModelWindow;
+  readonly modelError?: AgentModelError;
+  readonly contextUse?: AgentContextUse;
+  /** What a run that ends in text answered with, and what the server attached to it (#3889). */
+  readonly answer?: AgentTextAnswer;
 }
+
+/** The members of `run-finished` a run that ends in text writes. */
+export type AgentTextAnswer = Pick<
+  Extract<AgentRunEvent, { kind: "run-finished" }>,
+  "answerResult" | "answerFacts" | "suggestedQueries"
+> & { readonly answerText: string };
 
 /**
  * The events a run TELLS, as opposed to the ones that happen to it. Everything
@@ -174,8 +212,9 @@ export type AgentRunNarrative = WithoutTimestamp<AgentRunNarrativeEvent>;
 
 /**
  * The run-scoped resources a run holds in THIS process: its budget accounting and
- * its artifact store. Both are keyed by run id and are released together when the
- * run ends (`releaseExecutionRun`), so neither outlives the other.
+ * its artifact store. Both are keyed by run id. When the run ends the accounting is
+ * released, and the results its steps stored stay readable for the store's whole
+ * time again (`releaseExecutionRun`).
  */
 export interface AgentRunResources {
   readonly tracker: ExecutionBudgetTracker;
@@ -184,10 +223,10 @@ export interface AgentRunResources {
 
 export interface AgentRunStartInput {
   readonly mode: AgentRunMode;
+  /** The permission `mode` and `workflowType` come from; see `AgentRunRecord.permission`. */
+  readonly permission?: AgentPermission;
   /** What the run is FOR. Defaults to `DEFAULT_AGENT_WORKFLOW_TYPE`. */
   readonly workflowType?: AgentRunWorkflowType;
-  /** Whether the run may hand its answer to the editor to run. Defaults to `false`. */
-  readonly autoExecute?: boolean;
   /** Defaults to `native`; see `AgentRunRecord.toolProtocol`. */
   readonly toolProtocol?: AgentToolProtocol;
   /** Defaults to `sql`; see `AgentRunRecord.statementLanguage`. */
@@ -211,7 +250,13 @@ export interface AgentRunStartInput {
   readonly connectionIdentity?: string;
   /** The database a server-level connection's run reads (#1530); see `AgentRunRecord.catalog`. */
   readonly catalog?: string;
+  /** What the person limited the question to; see `AgentRunRecord.chosen`. */
+  readonly chosen?: AgentChosenContainers;
   readonly objective: string;
+  /** What the person attached to it; see `AgentRunRecord.attachments`. */
+  readonly attachments?: readonly AgentAttachment[];
+  /** What it said of the values of columns; see `AgentRunRecord.columnValues`. */
+  readonly columnValues?: AgentColumnValuesRequest;
   readonly runId?: string;
 }
 
@@ -249,7 +294,12 @@ export interface AgentRunInvocation {
  * which is why it may not be retried under the same step id.
  */
 export type AgentRunStepSettlement =
-  | { readonly kind: "completed"; readonly artifact: AgentArtifactReference }
+  | {
+      readonly kind: "completed";
+      readonly artifact: AgentArtifactReference;
+      /** How many of the stored rows the model was shown whole; absent where it was shown something else. */
+      readonly rowsShown?: number;
+    }
   | { readonly kind: "refused"; readonly refusal: AgentToolRefusal }
   | { readonly kind: "not-attempted" };
 
@@ -259,6 +309,18 @@ export type AgentRunStepResult =
   | { readonly kind: "indeterminate"; readonly stepId: string }
   | { readonly kind: "cancelled" }
   | { readonly kind: "paused" };
+
+/** A stored result of a conversation: where it is, and what produced it. */
+export interface AgentConversationResult {
+  readonly runId: string;
+  readonly resultId: string;
+  readonly artifact: AgentArtifactReference;
+  readonly tool: string;
+  /** The statement the step drafted; absent for a reading, which drafts none. */
+  readonly statement?: string;
+  /** How many of its rows the step showed the model, where the ledger says so. */
+  readonly rowsShown?: number;
+}
 
 export type AgentRunServiceReason =
   | "RUN_NOT_FOUND"
@@ -309,12 +371,18 @@ function report(view: AgentRunLedgerView): AgentRunStatusReport {
  */
 const DRIVE_CLAIM_GRACE_MS = 60_000;
 
+/** Why a ledger that exists cannot be read by this Studio. Every other error is about the store and is raised. */
+const UNREADABLE_LEDGER: ReadonlySet<AgentRunStoreReason> = new Set(["MALFORMED_LEDGER", "RUN_UNAVAILABLE"]);
+
 /**
- * The runs this process is currently driving, and the drive id each one holds.
+ * The runs this process is currently driving, with the drive id each one holds and what stops it.
  * Process memory plus the durable claim in the ledger: the set refuses fast and
  * the ledger refuses across processes (backlog B5).
  */
-const activeDrives = new Map<string, string>();
+const activeDrives = new Map<string, { readonly driveId: string; readonly stop: AbortController }>();
+
+/** The drive id of each run whose release this process could not write. Nobody drives it, so the next claim writes it. */
+const unwrittenReleases = new Map<string, string>();
 
 export class AgentRunService {
   private readonly store: AgentRunStore;
@@ -348,7 +416,7 @@ export class AgentRunService {
    * still be inside its claim. A process death therefore releases the claim when
    * it lapses, which is the seam the B9 sweep producer will read.
    */
-  async claimDrive(runId: string): Promise<void> {
+  async claimDrive(runId: string): Promise<AbortSignal> {
     if (activeDrives.has(runId)) {
       throw new AgentRunServiceError(
         "RUN_ALREADY_DRIVEN",
@@ -356,6 +424,11 @@ export class AgentRunService {
       );
     }
     const view = await this.readOrThrow(runId);
+    const ownDrive = unwrittenReleases.get(runId);
+    if (ownDrive !== undefined && view.driveClaim?.driveId === ownDrive && !view.terminal) {
+      await this.store.releaseDrive(runId, ownDrive);
+    }
+    unwrittenReleases.delete(runId);
     const budget = AGENT_WORKFLOW_BUDGETS[view.record.workflowType].runDeadlineMs;
     const expiresAtMs = this.clock() + budget + DRIVE_CLAIM_GRACE_MS;
     const driveId = randomUUID();
@@ -363,27 +436,35 @@ export class AgentRunService {
     if (!result.claimed) {
       throw new AgentRunServiceError("RUN_ALREADY_DRIVEN", `agent run "${runId}" is already being driven`);
     }
-    activeDrives.set(runId, driveId);
+    const stop = registerDrive(runId);
+    activeDrives.set(runId, { driveId, stop });
+    return stop.signal;
   }
 
   /**
    * Releases the drive claim taken by `claimDrive`. Idempotent: a run this process
    * never claimed is left untouched. The durable release is skipped once the run is
    * terminal — a finished run's claim is moot, and its ledger is closed.
+   *
+   * A release that cannot be written is written by the next claim in this process.
    */
   async releaseDrive(runId: string): Promise<void> {
-    const driveId = activeDrives.get(runId);
+    const drive = activeDrives.get(runId);
     activeDrives.delete(runId);
-    if (driveId === undefined) return;
+    if (drive === undefined) return;
+    unregisterDrive(runId, drive.stop);
     try {
       const view = await this.store.read(runId);
       if (view !== null && !view.terminal) {
-        await this.store.releaseDrive(runId, driveId);
+        await this.store.releaseDrive(runId, drive.driveId);
       }
     } catch (error) {
-      logger.error(`agent run ${runId}: failed to record the drive release; the claim lapses at its expiry`, error, {
-        runId,
-      });
+      unwrittenReleases.set(runId, drive.driveId);
+      logger.error(
+        `agent run ${runId}: failed to record the drive release; the next claim here records it, or it lapses`,
+        error,
+        { runId },
+      );
     }
   }
 
@@ -465,10 +546,16 @@ export class AgentRunService {
     await this.store.appendEvent(runId, { ...narrative, atMs: this.clock() } as AgentRunNarrativeEvent);
   }
 
+  /** Tells the person who waits how the work goes. Stamped by the clock of the entries it stands among. */
+  async recordNote(runId: string, note: WithoutTimestamp<AgentRunNote>): Promise<void> {
+    await this.store.appendAnswerText(runId, { ...note, atMs: this.clock() });
+  }
+
   /** The run as it stands, or `null` when there is no such run. */
   async status(runId: string): Promise<AgentRunStatusReport | null> {
     const view = await this.store.read(runId);
-    return view === null ? null : report(view);
+    if (view === null) return null;
+    return { ...report(view), record: await this.numbered(view.record) };
   }
 
   /**
@@ -478,7 +565,9 @@ export class AgentRunService {
    * there is no checkpoint to wait for, and leaving it with a pending request
    * would be a cancel that never lands. A running run gets the request recorded —
    * its own loop is what ends it, at the next step, which is the only place where
-   * the run's resources can be released with nothing in flight.
+   * the run's resources can be released with nothing in flight. The model call of a
+   * drive in this process is aborted, so that step comes at once; a drive in another
+   * process reads the request between two turns.
    *
    * The gap that leaves, stated rather than implied: a run whose loop DIED while
    * running keeps a pending request and is not ended by anything this service
@@ -495,9 +584,14 @@ export class AgentRunService {
       const view = await this.readOrThrow(runId);
       if (view.terminal) return report(view);
       if (view.record.status === "queued" || view.record.status === "paused") {
-        return report(await this.finalize(runId, "cancelled", { stopReason: "cancelled" }));
+        const ended = report(await this.finalize(runId, "cancelled", { stopReason: "cancelled" }));
+        // A drive whose run was paused can still be waiting for its model.
+        stopDrive(runId);
+        return ended;
       }
       await this.store.requestCancellation(runId, by);
+      // After the write, so the drive that wakes up finds the request on the ledger.
+      stopDrive(runId);
       return report(await this.readOrThrow(runId));
     } catch (error) {
       /*
@@ -521,12 +615,11 @@ export class AgentRunService {
   }
 
   /**
-   * Ends a run and releases its budget and artifacts together.
+   * Ends a run and releases its budget. Its results stay readable for a while.
    *
-   * A pending cancellation does not override the status the caller reports: if the
-   * loop reached the end before it reached a checkpoint, the work did succeed, and
-   * the ledger records what happened rather than what was asked for. The request
-   * stays visible in the status report instead of being rewritten into the outcome.
+   * A run that was asked to stop ends as `cancelled`, whatever the caller reports (#3890): an answer, a report or a
+   * failure that arrives after Stop is not what the person was told would happen. What the run did stays on its
+   * ledger.
    */
   async finish(runId: string, status: AgentRunTerminalStatus, ending: AgentRunEnding = {}): Promise<AgentRunRecord> {
     const view = await this.readOrThrow(runId);
@@ -610,17 +703,126 @@ export class AgentRunService {
       throw new AgentRunServiceError("RUN_NOT_RESUMABLE", `agent run "${runId}" already ${view.record.status}`);
     }
     return {
-      record: view.record,
+      record: await this.numbered(view.record),
       settledStepIds: [...view.settledSteps.keys()],
       indeterminateStepIds: view.unsettledStepIds,
       cancellationRequested: view.cancellationRequestedAtMs !== null,
     };
   }
 
-  /** The run's timeline, replayed and then followed live. */
-  async stream(runId: string, options?: { readonly startIndex?: number }): Promise<ReadableStream<AgentLedgerEntry>> {
+  /**
+   * The result a conversation calls `name`, which is its short name or its correlation id: one of this run's, or one of
+   * a run it continues. Null where the conversation has none. A result of anybody else is never found, because a run
+   * only ever continues runs of its own actor on its own connection.
+   */
+  async findResult(record: AgentRunRecord, name: string): Promise<AgentConversationResult | null> {
+    for (let run: AgentRunRecord | null = record; run !== null; run = await this.previousRun(run)) {
+      const { events, runId } = await this.numbered(run);
+      for (const event of events) {
+        if (event.kind !== "tool-completed" || event.resultId === undefined) continue;
+        if (event.resultId !== name && event.artifact.correlationId !== name) continue;
+        const { stepId, artifact } = event;
+        const tool = events.findLast((other) => other.kind === "tool-invoked" && other.stepId === stepId);
+        const drafted = events.findLast((other) => other.kind === "statement-drafted" && other.stepId === stepId);
+        return {
+          runId,
+          resultId: event.resultId,
+          artifact,
+          tool: tool?.kind === "tool-invoked" ? tool.tool : artifact.operationId,
+          ...(drafted?.kind === "statement-drafted" ? { statement: drafted.sql } : {}),
+          ...(event.rowsShown === undefined ? {} : { rowsShown: event.rowsShown }),
+        };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * The ended runs this one continues, oldest first, each with the name of every result on its event and without its
+   * schema captures, which are large and no part of an earlier question (#3888).
+   */
+  async earlierRuns(record: AgentRunRecord): Promise<readonly AgentRunRecord[]> {
+    const newestFirst: AgentRunRecord[] = [];
+    for (let run = await this.previousRun(record); run !== null; run = await this.previousRun(run)) {
+      newestFirst.push({ ...run, events: run.events.filter((event) => event.kind !== "context-captured") });
+    }
+    let number = 0;
+    return newestFirst.reverse().flatMap((run) => {
+      const events = numberedEvents(run.events, number);
+      number = lastResultNumber(events) ?? number;
+      return AGENT_TERMINAL_STATUSES.has(run.status) ? [{ ...run, events }] : [];
+    });
+  }
+
+  /**
+   * The run this one continues, null where it continues none. A run that is not this one's to continue, or whose ledger
+   * this Studio cannot read, is passed over for the one before it: the run's own header names them all.
+   */
+  private async previousRun(record: AgentRunRecord): Promise<AgentRunRecord | null> {
+    for (const { runId } of record.thread.steps.toReversed()) {
+      // oxlint-disable-next-line no-await-in-loop -- the newest one that can be read ends the search.
+      const previous = await this.readableRun(runId);
+      // The route checked these when it derived the header. They are checked again here because this is where rows are read.
+      if (
+        previous?.actor.sessionId === record.actor.sessionId &&
+        previous.connectionId === record.connectionId &&
+        isSameDatabase(previous, record.connectionIdentity)
+      ) {
+        return previous;
+      }
+    }
+    return null;
+  }
+
+  /** A run of the conversation, null where it is gone or this Studio cannot read its ledger. */
+  private async readableRun(runId: string): Promise<AgentRunRecord | null> {
+    try {
+      return (await this.store.read(runId))?.record ?? null;
+    } catch (error) {
+      if (!(error instanceof AgentRunStoreError) || !UNREADABLE_LEDGER.has(error.reasonCode)) throw error;
+      logger.warn(`agent run ${runId}: a later question goes on without it, because its ledger cannot be read`, {
+        runId,
+        reason: error.reasonCode,
+      });
+      return null;
+    }
+  }
+
+  /** The record with the name of every stored result on its event, also where an older release wrote none. */
+  private async numbered(record: AgentRunRecord): Promise<AgentRunRecord> {
+    if (!holdsUnnumbered(record.events)) return record;
+    return { ...record, events: numberedEvents(record.events, await this.highestResultBefore(record)) };
+  }
+
+  /** The highest number a result of the continued runs has, 0 where they stored none. */
+  private async highestResultBefore(record: AgentRunRecord): Promise<number> {
+    for (let run = await this.previousRun(record); run !== null; run = await this.previousRun(run)) {
+      const highest = lastResultNumber((await this.numbered(run)).events);
+      if (highest !== null) return highest;
+    }
+    return 0;
+  }
+
+  /** The run's timeline and the text of its answers, replayed and then followed live. */
+  async follow(runId: string): Promise<ReadableStream<AgentFollowedEntry>> {
     await this.readOrThrow(runId);
-    return this.store.stream(runId, options);
+    return this.store.follow(runId);
+  }
+
+  /**
+   * What writes the text of a drive's turns. A text an earlier drive left open is ended first: that drive is gone, and
+   * this one asks the model again.
+   */
+  async openAnswerText(runId: string, scrub: ProviderTextScrub): Promise<AnswerTextWriter> {
+    const last = (await this.store.readAnswerText(runId)).findLast(isAnswerText);
+    if (last?.kind === "answer-text") {
+      await this.store.appendAnswerText(runId, { kind: "answer-text-end", turn: last.turn, final: false });
+    }
+    return new AnswerTextWriter({
+      write: (entry) => this.store.appendAnswerText(runId, entry),
+      scrub,
+      lastTurn: last?.turn ?? 0,
+    });
   }
 
   /**
@@ -638,6 +840,21 @@ export class AgentRunService {
     return this.store.listConversations(sessionId, options);
   }
 
+  /** The actor's conversations with the state of each, those being answered included; see `conversations.ts`. */
+  async conversations(sessionId: string, options: AgentHistoryQuery): Promise<AgentConversationPage> {
+    return listConversationStates(this.store, sessionId, options, this.clock());
+  }
+
+  /** One conversation of the actor's with its turns, null where the actor has none of that id. */
+  async conversation(sessionId: string, conversationId: string): Promise<AgentConversationView | null> {
+    return readConversation(this.store, sessionId, conversationId, this.clock());
+  }
+
+  /** Where the next question of a conversation of the actor's stands, null where the actor has none of that id. */
+  async conversationHead(sessionId: string, conversationId: string): Promise<AgentConversationHead | null> {
+    return readConversationHead(this.store, sessionId, conversationId, this.clock());
+  }
+
   /**
    * Performs one step of a run, with the ledger written ahead of the effect.
    *
@@ -647,6 +864,9 @@ export class AgentRunService {
    * invocation recorded and the step unsettled — the honest record of "it was
    * asked for and we do not know what happened".
    *
+   * `execute` is given the name its result has if it stores one, because the text the model reads is written before the
+   * outcome is recorded. A step that stores none leaves the name to the next one.
+   *
    * `readAllowance` is the drive's billed-read allowance: the outcome records what
    * the run has spent of it by then (`readsSpent`), so a resumed drive opens its own
    * with what is left.
@@ -654,7 +874,7 @@ export class AgentRunService {
   async runStep(
     runId: string,
     invocation: AgentRunInvocation,
-    execute: () => Promise<AgentRunStepSettlement>,
+    execute: (resultId: string) => Promise<AgentRunStepSettlement>,
     readAllowance?: RunReadAllowance,
   ): Promise<AgentRunStepResult> {
     const view = await this.readOrThrow(runId);
@@ -680,6 +900,8 @@ export class AgentRunService {
     }
     const settled = view.settledSteps.get(invocation.stepId);
     if (settled !== undefined) return { kind: "replayed", event: settled };
+    const { events } = await this.numbered(view.record);
+    const name = resultId((lastResultNumber(events) ?? (await this.highestResultBefore(view.record))) + 1);
     if (view.unsettledStepIds.includes(invocation.stepId)) {
       return { kind: "indeterminate", stepId: invocation.stepId };
     }
@@ -692,8 +914,8 @@ export class AgentRunService {
       ...(invocation.operationId === undefined ? {} : { operationId: invocation.operationId }),
     });
 
-    const settlement = await execute();
-    const outcome = this.settlementEvent(invocation.stepId, settlement, readAllowance?.spent() ?? 0);
+    const settlement = await execute(name);
+    const outcome = this.settlementEvent(invocation.stepId, settlement, name, readAllowance?.spent() ?? 0);
     if (outcome !== null) await this.store.appendEvent(runId, outcome);
     return { kind: "performed", settlement };
   }
@@ -701,13 +923,16 @@ export class AgentRunService {
   private settlementEvent(
     stepId: string,
     settlement: AgentRunStepSettlement,
+    name: string,
     readsSpent: number,
   ): AgentSettledStepEvent | null {
     const atMs = this.clock();
     // Written only once the run has spent a billed read, so a run on an engine that bills none records nothing new.
     const spend = readsSpent > 0 ? { readsSpent } : {};
     if (settlement.kind === "completed") {
-      return { kind: "tool-completed", atMs, stepId, artifact: settlement.artifact, ...spend };
+      const { artifact, rowsShown } = settlement;
+      const shown = rowsShown === undefined ? {} : { rowsShown };
+      return { kind: "tool-completed", atMs, stepId, artifact, resultId: name, ...shown, ...spend };
     }
     if (settlement.kind === "refused") {
       return { kind: "tool-refused", atMs, stepId, refusal: settlement.refusal, ...spend };
@@ -748,10 +973,18 @@ export class AgentRunService {
    */
   private async finalize(
     runId: string,
-    status: AgentRunTerminalStatus,
-    ending: AgentRunEnding,
+    reported: AgentRunTerminalStatus,
+    reportedEnding: AgentRunEnding,
   ): Promise<AgentRunLedgerView> {
-    const { reason, stopReason, packageSentence } = ending;
+    // One ending at a time, so the second of two finds the first (#3890): two stops at the same moment are two calls.
+    return oneAtATime(["ending", runId], () => this.end(runId, reported, reportedEnding));
+  }
+
+  private async end(
+    runId: string,
+    reported: AgentRunTerminalStatus,
+    reportedEnding: AgentRunEnding,
+  ): Promise<AgentRunLedgerView> {
     await this.resources.tracker.whenIdle(runId);
     const live = this.resources.tracker.usage(runId).activeExecutions;
     if (live > 0) {
@@ -767,9 +1000,9 @@ export class AgentRunService {
       a run a user stopped from one that simply did not answer, and until this append
       lands the ledger still reads `running`.
 
-      `run-finished` itself contributes nothing to the verdict — it is the ending, not
-      part of the work — so computing it from the events before the append is not a
-      simplification, it is the correct input.
+      The ending is among the events it reads, as it will be on the ledger: a run that ends in
+      text is judged by the text its ending holds (#3889). The verdict is the one member that is
+      added after, because it is the answer to that reading.
 
       A run that never entered the loop gets NO verdict. Its status is still `queued`
       here — no `run-started` was ever appended — which is `runtime.ts`'s
@@ -778,7 +1011,34 @@ export class AgentRunService {
       chance to, so the field is omitted and the failure reason speaks alone. Found by
       review on #347.
     */
-    const record = (await this.readOrThrow(runId)).record;
+    const before = await this.readOrThrow(runId);
+    if (before.terminal) return before;
+    const { record, cancellationRequestedAtMs } = before;
+    const stopped = cancellationRequestedAtMs !== null;
+    const status = stopped ? "cancelled" : reported;
+    // An answer in text that was whole when the stop was read is kept, as the closing words of any other run are.
+    const ending: AgentRunEnding = stopped
+      ? { stopReason: "cancelled", contextUse: reportedEnding.contextUse, answer: reportedEnding.answer }
+      : reportedEnding;
+    const { reason, stopReason, packageSentence, modelWindow, modelError, contextUse, answer } = ending;
+    // Spread rather than the fields outright: an ending that has none of them writes the
+    // entry it always wrote, so a ledger from before these fields and one after them
+    // are the same bytes for the same event. The finish timestamp is computed once
+    // and shared with the history index below, so the two records of one ending
+    // cannot disagree on when it happened.
+    const finishedAt = this.clock();
+    const finished = {
+      kind: "run-finished",
+      atMs: finishedAt,
+      status,
+      ...(reason === undefined ? {} : { reason }),
+      ...(packageSentence === undefined ? {} : { packageSentence }),
+      ...(modelWindow === undefined ? {} : { modelWindow }),
+      ...(modelError === undefined ? {} : { modelError }),
+      ...(contextUse === undefined ? {} : { contextUse }),
+      ...(stopReason === undefined ? {} : { stopReason }),
+      ...answer,
+    } as const;
     // A run whose goal rule its provider package no longer states is judged by no rule: it is written with no verdict
     // and the rule's id, which the timeline names in Studio's sentence.
     const withheld = record.status === "queued" ? null : withheldGoalRule(record);
@@ -786,21 +1046,10 @@ export class AgentRunService {
     const verdict =
       record.status === "queued" || withheld !== null
         ? null
-        : verifyRunGoal({ ...record, status }, servedClientPacks());
+        : verifyRunGoal({ ...record, status, events: [...record.events, finished] }, servedClientPacks());
 
-    // Spread rather than the fields outright: an ending that has none of them writes the
-    // entry it always wrote, so a ledger from before these fields and one after them
-    // are the same bytes for the same event. The finish timestamp is computed once
-    // and shared with the history index below, so the two records of one ending
-    // cannot disagree on when it happened.
-    const finishedAt = this.clock();
     await this.store.appendEvent(runId, {
-      kind: "run-finished",
-      atMs: finishedAt,
-      status,
-      ...(reason === undefined ? {} : { reason }),
-      ...(packageSentence === undefined ? {} : { packageSentence }),
-      ...(stopReason === undefined ? {} : { stopReason }),
+      ...finished,
       ...(withheld === null ? {} : { goalRuleWithdrawn: withheld }),
       ...(verdict === null
         ? {}
@@ -831,6 +1080,7 @@ export class AgentRunService {
         workflowType: record.workflowType,
         mode: record.mode,
         connectionId: record.connectionId,
+        ...(record.catalog === undefined ? {} : { catalog: record.catalog }),
         createdAtMs: record.createdAtMs,
         status,
         answered: verdict === null ? null : verdict.outcome === "answered",
@@ -840,7 +1090,17 @@ export class AgentRunService {
     }
 
     try {
-      releaseExecutionRun({ runId, tracker: this.resources.tracker, artifacts: this.resources.artifacts });
+      // What a step of the run recorded as its result stays readable for a while, for the person and for the next
+      // question. A catalog read that grounded the run is no result of it, and goes here.
+      releaseExecutionRun(
+        { runId, tracker: this.resources.tracker, artifacts: this.resources.artifacts },
+        {
+          correlationIds: new Set(
+            record.events.flatMap((event) => (event.kind === "tool-completed" ? [event.artifact.correlationId] : [])),
+          ),
+          nowMs: finishedAt,
+        },
+      );
     } finally {
       await this.store.close(runId);
     }

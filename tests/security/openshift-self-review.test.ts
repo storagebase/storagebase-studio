@@ -1,7 +1,7 @@
 /**
  * Threat: in openshift sign-in mode, a signed-in person opening a Kubernetes-discovered database whose credential
  * Secret the cluster does not let them read, learning that one exists, keeping Studio admin after the cluster took the
- * right away, or Studio leaking the person's own OpenShift token (docs/SECURITY.md, controls 3.29 and 3.30).
+ * right away, or Studio leaking the person's own OpenShift token (docs/SECURITY_CONTROLS.md, controls 3.29 and 3.30).
  *
  * Every gated request is reviewed with a SelfSubjectAccessReview carrying the session's own token. This file proves it
  * on the routes themselves, with the real session reader, gate, decision cache, review client and token record store
@@ -240,7 +240,7 @@ function providersBuilt(log: { mock: { calls: unknown[][] } }): number {
   return log.mock.calls.filter((call) => typeof call[0] === "string" && call[0].startsWith("[DB] Creating ")).length;
 }
 
-describe("in openshift sign-in mode, the user's own review is the only way to a reviewed connection", () => {
+describe("control 3.29: in openshift sign-in mode, the user's own review is the only way to a reviewed connection", () => {
   test("every connection route answers a denied, failed, expired and unknown id with the same bytes, builds nothing, and never takes the unfiltered lookup", async () => {
     const log = spyOn(console, "log").mockImplementation(() => {});
     const quiet = [spyOn(logger, "warn"), spyOn(logger, "info"), spyOn(logger, "error")];
@@ -399,7 +399,7 @@ describe("in openshift sign-in mode, the user's own review is the only way to a 
   });
 });
 
-describe("the user's token stays with the API server", () => {
+describe("control 3.26: the user's token stays with the API server", () => {
   test("it reaches no log line, no response body or header and no cookie, through every outcome", async () => {
     responses.length = 0;
     const logged: unknown[] = [];

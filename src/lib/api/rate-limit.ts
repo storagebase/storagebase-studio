@@ -14,10 +14,10 @@
  * There are no timers here. A setInterval would hold the event loop open and leak one per process;
  * entries expire lazily on access instead.
  *
- * Memory bound: MAX_ENTRIES_PER_BUCKET (1000) x 7 buckets = 7000 counters total. Each counter is a
+ * Memory bound: MAX_ENTRIES_PER_BUCKET (1000) x 10 buckets = 10000 counters total. Each counter is a
  * map entry keyed by up to MAX_KEY_LENGTH (200) UTF-16 characters (~400 bytes) plus a small
  * {count, resetAt, notified} object and Map/object overhead, so the realistic bound is roughly
- * 3.5-4.2 MB, not a flat "100 bytes per counter" - correct this comment again if either constant
+ * 5-6 MB, not a flat "100 bytes per counter" - correct this comment again if either constant
  * changes. Nobody may add a second, unbounded map alongside these.
  *
  * Capacity is partitioned PER BUCKET, not shared across buckets: see pruneIfAtCapacity. A single
@@ -30,14 +30,19 @@
  * bucket can only ever evict entries already in that same bucket's own store.
  */
 
+import type { EditableSettingName } from "@/lib/settings/definitions";
+import { readSetting, type SettingReading, type SettingSource } from "@/lib/settings/values";
+
 export type RateLimitBucket =
   | "login_client"
   | "login_account"
   | "passkey_client"
   | "ai"
   | "query"
+  | "upload"
   | "import"
   | "paste"
+  | "settings"
   | "anon";
 
 export interface RateLimitDecision {
@@ -57,11 +62,27 @@ export class RateLimitError extends Error {
   }
 }
 
-interface BucketSpec {
+/** A budget of two settings, which the environment or the stored settings hold. */
+interface ConfiguredBucket {
+  maxVar: EditableSettingName;
+  windowVar: EditableSettingName;
+  maxDefault: number;
+  windowDefault: number;
+}
+
+/** A budget only the operator sets, with two variables. */
+interface EnvironmentBucket {
+  environmentOnly: true;
   maxVar: string;
   windowVar: string;
   maxDefault: number;
   windowDefault: number;
+}
+
+/** A budget no variable changes. */
+interface FixedBucket {
+  max: number;
+  windowSeconds: number;
 }
 
 interface Counter {
@@ -81,7 +102,11 @@ const MAX_KEY_LENGTH = 200;
 const MAX_LIMIT = 1_000_000;
 const MAX_WINDOW_SECONDS = 86_400;
 
-const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
+/** Exported for Admin, Settings, which shows the variables and defaults this module reads (src/lib/settings/screen.ts). */
+export const BUCKETS: Record<Exclude<RateLimitBucket, "settings" | "anon">, ConfiguredBucket> & {
+  settings: FixedBucket;
+  anon: EnvironmentBucket;
+} = {
   // Failed logins per client key. The sixth within the window returns 429.
   login_client: {
     maxVar: "RATE_LIMIT_LOGIN_MAX",
@@ -116,19 +141,17 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
     maxDefault: 10,
     windowDefault: 300,
   },
-  // Shared by every route that reaches an LLM provider or touches an agent run, so that
-  // rotating between them cannot multiply the budget. Stated as a RULE rather than a count,
-  // because every count written here has been wrong: a route can join this bucket two ways
-  // and each is invisible to a grep for the others. Directly, through
-  // guardRoute({ bucket: "ai" }) - the /api/ai/* routes and POST /api/agent/runs.
-  // Indirectly, through accessAgentRun, which passes the same bucket for all FOUR per-run
-  // handlers: reading a run, cancelling one, streaming one, and fetching an artifact - note
-  // that those four live in three route modules, so counting modules under-counts handlers.
+  // Shared by every route that starts model work, so that rotating between them cannot multiply
+  // the budget: the /api/ai/* routes, POST /api/agent/runs and the PATCH of a run, which resumes it.
   //
-  // The one exception is GET /api/agent/config, which verifies its session with getSession
-  // instead of guardRoute and is charged nothing: it reaches no provider, and a surface that
-  // must ask whether the agent exists before rendering cannot be rate-limited by the same
-  // budget as the work itself.
+  // The agent's other routes are in the query bucket (#3890): they read what is stored, stop a run,
+  // or run a recorded statement again. One question takes a page several of those requests, and
+  // opening an old conversation takes more, so counting them here refused a person's questions for
+  // having read. The control plane's ai.enabled still refuses them (aiAssistance in guardRoute).
+  //
+  // GET /api/agent/config and GET /api/agent/window verify their session with getSession instead of
+  // guardRoute and are charged nothing: they start no model work, and a surface that must ask
+  // whether the agent exists before rendering cannot be limited by the budget of the work itself.
   //
   // A slot is not a unit of cost. One spent on POST /api/agent/runs starts a run that then makes
   // many model calls of its own, so this bounds how often LLM work is STARTED, never how much it
@@ -166,32 +189,49 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
   // RE-COUNTED 2026-12-16, when admin/storage-owners and storage/owner joined: two more
   // direct call sites, since admin/storage-owners passes both its methods through one.
   //
-  // FORTY-SEVEN route files today, and there are three ways in, which is why one grep under-counts.
-  // Directly, thirty-four route files that pass bucket: "query" to guardRoute themselves
-  // (grep -rl 'bucket: "query"' src/app/api/ answers thirty-four files; grep -c on the same list
-  // finds one call site in each but auth/passkey and auth/totp, which have one per method, two
-  // each, so thirty-six call sites): admin/accounts, admin/accounts/[email], admin/discovery,
+  // RE-COUNTED 2026-12-23, when storage/migrate was removed (#3802): one direct call site less.
+  //
+  // RE-COUNTED 2026-12-23, when the agent's reads, Stop and the statements it runs again moved here
+  // from the ai bucket (#3890): three more direct call sites, and five files through accessAgentRun.
+  //
+  // RE-COUNTED 2026-12-23, when the agent's hand-over route was removed (#3891): one direct call site less.
+  //
+  // RE-COUNTED again that day, when db/objects/content joined: one more object route. A download is one
+  // slot however many ranges it reads, and how many one account runs at once is bounded beside it
+  // (src/lib/api/object-download.ts).
+  //
+  // RE-COUNTED 2026-12-27, when db/connection-containers joined: one more direct call site.
+  //
+  // FIFTY-SIX route files today, and there are four ways in, which is why one grep under-counts.
+  // Directly, thirty-eight route files that pass bucket: "query" to guardRoute themselves, with one
+  // call site in each but auth/passkey and auth/totp, which have one per method, two
+  // each, so forty call sites: admin/accounts, admin/accounts/[email], admin/discovery,
   // admin/fleet-health, admin/governance, admin/providers, admin/providers/catalog,
   // admin/providers/packages/[name], admin/providers/plans, admin/providers/plans/[id]/apply,
-  // admin/providers/rollout, admin/seed-sources, admin/storage-owners, auth/passkey, auth/totp, db/cancel,
-  // db/disconnect, db/health, db/maintenance, db/maintenance/preview, db/monitoring, db/multi-query,
-  // db/pool-stats, db/profile, db/provider-meta, db/query, db/statement/analyze, db/test-connection,
-  // db/transaction, mcp/token, and the
-  // four storage routes (storage, storage/[collection], storage/migrate, storage/owner). Note db/health: only its
+  // admin/providers/rollout, admin/seed-sources, admin/storage-owners, agent/conversations,
+  // agent/conversations/[conversationId], agent/runs (its GET), auth/passkey, auth/totp, db/cancel,
+  // db/connection-containers, db/disconnect, db/health, db/maintenance, db/maintenance/preview,
+  // db/monitoring, db/multi-query,
+  // db/pool-stats, db/profile, db/provider-meta, db/query, db/schema-migration, db/statement/analyze,
+  // db/test-connection, db/transaction, mcp/token, and the
+  // three storage routes (storage, storage/[collection], storage/owner). Note db/health: only its
   // POST is metered, because the GET is the container health probe and takes no connection. mcp/token
   // runs no query: its POST is metered here because the credential it mints reaches this workload,
   // and its GET reads the channel status with getSession and is charged nothing, as
   // GET /api/agent/config is in the ai bucket.
-  // Indirectly, the TEN object routes under db/objects (containers, counts, list, describe,
-  // search, inventory, source, edit-plan, edit-apply, request), which reach this bucket through
+  // Through accessAgentRun, which takes the bucket from the route, the four files under
+  // agent/runs/[runId]: the run itself (its GET and its DELETE, which is Stop), stream, artifacts and
+  // results/[resultId]/read. So grep -rl 'bucket: "query"' src/app/api/ answers
+  // forty-two files. The last one reaches the person's database; the others read the ledger.
+  // Indirectly, the ELEVEN object routes under db/objects (containers, counts, list, describe,
+  // search, inventory, source, content, edit-plan, edit-apply, request), which reach this bucket through
   // handleObjectRequest in object-route.ts and so carry no bucket literal of their own. Counted
   // from the route directories under src/app/api/db/objects/ and not from a grep, which is the
-  // whole reason this second paragraph exists: those ten carry no literal to find. All ten
-  // directories exist; this passage used to say seven did, because the count moved ahead of the
-  // last routes landing, and a reader who counts today gets ten. db/keys/scan is the eleventh and
-  // db/sql-writing the twelfth: neither is an object route, but each hands its request to
-  // handleObjectRequest all the same, so grep -rl 'handleObjectRequest(' src/app/api/ answers twelve
-  // files.
+  // whole reason this second paragraph exists: those eleven carry no literal to find. All eleven
+  // directories exist. db/keys/scan is the twelfth and db/sql-writing the thirteenth: neither is an
+  // object route, but each hands its request to handleObjectRequest all the same. So
+  // grep -rl 'handleObjectRequest(' src/app/api/ answers fourteen files, these thirteen and
+  // db/objects/upload, which handleObjectRequest charges to the upload bucket below and not to this one.
   // And by calling consumeRateLimit("query", ...) with no bucket literal at all, which is what
   // POST /api/mcp does: it verifies a bearer token instead of a session, so it cannot use
   // guardRoute, and it charges one slot per authenticated POST before reading the body, keyed on
@@ -228,13 +268,24 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
   //
   // The storage family joined when AU1 moved it onto the shared 401 (2026-08-22), and that gave it
   // a limiter it never had. It belongs here rather than in a bucket of its own: under
-  // STORAGE_PROVIDER=sqlite or postgres these routes read and write a real database, which is what
+  // every STORAGE_PROVIDER but local these routes read and write a real database, which is what
   // this bucket meters. A bucket of its own would be one more configurable pair for a workload
   // that is debounced write-through sync, far under 120 requests a minute in normal use.
   query: {
     maxVar: "RATE_LIMIT_QUERY_MAX",
     windowVar: "RATE_LIMIT_QUERY_WINDOW_SEC",
     maxDefault: 120,
+    windowDefault: 60,
+  },
+  // Uploads per signed-in user: POST /api/db/objects/upload, which reaches this bucket through handleObjectRequest. A
+  // bucket of its own because a file goes up in parts of 8 MiB, one request each: the largest file the default limit
+  // admits is 256 of them, and in the query bucket one upload would spend the budget of the person's browsing twice over.
+  // 600 a minute lets about 80 MB a second through. How many uploads one account runs at once is bounded beside it
+  // (src/lib/api/object-upload-limits.ts).
+  upload: {
+    maxVar: "RATE_LIMIT_UPLOAD_MAX",
+    windowVar: "RATE_LIMIT_UPLOAD_WINDOW_SEC",
+    maxDefault: 600,
     windowDefault: 60,
   },
   // Connection imports per signed-in user: POST /api/connections/import, the one route that
@@ -262,9 +313,20 @@ const BUCKETS: Record<RateLimitBucket, BucketSpec> = {
     maxDefault: 30,
     windowDefault: 60,
   },
+  // The routes of Admin, Settings (/api/admin/settings and below it), which read and store the settings of this server
+  // and reach no user database. Its budget is fixed, so that no value of a rate limit can keep an administrator from the
+  // page that shows it.
+  settings: { max: 120, windowSeconds: 60 },
   // Bounds permission_denied audit volume from unauthenticated probes. Without it an internet
-  // scanner can fill a container log volume.
-  anon: { maxVar: "RATE_LIMIT_ANON_MAX", windowVar: "RATE_LIMIT_ANON_WINDOW_SEC", maxDefault: 5, windowDefault: 300 },
+  // scanner can fill a container log volume. It stays in the environment: src/proxy.ts and the routes without a session
+  // spend it, and neither has the stored settings checked first.
+  anon: {
+    environmentOnly: true,
+    maxVar: "RATE_LIMIT_ANON_MAX",
+    windowVar: "RATE_LIMIT_ANON_WINDOW_SEC",
+    maxDefault: 5,
+    windowDefault: 300,
+  },
 };
 
 /**
@@ -278,18 +340,20 @@ const bucketStores: Record<RateLimitBucket, Map<string, Counter>> = {
   passkey_client: new Map(),
   ai: new Map(),
   query: new Map(),
+  upload: new Map(),
   import: new Map(),
   paste: new Map(),
+  settings: new Map(),
   anon: new Map(),
 };
 
 /**
- * A clamped integer from the environment. One helper rather than a branch per variable, so the
- * coverage cost of sixteen configurable numbers is one small tested function.
+ * A clamped integer from the text of a setting. One helper rather than a branch per variable, so the
+ * coverage cost of nineteen configurable numbers is one small tested function.
  * A value of 0 for a *_MAX means unlimited; the caller decides what 0 means for its own variable.
  * Unlike the boolean flags in src/lib/security/config.ts, an out-of-range number here silently
  * falls back rather than warning: these are budget knobs, not a security posture toggle, and this
- * function backs sixteen of them plus TRUSTED_PROXY_HOPS - warning here would either fire on every
+ * function backs eighteen of them plus TRUSTED_PROXY_HOPS - warning here would either fire on every
  * request or need its own per-variable latch for a case that isn't a security-relevant mistake.
  */
 export function parsePositiveInt(value: string | undefined, fallback: number, max: number): number {
@@ -299,13 +363,30 @@ export function parsePositiveInt(value: string | undefined, fallback: number, ma
   return Math.min(parsed, max);
 }
 
-function limitFor(bucket: RateLimitBucket): { max: number; windowSeconds: number } {
+/** The text of a value that is known. An unknown one counts as none: it must not stop every route. */
+function textOf(reading: SettingReading): string | undefined {
+  return "text" in reading ? reading.text : undefined;
+}
+
+/**
+ * The budget of `bucket` as it is now. decide() asks for it on each request, so a changed number holds for the next one;
+ * a window that is already running keeps the end it was opened with.
+ */
+export function limitFor(
+  bucket: RateLimitBucket,
+  source: SettingSource = readSetting,
+): { max: number; windowSeconds: number } {
   const spec = BUCKETS[bucket];
+  if ("max" in spec) return spec;
+  const [max, window] =
+    "environmentOnly" in spec
+      ? [process.env[spec.maxVar], process.env[spec.windowVar]]
+      : [textOf(source(spec.maxVar)), textOf(source(spec.windowVar))];
   return {
-    max: parsePositiveInt(process.env[spec.maxVar], spec.maxDefault, MAX_LIMIT),
+    max: parsePositiveInt(max, spec.maxDefault, MAX_LIMIT),
     // A window of 0 would make every request its own window, which reads as "configured a limit"
     // while enforcing nothing. One second is the smallest honest answer.
-    windowSeconds: Math.max(1, parsePositiveInt(process.env[spec.windowVar], spec.windowDefault, MAX_WINDOW_SECONDS)),
+    windowSeconds: Math.max(1, parsePositiveInt(window, spec.windowDefault, MAX_WINDOW_SECONDS)),
   };
 }
 

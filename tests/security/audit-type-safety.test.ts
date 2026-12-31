@@ -23,9 +23,10 @@ import { servingCommittedPackages } from "../helpers/committed-package-catalog";
 const fileCatalog = () => servingCommittedPackages("provider-postgres");
 beforeAll(() => installServerCatalog(fileCatalog()));
 afterAll(forgetServerCatalog);
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 mock.module("@/lib/auth", () => ({
   getSession: mockGetSession,
@@ -77,14 +78,15 @@ const validConnection = {
   database: "testdb",
 };
 
-describe("POST /api/db/maintenance audit type safety", () => {
+describe("control 3.2: POST /api/db/maintenance audit type safety", () => {
   beforeEach(() => {
     clearRateLimitState();
     getServerAuditBuffer().clear();
     mockGetSession.mockClear();
-    mockGetSession.mockImplementation(
-      async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-    );
+    mockGetSession.mockImplementation(async (): Promise<{ role: string; username: string } | null> => ({
+      role: "admin",
+      username: "admin",
+    }));
   });
 
   test("a non-string target is refused before it reaches the audit line or the buffer", async () => {
@@ -125,7 +127,7 @@ describe("POST /api/db/maintenance audit type safety", () => {
  * `await request.json()` body) would silently skip coercion the same way a nested object once did,
  * reaching the stdout line and the buffer as a raw number where the schema promises a string.
  */
-describe("sanitizeAuditInput's duration exemption is keyed on the field name", () => {
+describe("control 3.2: sanitizeAuditInput's duration exemption is keyed on the field name", () => {
   test("coerces a non-duration field to a string even when it arrives as a bare number", () => {
     const result = sanitizeAuditInput({
       type: "maintenance",

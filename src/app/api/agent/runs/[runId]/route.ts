@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { accessAgentRun } from "@/lib/api/agent-run-access";
+import { continuedWithout, questionAtWork } from "@/lib/api/conversation-answers";
 import { createErrorResponse } from "@/lib/api/errors";
+import { oneAtATime } from "@/lib/agent/one-at-a-time";
 import { AgentRunServiceError } from "@/lib/agent/run-service";
 import { driveAgentRun } from "@/lib/agent/runtime";
+import { readerRecord, streamedEvent } from "@/lib/agent/streamed-entry";
 import { logger } from "@/lib/logger";
 
 /**
@@ -17,27 +20,37 @@ type RunParams = { params: Promise<{ runId: string }> };
 
 export async function GET(req: Request, { params }: RunParams) {
   const { runId } = await params;
-  const access = await accessAgentRun({ route: "GET /api/agent/runs/[runId]", request: req, runId });
+  const access = await accessAgentRun({ route: "GET /api/agent/runs/[runId]", bucket: "query", request: req, runId });
   if ("response" in access) return access.response;
 
-  return NextResponse.json(access.report);
+  // A capture's inventory goes counted and not listed, as on the stream: the panel reads this answer on every page load.
+  const record = readerRecord(access.report.record, access.session.role);
+  return NextResponse.json({ ...access.report, record: { ...record, events: record.events.map(streamedEvent) } });
 }
 
 /**
  * Asks the run to stop. What this does NOT do is stop it here: cancellation is
  * enforced by the run's own loop at its next checkpoint, which is the only place a
- * run's budget and artifacts can be released with nothing in flight. A queued run
+ * run's budget can be released with nothing in flight. A queued run
  * that no loop has picked up ends immediately, because it has no checkpoint to
- * reach.
+ * reach. It works in every state in which a question can still be under way, so
+ * also while a setting is not known, the agent is switched off or no model is set up.
  */
 export async function DELETE(req: Request, { params }: RunParams) {
   const { runId } = await params;
-  const access = await accessAgentRun({ route: "DELETE /api/agent/runs/[runId]", request: req, runId });
+  const access = await accessAgentRun({
+    route: "DELETE /api/agent/runs/[runId]",
+    bucket: "query",
+    request: req,
+    runId,
+    toEndQuestions: true,
+  });
   if ("response" in access) return access.response;
 
   try {
     const actor = access.report.record.actor;
-    return NextResponse.json(await access.service.cancel(runId, actor));
+    const report = await access.service.cancel(runId, actor);
+    return NextResponse.json({ ...report, record: readerRecord(report.record, access.session.role) });
   } catch (error) {
     return createErrorResponse(error, { route: "api/agent/runs/[runId]" });
   }
@@ -46,7 +59,7 @@ export async function DELETE(req: Request, { params }: RunParams) {
 /**
  * Pauses or resumes the run. Pause lands only on a
  * RUNNING run; resume only on a PAUSED one — the service refuses anything else,
- * so the rail renders whichever control the ledger says the service can honour.
+ * so a client offers whichever control the ledger says the service can honour.
  *
  * Resume also drives the run again in this process: the run is being watched, so
  * continuing it must not wait for the orphan-reaper's staleness window (B9's
@@ -54,7 +67,7 @@ export async function DELETE(req: Request, { params }: RunParams) {
  */
 export async function PATCH(req: Request, { params }: RunParams) {
   const { runId } = await params;
-  const access = await accessAgentRun({ route: "PATCH /api/agent/runs/[runId]", request: req, runId });
+  const access = await accessAgentRun({ route: "PATCH /api/agent/runs/[runId]", bucket: "ai", request: req, runId });
   if ("response" in access) return access.response;
 
   let action: unknown;
@@ -65,9 +78,23 @@ export async function PATCH(req: Request, { params }: RunParams) {
   }
 
   try {
-    if (action === "pause") return NextResponse.json(await access.service.pause(runId));
+    if (action === "pause") {
+      return NextResponse.json(readerRecord(await access.service.pause(runId), access.session.role));
+    }
     if (action === "resume") {
-      const record = await access.service.unpause(runId);
+      // One question works at a time in a conversation, and a resumed one is asked again: the same step and the same
+      // answer as asking has (`POST /api/agent/runs`).
+      const { actor, thread } = access.report.record;
+      const resumed = await oneAtATime([actor.sessionId, thread.threadId], async () => {
+        const head = await access.service.conversationHead(actor.sessionId, thread.threadId);
+        const working = head?.workingRunId ?? null;
+        if (working !== null && working !== runId) return questionAtWork(working);
+        // The later question's results were numbered without it, so two results would have one name.
+        if (head !== null && head.last?.runId !== runId) return continuedWithout();
+        return access.service.unpause(runId);
+      });
+      if (resumed instanceof NextResponse) return resumed;
+      const record = resumed;
       // Driven in this process, the way the start route drives a fresh run — but only
       // when unpause actually answered `running`. A lost race to the run's end answers
       // a terminal record, and driving an ended run would resolve a connection, build a
@@ -84,7 +111,7 @@ export async function PATCH(req: Request, { params }: RunParams) {
           });
         });
       }
-      return NextResponse.json(record);
+      return NextResponse.json(readerRecord(record, access.session.role));
     }
     return NextResponse.json({ error: `Unknown action: ${String(action)}` }, { status: 400 });
   } catch (error) {

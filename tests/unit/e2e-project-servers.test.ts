@@ -242,3 +242,102 @@ describe("every server waits for the one cold build with a budget sized for a CI
     }
   });
 });
+
+// e2e/storage-mode-read.spec.ts (#3780) reads what the editor pushes to the server's storage, so it needs a server in
+// store mode; the main server and the second one keep the browser's copy only.
+describe("the storage mode spec runs against the store-mode server", () => {
+  const SPEC = "storage-mode-read.spec.ts";
+  const projects = config.projects ?? [];
+  const servers = Array.isArray(config.webServer) ? config.webServer : [];
+
+  test("it is left out of the shared chromium project", () => {
+    const shared = projects.find((project) => project.name === "chromium");
+    expect(matches(shared?.testIgnore, SPEC)).toBe(true);
+  });
+
+  test("exactly one project runs it, against a server that sets STORAGE_PROVIDER", () => {
+    const owners = projects.filter((project) => matches(project.testMatch, SPEC));
+    expect(owners).toHaveLength(1);
+    const server = servers.find((candidate) => candidate.url === owners[0].use?.baseURL);
+    expect(server?.env?.STORAGE_PROVIDER).toBeDefined();
+  });
+});
+
+// The specs that drive an answer of the agent (#3884) need a server whose model is the stand-in they start themselves.
+// No other server may have a model, or the agent's panel would open in every other spec.
+describe("the agent specs run against a server of their own whose model is the stand-in", () => {
+  // Every spec that drives the stand-in through e2e/helpers/agent-panel.ts. The model sweep starts a server of its own.
+  const SPECS = readdirSync(path.join(import.meta.dir, "../../e2e")).filter(
+    (file) => /^agent-.*\.spec\.ts$/.test(file) && file !== "agent-models.spec.ts",
+  );
+  const AGENT_SERVER = `http://localhost:${Number(process.env.E2E_AGENT_PORT ?? 3016)}`;
+  const MODEL_SERVER = `http://127.0.0.1:${Number(process.env.E2E_AGENT_MODEL_PORT ?? 3017)}/v1`;
+  const projects = config.projects ?? [];
+  const servers = Array.isArray(config.webServer) ? config.webServer : [];
+  const agent = servers.find((server) => server.url === AGENT_SERVER);
+
+  test("there are such specs, so the check below cannot pass empty", () => {
+    expect(SPECS).toContain("agent-window.spec.ts");
+  });
+
+  test.each(SPECS)("%s is left out of the shared chromium project and runs only on the agent server", (file) => {
+    expect(matches(projects.find((project) => project.name === "chromium")?.testIgnore, file)).toBe(true);
+    const owners = projects.filter((project) => matches(project.testMatch, file));
+    expect(owners.map((project) => [project.name, project.use?.baseURL, project.workers])).toEqual([
+      ["chromium-agent", AGENT_SERVER, 1],
+    ]);
+  });
+
+  test("that server alone has a model, on the stand-in's loopback port", () => {
+    const setting = servers
+      .filter((server) => Boolean(server.env?.LLM_API_URL))
+      .map((server) => [server.url, server.env?.LLM_API_URL]);
+    expect(setting).toEqual([[AGENT_SERVER, MODEL_SERVER]]);
+  });
+
+  test("it starts with an empty agent state directory of its own", () => {
+    expect(agent?.command).toStartWith("rm -rf data-e2e-agent && ");
+    expect(agent?.env?.WORKFLOW_LOCAL_DATA_DIR).toBe("./data-e2e-agent/agent");
+    expect(agent?.env?.STORAGE_SQLITE_PATH).toStartWith("./data-e2e-agent/");
+  });
+});
+
+// e2e/admin-settings.spec.ts changes the settings of its server, which every person on that server would meet, and tells
+// the story of a server on which nothing is set up yet.
+describe("the Admin, Settings spec runs against a server of its own that starts with nothing set up", () => {
+  const SPEC = "admin-settings.spec.ts";
+  const SETTINGS_SERVER = `http://localhost:${Number(process.env.E2E_SETTINGS_PORT ?? 3018)}`;
+  const projects = config.projects ?? [];
+  const servers = Array.isArray(config.webServer) ? config.webServer : [];
+  const settings = servers.find((server) => server.url === SETTINGS_SERVER);
+
+  test("it is left out of the shared chromium project and runs only on its server, one test at a time", () => {
+    expect(matches(projects.find((project) => project.name === "chromium")?.testIgnore, SPEC)).toBe(true);
+    const owners = projects.filter((project) => matches(project.testMatch, SPEC));
+    expect(owners.map((project) => [project.name, project.use?.baseURL, project.workers])).toEqual([
+      ["chromium-settings", SETTINGS_SERVER, 1],
+    ]);
+  });
+
+  test("no other spec runs on that server", () => {
+    const others = projects.filter(
+      (project) => project.use?.baseURL === SETTINGS_SERVER && project.name !== "chromium-settings",
+    );
+    expect(others).toEqual([]);
+  });
+
+  test("it keeps its data in a store of its own, which is empty at every start", () => {
+    expect(settings?.command).toStartWith("rm -rf data-e2e-settings && ");
+    // The browser tests of the two store files: this server has the LibreDB one, the other two in store mode SQLite.
+    expect(settings?.env?.STORAGE_PROVIDER).toBe("libredb");
+    const stores = servers.map((server) => server.env?.STORAGE_PROVIDER).filter((store) => store !== undefined);
+    expect(stores.sort()).toEqual(["libredb", "sqlite", "sqlite"]);
+    expect(settings?.env?.STORAGE_SQLITE_PATH).toStartWith("./data-e2e-settings/");
+    expect(settings?.env?.WORKFLOW_LOCAL_DATA_DIR).toStartWith("./data-e2e-settings/");
+  });
+
+  test("it has no model, also where a .env file of the checkout names one", () => {
+    const model = Object.entries(settings?.env ?? {}).filter(([name]) => name.startsWith("LLM_"));
+    expect(Object.fromEntries(model)).toEqual({ LLM_PROVIDER: "", LLM_API_KEY: "", LLM_API_URL: "", LLM_MODEL: "" });
+  });
+});

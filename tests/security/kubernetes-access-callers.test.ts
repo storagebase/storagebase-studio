@@ -1,6 +1,6 @@
 /**
  * Threat: a caller that lists or opens a Kubernetes-discovered database without the Kubernetes access review, or that
- * builds a provider for a connection neither the review nor a seed rule handed it (docs/SECURITY.md, control 3.28).
+ * builds a provider for a connection neither the review nor a seed rule handed it (docs/SECURITY_CONTROLS.md, control 3.28).
  *
  * While the review is on, a discovered connection carries a role the role filter never selects (src/lib/seed/roles.ts),
  * so only src/lib/governance/visible.ts, which hands it to the review, lists or opens one. That holds while every
@@ -13,6 +13,16 @@
  * by `export ... from` or by exporting a name it imported, is gated for it as well, under the name it gives, so
  * importing it through a barrel is counted like importing it from its own module; a namespace of a gated module given
  * on, by `export * as` or by exporting the name a namespace import bound, gives every gated function of that module.
+ *
+ * The provider openers among the gated functions, every exported function under src/lib/db, src/lib/provider-host and
+ * src/lib/ssh that opens a provider, a package session or an SSH tunnel for a connection its caller hands it, come
+ * from PROVIDER_OPENERS in
+ * tests/security/helpers/provider-openers.ts, which tests/security/custom-connections.test.ts reads too. A new opener is
+ * added there, under its module, and each file that imports it is listed under its name in REVIEWED_CALLERS here, with
+ * its reason; case (m) plants a route that imports and calls each opener and expects this census to fail on it. The
+ * list is held complete by `openerListProblems`: a value a module there exports is an opener or an entry of NOT_OPENERS
+ * with its reason, wherever the module can reach an open through its imports. The src/lib/api helpers of
+ * ROUTE_HELPER_OPENERS and ROUTE_HELPER_LOOKUPS there are held complete the same way.
  *
  * A form that would hide a caller from the census fails unless HIDDEN_FORMS_ALLOWED lists it, by the gated module it
  * names and the form, under the file that holds it, with its reason; a file is allowed only the forms listed under it:
@@ -31,7 +41,15 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import ts from "@typescript/typescript6";
+import * as ts from "typescript/ast";
+import { parseSources } from "../../scripts/typescript-syntax.mjs";
+import {
+  NOT_OPENERS,
+  PROVIDER_OPENERS,
+  ROUTE_HELPER_LOOKUPS,
+  ROUTE_HELPER_NOT_OPENERS,
+  ROUTE_HELPER_OPENERS,
+} from "./helpers/provider-openers";
 
 const ROOT = resolve(import.meta.dir, "..", "..");
 const SRC = join(ROOT, "src");
@@ -56,36 +74,19 @@ const GATED_MODULES: Readonly<Record<string, readonly string[]>> = {
   "src/lib/kubernetes-access/decisions.ts": ["accessReviewAllows", "accessReviewVerdict"],
   "src/lib/openshift-auth/token-store.ts": ["openShiftBearerToken", "endOpenShiftSession"],
   "src/lib/openshift-auth/http.ts": ["openShiftApiCall"],
+  ...PROVIDER_OPENERS,
   "src/lib/db/factory.ts": [
-    "withOneShotTunnel",
-    "withEngineOneShotTunnel",
+    ...PROVIDER_OPENERS["src/lib/db/factory.ts"],
     "findCachedEditorEntry",
     "findCachedCatalogEntries",
-    "getOrCreateEditorSession",
-    "getOrCreateMetadataSession",
-    "getOrCreateReadOnlyStatementSession",
-    "getOrCreateReadOnlyMetadataSession",
-    "openEngineOnce",
+    "findCachedMetadataEntry",
   ],
-  "src/lib/provider-host/open-engine.ts": ["openEngine"],
-  "src/lib/provider-host/library-admission.ts": ["createDatabaseProvider", "getOrCreateProvider", "withOneShotTunnel"],
+  ...ROUTE_HELPER_OPENERS,
+  ...ROUTE_HELPER_LOOKUPS,
   "src/lib/api/editor-provider.ts": [
-    "editorTarget",
-    "metadataTreeTarget",
-    "metadataMonitoringTarget",
-    "editorMonitoringTarget",
-    "editorCancelTargets",
-    "editorSourceTarget",
-    "editorMaintenanceOpening",
-    "metadataMaintenanceOpening",
-    "readOnlyStatementSession",
-    "readOnlyMetadataSession",
-    "cachedEditorConsoleTarget",
+    ...ROUTE_HELPER_OPENERS["src/lib/api/editor-provider.ts"],
+    ...ROUTE_HELPER_LOOKUPS["src/lib/api/editor-provider.ts"],
   ],
-  "src/lib/api/session-run-controls.ts": ["cachedSessionRunControls"],
-  "src/lib/api/object-route.ts": ["handleObjectRequest"],
-  "src/lib/api/maintenance-route.ts": ["handleMaintenanceRequest"],
-  "src/lib/api/test-connection.ts": ["testConnection"],
 };
 
 /** A route that serves every engine: it opens the request's connection through the dispatcher before anything else. */
@@ -108,9 +109,9 @@ const OBJECT_ROUTE =
 const MAINTENANCE_ROUTE =
   "hands its request to handleMaintenanceRequest after its guard and admin check, which resolves the connection through resolveServedConnection before it opens anything";
 
-/** The agent runtime: its principal carries no identity provider subject. */
-const AGENT_RUNTIME =
-  "drives a run on the connection its recorded connectionId resolves to through resolveServedConnection, with a principal that carries no identity provider subject or issuer, so the review denies every reviewed connection; agent mode is held while the review is on";
+/** The agent runtime: it resolves a run's connection through the dispatcher, and is held while the review is on. */
+const AGENT_SESSIONS =
+  "opens the sessions of a drive and of a result read again on the connection connectionOfRun resolved from the run's recorded connectionId, and agent mode is held while the review is on";
 
 /** The published library's admission: each entry point the providers entry exports delegates to the factory's own. */
 const LIBRARY_ENTRY_POINT =
@@ -122,6 +123,9 @@ const LIBRARY_ENTRY_POINT =
  */
 const LIBRARY_SESSION_BACKED_PROVIDER =
   "the published library's session-backed provider opens the connection an embedder hands it, after the library's admission, with no Studio session, listing or review; nothing in the app imports it";
+
+const AGENT_CONTAINER_LISTS =
+  "the two container routes of the agent list and count on the connection answerContainers resolved through resolveServedConnection under the signed-in session, so a reviewed id passes the review first, refuse an inline connection with 400 (tests/api/agent/containers.test.ts), and agent mode is held while the review is on (src/lib/agent/config.ts)";
 
 /** Every file that imports a gated function, under that function, with the reason it may. */
 const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
@@ -158,9 +162,8 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
       "resolveServedConnection's only lookup of a seed id: the dispatcher answers with the review applied, and while the review is on every miss is the uniform 404",
   },
   resolveServedConnection: {
+    "src/lib/api/agent-container-lists.ts": AGENT_CONTAINER_LISTS,
     "src/app/api/admin/fleet-health/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
-    "src/app/api/agent/classify/route.ts": RESOLVED_BY_THE_AGENT_ROUTE,
-    "src/app/api/agent/runs/[runId]/handover/route.ts": RESOLVED_BY_THE_AGENT_ROUTE,
     "src/app/api/agent/runs/route.ts": RESOLVED_BY_THE_AGENT_ROUTE,
     "src/app/api/db/cancel/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
     "src/app/api/db/disconnect/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
@@ -171,10 +174,14 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/app/api/db/profile/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
     "src/app/api/db/provider-meta/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
     "src/app/api/db/query/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
+    "src/app/api/db/schema-migration/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
     "src/app/api/db/statement/analyze/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
+    "src/app/api/db/connection-containers/route.ts":
+      "refuses a connectionId and an inline id in the seed: or own: namespace first, so it resolves only a connection the caller typed, never a reviewed one",
     "src/app/api/db/test-connection/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
     "src/app/api/db/transaction/route.ts": RESOLVED_BY_THE_SERVED_ROUTE,
-    "src/lib/agent/runtime.ts": AGENT_RUNTIME,
+    "src/lib/agent/run-connection.ts":
+      "connectionOfRun, the one lookup of a recorded run's connection for a drive and the reading of a result again: it resolves the run's connectionId under the run's actor or, for a reading again, the signed-in session, and agent mode is held while the review is on",
     "src/lib/api/object-route.ts":
       "handleObjectRequest, the shared body of every db/objects route and db/keys/scan, resolves the tree, source, edit and key scan requests' connection here before it builds",
     "src/lib/api/maintenance-route.ts":
@@ -248,15 +255,46 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/lib/db/factory.ts":
       "getOrCreateEditorSession, its sibling session openers and openEngineOnce, gated above, open through it for the connection their caller hands them",
   },
+  openContractSession: {
+    "src/lib/provider-host/open-engine.ts":
+      "openEngine, gated above, opens every package session through it after the one ordered open check, for the connection its caller hands it",
+  },
+  libraryAdmission: {},
   createDatabaseProvider: {},
   getOrCreateProvider: {},
+  readObjectProfile: {},
+  readSchemaObjects: {},
+  sessionBackedProvider: {
+    "src/lib/provider-host/library-admission.ts":
+      "the published library's createDatabaseProvider answers it for the connection an embedder hands it, after the library's admission, with no Studio session, listing or review; nothing in the app imports it",
+  },
+  cachedSessionBackedProvider: {
+    "src/lib/provider-host/library-admission.ts":
+      "the published library's getOrCreateProvider and readSchemaObjects open it for the connection an embedder hands them, after the library's admission, with no Studio session, listing or review; nothing in the app imports it",
+  },
+  cachedSessionProfile: {
+    "src/lib/provider-host/library-admission.ts":
+      "the published library's readObjectProfile reads the profile on it for the connection an embedder hands it, after the library's admission, with no Studio session, listing or review; nothing in the app imports it",
+  },
+  getOrCreateServerSession: {
+    "src/lib/api/editor-provider.ts":
+      "serverEntries opens a server-level connection's server session for metadataTreeTarget and editorSourceTarget, which open for the connection their caller hands them, and their one caller, handleObjectRequest, resolved it through resolveServedConnection first",
+  },
+  getOrCreateCatalogSession: {
+    "src/lib/api/editor-provider.ts":
+      "routedEntry, through which editorTarget, metadataMonitoringTarget, editorMonitoringTarget, editorMaintenanceOpening and metadataMaintenanceOpening open a catalog's session, and serverEntries, through which metadataTreeTarget and editorSourceTarget open one, each for the connection its caller hands it, and every caller of those, listed under them here, reached it through a reviewed path first",
+  },
+  admitCatalog: {
+    "src/lib/api/agent-database.ts":
+      "admitAgentDatabase admits the catalog on the server session of the connection its caller hands it, and each caller, listed under it here, resolved it through resolveServedConnection first",
+  },
   getOrCreateMetadataSession: {
     "src/lib/api/editor-provider.ts":
       "metadataTreeTarget, metadataMonitoringTarget and metadataMaintenanceOpening open for the connection their caller hands them, and every caller reached it through a reviewed path first: handleObjectRequest, a route listed under metadataMonitoringTarget, and the maintenance route helper listed under metadataMaintenanceOpening here",
   },
   getOrCreateReadOnlyStatementSession: {
     "src/lib/api/editor-provider.ts":
-      "readOnlyStatementSession opens for the connection its caller hands it, and every caller reached it through a reviewed path first: agent mode's drive, the hand-over route and MCP's statementTarget, each listed under readOnlyStatementSession here",
+      "readOnlyStatementSession opens for the connection its caller hands it, and every caller reached it through a reviewed path first: agent mode's drive and MCP's statementTarget, each listed under readOnlyStatementSession here",
   },
   getOrCreateReadOnlyMetadataSession: {
     "src/lib/api/editor-provider.ts":
@@ -265,19 +303,23 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
   getOrCreateEditorSession: {
     "src/lib/api/editor-provider.ts":
       "editorTarget, editorMonitoringTarget, editorCancelTargets, editorSourceTarget and editorMaintenanceOpening open for the connection their caller hands them, and every caller, POST /api/db/query, POST /api/db/multi-query, POST /api/db/transaction, POST /api/db/profile, handleObjectRequest, a route listed under editorMonitoringTarget or editorCancelTargets or the maintenance route helper listed under editorMaintenanceOpening here, resolved it through resolveServedConnection first",
-    "src/lib/provider-host/session-backed-provider.ts": `${LIBRARY_SESSION_BACKED_PROVIDER}; its cached provider acquires the factory's cached session of that connection`,
+    "src/lib/provider-host/session-backed-provider.ts": `${LIBRARY_SESSION_BACKED_PROVIDER}; its cached provider and its object profile (cachedSessionProfile, readObjectProfile's reader) acquire the factory's cached session of that connection`,
   },
   openEngineOnce: {
-    "src/lib/api/test-connection.ts":
-      "testConnection opens the connection its caller hands it, and its one caller in src, POST /api/db/test-connection, resolved it through resolveServedConnection first",
+    "src/lib/api/one-shot-session.ts":
+      "withOneShotSession opens the connection its caller hands it, and every caller, listed under it here, reached it through a reviewed path first",
     "src/lib/provider-host/session-backed-provider.ts": LIBRARY_SESSION_BACKED_PROVIDER,
+  },
+  createSSHTunnel: {
+    "src/lib/db/factory.ts":
+      "the factory's session openers and its one-shot tunnel scopes, each gated here, dial the tunnel of the connection their caller hands them",
   },
   withOneShotTunnel: {
     "src/lib/provider-host/library-admission.ts": LIBRARY_ENTRY_POINT,
   },
   withEngineOneShotTunnel: {
-    "src/lib/api/test-connection.ts":
-      "testConnection opens the tunnel of the connection its caller hands it, and its one caller, POST /api/db/test-connection, resolved it through resolveServedConnection first",
+    "src/lib/api/one-shot-session.ts":
+      "withOneShotSession opens the tunnel of the connection its caller hands it, and every caller, listed under it here, reached it through a reviewed path first",
   },
   findCachedEditorEntry: {
     "src/lib/api/editor-provider.ts":
@@ -291,10 +333,15 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/lib/api/editor-provider.ts":
       "editorCancelTargets' lookup of the catalog sessions cached under the frame of the editor entry it opened for a connection its caller resolved, and cachedEditorConsoleTarget's lookup of the catalog session an earlier request ran in under that request's frame; it opens nothing",
   },
+  findCachedMetadataEntry: {
+    "src/lib/api/editor-provider.ts":
+      "openMetadataMonitoringTarget's lookup of the metadata session cached for a connection its caller resolved; it opens nothing",
+  },
   editorTarget: {
     "src/app/api/db/multi-query/route.ts": BUILDS_WHAT_THE_SERVED_ROUTE_RESOLVED,
     "src/app/api/db/profile/route.ts": BUILDS_WHAT_THE_SERVED_ROUTE_RESOLVED,
     "src/app/api/db/query/route.ts": BUILDS_WHAT_THE_SERVED_ROUTE_RESOLVED,
+    "src/app/api/db/schema-migration/route.ts": BUILDS_WHAT_THE_SERVED_ROUTE_RESOLVED,
     "src/app/api/db/transaction/route.ts": BUILDS_WHAT_THE_SERVED_ROUTE_RESOLVED,
   },
   metadataMonitoringTarget: {
@@ -320,17 +367,33 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/lib/api/object-route.ts":
       "handleObjectRequest opens the tree routes' metadata session only after resolving the request's connection through resolveServedConnection",
   },
+  admitAgentDatabase: {
+    "src/app/api/agent/runs/route.ts":
+      "admits the run's catalog on the connection it resolved through resolveServedConnection under the signed-in session, so a reviewed id passes the review first, refuses an inline connection with 400 (tests/api/agent/runs.test.ts), and agent mode is held while the review is on (src/lib/agent/config.ts)",
+    "src/lib/api/agent-container-lists.ts": AGENT_CONTAINER_LISTS,
+  },
+  answerContainerLists: { "src/app/api/agent/containers/route.ts": AGENT_CONTAINER_LISTS },
+  answerContainerCounts: { "src/app/api/agent/containers/counts/route.ts": AGENT_CONTAINER_LISTS },
+  openAgentContainers: {
+    "src/lib/api/agent-chosen-containers.ts":
+      "admitChosenContainers opens for the connection its caller hands it, and its one caller, POST /api/agent/runs, listed under it here, resolved it through resolveServedConnection first",
+    "src/lib/api/agent-container-lists.ts": AGENT_CONTAINER_LISTS,
+  },
+  admitChosenContainers: {
+    "src/app/api/agent/runs/route.ts":
+      "lists the containers of a limited question on the connection it resolved through resolveServedConnection under the signed-in session, so a reviewed id passes the review first, refuses an inline connection with 400 (tests/api/agent/runs.test.ts), and agent mode is held while the review is on (src/lib/agent/config.ts)",
+  },
   readOnlyMetadataSession: {
-    "src/lib/agent/runtime.ts": AGENT_RUNTIME,
+    "src/lib/api/agent-container-session.ts":
+      "openAgentContainers opens for the connection its caller hands it, and each caller, listed under it here, resolved it through resolveServedConnection first",
+    "src/lib/agent/run-sessions.ts": AGENT_SESSIONS,
     "src/lib/mcp/context.ts":
-      "metadataTarget opens only a seed MCP found in its own getManagedConnections list, which never holds a reviewed connection; MCP is held while the review is on",
+      "metadataTarget opens only a connection of MCP's own listing: a seed that opted in, from getManagedConnections, which never holds a reviewed connection, or the caller's own stored connection ticked for MCP, which ownConnectionsAvailability keeps off while the review is on; MCP is held while the review is on",
   },
   readOnlyStatementSession: {
-    "src/app/api/agent/runs/[runId]/handover/route.ts":
-      "opens the run's recorded connectionId only after resolving it through resolveServedConnection under the run's actor, and agent mode is held while the review is on",
-    "src/lib/agent/runtime.ts": AGENT_RUNTIME,
+    "src/lib/agent/run-sessions.ts": AGENT_SESSIONS,
     "src/lib/mcp/context.ts":
-      "statementTarget opens only a seed MCP found in its own getManagedConnections list, which never holds a reviewed connection; MCP is held while the review is on",
+      "statementTarget opens only a connection of MCP's own listing: a seed that opted in, from getManagedConnections, which never holds a reviewed connection, or the caller's own stored connection ticked for MCP, which ownConnectionsAvailability keeps off while the review is on; MCP is held while the review is on",
   },
   editorSourceTarget: {
     "src/lib/api/object-route.ts":
@@ -340,6 +403,10 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/app/api/db/transaction/route.ts":
       "opens no connection: it finds the editor entry an earlier request of the same transaction opened through editorTarget for a connection resolveServedConnection resolved, or nothing",
   },
+  openMetadataMonitoringTarget: {
+    "src/app/api/admin/fleet-health/route.ts":
+      "opens no connection: it reads the metadata session cached for the connection this route resolved through resolveServedConnection before, or nothing",
+  },
   cachedSessionRunControls: {
     "src/app/api/db/provider-meta/route.ts":
       "opens no connection: it reads the run controls of the editor entry cached for the connection it resolved through resolveServedConnection, after core's open check, or nothing",
@@ -347,6 +414,7 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
   handleObjectRequest: {
     "src/app/api/db/keys/scan/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/containers/route.ts": OBJECT_ROUTE,
+    "src/app/api/db/objects/content/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/counts/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/describe/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/edit-apply/route.ts": OBJECT_ROUTE,
@@ -356,15 +424,26 @@ const REVIEWED_CALLERS: Readonly<Record<string, Readonly<Record<string, string>>
     "src/app/api/db/objects/request/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/search/route.ts": OBJECT_ROUTE,
     "src/app/api/db/objects/source/route.ts": OBJECT_ROUTE,
+    "src/app/api/db/objects/upload/route.ts": OBJECT_ROUTE,
     "src/app/api/db/sql-writing/route.ts": OBJECT_ROUTE,
   },
   handleMaintenanceRequest: {
     "src/app/api/db/maintenance/preview/route.ts": MAINTENANCE_ROUTE,
     "src/app/api/db/maintenance/route.ts": MAINTENANCE_ROUTE,
   },
+  withOneShotSession: {
+    "src/lib/api/test-connection.ts":
+      "testConnection opens the connection its caller hands it, and its one caller in src, POST /api/db/test-connection, resolved it through resolveServedConnection first",
+    "src/lib/api/connection-containers.ts":
+      "connectionContainers opens the connection its caller hands it, and its one caller, POST /api/db/connection-containers, resolved it through resolveServedConnection first",
+  },
   testConnection: {
     "src/app/api/db/test-connection/route.ts":
       "the Test Connection route resolves its body through resolveServedConnection before it hands the connection to testConnection",
+  },
+  connectionContainers: {
+    "src/app/api/db/connection-containers/route.ts":
+      "the route refuses a stored connection, then resolves the typed one through resolveServedConnection before it hands it to connectionContainers",
   },
 };
 
@@ -541,6 +620,10 @@ interface FileFacts {
   readonly localExports: readonly (Rename & { readonly line: number })[];
   /** Every name the file exports. */
   readonly exported: ReadonlySet<string>;
+  /** Whether the file calls a member named `open`, or reads a member named `impl`, as `reachesAnOpen` describes. */
+  readonly callsOpen: boolean;
+  /** Every name each top-level declaration uses, by the name it declares, `default` for one that has none. */
+  readonly mentions: ReadonlyMap<string, ReadonlySet<string>>;
   /** Each use of one of the file's own gated functions as a value: not a call, its declaration or `export { f }`. */
   readonly aliases: readonly { readonly name: string; readonly line: number }[];
   /**
@@ -590,10 +673,12 @@ function unwrapped(node: ts.Expression): ts.Expression {
 function patternNames(pattern: ts.ObjectBindingPattern): Rename[] | null {
   const names: Rename[] = [];
   for (const element of pattern.elements) {
-    const key = element.propertyName ?? element.name;
-    if (element.dotDotDotToken !== undefined || !ts.isIdentifier(element.name)) return null;
+    // TypeScript 7 declares a binding element's name optional, where an object pattern's element always has one.
+    const { name } = element;
+    if (element.dotDotDotToken !== undefined || name === undefined || !ts.isIdentifier(name)) return null;
+    const key = element.propertyName ?? name;
     if (!ts.isIdentifier(key) && !ts.isStringLiteral(key)) return null;
-    names.push({ from: key.text, to: element.name.text });
+    names.push({ from: key.text, to: name.text });
   }
   return names;
 }
@@ -613,7 +698,7 @@ function isWholeCommonJsExport(node: ts.Node): node is ts.BinaryExpression {
 
 /** Whether a statement carries `export`. */
 const isExported = (node: ts.Node): boolean =>
-  ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false);
+  ts.canHaveModifiers(node) && (node.getModifiers()?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false);
 
 /** Whether `node`, under `parent`, is `f.call(...)` or `f.apply(...)`: a call of `f`. */
 const callsThrough = (node: ts.Node, parent: ts.Node, grand: ts.Node | undefined): boolean =>
@@ -639,9 +724,58 @@ function usesValue(node: ts.Identifier, parent: ts.Node, grand?: ts.Node): boole
 /** Facts already read, by file, with the text they were read from, so a probe that changes one file parses only it. */
 const FACTS = new Map<string, { readonly text: string; readonly facts: FileFacts }>();
 
+/** Reads the facts of every file of `sources` whose text is not the one its facts were read from, from one parser. */
+async function readFacts(sources: ReadonlyMap<string, string>): Promise<void> {
+  const unread = [...sources].filter(([file, text]) => FACTS.get(file)?.text !== text);
+  const trees = await parseSources(unread.map(([file, text]) => ({ path: file, text })));
+  for (const [index, [file, text]] of unread.entries()) FACTS.set(file, { text, facts: fileFacts(file, trees[index]) });
+}
+
+/**
+ * The facts of `file`, read from `text` by `readFacts`.
+ *
+ * @throws {Error} When `readFacts` has not read `file` from `text`.
+ */
 function factsOf(file: string, text: string): FileFacts {
   const cached = FACTS.get(file);
   if (cached?.text === text) return cached.facts;
+  throw new Error(`the facts of ${file} were not read from this text`);
+}
+
+/** Every name a top-level declaration of `sourceFile` uses in its code, not in a type, by the name it declares. */
+function mentionsOf(sourceFile: ts.SourceFile): Map<string, Set<string>> {
+  const mentions = new Map<string, Set<string>>();
+  const collect = (node: ts.Node, parent: ts.Node, into: Set<string>): void => {
+    if (ts.isTypeNode(node)) return;
+    if (ts.isIdentifier(node) && !(ts.isPropertyAccessExpression(parent) && parent.name === node)) into.add(node.text);
+    node.forEachChild((child) => collect(child, node, into));
+  };
+  const declare = (name: string, node: ts.Node): void => {
+    const into = mentions.get(name) ?? new Set<string>();
+    mentions.set(name, into);
+    node.forEachChild((child) => collect(child, node, into));
+  };
+  for (const statement of sourceFile.statements) {
+    if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
+      declare(statement.name?.text ?? "default", statement);
+    } else if (ts.isExportAssignment(statement)) {
+      declare("default", statement);
+    } else if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        const names = ts.isIdentifier(declaration.name)
+          ? [declaration.name.text]
+          : declaration.name.elements.flatMap(({ name }) =>
+              name !== undefined && ts.isIdentifier(name) ? [name.text] : [],
+            );
+        for (const name of names) declare(name, declaration);
+      }
+    }
+  }
+  return mentions;
+}
+
+/** The facts of `file`, parsed as `sourceFile`. */
+function fileFacts(file: string, sourceFile: ts.SourceFile): FileFacts {
   const own = new Set(GATED_MODULES[file] ?? []);
   const named: FileFacts["named"][number][] = [];
   const whole: FileFacts["whole"][number][] = [];
@@ -654,7 +788,7 @@ function factsOf(file: string, text: string): FileFacts {
   /** The identifiers a give-on `localExports` holds already reads, so they are not value uses as well. */
   const givenOn = new Set<ts.Node>();
   const computed: FileFacts["computed"][number][] = [];
-  const sourceFile = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, false);
+  let callsOpen = false;
   const lineOf = (node: ts.Node): number =>
     sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
   const imported = new Set(
@@ -667,7 +801,7 @@ function factsOf(file: string, text: string): FileFacts {
   const readImport = (node: ts.ImportDeclaration): void => {
     const specifier = literal(node.moduleSpecifier);
     const clause = node.importClause;
-    if (specifier === null || clause === undefined || clause.isTypeOnly) return;
+    if (specifier === null || clause === undefined || clause.phaseModifier === ts.SyntaxKind.TypeKeyword) return;
     const line = lineOf(node);
     if (clause.name !== undefined) whole.push({ specifier, form: "default", local: clause.name.text, line });
     const bindings = clause.namedBindings;
@@ -719,7 +853,9 @@ function factsOf(file: string, text: string): FileFacts {
       }
       return;
     }
-    if (ts.isTypeNode(node)) return;
+    // A class's `extends` entry (`extends Base`) is an expression with type arguments, which `isTypeNode` leaves
+    // out, and is read as a type.
+    if (ts.isTypeNode(node) || ts.isExpressionWithTypeArguments(node)) return;
     if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) && node.initializer !== undefined) {
       const load = unwrapped(node.initializer);
       const specifier = isModuleLoad(load) ? literal(load.arguments[0]) : null;
@@ -738,6 +874,14 @@ function factsOf(file: string, text: string): FileFacts {
         destructured.add(load);
       }
     }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "open"
+    ) {
+      callsOpen = true;
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "impl") callsOpen = true;
     if (isModuleLoad(node) && !destructured.has(node)) {
       const specifier = literal(node.arguments[0]);
       const argument = node.arguments[0];
@@ -764,7 +908,7 @@ function factsOf(file: string, text: string): FileFacts {
       for (const declaration of node.declarationList.declarations) {
         if (ts.isObjectBindingPattern(declaration.name)) {
           for (const element of declaration.name.elements) {
-            if (!ts.isIdentifier(element.name)) continue;
+            if (element.name === undefined || !ts.isIdentifier(element.name)) continue;
             exported.add(element.name.text);
             localExports.push({ from: element.name.text, to: element.name.text, line: lineOf(element) });
           }
@@ -779,12 +923,8 @@ function factsOf(file: string, text: string): FileFacts {
         }
       }
     }
-    if (
-      (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) &&
-      node.name !== undefined &&
-      isExported(node)
-    ) {
-      exported.add(node.name.text);
+    if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) && isExported(node)) {
+      exported.add(node.name?.text ?? "default");
     }
     if (ts.isIdentifier(node) && (own.has(node.text) || imported.has(node.text)) && usesValue(node, parent, grand)) {
       if (own.has(node.text)) aliases.push({ name: node.text, line: lineOf(node) });
@@ -792,13 +932,12 @@ function factsOf(file: string, text: string): FileFacts {
         uses.push({ name: node.text, start: parent.getStart(sourceFile), end: parent.end, line: lineOf(node) });
       }
     }
-    ts.forEachChild(node, (child) => visit(child, node, parent));
+    node.forEachChild((child) => visit(child, node, parent));
   };
 
-  ts.forEachChild(sourceFile, (child) => visit(child, sourceFile));
-  const facts: FileFacts = { named, whole, computed, reExports, localExports, exported, aliases, uses };
-  FACTS.set(file, { text, facts });
-  return facts;
+  sourceFile.forEachChild((child) => visit(child, sourceFile));
+  const mentions = mentionsOf(sourceFile);
+  return { named, whole, computed, reExports, localExports, exported, callsOpen, mentions, aliases, uses };
 }
 
 /** A gated function a file binds: the module it imports it from, the function, and the local name it is bound to. */
@@ -876,7 +1015,8 @@ function boundIn(file: string, facts: FileFacts, gated: Gated, known: ReadonlySe
  * gains a function. A namespace of a gated module given on, by `export * as` or by exporting the name a namespace
  * import or a whole load bound, gives every gated function of that module under that name.
  */
-function closeUnderReExport(sources: ReadonlyMap<string, string>): Gated {
+async function closeUnderReExport(sources: ReadonlyMap<string, string>): Promise<Gated> {
+  await readFacts(sources);
   const known = new Set(sources.keys());
   const facts = [...sources].map(([file, text]) => [file, factsOf(file, text)] as const);
   const gated = new Map(
@@ -885,7 +1025,7 @@ function closeUnderReExport(sources: ReadonlyMap<string, string>): Gated {
       new Map<string, readonly string[]>(fns.map((fn) => [fn, [fn]])),
     ]),
   );
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const [file, fact] of facts) {
       const given: [string, readonly string[]][] = [];
@@ -916,7 +1056,18 @@ function closeUnderReExport(sources: ReadonlyMap<string, string>): Gated {
 }
 
 /** What `source`, the text of the repository file `file`, imports from the modules of `gated`, and what it hides. */
-function importsOf(file: string, source: string, gated: Gated, known: ReadonlySet<string> = KNOWN): FileImports {
+async function importsOf(
+  file: string,
+  source: string,
+  gated: Gated,
+  known: ReadonlySet<string> = KNOWN,
+): Promise<FileImports> {
+  await readFacts(new Map([[file, source]]));
+  return importsIn(file, source, gated, known);
+}
+
+/** What `source`, the text of the repository file `file`, imports from the modules of `gated`, once `readFacts` read it. */
+function importsIn(file: string, source: string, gated: Gated, known: ReadonlySet<string>): FileImports {
   const facts = factsOf(file, source);
   const gatedOrigin = (specifier: string): string | null => {
     const origin = resolveSpecifier(file, specifier, known);
@@ -980,13 +1131,13 @@ interface Census {
   readonly hidden: ReadonlyMap<string, readonly HiddenImport[]>;
 }
 
-function takeCensus(sources: ReadonlyMap<string, string>): Census {
+async function takeCensus(sources: ReadonlyMap<string, string>): Promise<Census> {
   const known = new Set(sources.keys());
-  const gated = closeUnderReExport(sources);
+  const gated = await closeUnderReExport(sources);
   const importers = new Map<string, Map<string, Binding>>();
   const hidden = new Map<string, HiddenImport[]>();
   for (const [file, source] of sources) {
-    const found = importsOf(file, source, gated, known);
+    const found = importsIn(file, source, gated, known);
     if (found.hidden.length > 0) hidden.set(file, found.hidden);
     for (const binding of found.bindings) {
       const files = importers.get(binding.fn) ?? new Map<string, Binding>();
@@ -997,8 +1148,131 @@ function takeCensus(sources: ReadonlyMap<string, string>): Census {
   return { gated, importers, hidden };
 }
 
-const census = takeCensus(SOURCES);
+const census = await takeCensus(SOURCES);
 const GATED = census.gated;
+
+/** The directories whose exported openers PROVIDER_OPENERS lists. */
+const OPENER_DIRECTORIES = /^src\/lib\/(?:db|provider-host|ssh)\//;
+
+/** The directory whose exported helpers ROUTE_HELPER_OPENERS and its two sibling lists hold. */
+const ROUTE_HELPER_DIRECTORY = /^src\/lib\/api\//;
+
+/** The module that opens an SSH tunnel. */
+const TUNNEL_MODULE = "src/lib/ssh/tunnel.ts";
+
+/**
+ * The files of `sources` that can reach an open: the tunnel module, a module of OPENER_DIRECTORIES that calls a member
+ * named `open`, which is how a provider package's session is opened, or reads a member named `impl`, the served
+ * package's implementation an open is taken off, and every file that takes a value, directly or through other files,
+ * from one of those.
+ *
+ * It sees `impl.open(ctx)`, `impl?.open(ctx)` and `impl.open?.(ctx)`, and any use of `<record>.impl`, however the open
+ * is then taken off it. It does not see an open taken off an implementation the module was handed under a name of its
+ * own, by destructuring, by element access, through `.call`, or called in parentheses or with `!`, nor an `impl`
+ * destructured off its record, unless another line of the module makes it one of these files.
+ */
+async function reachesAnOpen(sources: ReadonlyMap<string, string>): Promise<ReadonlySet<string>> {
+  await readFacts(sources);
+  const known = new Set(sources.keys());
+  const importers = new Map<string, string[]>();
+  const reached = new Set<string>([TUNNEL_MODULE]);
+  for (const [file, text] of sources) {
+    const { named, whole, reExports, callsOpen } = factsOf(file, text);
+    if (callsOpen && OPENER_DIRECTORIES.test(file)) reached.add(file);
+    for (const { specifier } of [...named.filter(({ names }) => names.length > 0), ...whole, ...reExports]) {
+      const origin = resolveSpecifier(file, specifier, known);
+      if (origin !== null) importers.set(origin, [...(importers.get(origin) ?? []), file]);
+    }
+  }
+  // A Set's iteration visits what is added while it runs, so this walks the importers to their end.
+  for (const file of reached) for (const importer of importers.get(file) ?? []) reached.add(importer);
+  return reached;
+}
+
+/** Lists that together name every value the modules of a directory that can reach an open export. */
+interface CompleteLists {
+  readonly directory: RegExp;
+  readonly lists: readonly Readonly<Record<string, readonly string[]>>[];
+  /** What a failure says of a name no list holds, one that is no longer exported, and one held twice. */
+  readonly unlisted: string;
+  readonly gone: string;
+  readonly twice: string;
+}
+
+/** The names a list with reasons holds, by module. */
+const namesOf = (reasons: Readonly<Record<string, Readonly<Record<string, string>>>>): Record<string, string[]> =>
+  Object.fromEntries(Object.entries(reasons).map(([file, names]) => [file, Object.keys(names)]));
+
+const ROUTE_HELPER_LISTS: CompleteLists = {
+  directory: ROUTE_HELPER_DIRECTORY,
+  lists: [ROUTE_HELPER_OPENERS, ROUTE_HELPER_LOOKUPS, namesOf(ROUTE_HELPER_NOT_OPENERS)],
+  unlisted:
+    "which no list names: add it to ROUTE_HELPER_OPENERS if it opens for the connection its caller hands it or resolves, to ROUTE_HELPER_LOOKUPS if it only looks up a session the cache holds, or to ROUTE_HELPER_NOT_OPENERS with the reason it does neither",
+  gone: "remove it from the ROUTE_HELPER list that names it",
+  twice: "keep it in one of the ROUTE_HELPER lists",
+};
+
+/**
+ * What is wrong with `openers`, NOT_OPENERS and the three ROUTE_HELPER lists for `sources`: a value that a module of
+ * their directories that can reach an open exports and no list of the directory names, a name listed twice, and a
+ * listed name its module does not export. An `export *` is not read here: the names it gives on are asked for at the
+ * module that declares them, and only when that module is in one of the directories.
+ */
+async function openerListProblems(
+  sources: ReadonlyMap<string, string>,
+  openers: Readonly<Record<string, readonly string[]>> = PROVIDER_OPENERS,
+): Promise<string[]> {
+  const reached = await reachesAnOpen(sources);
+  const exportedBy = (file: string): ReadonlySet<string> => {
+    const text = sources.get(file);
+    return text === undefined ? new Set() : factsOf(file, text).exported;
+  };
+  const providerLists: CompleteLists = {
+    directory: OPENER_DIRECTORIES,
+    lists: [openers, namesOf(NOT_OPENERS)],
+    unlisted:
+      "which neither list names: add it to PROVIDER_OPENERS if it opens for a connection its caller hands it, or to NOT_OPENERS with the reason it does not",
+    gone: "remove it from PROVIDER_OPENERS or NOT_OPENERS",
+    twice: "keep it in PROVIDER_OPENERS or in NOT_OPENERS",
+  };
+  return [providerLists, ROUTE_HELPER_LISTS]
+    .flatMap(({ directory, lists, unlisted, gone, twice }) => {
+      const files = new Set([...[...reached].filter((file) => directory.test(file)), ...lists.flatMap(Object.keys)]);
+      return [...files].flatMap((file) => {
+        const names = lists.flatMap((list) => list[file] ?? []);
+        const exported = exportedBy(file);
+        return [
+          ...[...exported]
+            .filter((name) => reached.has(file) && !names.includes(name))
+            .map((name) => `${file} exports ${name}, ${unlisted}`),
+          ...names.filter((name) => !exported.has(name)).map((name) => `${file} exports no ${name}: ${gone}`),
+          ...names
+            .filter((name, index) => names.indexOf(name) !== index)
+            .map((name) => `${file} lists ${name} twice: ${twice}`),
+        ];
+      });
+    })
+    .sort();
+}
+
+/**
+ * The openers of PROVIDER_OPENERS and ROUTE_HELPER_OPENERS the code of `name`, a declaration of the repository file
+ * `file`, uses: imported by name, by that declaration or by any other of the file it uses in turn.
+ */
+function openersUsedBy(file: string, name: string): string[] {
+  const facts = factsOf(file, SOURCES.get(file) ?? "");
+  const openers = new Set([...Object.values(PROVIDER_OPENERS), ...Object.values(ROUTE_HELPER_OPENERS)].flat());
+  const bound = new Map(bindingsOf(file, facts, GATED, KNOWN).map(({ local, fn }) => [local, fn]));
+  const used = new Set<string>();
+  const seen = new Set([name]);
+  // A Set's iteration visits what is added while it runs, so this follows the declarations to their end.
+  for (const current of seen) {
+    const fn = bound.get(current);
+    if (fn !== undefined && openers.has(fn)) used.add(fn);
+    for (const mentioned of facts.mentions.get(current) ?? []) seen.add(mentioned);
+  }
+  return [...used];
+}
 
 /** What a hidden import hides, as a failure says it. */
 function hiddenForm({ origin, form, fn, specifier, use }: HiddenImport): string {
@@ -1095,8 +1369,8 @@ const boundAs = ({ origin, fn, local }: Binding): object => ({ origin, fn, local
 describe("the census reads every import form", () => {
   const FILE = "src/lib/census-probe/caller.ts";
 
-  test("named, aliased and destructured imports bind the gated function under their local names", () => {
-    const { bindings, hidden } = importsOf(
+  test("named, aliased and destructured imports bind the gated function under their local names", async () => {
+    const { bindings, hidden } = await importsOf(
       FILE,
       [
         'import { getManagedConnections, seedRolesOf as roles } from "@/lib/seed";',
@@ -1115,8 +1389,8 @@ describe("the census reads every import form", () => {
     expect(hidden.map(shapeOf)).toEqual([]);
   });
 
-  test("a namespace, default or non-destructured dynamic import and a re-export are hidden imports", () => {
-    const { hidden } = importsOf(
+  test("a namespace, default or non-destructured dynamic import and a re-export are hidden imports", async () => {
+    const { hidden } = await importsOf(
       FILE,
       [
         'import * as seed from "@/lib/seed";',
@@ -1140,7 +1414,7 @@ describe("the census reads every import form", () => {
     ]);
   });
 
-  test("a module that exports a gated function it imported gives it on, and is gated for it under that name", () => {
+  test("a module that exports a gated function it imported gives it on, and is gated for it under that name", async () => {
     const BARREL = "src/lib/census-probe/barrel.ts";
     const barrel = [
       'import { getSeedListing, seedRolesOf } from "@/lib/seed";',
@@ -1148,20 +1422,20 @@ describe("the census reads every import form", () => {
       "export const listing = getSeedListing;",
     ].join("\n");
     const importer = 'import { listSeeds, listing, seedRolesOf } from "./barrel";';
-    const gated = closeUnderReExport(new Map([...SOURCES, [BARREL, barrel], [FILE, importer]]));
-    expect(importsOf(BARREL, barrel, gated).hidden.map(shapeOf)).toEqual([
+    const gated = await closeUnderReExport(new Map([...SOURCES, [BARREL, barrel], [FILE, importer]]));
+    expect((await importsOf(BARREL, barrel, gated)).hidden.map(shapeOf)).toEqual([
       { origin: "src/lib/seed/index.ts", form: "re-export" },
       { origin: "src/lib/seed/index.ts", form: "re-export" },
     ]);
     const known = new Set([...KNOWN, BARREL]);
-    expect(importsOf(FILE, importer, gated, known).bindings.map(boundAs)).toEqual([
+    expect((await importsOf(FILE, importer, gated, known)).bindings.map(boundAs)).toEqual([
       { origin: BARREL, fn: "getSeedListing", local: "listSeeds" },
       { origin: BARREL, fn: "getSeedListing", local: "listing" },
     ]);
   });
 
-  test("type-only imports, a re-export of ungated names and a mention in a comment are not counted", () => {
-    const found = importsOf(
+  test("type-only imports, a re-export of ungated names and a mention in a comment are not counted", async () => {
+    const found = await importsOf(
       FILE,
       [
         'import type { ManagedConnection } from "@/lib/seed";',
@@ -1180,13 +1454,15 @@ describe("the census reads every import form", () => {
       expect([...(GATED.get(barrel)?.keys() ?? [])].sort()).toEqual([
         "createDatabaseProvider",
         "getOrCreateProvider",
+        "readObjectProfile",
+        "readSchemaObjects",
         "withOneShotTunnel",
       ]);
     }
   });
 
-  test("(a) a template-literal import binds like a quoted one, and a computed specifier is a hidden import", () => {
-    const found = importsOf(
+  test("(a) a template-literal import binds like a quoted one, and a computed specifier is a hidden import", async () => {
+    const found = await importsOf(
       FILE,
       [
         "const { getSeedListing: list } = await import(`@/lib/seed`);",
@@ -1206,7 +1482,7 @@ describe("the census reads every import form", () => {
     ]);
   });
 
-  test("(b) a gated module that exports a gated function under another name is reported, and the alias is gated", () => {
+  test("(b) a gated module that exports a gated function under another name is reported, and the alias is gated", async () => {
     const INDEX = "src/lib/seed/index.ts";
     const aliasing = [
       SOURCES.get(INDEX),
@@ -1215,23 +1491,23 @@ describe("the census reads every import form", () => {
       "export default getSeedListing;",
     ].join("\n");
     const importer = 'import { listSeeds, listing } from "@/lib/seed";';
-    const gated = closeUnderReExport(new Map([...SOURCES, [INDEX, aliasing], [FILE, importer]]));
-    expect(importsOf(INDEX, aliasing, gated).hidden.map(shapeOf)).toEqual([
+    const gated = await closeUnderReExport(new Map([...SOURCES, [INDEX, aliasing], [FILE, importer]]));
+    expect((await importsOf(INDEX, aliasing, gated)).hidden.map(shapeOf)).toEqual([
       { origin: INDEX, form: "alias" },
       { origin: INDEX, form: "alias" },
       { origin: INDEX, form: "alias" },
     ]);
-    expect(importsOf(FILE, importer, gated).bindings.map(boundAs)).toEqual([
+    expect((await importsOf(FILE, importer, gated)).bindings.map(boundAs)).toEqual([
       { origin: INDEX, fn: "getSeedListing", local: "listSeeds" },
       { origin: INDEX, fn: "getSeedListing", local: "listing" },
     ]);
   });
 
-  test("(d) a specifier ending in .js names the TypeScript module beside it before the JavaScript file", () => {
+  test("(d) a specifier ending in .js names the TypeScript module beside it before the JavaScript file", async () => {
     expect(resolveSpecifier(FILE, "@/exports/index.js", KNOWN)).toBe("src/exports/index.ts");
     expect(resolveSpecifier(FILE, "../../exports/index.js", KNOWN)).toBe("src/exports/index.ts");
     expect(resolveSpecifier(FILE, "@/lib/seed/index.js", KNOWN)).toBe("src/lib/seed/index.ts");
-    const found = importsOf(
+    const found = await importsOf(
       FILE,
       [
         'import { createDatabaseProvider } from "@/exports/index.js";',
@@ -1245,25 +1521,27 @@ describe("the census reads every import form", () => {
     ]);
   });
 
-  test("(e) a CommonJS whole re-export gives every gated function of the module it requires on, like export *", () => {
+  test("(e) a CommonJS whole re-export gives every gated function of the module it requires on, like export *", async () => {
     expect([...(GATED.get("src/exports/index.js")?.keys() ?? [])].sort()).toEqual([
       "createDatabaseProvider",
       "getOrCreateProvider",
+      "readObjectProfile",
+      "readSchemaObjects",
       "withOneShotTunnel",
     ]);
     const CJS = "src/lib/census-probe/whole.js";
     const whole = 'module.exports = require("@/lib/seed");';
     const importer = 'import { getSeedListing } from "./whole.js";';
-    const gated = closeUnderReExport(new Map([...SOURCES, [CJS, whole], [FILE, importer]]));
-    expect(importsOf(CJS, whole, gated).hidden.map(shapeOf)).toEqual([
+    const gated = await closeUnderReExport(new Map([...SOURCES, [CJS, whole], [FILE, importer]]));
+    expect((await importsOf(CJS, whole, gated)).hidden.map(shapeOf)).toEqual([
       { origin: "src/lib/seed/index.ts", form: "re-export" },
     ]);
-    expect(importsOf(FILE, importer, gated, new Set([...KNOWN, CJS])).bindings.map(boundAs)).toEqual([
+    expect((await importsOf(FILE, importer, gated, new Set([...KNOWN, CJS]))).bindings.map(boundAs)).toEqual([
       { origin: CJS, fn: "getSeedListing", local: "getSeedListing" },
     ]);
   });
 
-  test("(f) a namespace import or `export * as` of a gated module, given on, gives every gated function of it", () => {
+  test("(f) a namespace import or `export * as` of a gated module, given on, gives every gated function of it", async () => {
     const BARREL = "src/lib/census-probe/barrel.ts";
     const SEED = "src/lib/seed/index.ts";
     const barrel = [
@@ -1272,44 +1550,44 @@ describe("the census reads every import form", () => {
       'export * as seedNs2 from "@/lib/seed";',
     ].join("\n");
     const importer = 'import { seedNs, seedNs2 } from "./barrel";';
-    const gated = closeUnderReExport(new Map([...SOURCES, [BARREL, barrel], [FILE, importer]]));
+    const gated = await closeUnderReExport(new Map([...SOURCES, [BARREL, barrel], [FILE, importer]]));
     const seedFns = [...GATED_MODULES[SEED]];
     expect([...(gated.get(BARREL) ?? [])]).toEqual([
       ["seedNs2", seedFns],
       ["seedNs", seedFns],
     ]);
-    expect(importsOf(FILE, importer, gated, new Set([...KNOWN, BARREL])).bindings.map(boundAs)).toEqual([
+    expect((await importsOf(FILE, importer, gated, new Set([...KNOWN, BARREL]))).bindings.map(boundAs)).toEqual([
       ...seedFns.map((fn) => ({ origin: BARREL, fn, local: "seedNs" })),
       ...seedFns.map((fn) => ({ origin: BARREL, fn, local: "seedNs2" })),
     ]);
   });
 
-  test("(g) an allowed file is allowed only its own hidden imports, each by origin and form", () => {
+  test("(g) an allowed file is allowed only its own hidden imports, each by origin and form", async () => {
     const DB = "src/exports/providers.ts";
     const at = (SOURCES.get(DB) ?? "").split("\n").length + 1;
-    const withExtra = (extra: string): string[] =>
-      unallowed(takeCensus(new Map([...SOURCES, [DB, `${SOURCES.get(DB)}\n${extra}\n`]])));
+    const withExtra = async (extra: string): Promise<string[]> =>
+      unallowed(await takeCensus(new Map([...SOURCES, [DB, `${SOURCES.get(DB)}\n${extra}\n`]])));
     const seedFns = GATED_MODULES["src/lib/seed/index.ts"].join(", ");
     const allow = (origin: string, form: string): string =>
       `Import the function by name and call it, or add { origin: "${origin}", form: "${form}", reason: "<why it hides no caller>" } under "${DB}" in HIDDEN_FORMS_ALLOWED`;
     expect(unallowed(census)).toEqual([]);
-    expect(withExtra('import * as seedNs from "@/lib/seed";\nexport { seedNs };')).toEqual([
+    expect(await withExtra('import * as seedNs from "@/lib/seed";\nexport { seedNs };')).toEqual([
       `${DB}:${at} namespace import of "@/lib/seed" (src/lib/seed/index.ts) hides which of ${seedFns} it uses. ${allow("src/lib/seed/index.ts", "namespace")}`,
       `${DB}:${at + 1} gives ${seedFns} on from "@/lib/seed" (src/lib/seed/index.ts). ${allow("src/lib/seed/index.ts", "re-export")}`,
     ]);
-    expect(withExtra('export * as seedNs from "@/lib/seed";')).toEqual([
+    expect(await withExtra('export * as seedNs from "@/lib/seed";')).toEqual([
       `${DB}:${at} gives ${seedFns} on from "@/lib/seed" (src/lib/seed/index.ts). ${allow("src/lib/seed/index.ts", "re-export")}`,
     ]);
-    expect(withExtra('export { openEngineOnce } from "../lib/db/factory";')).toEqual([
+    expect(await withExtra('export { openEngineOnce } from "../lib/db/factory";')).toEqual([
       `${DB}:${at} gives openEngineOnce on from "../lib/db/factory" (src/lib/db/factory.ts). ${allow("src/lib/db/factory.ts", "re-export")}`,
     ]);
   });
 
-  test("(k) every failure names the function, the file, the line and the specifier, and the map to edit", () => {
+  test("(k) every failure names the function, the file, the line and the specifier, and the map to edit", async () => {
     const PROBE = "src/lib/census-probe/caller.ts";
     const VISIBLE = "src/lib/governance/visible.ts";
     const at = (SOURCES.get(VISIBLE) ?? "").split("\n").length + 1;
-    const found = takeCensus(
+    const found = await takeCensus(
       new Map([
         ...SOURCES,
         [PROBE, 'import { getSeedListing } from "@/lib/seed";\nconst load = (name: string) => import(name);'],
@@ -1323,7 +1601,7 @@ describe("the census reads every import form", () => {
       `${VISIBLE}:${at} uses connectionsUnderAccessReview, imported from "@/lib/kubernetes-access/gate" (src/lib/kubernetes-access/gate.ts), as a value, not a call: \`[connectionsUnderAccessReview]\`. Import the function by name and call it, or add { origin: "src/lib/kubernetes-access/gate.ts", form: "value", use: "[connectionsUnderAccessReview]", reason: "<why it hides no caller>" } under "${VISIBLE}" in HIDDEN_FORMS_ALLOWED`,
       `${PROBE}:2 import() or require() of name names its module with an expression, which may be any gated module. Import the function by name and call it, or add { origin: null, form: "computed", reason: "<why it hides no caller>" } under "${PROBE}" in HIDDEN_FORMS_ALLOWED`,
     ]);
-    const without = takeCensus(new Map([...SOURCES].filter(([file]) => file !== "src/lib/mcp/context.ts")));
+    const without = await takeCensus(new Map([...SOURCES].filter(([file]) => file !== "src/lib/mcp/context.ts")));
     expect(staleCallers(without)).toEqual([
       'REVIEWED_CALLERS.getManagedConnections lists "src/lib/mcp/context.ts", which imports getManagedConnections no more: remove that entry',
       'REVIEWED_CALLERS.readOnlyMetadataSession lists "src/lib/mcp/context.ts", which imports readOnlyMetadataSession no more: remove that entry',
@@ -1334,15 +1612,15 @@ describe("the census reads every import form", () => {
       "parse: parseKubernetesDiscoveryExport,",
       "parse: (text) => parseKubernetesDiscoveryExport(text),",
     );
-    expect(staleAllowances(takeCensus(new Map([...SOURCES, [LOADER, unparsed]])))).toEqual([
+    expect(staleAllowances(await takeCensus(new Map([...SOURCES, [LOADER, unparsed]])))).toEqual([
       `HIDDEN_FORMS_ALLOWED["${LOADER}"] lists { origin: "src/lib/seed/kubernetes-discovery-export.ts", form: "value", use: "parse: parseKubernetesDiscoveryExport" }, which no hidden import of that file matches any more: remove that entry`,
     ]);
   });
 
-  test("(h) a non-call value use of an imported gated function is a hidden import, a call is not", () => {
+  test("(h) a non-call value use of an imported gated function is a hidden import, a call is not", async () => {
     const SEED = "src/lib/seed/index.ts";
     const GATE = "src/lib/kubernetes-access/gate.ts";
-    const found = importsOf(
+    const found = await importsOf(
       FILE,
       [
         'import { getSeedListing, getManagedConnections as managed } from "@/lib/seed";',
@@ -1366,40 +1644,86 @@ describe("the census reads every import form", () => {
     ]);
   });
 
-  test("(i) a binding pattern that exports a dynamic import's gated function gives it on", () => {
+  test("(i) a binding pattern that exports a dynamic import's gated function gives it on", async () => {
     const VISIBLE = "src/lib/governance/visible.ts";
     const text = `${SOURCES.get(VISIBLE)}\nexport const { getSeedListing: listing2 } = await import("@/lib/seed");\n`;
     const importer = 'import { listing2 } from "@/lib/governance/visible";';
-    const gated = closeUnderReExport(new Map([...SOURCES, [VISIBLE, text], [FILE, importer]]));
+    const gated = await closeUnderReExport(new Map([...SOURCES, [VISIBLE, text], [FILE, importer]]));
     expect(gated.get(VISIBLE)?.get("listing2")).toEqual(["getSeedListing"]);
-    expect(importsOf(VISIBLE, text, gated).hidden.map(shapeOf)).toEqual([
+    expect((await importsOf(VISIBLE, text, gated)).hidden.map(shapeOf)).toEqual([
       { origin: "src/lib/seed/index.ts", form: "re-export" },
     ]);
-    expect(importsOf(FILE, importer, gated).bindings.map(boundAs)).toEqual([
+    expect((await importsOf(FILE, importer, gated)).bindings.map(boundAs)).toEqual([
       { origin: VISIBLE, fn: "getSeedListing", local: "listing2" },
     ]);
   });
 
-  test("(j) a reviewed caller that hands a gated function on as a value fails the census, and .call is a call", () => {
-    const withExtra = (file: string, extra: string): number =>
-      unallowed(takeCensus(new Map([...SOURCES, [file, `${SOURCES.get(file)}\n${extra}\n`]]))).length;
+  test("(j) a reviewed caller that hands a gated function on as a value fails the census, and .call is a call", async () => {
+    const withExtra = async (file: string, extra: string): Promise<number> =>
+      unallowed(await takeCensus(new Map([...SOURCES, [file, `${SOURCES.get(file)}\n${extra}\n`]]))).length;
     const VISIBLE = "src/lib/governance/visible.ts";
-    expect(withExtra(VISIBLE, "export const seedApi = { getSeedListing, review: connectionsUnderAccessReview };")).toBe(
-      2,
-    );
-    expect(withExtra("src/lib/seed/resolve-connection.ts", "export const lookups = [visibleConnectionById];")).toBe(1);
-    expect(withExtra(VISIBLE, "export const bound = getSeedListing.bind(null);")).toBe(1);
-    expect(withExtra(VISIBLE, 'export const { getSeedListing: listing2 } = await import("@/lib/seed");')).toBe(1);
     expect(
-      withExtra(
+      await withExtra(VISIBLE, "export const seedApi = { getSeedListing, review: connectionsUnderAccessReview };"),
+    ).toBe(2);
+    expect(
+      await withExtra("src/lib/seed/resolve-connection.ts", "export const lookups = [visibleConnectionById];"),
+    ).toBe(1);
+    expect(await withExtra(VISIBLE, "export const bound = getSeedListing.bind(null);")).toBe(1);
+    expect(await withExtra(VISIBLE, 'export const { getSeedListing: listing2 } = await import("@/lib/seed");')).toBe(1);
+    expect(
+      await withExtra(
         "src/lib/seed/index.ts",
         "export async function viaCall() { return getManagedConnections.call(null, []); }",
       ),
     ).toBe(0);
   });
 
-  test("(c) a comment marker inside a string hides no code that follows it", () => {
-    const found = importsOf(
+  test("(l) a route that opens a provider for its request's connection through cachedSessionBackedProvider fails the census", async () => {
+    const ROUTE = "src/app/api/probe-schema/route.ts";
+    const ORIGIN = "src/lib/provider-host/session-backed-provider.ts";
+    const route = [
+      'import { cachedSessionBackedProvider } from "@/lib/provider-host/session-backed-provider";',
+      'import { servedEngineRecord } from "@/lib/db/server-catalog";',
+      "export async function POST(req: Request) {",
+      "  const { connection } = await req.json();",
+      "  const provider = await cachedSessionBackedProvider(connection, servedEngineRecord(connection.type), {});",
+      "  return Response.json(await provider.getHealth());",
+      "}",
+    ].join("\n");
+    expect(unreviewed(await takeCensus(new Map([...SOURCES, [ROUTE, route]])))).toEqual([
+      `${ROUTE}:1 imports cachedSessionBackedProvider from "@/lib/provider-host/session-backed-provider" (${ORIGIN}), and REVIEWED_CALLERS does not list it under cachedSessionBackedProvider: reach the connection through a reviewed caller instead, or add "${ROUTE}": "<why it cannot reach a reviewed connection>" under cachedSessionBackedProvider in REVIEWED_CALLERS`,
+    ]);
+  });
+
+  test("(m) a route that imports and calls any provider opener fails the census", async () => {
+    const ROUTE = "src/app/api/probe-schema/route.ts";
+    const planted = Object.entries(PROVIDER_OPENERS).flatMap(([origin, openers]) =>
+      openers.map((fn) => ({ origin, fn, specifier: `@/${origin.slice("src/".length, -".ts".length)}` })),
+    );
+    const found = await Promise.all(
+      planted.map(async ({ fn, specifier }) => {
+        const route = [
+          `import { ${fn} } from "${specifier}";`,
+          "export async function POST(req: Request) {",
+          "  const { connection } = await req.json();",
+          `  return Response.json(await ${fn}(connection));`,
+          "}",
+        ].join("\n");
+        return { fn, failures: unreviewed(await takeCensus(new Map([...SOURCES, [ROUTE, route]]))) };
+      }),
+    );
+    expect(found).toEqual(
+      planted.map(({ origin, fn, specifier }) => ({
+        fn,
+        failures: [
+          `${ROUTE}:1 imports ${fn} from "${specifier}" (${origin}), and REVIEWED_CALLERS does not list it under ${fn}: reach the connection through a reviewed caller instead, or add "${ROUTE}": "<why it cannot reach a reviewed connection>" under ${fn} in REVIEWED_CALLERS`,
+        ],
+      })),
+    );
+  });
+
+  test("(c) a comment marker inside a string hides no code that follows it", async () => {
+    const found = await importsOf(
       FILE,
       [
         'const glob = "src/**/*.ts";',
@@ -1419,14 +1743,142 @@ describe("the census reads every import form", () => {
   });
 });
 
-describe("the caller census of the seed lookups, the access review and the provider builders", () => {
-  test("every gated function is exported by the origin it is listed under", () => {
+describe("control 3.28: the caller census of the seed lookups, the access review and the provider builders", () => {
+  test("every gated function is exported by the origin it is listed under", async () => {
+    await readFacts(SOURCES);
     for (const [origin, functions] of Object.entries(GATED_MODULES)) {
       const { exported } = factsOf(origin, SOURCES.get(origin) ?? "");
       for (const fn of functions) {
         expect({ origin, fn, exported: exported.has(fn) }).toEqual({ origin, fn, exported: true });
       }
     }
+  });
+
+  test("every value exported where an open is in reach is a provider opener or has a reason it is not", async () => {
+    expect(await openerListProblems(SOURCES)).toEqual([]);
+    const reasons = [NOT_OPENERS, ROUTE_HELPER_NOT_OPENERS]
+      .flatMap((lists) => Object.values(lists))
+      .flatMap((names) => Object.entries(names));
+    expect(reasons.filter(([, reason]) => reason.trim().length < 20)).toEqual([]);
+  });
+
+  test("a provider opener left out of the list is reported, whichever it is", async () => {
+    for (const [origin, openers] of Object.entries(PROVIDER_OPENERS)) {
+      for (const fn of openers) {
+        const without = { ...PROVIDER_OPENERS, [origin]: openers.filter((name) => name !== fn) };
+        expect(await openerListProblems(SOURCES, without)).toEqual([
+          `${origin} exports ${fn}, which neither list names: add it to PROVIDER_OPENERS if it opens for a connection its caller hands it, or to NOT_OPENERS with the reason it does not`,
+        ]);
+      }
+    }
+  });
+
+  test("a name both lists hold is reported", async () => {
+    const FACTORY = "src/lib/db/factory.ts";
+    const twice = { ...PROVIDER_OPENERS, [FACTORY]: [...PROVIDER_OPENERS[FACTORY], "removeProvider"] };
+    expect(await openerListProblems(SOURCES, twice)).toEqual([
+      `${FACTORY} lists removeProvider twice: keep it in PROVIDER_OPENERS or in NOT_OPENERS`,
+    ]);
+  });
+
+  test("a new module that opens is reported, by its own call or through an import or a re-export, and a renamed export is stale", async () => {
+    const OPENS = "src/lib/provider-host/census-probe.ts";
+    const IMPORTS = "src/lib/db/census-probe.ts";
+    const TUNNELS = "src/lib/db/census-probe-tunnel.ts";
+    const GIVES_ON = "src/lib/db/census-probe-gives-on.ts";
+    const WHOLE = "src/lib/db/census-probe-whole.ts";
+    const FACTORY = "src/lib/db/factory.ts";
+    const factory = SOURCES.get(FACTORY) ?? "";
+    const problems = await openerListProblems(
+      new Map([
+        ...SOURCES,
+        [OPENS, "export const openIt = async (impl, ctx) => await impl.open(ctx);"],
+        [
+          IMPORTS,
+          'import { openIt } from "../provider-host/census-probe";\nexport async function viaIt(c) { return openIt(c); }',
+        ],
+        [
+          TUNNELS,
+          'import { createSSHTunnel } from "@/lib/ssh/tunnel";\nexport function tunnelFor(c) { return createSSHTunnel(c); }',
+        ],
+        [GIVES_ON, 'export { openIt } from "../provider-host/census-probe";'],
+        [
+          WHOLE,
+          'import * as probe from "../provider-host/census-probe";\nexport const viaAll = (c) => probe.openIt(c);',
+        ],
+        [FACTORY, factory.replace("export function findCachedEditorEntry(", "export function findEditorEntry(")],
+      ]),
+    );
+    const unlisted = (file: string, name: string): string =>
+      `${file} exports ${name}, which neither list names: add it to PROVIDER_OPENERS if it opens for a connection its caller hands it, or to NOT_OPENERS with the reason it does not`;
+    expect(problems).toEqual([
+      unlisted(GIVES_ON, "openIt"),
+      unlisted(TUNNELS, "tunnelFor"),
+      unlisted(WHOLE, "viaAll"),
+      unlisted(IMPORTS, "viaIt"),
+      unlisted(FACTORY, "findEditorEntry"),
+      `${FACTORY} exports no findCachedEditorEntry: remove it from PROVIDER_OPENERS or NOT_OPENERS`,
+      unlisted(OPENS, "openIt"),
+    ]);
+  });
+
+  test("a new function of the SSH tunnel module, or of a new module beside it, is reported", async () => {
+    const TUNNEL = "src/lib/ssh/tunnel.ts";
+    const dialling = `${SOURCES.get(TUNNEL)}\nexport async function dialAgain(ssh) { return createSSHTunnel("probe", ssh, "far", 80); }\n`;
+    const BESIDE = "src/lib/ssh/census-probe.ts";
+    const beside =
+      'import { createSSHTunnel } from "./tunnel";\nexport const viaIt = (id, ssh) => createSSHTunnel(id, ssh, "far", 80);';
+    const unlisted = (file: string, name: string): string =>
+      `${file} exports ${name}, which neither list names: add it to PROVIDER_OPENERS if it opens for a connection its caller hands it, or to NOT_OPENERS with the reason it does not`;
+    expect(await openerListProblems(new Map([...SOURCES, [TUNNEL, dialling], [BESIDE, beside]]))).toEqual([
+      unlisted(BESIDE, "viaIt"),
+      unlisted(TUNNEL, "dialAgain"),
+    ]);
+  });
+
+  test("a module that takes the open off the served package's impl, or exports it unnamed, is reported", async () => {
+    const PROBE = "src/lib/provider-host/census-probe.ts";
+    const planted: readonly (readonly [source: string, name: string])[] = [
+      ["export function openIt(served, ctx) { const { open } = served.record.impl; return open(ctx); }", "openIt"],
+      ['export function openIt(served, ctx) { return served.record.impl["open"](ctx); }', "openIt"],
+      [
+        "export function openIt(served, ctx) { return served.record.impl.open.call(served.record.impl, ctx); }",
+        "openIt",
+      ],
+      ["export default async function (impl, ctx) { return impl.open(ctx); }", "default"],
+      ["export default class { start(impl, ctx) { return impl.open(ctx); } }", "default"],
+    ];
+    for (const [source, name] of planted) {
+      expect({ source, problems: await openerListProblems(new Map([...SOURCES, [PROBE, source]])) }).toEqual({
+        source,
+        problems: [
+          `${PROBE} exports ${name}, which neither list names: add it to PROVIDER_OPENERS if it opens for a connection its caller hands it, or to NOT_OPENERS with the reason it does not`,
+        ],
+      });
+    }
+  });
+
+  test("a new src/lib/api helper beside the listed ones is reported, in whichever module it is", async () => {
+    const planted = 'export const plantedHelper = async (c) => (await import("@/lib/db/factory")).openEngineOnce(c);';
+    for (const file of new Set([...Object.keys(ROUTE_HELPER_OPENERS), ...Object.keys(ROUTE_HELPER_LOOKUPS)])) {
+      const text = `${SOURCES.get(file)}\n${planted}\n`;
+      expect(await openerListProblems(new Map([...SOURCES, [file, text]]))).toEqual([
+        `${file} exports plantedHelper, which no list names: add it to ROUTE_HELPER_OPENERS if it opens for the connection its caller hands it or resolves, to ROUTE_HELPER_LOOKUPS if it only looks up a session the cache holds, or to ROUTE_HELPER_NOT_OPENERS with the reason it does neither`,
+      ]);
+    }
+  });
+
+  test("a src/lib/api helper is listed as an opener exactly when its own code uses one", async () => {
+    await readFacts(SOURCES);
+    const listed = (lists: Readonly<Record<string, readonly string[]>>): string[] =>
+      Object.entries(lists).flatMap(([file, names]) => names.map((name) => `${file} ${name}`));
+    const files = new Set([ROUTE_HELPER_OPENERS, ROUTE_HELPER_LOOKUPS, ROUTE_HELPER_NOT_OPENERS].flatMap(Object.keys));
+    const opening = [...files].flatMap((file) =>
+      [...factsOf(file, SOURCES.get(file) ?? "").exported]
+        .filter((name) => openersUsedBy(file, name).length > 0)
+        .map((name) => `${file} ${name}`),
+    );
+    expect(opening.sort()).toEqual(listed(ROUTE_HELPER_OPENERS).sort());
   });
 
   // A reader that found nothing would make every test below pass vacuously.
@@ -1468,14 +1920,14 @@ describe("the caller census of the seed lookups, the access review and the provi
     }
   });
 
-  test("the openshift HTTPS client sends only through openShiftApiCall and openShiftTokenFetch, and exports nothing else that sends", () => {
+  test("the openshift HTTPS client sends only through openShiftApiCall and openShiftTokenFetch, and exports nothing else that sends", async () => {
     const file = "src/lib/openshift-auth/http.ts";
-    const source = ts.createSourceFile(file, SOURCES.get(file) ?? "", ts.ScriptTarget.Latest, true);
+    const [source] = await parseSources([{ path: file, text: SOURCES.get(file) ?? "" }]);
     const exportedFunctions = new Map<string, string>();
     let callIsExported = true;
     for (const statement of source.statements) {
       const exported = ts.canHaveModifiers(statement)
-        ? (ts.getModifiers(statement) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
+        ? (statement.getModifiers() ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)
         : false;
       if (ts.isFunctionDeclaration(statement) && statement.name !== undefined) {
         if (statement.name.text === "openShiftHttpsCall") callIsExported = exported;

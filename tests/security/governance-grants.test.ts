@@ -1,5 +1,5 @@
 /**
- * Threat: a signed-in account opening a governed connection it holds no grant for (docs/SECURITY.md, control 0.8).
+ * Threat: a signed-in account opening a governed connection it holds no grant for (docs/SECURITY_CONTROLS.md, control 0.8).
  *
  * Under governance the governance source is Studio's only catalog of connections, and a grant to the session's
  * identity provider subject is the only way to one. This file proves it on the routes themselves: every route that
@@ -71,9 +71,8 @@ const BOB: auth.UserPayload = {
 
 const { loadGovernanceSnapshot } = await import("@/lib/governance/snapshot");
 const { closeGovernancePool } = await import("@/lib/governance/db");
-const { governanceState, recordGovernanceFailure, recordGovernanceSnapshot, resetGovernanceState } = await import(
-  "@/lib/governance/state"
-);
+const { governanceState, recordGovernanceFailure, recordGovernanceSnapshot, resetGovernanceState } =
+  await import("@/lib/governance/state");
 const { resetGovernanceKeyring } = await import("@/lib/governance/keyring");
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 const { logger } = await import("@/lib/logger");
@@ -310,7 +309,7 @@ function withoutComments(source: string): string {
     .replace(/(^|[^:])\/\/.*$/gm, "$1");
 }
 
-describe("the connection route inventory", () => {
+describe("control 0.8: the connection route inventory", () => {
   // A listing bug that found nothing would make every route test below pass vacuously.
   test("the connection route inventory finds at least today's 22 routes", () => {
     expect(Object.keys(CONNECTION_ROUTES).length).toBeGreaterThanOrEqual(22);
@@ -336,7 +335,7 @@ describe("the connection route inventory", () => {
   });
 });
 
-describe("under governance, a grant is the only way to a connection", () => {
+describe("control 0.8: under governance, a grant is the only way to a connection", () => {
   test("under governance an admin session without grants gets 404 CONNECTION_NOT_FOUND for a non-granted seed id and 403 CUSTOM_CONNECTIONS_DISABLED for an inline connection on every connection route, and no provider is constructed", async () => {
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
     try {

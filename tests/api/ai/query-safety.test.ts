@@ -2,7 +2,7 @@ import { describe, test, expect, mock, beforeEach, spyOn } from "bun:test";
 import { createMockRequest, readStreamResponse, parseResponseJSON } from "../../helpers/mock-next";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { logger } from "@/lib/logger";
-import { UNTRUSTED_CONTENT_BEGIN, UNTRUSTED_CONTENT_END } from "@/lib/agent/untrusted-content";
+import { UNTRUSTED_CONTENT_BEGIN, UNTRUSTED_CONTENT_END } from "@/lib/ai/untrusted-content";
 
 // ─── Mock helpers ───────────────────────────────────────────────────────────
 
@@ -56,6 +56,7 @@ class MockLLMStreamError extends MockLLMError {
     this.name = "LLMStreamError";
   }
 }
+class MockLLMContextLengthError extends MockLLMStreamError {}
 
 // ─── Mock @/lib/llm BEFORE importing the route ─────────────────────────────
 
@@ -79,6 +80,7 @@ mock.module("@/lib/llm/types", () => ({
   LLMRateLimitError: MockLLMRateLimitError,
   LLMSafetyError: MockLLMSafetyError,
   LLMStreamError: MockLLMStreamError,
+  LLMContextLengthError: MockLLMContextLengthError,
   /*
     Same whole-module mock requirement: `errors.ts` imports `isContextLengthError`
     and route handlers import `MAX_SCHEMA_CONTEXT_CHARS`.
@@ -89,9 +91,10 @@ mock.module("@/lib/llm/types", () => ({
   MAX_SCHEMA_CONTEXT_CHARS: 30_000,
 }));
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 mock.module("@/lib/auth", () => ({
   getSession: mockGetSession,
@@ -124,7 +127,7 @@ const { POST } = await import("@/app/api/ai/query-safety/route");
 
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
-describe("POST /api/ai/query-safety", () => {
+describe("control 0.11: POST /api/ai/query-safety", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockCreateLLMProvider.mockClear();

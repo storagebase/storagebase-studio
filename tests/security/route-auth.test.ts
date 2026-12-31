@@ -11,6 +11,7 @@ import {
   ROUTES_WITHOUT_A_PROVIDER,
   SRC_ROOT_DIR,
 } from "./helpers/provider-routes";
+import { settingsChecks, useStoredSettings } from "../helpers/stored-settings";
 
 const mockGetSession = mock(async (): Promise<UserPayload | null> => ({ role: "admin", username: "admin" }));
 
@@ -78,6 +79,7 @@ class MockLLMStreamError extends MockLLMError {
     this.name = "LLMStreamError";
   }
 }
+class MockLLMContextLengthError extends MockLLMStreamError {}
 
 const mockCreateLLMProvider = mock(async () => {
   throw new Error("createLLMProvider must not be reached: the guardRoute guard should have returned 401 first");
@@ -103,6 +105,7 @@ mock.module("@/lib/llm/types", () => ({
   LLMRateLimitError: MockLLMRateLimitError,
   LLMSafetyError: MockLLMSafetyError,
   LLMStreamError: MockLLMStreamError,
+  LLMContextLengthError: MockLLMContextLengthError,
   /*
     Mirrors the real predicate over the classes mocked above, and it is here because a module mock
     is WHOLE: `mock.module` replaces the module, so an export this object omits does not fall
@@ -143,7 +146,7 @@ mock.module("@/lib/llm/types", () => ({
 const { guardRoute } = await import("@/lib/api/require-session");
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
 
-describe("guardRoute", () => {
+describe("control 0.3: guardRoute", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetSession.mockClear();
@@ -168,6 +171,31 @@ describe("guardRoute", () => {
     const response = (guard as { response: Response }).response;
     expect(response.status).toBe(401);
     expect(await response.json()).toEqual({ error: "Authentication required", code: "AUTH_REQUIRED" });
+  });
+
+  test("has the stored settings checked after the session and before the limiter", async () => {
+    const request = () => new Request("http://localhost:3000/api/db/query", { method: "POST" });
+    const guard = () => guardRoute({ route: "POST /api/db/query", bucket: "query", request: request() });
+    const before = process.env.RATE_LIMIT_QUERY_MAX;
+    // The first request spends the budget of one that the check of the second brings into force.
+    expect("session" in (await guard())).toBe(true);
+    const remove = useStoredSettings({}, () => {
+      process.env.RATE_LIMIT_QUERY_MAX = "1";
+    });
+    try {
+      const limited = await guard();
+      expect("response" in limited && limited.response.status).toBe(429);
+      expect(settingsChecks()).toBe(1);
+
+      mockGetSession.mockImplementation(async () => null);
+      const anonymous = await guard();
+      expect("response" in anonymous && anonymous.response.status).toBe(401);
+      expect(settingsChecks()).toBe(1);
+    } finally {
+      remove();
+      if (before === undefined) delete process.env.RATE_LIMIT_QUERY_MAX;
+      else process.env.RATE_LIMIT_QUERY_MAX = before;
+    }
   });
 
   test("still returns 401 when the permission_denied audit emit throws", async () => {
@@ -227,7 +255,7 @@ describe("guardRoute", () => {
  */
 const ROUTES_OUTSIDE_API = ["health"];
 
-describe("routes that reach a provider require a session", () => {
+describe("control 0.3: routes that reach a provider require a session", () => {
   beforeEach(() => {
     mockGetSession.mockClear();
     mockGetSession.mockImplementation(async () => null);
@@ -385,12 +413,24 @@ describe("routes that reach a provider require a session", () => {
   const ALLOWLISTED_ROUTE_HELPERS: Record<string, string> = {
     "@/hooks/use-connection-payload": "shapes a connection record for the client; opens nothing",
     "@/lib/agent/config": `reads the agent runtime's env config and ${PROVIDER_NAMING_HELPER} (@/lib/llm/utils/config) to validate the model id, which resolves config rather than calling a model`,
+    "@/lib/agent/context/window/ranges":
+      "compares a window with the two sizes the agent knows and words the repair; pure, opens nothing",
+    "@/lib/agent/model-window": `asks the model server for its context window, and it ${PROVIDER_NAMING_HELPER} (@/lib/llm/utils/config) to resolve the model id and the address; the route imports only modelWindowAnswer, which reads the server's model list and never loads or calls a model`,
     "@/lib/agent/model-tuning": "the per-model tuning table; data only",
-    "@/lib/agent/runtime": `the run loop, and it ${PROVIDER_NAMING_HELPER} - the artifacts route imports only readAgentArtifact (the in-process ExecutionArtifactStore), and agent/runs/[runId] imports driveAgentRun, which the resume action uses to drive the run`,
+    "@/lib/agent/runtime": `the run loop, and it ${PROVIDER_NAMING_HELPER} - the artifacts route imports only readAgentArtifact (the in-process ExecutionArtifactStore), the conversations routes import only getAgentRunService, which reads the run ledger, and agent/runs/[runId] imports driveAgentRun, which the resume action uses to drive the run`,
     "@/lib/agent/run-service": `the run lifecycle service (pause/unpause/cancel/status), and it ${PROVIDER_NAMING_HELPER} (@/lib/db/operations/execution) - but only for releaseExecutionRun, which releases the run's in-process budget and artifacts, never a database or model`,
+    "@/lib/agent/streamed-entry":
+      "shapes a recorded ledger entry for its reader: an inventory's objects counted, the model server's error for an administrator only; data only, imports types alone",
     "@/lib/api/account-response": "maps account-registry failures to HTTP responses; opens nothing",
     "@/lib/api/account-store-error":
       "error payload and message for account store read failures; data only, pure, opens no provider (#1942)",
+    "@/lib/api/agent-history-page": "reads a history page's limit and cursor from the request; opens nothing",
+    "@/lib/api/conversation-answers": "builds the fixed bodies of a conversation's 404 and 409; touches nothing",
+    "@/lib/api/agent-result-rows":
+      "writes a result's rows for a grid, with the columns the served catalog exempts from masking; opens nothing",
+    "@/lib/agent/one-at-a-time": "queues steps in memory; imports nothing",
+    "@/lib/api/agent-off":
+      "answers for an agent that is off, from the settings in memory; builds a response and opens nothing",
     "@/lib/api/agent-run-access": "resolves a run id to its ledger behind guardRoute; reads no provider",
     "@/lib/api/bounded-json": "reads a request body up to a byte limit; opens nothing",
     "@/lib/api/client-address": "parses the forwarded-for chain for the audit record",
@@ -455,6 +495,16 @@ describe("routes that reach a provider require a session", () => {
       "the provider install screen's answers: the desired provider set and its plans in the app's storage backend, the catalog and the trial through the installer run as a child process; imports no package code and opens no database or LLM provider",
     "@/lib/provider-install/screen-dependencies":
       "the install screen's production dependencies: the app's storage backend, the process environment and the installer child process; imports no package code and opens no database or LLM provider",
+    "@/lib/settings/change":
+      "the steps every change of the stored settings shares and the limit of its body; writes only the app's own storage backend through the settings service, emits an audit event and opens no user connection",
+    "@/lib/settings/copy":
+      "copies settings of this server from the process environment into the app's own storage backend through the settings service, and emits an audit event; reaches the same modules as settings/save and opens no user connection",
+    "@/lib/settings/going-back":
+      "works out what going back to an earlier version of the stored settings changes, and has settings/change write it; reads and writes only the app's own storage backend through the settings service and opens no user connection",
+    "@/lib/settings/save":
+      "saves settings of this server through the settings service, which writes only the app's own storage backend, and emits an audit event; reaches the same modules as settings/screen and opens no user connection",
+    "@/lib/settings/screen":
+      "the settings of this server from the process environment, the readers' constants, the installed catalog and the boot's record of generated secrets; names a provider module, because it reads the served engines' declarations and the model client's default constants, and calls neither; reads the app's own storage backend through the settings service, and the operator's seed sources for a warning, without opening a connection of either",
     "@/lib/provider-host/package-states":
       "the provider package states boot recorded, held in a process global; imports nothing at run time and runs no package code",
     "@/lib/passkey/sign-in": "passkey sign-in against the app's own account store; no user database or LLM provider",
@@ -481,7 +531,6 @@ describe("routes that reach a provider require a session", () => {
       "reads the switches and settings that decide whether Agent, Plan and MCP may use a user's own connections from process.env; opens nothing",
     "@/lib/password-hash": "scrypt for stored account passwords; no provider",
     "@/lib/logger": "structured logging",
-    "@/lib/non-finite": "writes NaN and the infinities in held rows as words; pure, imports nothing",
     "@/lib/plan/server-plan": `draws a plan from rows Studio already holds, and it ${PROVIDER_NAMING_HELPER} (@/lib/db/client-capabilities, @/lib/db/server-catalog) for an engine's record and its declared plan format alone - the artifacts route calls only storedPlanOf, which reads the run's engine record and draws the plan of the rows the run stored, opening no session or provider and sending nothing; where the run's engine declares a renderer, the plan is drawn by the function its package declares (@/lib/provider-host/package-functions), package code that is handed the stored rows and reaches no connection`,
     "@/lib/oidc": "the OIDC discovery and PKCE exchange",
     "@/lib/oidc-identity":
@@ -493,6 +542,9 @@ describe("routes that reach a provider require a session", () => {
     "@/lib/seed/kubernetes-discovery-loader":
       "reads the Kubernetes discovery export file the kubelet projects from the exporter's Secret and builds its status; opens nothing, never a database or LLM provider",
     "@/lib/seed/operator-loader": `reads the operator seed sources (seed files on disk and the process environment), resolves \${ENV} references and keeps the result and its status in process memory, and it ${PROVIDER_NAMING_HELPER} (@/lib/db/type-id) for quoteTypeId and unknownTypeSentence alone, string helpers that open nothing; never a database or LLM provider`,
+    "@/lib/session-principal": "names the person a session belongs to; pure, opens nothing",
+    "@/lib/settings/values":
+      "answers a setting from the environment or the installed settings service and has that service check its own store; imports nothing at run time and opens nothing itself",
     "@/lib/storage/factory": "the app's own storage backend (STORAGE_PROVIDER), not a user database",
     "@/lib/storage/legacy-owner":
       "offers for and moves the rows earlier releases filed under an ID token's claims, in the app's own storage backend",

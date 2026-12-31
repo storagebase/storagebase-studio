@@ -1,7 +1,9 @@
 /**
  * DOM environment setup for hook and component tests.
  * Uses happy-dom to provide document, window, and other browser globals.
- * Import this at the top of test files that need a DOM environment.
+ * bunfig.toml preloads it into every test process, so every file has a DOM and an import of it
+ * in a test file changes nothing; it keeps Bun's own fetch, Request and Headers (docs/TOOLCHAIN.md,
+ * "Bun features not adopted").
  */
 import { GlobalWindow } from "happy-dom";
 
@@ -22,6 +24,7 @@ if (typeof globalThis.document === "undefined") {
     "HTMLAnchorElement",
     "Element",
     "Node",
+    "EventTarget",
     "Event",
     "CustomEvent",
     "MouseEvent",
@@ -82,8 +85,11 @@ if (typeof globalThis.document === "undefined") {
   // validates `dispatchEvent`'s argument against its own Event class, which a
   // Bun-constructed CustomEvent fails with "parameter 1 is not of type
   // 'Event'". Earlier happy-dom skipped that check, so the realm mismatch was
-  // latent rather than absent. These few always override.
-  const realmBoundGlobals = new Set(["Event", "CustomEvent", "MouseEvent", "KeyboardEvent"]);
+  // latent rather than absent. EventTarget follows the same rule: Radix's
+  // aria-hidden calls EventTarget.prototype.addEventListener on happy-dom
+  // nodes, which Bun's own EventTarget refuses with ERR_INVALID_THIS. These
+  // few always override.
+  const realmBoundGlobals = new Set(["EventTarget", "Event", "CustomEvent", "MouseEvent", "KeyboardEvent"]);
 
   for (const key of domGlobals) {
     if (key in window && (realmBoundGlobals.has(key) || !(key in globalThis))) {

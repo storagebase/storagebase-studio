@@ -32,6 +32,7 @@ import {
 } from "@/lib/data-masking";
 import { splitMaskedColumns } from "@/lib/db/masking-exemption";
 import type { ProviderCapabilities } from "@/lib/db/types";
+import { cellOf } from "@/lib/export/csv";
 import { cn } from "@/lib/utils";
 import {
   ChartColumn,
@@ -232,7 +233,7 @@ export function analyzeData(result: QueryResult | null): DataAnalysis {
   const fields = fieldNames.map((name) =>
     analyzeField(
       name,
-      result.rows.map((row) => row[name]),
+      result.rows.map((row) => cellOf(row, name)),
     ),
   );
 
@@ -718,7 +719,7 @@ export function DataCharts({
     // masked field's buckets are withheld rather than drawn.
     if (chartType === "histogram" && yAxis.length > 0) {
       if (sensitiveColumns.has(yAxis[0])) return [];
-      const values = result.rows.map((r) => chartNumber(r[yAxis[0]]));
+      const values = result.rows.map((r) => chartNumber(cellOf(r, yAxis[0])));
       return computeHistogramBins(values, histogramBuckets);
     }
 
@@ -726,8 +727,8 @@ export function DataCharts({
     if (chartType === "scatter") {
       if (!xAxis || !scatterY || sensitiveColumns.has(xAxis) || sensitiveColumns.has(scatterY)) return [];
       return result.rows.map((row) => ({
-        [xAxis]: chartNumber(row[xAxis]),
-        [scatterY]: chartNumber(row[scatterY]),
+        [xAxis]: chartNumber(cellOf(row, xAxis)),
+        [scatterY]: chartNumber(cellOf(row, scatterY)),
       }));
     }
 
@@ -736,9 +737,9 @@ export function DataCharts({
     // The category is labelled last, after any grouping, so a NULL group stays apart from
     // a cell that holds the text "NULL" until both are drawn.
     const baseData = result.rows.map((row) => {
-      const dataPoint: Record<string, unknown> = { [xAxis]: row[xAxis] };
+      const dataPoint: Record<string, unknown> = { [xAxis]: cellOf(row, xAxis) };
       visibleYAxis.forEach((field) => {
-        dataPoint[field] = chartNumber(row[field]);
+        dataPoint[field] = chartNumber(cellOf(row, field));
       });
       return dataPoint;
     });
@@ -1163,7 +1164,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">X-Axis</span>
             <Select value={xAxis} onValueChange={setXAxis}>
-              <SelectTrigger className="h-7 w-[140px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[140px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue placeholder="Select field" />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1185,7 +1186,11 @@ export function DataCharts({
           <span className="text-xs text-fg-subtle">{chartType === "pie" ? "Value" : "Y-Axis"}</span>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="h-7 text-xs bg-fill border-hairline-strong gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs bg-fill dark:bg-fill border-hairline-strong dark:border-hairline-strong gap-1"
+              >
                 {yAxis.length > 0 ? yAxis.join(", ") : "Select fields"}
                 <Settings2 strokeWidth={1.5} className="w-3 h-3 ml-1" />
               </Button>
@@ -1211,7 +1216,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Y</span>
             <Select value={scatterY} onValueChange={setScatterY}>
-              <SelectTrigger className="h-7 w-[120px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[120px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue placeholder="Y field" />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1232,7 +1237,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Buckets</span>
             <Select value={String(histogramBuckets)} onValueChange={(v) => setHistogramBuckets(Number(v))}>
-              <SelectTrigger className="h-7 w-[70px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[70px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1251,7 +1256,7 @@ export function DataCharts({
           <div className="flex items-center gap-2">
             <span className="text-xs text-fg-subtle">Agg</span>
             <Select value={aggregation} onValueChange={(v) => setAggregation(v as AggregationType)}>
-              <SelectTrigger className="h-7 w-[80px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger className="h-7 w-[80px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1276,7 +1281,7 @@ export function DataCharts({
                 value={dateGrouping || "none"}
                 onValueChange={(v) => setDateGrouping(v === "none" ? "" : (v as DateGrouping))}
               >
-                <SelectTrigger className="h-7 w-[80px] text-xs bg-fill border-hairline-strong">
+                <SelectTrigger className="h-7 w-[80px] text-xs bg-fill dark:bg-fill border-hairline-strong">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent className="bg-overlay border-hairline-strong">

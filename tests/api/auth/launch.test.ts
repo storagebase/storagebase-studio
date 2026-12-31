@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { SignJWT } from "jose";
 import { cookieJar, installNextHeadersMock, resetCookieJar } from "../../helpers/next-cookie-jar";
 import { openStoreFixture, type StoreFixture } from "../../helpers/passkey-store-fixture";
+import { settingsChecks, useStoredSettings } from "../../helpers/stored-settings";
 
 installNextHeadersMock();
 
@@ -31,6 +32,7 @@ const VARS = [
   "STORAGE_PROVIDER",
   "NEXT_PUBLIC_AUTH_PROVIDER",
   "GOVERNANCE_SOURCE",
+  "RATE_LIMIT_LOGIN_MAX",
 ] as const;
 const saved: Record<string, string | undefined> = {};
 const NOT_LINKED =
@@ -118,7 +120,7 @@ afterEach(() => {
   }
 });
 
-describe("POST /api/auth/launch configuration", () => {
+describe("control 1.9: POST /api/auth/launch configuration", () => {
   test("answers 404 while launch sign-in is off, before any budget or audit", async () => {
     delete process.env.LAUNCH_TOKEN_SECRET;
     const response = await send({ token: await mint() }, freshAddress());
@@ -128,6 +130,20 @@ describe("POST /api/auth/launch configuration", () => {
       message: "Launch sign-in is not enabled on this server.",
     });
     expect(routeEvents()).toEqual([]);
+  });
+
+  test("has the stored settings checked before its limit, so a limit they bring holds for this request", async () => {
+    const ip = freshAddress();
+    expect((await send({}, ip)).status).toBe(400);
+    const remove = useStoredSettings({}, () => {
+      process.env.RATE_LIMIT_LOGIN_MAX = "1";
+    });
+    try {
+      expect((await send({}, ip)).status).toBe(429);
+      expect(settingsChecks()).toBe(1);
+    } finally {
+      remove();
+    }
   });
 
   test("answers 503 with the problem while the configuration is broken", async () => {
@@ -229,7 +245,7 @@ describe("POST /api/auth/launch with a malformed body", () => {
   });
 });
 
-describe("POST /api/auth/launch with a refused token", () => {
+describe("control 1.9: POST /api/auth/launch with a refused token", () => {
   test("answers 401 with the refusal's own message and records its reason against no one", async () => {
     const response = await send({ token: await mint({ aud: "studio-2" }) }, freshAddress());
     expect(response.status).toBe(401);
@@ -346,7 +362,7 @@ describe("POST /api/auth/launch budget", () => {
   });
 });
 
-describe("POST /api/auth/launch without a server store", () => {
+describe("control 1.9: POST /api/auth/launch without a server store", () => {
   test("refuses the ADMIN_EMAIL address in any letter case with 403, because it signs in with a password", async () => {
     const response = await send({ token: await mint({ email: "Admin@LibreDB.org", role: "admin" }) }, freshAddress());
     expect(response.status).toBe(403);
@@ -358,7 +374,7 @@ describe("POST /api/auth/launch without a server store", () => {
   });
 });
 
-describe("POST /api/auth/launch in the server store", () => {
+describe("control 1.9: POST /api/auth/launch in the server store", () => {
   let fixture: StoreFixture;
 
   beforeEach(async () => {
@@ -484,7 +500,7 @@ describe("POST /api/auth/launch in the server store", () => {
   });
 });
 
-describe("POST /api/auth/launch in a browser that is already signed in", () => {
+describe("control 1.9: POST /api/auth/launch in a browser that is already signed in", () => {
   const OTHER = "other@example.com";
 
   test("does not replace a session for another account: 409 naming both, the session kept and the token spent", async () => {

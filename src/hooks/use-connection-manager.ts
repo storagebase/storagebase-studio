@@ -2,7 +2,8 @@
 
 import { appFetch, SESSION_REQUIRED_CODE } from "@/lib/config/base-path";
 import { ApiErrorCode } from "@/lib/api/error-codes";
-import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { createElement, useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { BoundedMessage } from "@/components/BoundedMessage";
 import type { DatabaseConnection } from "@/lib/types";
 import { detailedObjects, schemaContextOf, type DetailedObject } from "@/lib/db/detailed-object";
 import { containerDepth, declaresCatalogSessions, relationKindIds } from "@/lib/db/object-kinds";
@@ -23,6 +24,7 @@ import { startManagedListRefresh } from "@/lib/connection-refresh";
 import { type ClientCatalog, engineRefusal } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { unavailableConnectionNotice } from "@/lib/connection-availability";
+import { readOwner } from "@/lib/connection-read-target";
 import {
   connectionAllowed,
   connectionsUnderPolicy,
@@ -34,6 +36,7 @@ import {
   type OwnConnectionsKnown,
 } from "@/lib/connection-policy";
 import {
+  buildConnectionPayload,
   NO_SERVED_SEEDS,
   SEED_CONFIG_UNREADABLE_REASON,
   type ManagedConnectionPayload,
@@ -141,14 +144,41 @@ async function scopedContainers(payload: object, depth: 0 | 1 | 2): Promise<Scop
   };
 }
 
+/**
+ * What the last catalog read that ended wrote: the objects or why there are none, the container the read's session
+ * resolves a bare name in, and the owner the read was for (`readOwner`), whether it answered or ended with nothing
+ * read, or null for none (#3762).
+ */
+interface SchemaRead {
+  readonly owner: string | null;
+  readonly objects: readonly DetailedObject[];
+  readonly defaultContainer?: readonly string[];
+  /** Why the read failed, in the engine's own words; absent when it did not. */
+  readonly error?: string;
+}
+
+/** No objects. One value, so every render that hands out none hands out the same empty list. */
+const NO_OBJECTS: readonly DetailedObject[] = Object.freeze([]);
+
+/** No read has ended. */
+const NO_SCHEMA_READ: SchemaRead = Object.freeze({ owner: null, objects: NO_OBJECTS });
+
+/** A read of `owner` that ended with no objects: it failed, or nothing of it is read. */
+const nothingRead = (owner: string): SchemaRead => Object.freeze({ owner, objects: NO_OBJECTS });
+
+/** Whether `conn` holds its catalog reads back, given the id of the connection whose read the reader asked for. */
+const scanDeferredUnder = (conn: DatabaseConnection, requestedId: string | null): boolean =>
+  conn.skipObjectScan === true && requestedId !== conn.id;
+
 export function useConnectionManager(storageReady = false) {
   const engineCatalog = useEngineCatalog();
   const [connections, setConnections] = useState<DatabaseConnection[]>([]);
   const [activeConnection, setActiveConnection] = useState<DatabaseConnection | null>(null);
   /**
-   * The active connection as last committed, for the managed refresh: the refresh runs inside
-   * the storage effect, whose closure never sees a later render, and it has to know which
-   * connection is open to keep it open or to say that it is gone. It holds `visibleActive`, the
+   * The active connection as last committed, for the managed refresh and for `fetchSchema`: the
+   * refresh runs inside the storage effect, whose closure never sees a later render, and it has to
+   * know which connection is open to keep it open or to say that it is gone, and `fetchSchema` can
+   * be called with a connection that is no longer the open one. It holds `visibleActive`, the
    * connection the user sees, so a connection the custom connections policy hides never counts as
    * the open one.
    */
@@ -173,6 +203,11 @@ export function useConnectionManager(storageReady = false) {
   const usedIdRef = useRef<string | null>(null);
   /** The connection whose catalog read stopped at its declaration for the reason above, to be read once it is used. */
   const heldIdRef = useRef<string | null>(null);
+  /**
+   * The databases asked for on a server-level connection, the wanted one first, until a read has the server's list and
+   * chooses. A ref, because another read may take the place of the first one before that.
+   */
+  const askedCatalogsRef = useRef<{ readonly connectionId: string; readonly names: readonly string[] } | null>(null);
   const markUsed = useCallback((id: string | null) => {
     usedIdRef.current = id;
     setUsedId(id);
@@ -214,35 +249,27 @@ export function useConnectionManager(storageReady = false) {
   /** Null rather than a connection the server refuses, whichever path made it active. */
   const visibleActive =
     activeConnection !== null && connectionAllowed(activeConnection, policy) ? activeConnection : null;
-  const [schema, setSchema] = useState<readonly DetailedObject[]>([]);
   /**
-   * The container the session resolves a bare name in, as the inventory reported it, so the
-   * editor can tell which tables complete to a qualified name (#1397). Written with `schema`
-   * and cleared with it, so it never describes another connection's catalog.
+   * The objects the last catalog read that ended wrote and the container that read's session resolves a bare name in,
+   * with the owner the read was for (`readOwner`), written together, or none (#3762). `schema` and `defaultContainer`
+   * below hand them out only while the open connection and its active database are that owner, and `isLoadingSchema`
+   * reads from it whether the open connection's read has ended yet.
    */
-  const [defaultContainer, setDefaultContainer] = useState<readonly string[] | undefined>(undefined);
-  /**
-   * Why the object browser is empty, in the engine's own words, or null when it is
-   * empty because the database really has nothing in it.
-   *
-   * Kept because a failed read used to leave the PREVIOUS connection's tables on
-   * screen under the new connection's name, row counts and all (D31, measured in
-   * Chrome across two connections). Clearing the tree alone would fix the lie and
-   * leave a second one: an empty explorer reads as "no tables here", which is not
-   * what happened.
-   */
-  const [schemaError, setSchemaError] = useState<string | null>(null);
+  const [schemaRead, setSchemaRead] = useState<SchemaRead>(NO_SCHEMA_READ);
   /** A server-level connection's active database, the one everything reads (#1530). */
   const [catalogState, setCatalogState] = useState<{
     readonly connectionId: string;
     readonly active?: string;
   } | null>(null);
-  const [isLoadingSchema, setIsLoadingSchema] = useState(false);
+  /** The id of the connection whose catalog read is in flight, or null while none is. */
+  const [readingFor, setReadingFor] = useState<string | null>(null);
   /**
    * The connection whose deferred catalog read the reader has explicitly asked for, by
    * id. Null means nobody has asked for any, which is where a session starts.
    */
   const [scanRequested, setScanRequested] = useState<string | null>(null);
+  /** The same request, for a `fetchSchema` a caller took before it was made: the statement refresh holds one. */
+  const scanRequestedRef = useRef<string | null>(null);
 
   const { toast } = useToast();
 
@@ -285,13 +312,15 @@ export function useConnectionManager(storageReady = false) {
     `loadObjects` is the one call that is allowed past the guard.
   */
   const readSchema = useCallback(
-    async (conn: DatabaseConnection, chosenCatalog?: string) => {
+    async (conn: DatabaseConnection) => {
       /** Whether this read is still the one on screen. Every write below asks first. */
       const isCurrent = reads.begin();
       heldIdRef.current = null;
-      setIsLoadingSchema(true);
+      setReadingFor(conn.id);
 
-      const payload = conn.managed && conn.seedId ? { connectionId: `seed:${conn.seedId}` } : { connection: conn };
+      /** What this read's result belongs to: the connection, then the database it chose on a server-level one. */
+      let owner = readOwner(conn, engineCatalog);
+      const payload = buildConnectionPayload(conn);
       const init = (path: string, body: unknown = payload): [string, RequestInit] => [
         path,
         { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
@@ -310,9 +339,7 @@ export function useConnectionManager(storageReady = false) {
           if (isCurrent()) {
             heldIdRef.current = conn.id;
             // Nothing was read for THIS connection, so the previous one's objects may not stay as its own (D31).
-            setSchema([]);
-            setDefaultContainer(undefined);
-            setSchemaError(null);
+            setSchemaRead(nothingRead(owner));
           }
           return;
         }
@@ -322,15 +349,13 @@ export function useConnectionManager(storageReady = false) {
         if (!offersObjectTree(capabilities)) {
           if (isCurrent()) {
             setCatalogState(null);
-            setSchema([]);
-            setDefaultContainer(undefined);
-            setSchemaError(null);
+            setSchemaRead(nothingRead(owner));
           }
           return;
         }
 
-        // A server-level connection reads one database (#1530): the chosen one, else the remembered
-        // one while the server still lists it, else the first.
+        // A server-level connection reads one database (#1530): the first the server lists of those asked for and the
+        // remembered one, else the first it has. The one that opened is remembered, never one the server does not list.
         let scoped: ScopedContainers | undefined;
         if (declaresCatalogSessions(capabilities)) {
           const containersRes = await appFetch(...init("/api/db/objects/containers"));
@@ -339,17 +364,18 @@ export function useConnectionManager(storageReady = false) {
             throw new Error(body.error || "Failed to list the server's databases");
           }
           const listed = ((await containersRes.json()) as Container[]).map((container) => container.name);
-          const wanted = chosenCatalog ?? storage.getActiveCatalog(conn.id) ?? undefined;
-          const chosen = wanted !== undefined && listed.includes(wanted) ? wanted : listed[0];
           if (!isCurrent()) return;
+          const asked = askedCatalogsRef.current;
+          const wanted = [...(asked?.connectionId === conn.id ? asked.names : []), storage.getActiveCatalog(conn.id)];
+          const chosen = wanted.find((name) => name !== null && listed.includes(name)) ?? listed[0];
+          askedCatalogsRef.current = null;
+          owner = readOwner(conn, engineCatalog, chosen);
           setCatalogState({
             connectionId: conn.id,
             ...(chosen === undefined ? {} : { active: chosen }),
           });
           if (chosen === undefined) {
-            setSchema([]);
-            setDefaultContainer(undefined);
-            setSchemaError(null);
+            setSchemaRead(nothingRead(owner));
             return;
           }
           storage.setActiveCatalog(conn.id, chosen);
@@ -362,9 +388,7 @@ export function useConnectionManager(storageReady = false) {
           // A database with no schema reads as empty: the inventory refuses an empty `containers`.
           if (schemas.length === 0) {
             if (isCurrent()) {
-              setSchema([]);
-              setDefaultContainer(undefined);
-              setSchemaError(null);
+              setSchemaRead(nothingRead(owner));
             }
             return;
           }
@@ -383,9 +407,7 @@ export function useConnectionManager(storageReady = false) {
         // reported as an error, because no reading failed.
         if (kinds.length === 0) {
           if (isCurrent()) {
-            setSchema([]);
-            setDefaultContainer(undefined);
-            setSchemaError(null);
+            setSchemaRead(nothingRead(owner));
           }
           return;
         }
@@ -431,9 +453,11 @@ export function useConnectionManager(storageReady = false) {
             reason: truncated.reason,
           });
         }
-        setSchema(detailedObjects(objects, details ?? []));
-        setDefaultContainer(scoped?.defaultContainer ?? routeDefaultContainer);
-        setSchemaError(null);
+        setSchemaRead({
+          owner,
+          objects: detailedObjects(objects, details ?? []),
+          defaultContainer: scoped?.defaultContainer ?? routeDefaultContainer,
+        });
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : "Unknown error";
         // A read the reader has moved on from reports nothing at all, toast included: the
@@ -443,17 +467,19 @@ export function useConnectionManager(storageReady = false) {
         if (!isCurrent()) return;
         // Nothing read for THIS connection, so nothing may stay on screen as its
         // objects - the previous connection's list is not evidence about this one.
-        setSchema([]);
-        setDefaultContainer(undefined);
-        setSchemaError(errorMessage);
-        toast({ title: "Schema Error", description: errorMessage, variant: "destructive" });
+        setSchemaRead({ ...nothingRead(owner), error: errorMessage });
+        toast({
+          title: "Schema Error",
+          description: createElement(BoundedMessage, { message: errorMessage }),
+          variant: "destructive",
+        });
       } finally {
         // Only the current read owns the flag; a superseded one clearing it would report
         // the newer read as finished while it is still in flight.
-        if (isCurrent()) setIsLoadingSchema(false);
+        if (isCurrent()) setReadingFor(null);
       }
     },
-    [reads, toast],
+    [engineCatalog, reads, toast],
   );
 
   /**
@@ -470,35 +496,45 @@ export function useConnectionManager(storageReady = false) {
    * `react/set-state-in-effect`.
    */
   const scanDeferred = useCallback(
-    (conn: DatabaseConnection) => conn.skipObjectScan === true && scanRequested !== conn.id,
+    (conn: DatabaseConnection) => scanDeferredUnder(conn, scanRequested),
     [scanRequested],
   );
 
+  /**
+   * Reads the open connection's objects, when `requested` is still the connection that is open.
+   *
+   * A caller can hold a connection the person has since left or edited: a statement's own refresh is asked for when the
+   * statement ends, with the connection it ran on (`use-query-execution.ts`). A read of one left would supersede the
+   * open connection's read and end with objects no surface may show, so it is not started (#3811). One edited in place
+   * keeps its id and is read as it is open now, never as `requested`, whose host, login or deferred scan may be older.
+   * The two are not compared by what they reach: a new password changes that answer and not the database, and the
+   * statement's own change would then stay out of the list.
+   */
   const fetchSchema = useCallback(
-    async (conn: DatabaseConnection) => {
-      if (scanDeferred(conn)) {
+    async (requested: DatabaseConnection) => {
+      const conn = activeConnectionRef.current;
+      if (conn === null || conn.id !== requested.id) return;
+      if (scanDeferredUnder(conn, scanRequestedRef.current)) {
         // This supersedes any read in flight, exactly as a read does (Minor 8): the reader
         // has moved to a connection that reads NOTHING, so an answer still on its way for the
         // previous one must not land under this connection's name.
         reads.supersede();
         // Nothing was read for THIS connection, so nothing may stay on screen or in the AI
-        // prompt as its objects. `readSchema` is the only writer of these two, so returning
+        // prompt as its objects. `readSchema` is the only other writer, so returning
         // without clearing them leaves the PREVIOUS connection's tables under this
         // connection's name - D31 again (see `readSchema`'s own catch), and the grounding
         // failure #414 measured, since `schemaContext` is what the AI panels and the agent
-        // rail are handed.
-        setSchema([]);
-        setDefaultContainer(undefined);
-        setSchemaError(null);
+        // panel are handed.
+        setSchemaRead(nothingRead(readOwner(conn, engineCatalog)));
         // The superseded read will not clear this: its own `finally` asks whether it is still
         // current and it is not. Nothing is being read here, so a spinner would report a read
         // that is never going to answer.
-        setIsLoadingSchema(false);
+        setReadingFor(null);
         return;
       }
       await readSchema(conn);
     },
-    [readSchema, reads, scanDeferred],
+    [engineCatalog, readSchema, reads],
   );
 
   /**
@@ -512,6 +548,7 @@ export function useConnectionManager(storageReady = false) {
     const conn = visibleActive;
     if (conn === null) return;
     markUsed(conn.id);
+    scanRequestedRef.current = conn.id;
     setScanRequested(conn.id);
     void readSchema(conn);
   }, [visibleActive, readSchema, markUsed]);
@@ -538,17 +575,22 @@ export function useConnectionManager(storageReady = false) {
    * A pick is a use of the connection. Picking the one already active changes nothing the shell's
    * connection effect reads, so the read a restore held for it is taken here.
    *
+   * `catalog` is the database a server-level connection is opened for, in place of the one it remembers. Where the
+   * server does not list it, the remembered one opens.
+   *
    * Answers whether it selected: a connection whose type names no provider is refused by name and changes nothing,
    * not the active connection, not the used id, not a pending link (FND-1).
    */
   const selectConnection = useCallback(
-    (next: DatabaseConnection | null): boolean => {
+    (next: DatabaseConnection | null, catalog?: string): boolean => {
       const refusal = next === null ? null : engineRefusal(engineCatalog, next.type);
       if (next !== null && refusal !== null) {
         refuseUnavailable(next, refusal.sentence);
         return false;
       }
       pendingLinkIdRef.current = null;
+      askedCatalogsRef.current =
+        next === null || catalog === undefined ? null : { connectionId: next.id, names: [catalog] };
       markUsed(next?.id ?? null);
       setActiveConnection(next);
       if (next !== null && next === activeConnectionRef.current && heldIdRef.current === next.id) {
@@ -581,19 +623,71 @@ export function useConnectionManager(storageReady = false) {
     if (heldIdRef.current === conn.id) void fetchSchema(conn);
   }, [visibleActive, markUsed, fetchSchema]);
 
-  /** Makes `catalog` the active database (#1530), remembered for this connection, and reads it. */
+  // Only the active connection's (#1530): a database chosen for the one before it is not this one's.
+  const activeCatalog =
+    catalogState !== null && catalogState.connectionId === visibleActive?.id ? catalogState.active : undefined;
+
+  /** Makes `catalog` the active database (#1530) and reads it. Where the server does not list it, the open one stays. */
   const setActiveCatalog = useCallback(
     (catalog: string) => {
       const conn = visibleActive;
       if (conn === null) return;
-      storage.setActiveCatalog(conn.id, catalog);
-      void readSchema(conn, catalog);
+      const names = activeCatalog === undefined ? [catalog] : [catalog, activeCatalog];
+      askedCatalogsRef.current = { connectionId: conn.id, names };
+      void readSchema(conn);
     },
-    [visibleActive, readSchema],
+    [visibleActive, readSchema, activeCatalog],
   );
 
   /**
-   * The schema as the AI panels and the agent rail are handed it.
+   * Whether the last read that ended was a read of what is open now: of its active database, or one that ended before
+   * it chose a database, which speaks for the connection whichever is active.
+   */
+  const openReadEnded =
+    visibleActive !== null &&
+    (schemaRead.owner === readOwner(visibleActive, engineCatalog, activeCatalog) ||
+      schemaRead.owner === readOwner(visibleActive, engineCatalog));
+
+  /**
+   * The open connection's objects and default container: the last read's only while it was a read of the connection
+   * open now, none otherwise (#3762). Derived during render, so the render that opens another connection, or this one
+   * edited to reach another database (#3811), before the shell's effect has issued its read, already hands no surface
+   * the previous objects under the new name. The container is the editor's, so it can tell which tables complete to a
+   * qualified name (#1397), and it moves with the objects, so it never describes another connection's catalog.
+   */
+  const openRead = openReadEnded ? schemaRead : NO_SCHEMA_READ;
+  const schema = openRead.objects;
+  const defaultContainer = openRead.defaultContainer;
+  /**
+   * Why the object browser is empty, in the engine's own words, or null when it is
+   * empty because the database really has nothing in it.
+   *
+   * Kept because a failed read used to leave the PREVIOUS connection's tables on
+   * screen under the new connection's name, row counts and all (D31, measured in
+   * Chrome across two connections). Clearing the tree alone would fix the lie and
+   * leave a second one: an empty explorer reads as "no tables here", which is not
+   * what happened. It is the open connection's read's, as `schema` is, so no render names
+   * the connection the reader left.
+   *
+   * While the same connection is read again this keeps the last read's message until the new read ends, where the
+   * embedded workspace withdraws it as the read starts (`readSchema` in src/workspace/hooks/use-connection-adapter.ts).
+   * The difference is intended (#3832): here every failed read raises a toast of its own, so a second failure with the
+   * same message is still announced, and the surfaces that draw this keep saying why they are empty meanwhile, all but
+   * the ER diagram, which draws its loading state.
+   */
+  const schemaError = openRead.error ?? null;
+
+  /**
+   * Whether the open connection's objects are being read: its read is in flight, or no read of it has ended yet and one is
+   * coming, because the shell reads every connection it opens unless its scan is deferred (#3762). Derived during render
+   * like `schema`, so the render that opens another connection, before the shell's effect has issued its read, already
+   * shows the loading state rather than an empty database. False with no connection open.
+   */
+  const isLoadingSchema =
+    visibleActive !== null && (readingFor === visibleActive.id || (!openReadEnded && !scanDeferred(visibleActive)));
+
+  /**
+   * The schema as the AI panels and the agent panel are handed it.
    *
    * MEASURED after the object surface was joined in, because the review asked what the two
    * new fields cost the prompt (#789). Against a live `dvdrental` database on one shipped engine,
@@ -647,8 +741,13 @@ export function useConnectionManager(storageReady = false) {
           // managed:false — editable user copy
           if (mc.seedId && dismissed.has(mc.seedId)) continue; // user deleted it; do not re-add
           const existingCopy = userConns.find((uc: DatabaseConnection) => uc.seedId === mc.seedId);
-          if (existingCopy) {
+          if (existingCopy && existingCopy.agentColumnValues === mc.agentColumnValues) {
             merged.push(existingCopy);
+          } else if (existingCopy) {
+            // The server goes by the file, so the copy does too. Stored, because a save or a delete reads the list again.
+            const followed: DatabaseConnection = { ...existingCopy, agentColumnValues: mc.agentColumnValues };
+            storage.followSeed(followed);
+            merged.push(followed);
           } else {
             const userCopy: DatabaseConnection = { ...mc, createdAt: new Date(mc.createdAt), managed: false };
             storage.saveConnection(userCopy);
@@ -1015,7 +1114,6 @@ export function useConnectionManager(storageReady = false) {
     activeConnection: visibleActive,
     setActiveConnection: selectConnection,
     schema,
-    setSchema,
     schemaError,
     isLoadingSchema,
     fetchSchema,
@@ -1037,9 +1135,7 @@ export function useConnectionManager(storageReady = false) {
     activateFallback,
     schemaContext,
     defaultContainer,
-    // Only the active connection's (#1530): a database chosen for the one before it is not this one's.
-    activeCatalog:
-      catalogState !== null && catalogState.connectionId === visibleActive?.id ? catalogState.active : undefined,
+    activeCatalog,
     setActiveCatalog,
     /**
      * Whether the server lets this user create, edit or open connections of their own. The shell

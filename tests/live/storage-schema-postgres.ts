@@ -58,6 +58,8 @@ const TABLES = [
   "provider_set_plans",
   "provider_replicas",
   "storage_owner_claims",
+  "settings_versions",
+  "settings_secrets",
 ];
 
 function superuserUrl(): string {
@@ -234,6 +236,11 @@ async function exerciseTables(url: string, superuser: string): Promise<void> {
     ]);
     reads.storage_owner_claims = (await provider.readOwnerClaims("schema-check"))[0]?.state === "pending";
 
+    await provider.saveSettings({ base: 0, document: "d", signature: "s", seal: { A_NAME: "sealed" }, remove: [] });
+    const { newest, sealed } = await provider.readNewestSettings();
+    reads.settings_versions = newest?.version === 1 && newest.document === "d";
+    reads.settings_secrets = sealed.A_NAME === "sealed";
+
     const placed = await asSuperuser(superuser, async (client) => {
       const { rows } = await client.query(
         "SELECT table_schema, table_name FROM information_schema.tables WHERE table_name = ANY($1::text[])",
@@ -336,7 +343,7 @@ async function terminateOpenTransaction(
   );
   // The socket's end reaches the client after the statement fails; give it the time to arrive.
   await new Promise((resolve) => setTimeout(resolve, 200));
-  await provider.mergeData(email, { connections: [] });
+  await provider.setCollection(email, "connections", []);
   check((await provider.getAccount(email))?.email === email, "the provider stopped serving after the termination");
   console.log(
     "ok   pg_terminate_backend on the backend of an open storage transaction rejects the transaction and the process keeps serving",
@@ -657,6 +664,8 @@ async function exerciseReseal(url: string, superuser: string): Promise<void> {
     "provider_set_plans",
     "provider_replicas",
     "storage_owner_claims",
+    "settings_versions",
+    "settings_secrets",
   ];
   const restorer = new Client({ connectionString: url });
   await restorer.connect();

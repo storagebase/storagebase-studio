@@ -112,6 +112,14 @@ export const ApiErrorCode = {
   LLM_ERROR: "LLM_ERROR",
 
   /**
+   * The agent is switched off on this server, by its switch or by a mode that holds it off (404,
+   * src/lib/api/agent-off.ts). Distinct from the plain 404 of a run or a conversation that is not the caller's or does
+   * not exist: the conversations are kept, and the panel shows them again once the agent is on. A server that has no
+   * model set up answers LLM_UNCONFIGURED in its place.
+   */
+  AGENT_OFF: "AGENT_OFF",
+
+  /**
    * The request carries no session, or one that no longer verifies (#1420). Distinct from
    * AUTH_ERROR, which is a database refusing its credentials while the Studio session is fine: the
    * browser sends the user to sign in again for this code and only for this code.
@@ -119,7 +127,7 @@ export const ApiErrorCode = {
   AUTH_REQUIRED: "AUTH_REQUIRED",
 
   /**
-   * The server account store (STORAGE_PROVIDER=sqlite or postgres) could not be read during
+   * The server account store (any STORAGE_PROVIDER but local) could not be read during
    * session verification or MCP token check (503). Distinct from AUTH_REQUIRED: the client keeps
    * its session cookie or MCP token and retries (#1942).
    */
@@ -218,9 +226,18 @@ export const ApiErrorCode = {
    * the caller's transaction (409, src/app/api/db/transaction/route.ts): until it settles nothing about the session's
    * state is known, so a BEGIN, a statement, a COMMIT or a ROLLBACK is refused before it is sent rather than queued
    * behind that call, which may end the transaction first. The status action is still answered; the request succeeds
-   * once that call has finished. Distinct from TRANSACTION_NOT_OWNED: the transaction is the caller's own.
+   * once that call has finished. Distinct from TRANSACTION_NOT_OWNED: the transaction is the caller's own. A schema
+   * migration that runs on the connection answers it too, to anybody who would act on the console's transaction or start
+   * another migration meanwhile (src/app/api/db/schema-migration/route.ts).
    */
   TRANSACTION_CALL_RUNNING: "TRANSACTION_CALL_RUNNING",
+
+  /**
+   * The connection has an open transaction, the caller's own or another session's, and a schema migration does not start
+   * beside one (409, src/app/api/db/schema-migration/route.ts): it would run inside that transaction. The request
+   * succeeds once the transaction has been committed or rolled back.
+   */
+  TRANSACTION_OPEN: "TRANSACTION_OPEN",
 
   /**
    * The database session a held transaction ran on has ended (503): the server ended the transaction with it, so the
@@ -231,7 +248,7 @@ export const ApiErrorCode = {
 
   /**
    * Under governance, the control plane set the runtime setting `ai.enabled` to false, and a route of the AI bucket
-   * refused the request before any LLM provider was built (403). Distinct from LLM_UNCONFIGURED, which is the
+   * or of the agent refused the request before any LLM provider was built (403). Distinct from LLM_UNCONFIGURED, which is the
    * environment naming no model: this refusal is the control plane's switch, and no LLM_* variable changes it.
    */
   AI_DISABLED: "AI_DISABLED",
@@ -257,6 +274,42 @@ export const ApiErrorCode = {
    * multi-tenant provider endpoint allows, and a subject is unique only within its issuer, so no row is filed for it.
    */
   STORAGE_OWNER_ISSUER: "STORAGE_OWNER_ISSUER",
+
+  /**
+   * This server hands over no more of an object's bytes (`POST /api/db/objects/content`): downloads are turned off (403),
+   * the object is larger than `OBJECT_DOWNLOAD_MAX_BYTES` (413, with `size` and `limit` beside it), or the account already
+   * runs as many downloads as Studio runs at once (429). The engine is not at fault, and only the last passes by itself.
+   */
+  OBJECT_DOWNLOAD_REFUSED: "OBJECT_DOWNLOAD_REFUSED",
+  /** The object was replaced or deleted before the whole of it was read (409); a new download starts from what it is now. */
+  OBJECT_CHANGED: "OBJECT_CHANGED",
+  /** The object, or what the connection's account may read of it, is why its bytes are not handed over (409). */
+  OBJECT_CONTENT_UNAVAILABLE: "OBJECT_CONTENT_UNAVAILABLE",
+
+  /**
+   * This server takes no more of a file (`POST /api/db/objects/upload`): uploads are turned off or the connection is in
+   * read-only mode (403), the file is larger than `OBJECT_UPLOAD_MAX_BYTES` or than its kind takes (413, with `size` and
+   * `limit` beside it), or the account already runs as many uploads as Studio runs at once (429). The engine is not at
+   * fault, and only the last passes by itself.
+   */
+  OBJECT_UPLOAD_REFUSED: "OBJECT_UPLOAD_REFUSED",
+  /**
+   * A query event's code for an upload whose write was sent and whose outcome is not known (docs/GOVERNANCE.md, "Query
+   * events"): the object may be stored. The route answers it as `{ unconfirmed }`, never as an error.
+   */
+  OBJECT_UPLOAD_UNCONFIRMED: "OBJECT_UPLOAD_UNCONFIRMED",
+  /**
+   * An upload request's token does not verify (400): the page looks at the object again, or starts the upload again, as
+   * the sentence says.
+   */
+  UPLOAD_TOKEN_INVALID: "UPLOAD_TOKEN_INVALID",
+
+  /**
+   * The request needs a stored setting whose value this server cannot tell (503, src/lib/settings/unknown.ts): its store
+   * has not answered yet, the stored settings are not in force, or the stored value cannot be used. The request was not
+   * carried out. The sentence names the setting and who can help.
+   */
+  SETTINGS_UNKNOWN: "SETTINGS_UNKNOWN",
 
   // Application rate limiting (distinct from LLM_RATE_LIMIT, which is the provider's limit)
   RATE_LIMITED: "RATE_LIMITED",

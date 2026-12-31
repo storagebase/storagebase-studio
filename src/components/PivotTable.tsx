@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useCallback, useEffect } from "react";
+import React, { useState, useMemo, useCallback } from "react";
 import { Columns3, GripVertical, ArrowRight, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { QueryResult } from "@/lib/types";
@@ -10,6 +10,7 @@ import { uniqueFieldNames } from "@/lib/db/utils/result-fields";
 import type { ProviderCapabilities } from "@/lib/db/types";
 import { NO_CONNECTION_SQL_WRITING } from "@/lib/db/sql-writing/no-connection";
 import type { SqlWritingSpec } from "@/lib/db/sql-writing/types";
+import { cellOf } from "@/lib/export/csv";
 import { downloadText } from "@/lib/export/download";
 import { pivotTableText } from "@/lib/export/pivot-table";
 import {
@@ -38,6 +39,12 @@ interface PivotTableProps {
    */
   readonly offersGeneratedSql?: boolean;
   /**
+   * The one SELECT or WITH statement that produced `result`, without its terminator, which Generate SQL reads FROM as
+   * a derived table (#3748): the pivot's fields are the statement's, which may be filtered, aliased or computed, so no
+   * table of the database is their source. Absent where the statement is not known, and Generate SQL is then not drawn.
+   */
+  readonly sourceStatement?: string;
+  /**
    * The grid's masking inputs, handed down the same way the graph view takes them
    * (#1939). While masking is in force the pivot's keys and its download show the
    * masked text the grid shows, and a masked column is never offered as a value source.
@@ -51,6 +58,13 @@ interface PivotTableProps {
 }
 
 type AggFunction = "count" | "sum" | "avg" | "min" | "max";
+
+/**
+ * What Generate SQL writes and where it cannot run (#3825): the statement is offered on every engine that reads SQL,
+ * and no fact Studio holds says which of them refuse this one (`pivotSourceStatement`).
+ */
+const GENERATE_SQL_TITLE =
+  "Writes a SELECT that reads this result's own statement as a derived table. Some engines refuse a statement with ORDER BY or a leading WITH there.";
 
 const AGG_LABELS: Record<AggFunction, string> = {
   count: "COUNT",
@@ -92,6 +106,7 @@ export function PivotTable({
   onLoadQuery,
   sqlWriting,
   offersGeneratedSql,
+  sourceStatement,
   maskingEnabled,
   userRole,
   maskingConfig,
@@ -101,7 +116,7 @@ export function PivotTable({
   const [colField, setColField] = useState<string | null>(null);
   const [valueField, setValueField] = useState<string | null>(null);
   const [aggFunction, setAggFunction] = useState<AggFunction>("count");
-  const fields = result?.fields || [];
+  const fields = useMemo(() => result?.fields || [], [result?.fields]);
   const rows = useMemo(() => result?.rows || [], [result?.rows]);
 
   // The grid's own masking decision for THIS result, exemptions included, so the pivot
@@ -131,8 +146,11 @@ export function PivotTable({
   // not numeric, and its raw numbers must not be summed into a cell anyone can read.
   const effectiveValueField = valueField !== null && !sensitiveColumns.has(valueField) ? valueField : null;
 
-  // Auto-detect fields on first render
-  useEffect(() => {
+  // Auto-detect fields for the first result and whenever the number of fields changes. Decided while rendering from the
+  // count it was last done for, so a row field the reader cleared is not picked again.
+  const [detectedCount, setDetectedCount] = useState<number | null>(null);
+  if (detectedCount !== fields.length) {
+    setDetectedCount(fields.length);
     if (fields.length >= 2 && !rowField) {
       const strCol = fields.find((f) => {
         const sample = rows[0]?.[f];
@@ -146,8 +164,7 @@ export function PivotTable({
       });
       if (numCol) setValueField(numCol);
     }
-    // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [fields.length]);
+  }
 
   // Compute pivot data
   const pivotData = useMemo(() => {
@@ -161,17 +178,17 @@ export function PivotTable({
     const colKeyLabels = new Map<string, string>();
 
     for (const row of rows) {
-      const rowKey = String(row[rowField] ?? "NULL");
-      const colKey = colField ? String(row[colField] ?? "NULL") : "__all__";
-      const value = effectiveValueField ? row[effectiveValueField] : 1;
+      const rowKey = String(cellOf(row, rowField) ?? "NULL");
+      const colKey = colField ? String(cellOf(row, colField) ?? "NULL") : "__all__";
+      const value = effectiveValueField ? cellOf(row, effectiveValueField) : 1;
 
       if (colField) {
         colValues.add(colKey);
-        if (!colKeyLabels.has(colKey)) colKeyLabels.set(colKey, labelFor(colField, row[colField]));
+        if (!colKeyLabels.has(colKey)) colKeyLabels.set(colKey, labelFor(colField, cellOf(row, colField)));
       }
 
       if (!groups.has(rowKey)) groups.set(rowKey, new Map());
-      if (!rowKeyLabels.has(rowKey)) rowKeyLabels.set(rowKey, labelFor(rowField, row[rowField]));
+      if (!rowKeyLabels.has(rowKey)) rowKeyLabels.set(rowKey, labelFor(rowField, cellOf(row, rowField)));
       const colMap = groups.get(rowKey)!;
       if (!colMap.has(colKey)) colMap.set(colKey, []);
       colMap.get(colKey)!.push(value);
@@ -238,14 +255,16 @@ export function PivotTable({
         `pivot_table_${Date.now()}.${format}`,
       );
     },
-    [pivotData, rowField, colField, effectiveValueField, aggFunction],
+    [pivotData, rowField, effectiveValueField, aggFunction],
   );
 
   // Generate SQL
-  // The caller hands the writing in: Generate SQL is drawn only where `sqlWriting` is not null, so the type of this
-  // parameter, not a guard here, keeps an engine that states no SQL writing from reaching the statement.
+  // The caller hands the writing and the source in: Generate SQL is drawn only where `sqlWriting` is not null and
+  // `sourceStatement` is known, so the types of these parameters, not a guard here, keep an engine that states no SQL
+  // writing, and rows whose statement is unknown, from reaching the statement. The source stands on lines of its own,
+  // unindented, so a trailing line comment ends before the closing parenthesis and a multi-line literal keeps its text.
   const generateSQL = useCallback(
-    (writing: SqlWritingSpec) => {
+    (writing: SqlWritingSpec, source: string) => {
       if (!rowField) return "";
       // Every name here is arbitrary result data: a field is whatever the query
       // aliased it to, and a pivot key is a value the rows carried. Both are quoted
@@ -275,7 +294,7 @@ export function PivotTable({
         select.push(`${AGG_LABELS[aggFunction]}(${valExpr}) AS ${valueAlias}`);
       }
 
-      return `SELECT\n  ${select.join(",\n  ")}\nFROM your_table\nGROUP BY ${groupBy.join(", ")}\nORDER BY ${groupBy.join(", ")};`;
+      return `SELECT\n  ${select.join(",\n  ")}\nFROM (\n${source}\n) pivot_source\nGROUP BY ${groupBy.join(", ")}\nORDER BY ${groupBy.join(", ")};`;
     },
     [rowField, colField, effectiveValueField, aggFunction, pivotData],
   );
@@ -372,12 +391,17 @@ export function PivotTable({
           rowField &&
           offersGeneratedSql !== false &&
           sqlWriting !== null &&
+          sourceStatement !== undefined &&
           !(colField !== null && sensitiveColumns.has(colField)) && (
             <button
               onClick={() => {
-                const sql = generateSQL(sqlWriting === undefined ? NO_CONNECTION_SQL_WRITING : sqlWriting);
+                const sql = generateSQL(
+                  sqlWriting === undefined ? NO_CONNECTION_SQL_WRITING : sqlWriting,
+                  sourceStatement,
+                );
                 if (sql) onLoadQuery(sql);
               }}
+              title={GENERATE_SQL_TITLE}
               className="ml-auto flex items-center gap-1 px-2 py-1 rounded text-xs font-medium text-fg-muted hover:text-brand hover:bg-brand-tint/10 transition-colors"
             >
               <ArrowRight strokeWidth={1.5} className="w-3 h-3" /> Generate SQL

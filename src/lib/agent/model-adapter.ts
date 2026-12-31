@@ -13,7 +13,20 @@
  * fallbacks stay unread, is the registry's concern and is documented there.
  */
 
-import { AISDKError, APICallError, type CallWarning, LoadAPIKeyError } from "ai";
+import {
+  AISDKError,
+  APICallError,
+  type CallWarning,
+  LoadAPIKeyError,
+  type ModelMessage,
+  type TypeValidationError,
+} from "ai";
+import {
+  type EndpointRefusal,
+  readContextOverflow,
+  readEndpointStatement,
+  readKeyRefusal,
+} from "@/lib/llm/context-overflow";
 import {
   type LLMConfig,
   type LLMModelEffort,
@@ -21,11 +34,13 @@ import {
   LLMAuthError,
   LLM_MODEL_EFFORTS,
   LLMConfigError,
+  LLMContextLengthError,
   LLMError,
   LLMRateLimitError,
   LLMStreamError,
 } from "@/lib/llm/types";
 import { resolveConfig, validateConfig, validModelEffort } from "@/lib/llm/utils/config";
+import { modelFetch } from "@/lib/llm/utils/model-fetch";
 import {
   type AgentFetch,
   type AgentLanguageModel,
@@ -34,6 +49,7 @@ import {
   resolveAgentProviderAdapter,
 } from "./provider-registry";
 import type { AgentSampling } from "./models/profile";
+import { repeatsSentText } from "./sent-text";
 
 /** A model plus the resolved identity it was built from, for audit and logging. */
 export interface AgentModel {
@@ -45,15 +61,27 @@ export interface AgentModel {
    * Carried here so every call can send it without reading the environment outside `src/lib/llm`.
    */
   readonly effort?: LLMModelEffort;
+  /**
+   * The address the model is asked at; absent where the configuration resolves to none, as for Gemini's own. It tells
+   * two servers with one model name apart, and it may name an internal host, so it is never logged, recorded or
+   * answered. One log line is the exception: where the server redirects to another origin, `modelFetch` names both.
+   */
+  readonly apiUrl?: string;
 }
 
 export interface AgentModelOptions {
   /** Overrides handed to `resolveConfig`, the same shape `createLLMProvider` takes. */
   readonly config?: Partial<LLMConfig>;
   /**
+   * A configuration that is resolved already, taken as it is in place of `config`: no setting is read again. An override
+   * cannot say that a setting is absent, so a drive hands its configuration on here.
+   */
+  readonly resolved?: LLMConfig;
+  /**
    * The SDK providers document `fetch` as the interception point for tests and
    * proxies; injecting it keeps the suite off a global stub, which would leak
    * into every other test in the same process and has to be restored by hand.
+   * It is called once for each request, so a redirect calls it again.
    */
   readonly fetch?: AgentFetch;
 }
@@ -67,7 +95,7 @@ export interface AgentModelOptions {
  *         configured reasoning effort (`effort_refused`).
  */
 export async function createAgentModel(options: AgentModelOptions = {}): Promise<AgentModel> {
-  const config = resolveConfig(options.config);
+  const config = options.resolved ?? resolveConfig(options.config);
   validateConfig(config);
   const adapter = resolveAgentProviderAdapter(config.provider);
   const effort = validModelEffort(config);
@@ -77,8 +105,9 @@ export async function createAgentModel(options: AgentModelOptions = {}): Promise
     return {
       provider: config.provider,
       modelId: config.model,
-      model: await adapter.createModel(config, options.fetch),
+      model: await adapter.createModel(config, modelFetch(config, options.fetch)),
       ...(effort === undefined ? {} : { effort }),
+      ...(config.apiUrl === undefined ? {} : { apiUrl: config.apiUrl }),
     };
   } catch (error) {
     if (error instanceof LLMError) throw error;
@@ -111,9 +140,10 @@ export type AgentProviderOptions = Record<string, Record<string, string | boolea
  *
  * For the `openai` kind, which is OpenAI's Responses API:
  *
- *  - `store: false`, always: a run sends database schemas and rows, and OpenAI must not retain
- *    them. Stateless mode is also why each turn's reasoning comes back encrypted and is replayed
- *    with the next one; the SDK asks for that content itself once `store` is false.
+ *  - `store: false`, always: a run sends database schemas and rows, and OpenAI must keep no
+ *    response to read back; its abuse-monitoring logs still hold what is sent. Stateless mode is
+ *    also why each turn's reasoning comes back encrypted and is replayed with the next one; the
+ *    SDK asks for that content itself once `store` is false.
  *  - `reasoningSummary: null`, always: the SDK otherwise asks for a detailed summary whenever an
  *    effort is set. Nothing in a run reads it, and OpenAI may require organization verification
  *    before it serves one, which would turn a setting nobody asked for into a refused request.
@@ -250,7 +280,7 @@ type UnsupportedWarning = Extract<CallWarning, { type: "unsupported" }>;
 /**
  * Refuses a configured `LLM_MODEL_EFFORT` the model does not take, before anything is sent.
  *
- * Every caller of `createAgentModel` (the start gate in every mode, the classifier, a drive) is
+ * Every caller of `createAgentModel` (the start gate in every mode, a drive) is
  * refused here with the sentence a turn would raise, so no run starts on an effort it would only
  * learn of from OpenAI's 400 or from a turn spent at another effort.
  */
@@ -344,13 +374,49 @@ function withTransportCause(error: APICallError): string {
 }
 
 /**
+ * An SDK failure as the endpoint's refusal.
+ *
+ * The body is read and not only the message: the SDK keeps a refusal's sentence only where the body has the shape its
+ * schema expects, and never the fields beside it. Where the body is depends on how it arrived: `responseBody` for an
+ * answer, `data` for an error frame inside a stream, and `value` for a frame the schema refused, as LM Studio's is,
+ * whose `error` is a text. The SDK exports no one class that has them all, so each is read by name.
+ */
+function refusalOf(error: Error): EndpointRefusal {
+  const { statusCode, responseBody, data, value } = error as Partial<
+    Pick<APICallError, "statusCode" | "responseBody" | "data"> & Pick<TypeValidationError, "value">
+  >;
+  return { status: statusCode, message: error.message, body: responseBody ?? data ?? value };
+}
+
+/** The overflow an SDK failure states, or null. */
+function overflowOf(error: unknown, provider: LLMProviderType): LLMContextLengthError | null {
+  if (!(error instanceof Error)) return null;
+  const overflow = readContextOverflow(refusalOf(error));
+  return overflow === null ? null : new LLMContextLengthError(overflow.sentence, provider, overflow);
+}
+
+/**
  * Translate an SDK failure into this repository's error vocabulary, so the agent
  * run loop catches the same classes every other LLM caller does. Errors already
  * in that vocabulary pass through unchanged.
+ *
+ * @param sent - the messages of the failed request, where they hold what a person asked or what was read for them
  */
-export function mapAgentModelError(error: unknown, provider: LLMProviderType): LLMError {
+export function mapAgentModelError(
+  error: unknown,
+  provider: LLMProviderType,
+  sent: readonly ModelMessage[] = [],
+): LLMError {
   if (error instanceof LLMError) return error;
+  const mapped = classOfFailure(error, provider);
+  if (error instanceof Error) mapped.stated = readEndpointStatement(refusalOf(error));
+  if ([mapped.message, mapped.stated?.message ?? ""].some((said) => repeatsSentText(said, sent))) {
+    mapped.repeatsSent = true;
+  }
+  return mapped;
+}
 
+function classOfFailure(error: unknown, provider: LLMProviderType): LLMError {
   // Marker-based checks, not instanceof: they hold across duplicate copies of
   // the SDK in a dependency tree, which instanceof does not.
   if (LoadAPIKeyError.isInstance(error)) return new LLMConfigError(error.message, provider);
@@ -358,8 +424,15 @@ export function mapAgentModelError(error: unknown, provider: LLMProviderType): L
   if (APICallError.isInstance(error)) {
     if (error.statusCode === 401 || error.statusCode === 403) return new LLMAuthError(error.message, provider);
     if (error.statusCode === 429) return new LLMRateLimitError(error.message, provider);
-    return new LLMStreamError(withTransportCause(error), provider);
   }
+
+  // Google answers a wrong key with 400. Asked for every kind, because a proxy in front of Google is a `custom` one.
+  if (error instanceof Error && readKeyRefusal(refusalOf(error))) return new LLMAuthError(error.message, provider);
+
+  const overflow = overflowOf(error, provider);
+  if (overflow !== null) return overflow;
+
+  if (APICallError.isInstance(error)) return new LLMStreamError(withTransportCause(error), provider);
 
   return new LLMStreamError(error instanceof Error ? error.message : String(error), provider);
 }

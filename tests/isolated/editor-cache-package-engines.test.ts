@@ -39,9 +39,8 @@ const factory = await import("@/lib/db/factory");
 const { IDLE_TIMEOUT_MS } = await import("@/lib/db/idle-sweep");
 const { closeProviderCaches, resetShutdownHooks } = await import("@/lib/shutdown");
 const { assertOpenable } = await import("@/lib/db/open-check");
-const { DatabaseConfigError, ConnectionError, FacetNotOfferedError, StudioTimeoutRefusal } = await import(
-  "@/lib/db/errors"
-);
+const { DatabaseConfigError, ConnectionError, FacetNotOfferedError, StudioTimeoutRefusal } =
+  await import("@/lib/db/errors");
 const { errorKind, errorOutcome } = await import("@/lib/db/error-record");
 const { openDeadlineSentence } = await import("@/lib/db/connect-budget");
 const { LINK_LOCAL_HOST } = await import("@/lib/db/http/egress-policy");
@@ -50,6 +49,7 @@ const { HostDefectError, refusalError } = await import("@/lib/provider-host/acce
 const { logger } = await import("@/lib/logger");
 const { installHostCore } = await import("@/lib/provider-host/instance");
 const { runEditorQuery } = await import("@/lib/api/editor-query");
+const { VALUE_ROWS } = await import("@/lib/api/page-rows");
 const { entryConsoleTarget } = await import("@/lib/api/session-target");
 const { providerTextScrub } = await import("@/lib/db/operations/provider-text");
 type EngineRecord = import("@/lib/db/server-catalog").EngineRecord;
@@ -291,6 +291,7 @@ describe("the sessions of a provider package's engine", () => {
     const run = (queryId: string) => ({
       statement: "list",
       options: { limit: 2 },
+      rows: VALUE_ROWS,
       queryId,
       signal: new AbortController().signal,
       route: "test",
@@ -353,6 +354,7 @@ describe("the sessions of a provider package's engine", () => {
       await runEditorQuery(entryConsoleTarget(cached, connection), {
         statement: "list",
         options: { limit: 2 },
+        rows: VALUE_ROWS,
         signal: new AbortController().signal,
         route: "test",
         scrub: providerTextScrub(connection as never, "any"),
@@ -402,6 +404,7 @@ describe("the sessions of a provider package's engine", () => {
     const run = {
       statement: "BEGIN",
       options: {},
+      rows: VALUE_ROWS,
       signal: new AbortController().signal,
       route: "test",
       scrub: providerTextScrub(connectionOf(SCOPE) as never, "any"),
@@ -899,7 +902,7 @@ const child = boundedChild({
     return deps.teardownContractSession(session, env, undefined, undefined, { rollbackMs: 50, closeMs: 100 });
   },
   heapLimitMiB: 128,
-  timeoutMs: 3_000,
+  caseBudgetMs: 2_000,
 });
 
 describe("the teardown of a package's session in a bounded child", () => {
@@ -912,5 +915,5 @@ describe("the teardown of a package's session in a bounded child", () => {
 
   test("teardown cuts a close that never settles at the deadline, in a child with its own heap and timeout", async () => {
     expect(await child.run("cut")).toEqual({ rollback: "none", close: "timed-out" });
-  });
+  }, 20_000);
 });

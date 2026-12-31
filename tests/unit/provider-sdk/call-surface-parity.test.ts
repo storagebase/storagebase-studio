@@ -366,6 +366,10 @@ const CONNECTION_CENSUS = {
     member: "agentReadRoots",
     note: "only on a read-only session of an engine whose grant holds agent and MCP reads to them, as core checked their form",
   },
+  agentColumnValues: {
+    where: "host",
+    reason: "Whether the agent's model is sent column values is core's decision; no provider reads it.",
+  },
   mcp: {
     where: "host",
     reason: "Whether MCP clients may list the connection is core's listing decision; no provider reads it.",
@@ -405,6 +409,11 @@ const BUILD_CONTEXT_CENSUS = {
   readOnly: { where: "policy", member: "readOnly" },
   sendsStatements: { where: "policy", member: "sendsStatements" },
   allowExternalFileAccess: { where: "policy", member: "allowExternalFileAccess" },
+  confinedAdministrator: {
+    where: "host",
+    reason:
+      "The open check decides with it who may open a file under a denied posture; the package is handed the posture itself.",
+  },
   owner: {
     where: "host",
     reason: "The host keys each session by its owner, so two owners never share one; a provider never names the owner.",
@@ -469,8 +478,7 @@ const PREPARE_OPTIONS_CENSUS = {
 
 /** The console path's provider members today; `Pick` fails typecheck when one of them is renamed or removed. */
 type ConsoleMember =
-  | keyof Pick<DatabaseProvider, "query" | "prepareQuery" | "endOpenQueryTransaction">
-  | keyof QueryCancelProvider;
+  keyof Pick<DatabaseProvider, "query" | "prepareQuery" | "endOpenQueryTransaction"> | keyof QueryCancelProvider;
 
 const CONSOLE_MEMBER_CENSUS = {
   query: { where: "console-call", call: "execute" },
@@ -751,9 +759,9 @@ const ACTIVE_SESSIONS_OPTIONS_CENSUS = {
     note: "required in the request, since the host resolves the default",
   },
 } as const satisfies {
-  readonly [K in keyof Required<
-    NonNullable<Parameters<MonitoringProvider["getActiveSessions"]>[0]>
-  >]: MonitoringPlacement;
+  readonly [
+    K in keyof Required<NonNullable<Parameters<MonitoringProvider["getActiveSessions"]>[0]>>
+  ]: MonitoringPlacement;
 };
 
 /** The options of `getTableStats` and `getIndexStats`, each member placed. */
@@ -844,12 +852,7 @@ type Element<List> = List extends readonly (infer Item)[] ? Item : never;
 
 /** A placement of any census. */
 type Placement =
-  | InputPlacement
-  | ConsolePlacement
-  | ConnectionField
-  | TreePlacement
-  | MaintenancePlacement
-  | MonitoringPlacement;
+  InputPlacement | ConsolePlacement | ConnectionField | TreePlacement | MaintenancePlacement | MonitoringPlacement;
 
 /** Every placement of every census, by census name and key. */
 function placements(): [string, string, Placement][] {
@@ -1104,7 +1107,7 @@ describe("the call surface census", () => {
     const detail: ObjectDetail = {
       path: ["public", "orders"],
       columns: [{ name: "id", type: "integer", nullable: false, isPrimary: true }],
-      indexes: [{ name: "orders_pkey", columns: ["id"], unique: true }],
+      indexes: [{ name: "orders_pkey", columns: ["id"], unique: true, constraint: "primary-key" }],
       foreignKeys: [{ columnName: "id", referencedTable: "customers", referencedColumn: "id" }],
       exclusionConstraints: [{ name: "no_overlap", definition: "EXCLUDE USING gist (during WITH &&)" }],
     };
@@ -1174,14 +1177,7 @@ describe("the call surface census", () => {
     /** A built plan's members a package answers: Studio writes the identity (version, id, time, address, server). */
     type PackagePlan = Omit<Extract<ObjectEditBuild, { readonly built: true }>["plan"], StudioPlanMember>;
     type StudioPlanMember =
-      | "planVersion"
-      | "planId"
-      | "issuedAt"
-      | "connectionFingerprint"
-      | "type"
-      | "path"
-      | "kind"
-      | "partId";
+      "planVersion" | "planId" | "issuedAt" | "connectionFingerprint" | "type" | "path" | "kind" | "partId";
     const parity: [
       Mutual<EditStrategy, ObjectEditStrategy>,
       Mutual<EditSegment, ObjectEditSegment>,
@@ -1475,6 +1471,7 @@ describe("the call surface census", () => {
       databaseSize: "8 MB",
       tableCount: 12,
       indexCount: 4,
+      metrics: [{ id: "queue-depth", label: "Messages waiting", value: 12, unit: "count", status: "ok" }],
     };
     const performance: PerformanceMetrics = { cacheHitRatio: 99.5, cacheHitAdvice: "Increase shared_buffers" };
     const slowQueries: SlowQueryStats[] = [{ query: "select 1", calls: 3, totalTime: 30, avgTime: 10, rows: 3 }];

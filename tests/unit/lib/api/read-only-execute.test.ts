@@ -1,5 +1,5 @@
 /**
- * The read-only execute facade (src/lib/api/read-only-execute.ts): one agent or hand-over statement runs through the
+ * The read-only execute facade (src/lib/api/read-only-execute.ts): one agent statement runs through the
  * host core's execute on a provider package's read-only statement session the provider factory opened through its
  * package, under a deadline of the statement timeout from its own start and the caller's signal, and keeps today's
  * answers: the review gate and the budget check first, the row and byte refusals in the providers' sentences, the time
@@ -52,7 +52,7 @@ import { byteBudgetSentence, measureRowBytes, rowBudgetSentence } from "@/lib/db
 import { READ_ALLOWANCE_PREFIX, RunReadAllowance } from "@/lib/db/read-allowance";
 import type { ReadOnlyStatementBudget } from "@/lib/db/types";
 import { logger } from "@/lib/logger";
-import { rowsWithNonFiniteWords } from "@/lib/non-finite";
+import { rowsWithNonFiniteWords } from "@/lib/api/non-finite-rows";
 import { createHostCore, type HostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, HostCoreBootOrderError, hostCore, installHostCore } from "@/lib/provider-host/instance";
 import type { QueryResult } from "@/lib/types";
@@ -422,7 +422,7 @@ const answerOf = (columns: readonly Column[], rows: unknown[][], over: Record<st
     ...over,
   });
 
-describe("a provider package's read-only statement session", () => {
+describe("control 3.42, 3.43: a provider package's read-only statement session", () => {
   test("the read-only execute runs a statement on a provider package's read-only statement session through one host core execute call, held to the budget it sends", async () => {
     const columns = [{ name: "key" }, { name: "value", type: "text" }];
     const { entry, seen, target } = await packageSession(PKG, () =>

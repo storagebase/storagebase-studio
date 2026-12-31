@@ -22,7 +22,7 @@ if (!nodeBetterSqliteTestable) {
 }
 
 describe.skipIf(!nodeBetterSqliteTestable)(
-  "credential encryption at rest against a real STORAGE_PROVIDER=sqlite file (posture control 3.1)",
+  "control 3.1: credential encryption at rest against a real STORAGE_PROVIDER=sqlite file",
   () => {
     let tmpDir: string;
     let bundleDir: string;
@@ -65,13 +65,13 @@ describe.skipIf(!nodeBetterSqliteTestable)(
           "--outfile",
           bundlePath,
         ],
-        { timeout: 60_000 },
+        { timeout: 30_000 },
       );
       if (build.status !== 0) {
         throw new Error(`bun build ${howItFailed(build)}: ${build.stderr?.toString()}`);
       }
 
-      const run = spawnSync("node", [bundlePath, dbPath, resolve(import.meta.dir, "../../..")], { timeout: 60_000 });
+      const run = spawnSync("node", [bundlePath, dbPath, resolve(import.meta.dir, "../../..")], { timeout: 30_000 });
       if (run.status !== 0) {
         throw new Error(`node harness ${howItFailed(run)}: ${run.stderr?.toString() || run.stdout?.toString()}`);
       }
@@ -98,6 +98,6 @@ describe.skipIf(!nodeBetterSqliteTestable)(
       expect(report.singleEnginePlaintextInFile).toBe(false);
       expect(report.singleEngineKeyPairSealed).toBe(true);
       expect(report.singleEngineReadsBackAsWritten).toBe(true);
-    });
+    }, 60_000);
   },
 );

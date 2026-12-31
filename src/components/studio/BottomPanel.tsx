@@ -7,11 +7,15 @@ import type { DatabaseConnection, QueryResult } from "@/lib/types";
 import type { ProviderCapabilities } from "@/lib/db/types";
 import type { DetailedObject } from "@/lib/db/detailed-object";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
-import { detectSensitiveColumnsFromConfig, type MaskingConfig } from "@/lib/data-masking";
+import type { MigrationControl } from "@/lib/schema-diff/apply-migration";
+import type { MaskingConfig } from "@/lib/data-masking";
+import { splitMaskedColumns } from "@/lib/db/masking-exemption";
 import type { AgentArtifactHydration } from "@/components/agent/hydration";
-import { type CellChange, ResultsGridView, type ResultsGridViewProps } from "@/components/results-grid/ResultsGridView";
+import { AskAgentButton } from "@/components/ask-agent-button";
+import type { SchemaDiffSource } from "@/components/SchemaDiff";
+import { type CellChange, ResultsGridView } from "@/components/results-grid/ResultsGridView";
 import { QueryHistory } from "@/components/QueryHistory";
-import { SavedQueries } from "@/components/SavedQueries";
+import { SavedQueries, type SavedQueriesSource } from "@/components/SavedQueries";
 import { ChunkBoundary, ViewLoading } from "@/components/LazyView";
 import { lazyRetry } from "@/lib/lazy";
 import { describeExportScope } from "@/lib/export/scope";
@@ -52,6 +56,8 @@ import { type ClientCatalog, servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { NO_CONNECTION_SQL_GRAMMAR } from "@/lib/db/sql-grammar/no-connection";
 import { sqlTextOf } from "@/lib/db/sql-grammar";
+import { pivotSourceStatement } from "@/lib/sql/pivot-source";
+import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import { sqlWritingOf } from "@/lib/db/sql-writing";
 
 /**
@@ -79,6 +85,9 @@ export const RESULT_FORMATS: readonly ResultFormatEntry[] = [
   { format: "sql-ddl", label: "DDL (CREATE TABLE)" },
 ];
 
+/** On a failed query and on a script that stopped (#3892). */
+const FIX_WITH_AGENT = "Fix with agent";
+
 /**
  * The two formats that write a SQL table, offered only where the active engine's dialect row, as its catalog entry
  * states it, says they apply (`offersSqlExport`, backlog U69).
@@ -86,16 +95,7 @@ export const RESULT_FORMATS: readonly ResultFormatEntry[] = [
 const SQL_TABLE_FORMATS: ReadonlySet<ResultExportFormat> = new Set<ResultExportFormat>(["sql-insert", "sql-ddl"]);
 
 export type BottomPanelMode =
-  | "results"
-  | "graph"
-  | "explain"
-  | "history"
-  | "saved"
-  | "charts"
-  | "pivot"
-  | "docs"
-  | "schemadiff"
-  | "dashboard";
+  "results" | "graph" | "explain" | "history" | "saved" | "charts" | "pivot" | "docs" | "schemadiff" | "dashboard";
 
 /*
   The panel's heavy views, split out of the first load.
@@ -103,7 +103,7 @@ export type BottomPanelMode =
   Each one is already gated on `mode`, so only one of them can be on screen and most
   sessions never open the others — but a static import puts every one of them, and the
   libraries they pull in, into the bundle that has to arrive before the editor can be
-  typed in. `DataCharts` alone brings recharts; `VisualExplain` and `SchemaDiff` bring
+  typed in. `DataCharts` alone brings recharts; `VisualExplainView` and `SchemaDiff` bring
   their own trees.
 
   `React.lazy` rather than `next/dynamic`: this file is reached from BOTH shells, and
@@ -125,14 +125,17 @@ const PivotTable = React.lazy(
 const DatabaseDocs = React.lazy(
   lazyRetry(() => import("@/components/DatabaseDocs").then((m) => ({ default: m.DatabaseDocs }))),
 );
-const VisualExplain = React.lazy(
-  lazyRetry(() => import("@/components/VisualExplain").then((m) => ({ default: m.VisualExplain }))),
+const VisualExplainView = React.lazy(
+  lazyRetry(() => import("@/components/VisualExplain").then((m) => ({ default: m.VisualExplainView }))),
 );
 const DataCharts = React.lazy(
   lazyRetry(() => import("@/components/DataCharts").then((m) => ({ default: m.DataCharts }))),
 );
 const SchemaDiff = React.lazy(
   lazyRetry(() => import("@/components/SchemaDiff").then((m) => ({ default: m.SchemaDiff }))),
+);
+const SchemaDiffPanel = React.lazy(
+  lazyRetry(() => import("@/components/SchemaDiff").then((m) => ({ default: m.SchemaDiffPanel }))),
 );
 // The canvas library itself is a further dynamic import inside the view, so this
 // chunk is the view's own code and the library arrives only once the tab is opened.
@@ -147,12 +150,26 @@ const GraphView = React.lazy(
  *
  * @throws `servedEngine`'s refusal, for a connection whose type the catalog does not serve.
  */
-function resultGrammarOf(
-  catalog: ClientCatalog,
-  connection: DatabaseConnection | null,
-): ResultsGridViewProps["resultGrammar"] {
+function resultGrammarOf(catalog: ClientCatalog, connection: DatabaseConnection | null): SqlGrammar | null {
   if (connection === null) return NO_CONNECTION_SQL_GRAMMAR.grammar;
   return sqlTextOf(servedEngine(catalog, connection.type))?.grammar ?? null;
+}
+
+/**
+ * The statement the pivot's Generate SQL reads FROM as a derived table (#3748): the tab's `resultQuery`, read under the
+ * grammar the grid reads it under, where it is one SELECT or WITH statement (`pivotSourceStatement`); none where the
+ * statement is not known or the engine serves no SQL text, and the pivot then offers no Generate SQL.
+ *
+ * @throws `servedEngine`'s refusal, for a connection whose type the catalog does not serve.
+ */
+function pivotSourceOf(
+  catalog: ClientCatalog,
+  connection: DatabaseConnection | null,
+  resultQuery: string | undefined,
+): string | undefined {
+  const grammar = resultGrammarOf(catalog, connection);
+  if (resultQuery === undefined || grammar === null) return undefined;
+  return pivotSourceStatement(resultQuery, grammar) ?? undefined;
 }
 
 // The saved-chart dashboard. Its module is split at the import above, along with the
@@ -239,8 +256,30 @@ interface BottomPanelProps {
   runError: string | undefined;
   schema: readonly DetailedObject[];
   schemaContext: string;
+  /** Why the read behind `schema` failed, or null: the Docs tab says so in place of an empty reference. */
+  schemaError?: string | null;
   activeConnection: DatabaseConnection | null;
+  /** The active database of a server-level connection (#1530), which the standalone schema diff reads. */
+  activeCatalog?: string;
   metadata: ProviderMetadata | null;
+  /**
+   * True for a shell that has no way to ask a plan, so the Explain tab is not drawn whatever the connection answers:
+   * the embedded workspace, whose host's `onQueryExecute` carries no plan request. Absent in the standalone shell.
+   */
+  withholdsExplain?: boolean;
+  /**
+   * True for a shell whose host turned charts off, so neither the Charts tab nor the Dashboard tab, which draws only the
+   * charts saved from it, is drawn: the embedded workspace under `features.charts: false`. Absent in the standalone shell.
+   */
+  withholdsCharts?: boolean;
+  /**
+   * Whether the Docs tab offers AI Describe: true in the standalone shell, whose server serves
+   * `/api/ai/describe-schema`, and in the embedded one only where its host gave a description to ask for through
+   * `onDescribeSchema` (#3739, #3750). Required, so each shell decides it.
+   */
+  offersAiDescribe: boolean;
+  /** Who AI Describe asks in place of Studio's own route: the embedded shell's host. Absent in the standalone shell. */
+  onDescribeSchema?: React.ComponentProps<typeof DatabaseDocs>["onDescribeSchema"];
   historyKey: number;
   savedKey: number;
   // Masking
@@ -250,6 +289,8 @@ interface BottomPanelProps {
   maskingConfig: MaskingConfig;
   // Editing
   editingEnabled: boolean;
+  /** Why none of the tab's rows can be edited (`useInlineEditing`); absent in the embedded shell, which edits none. */
+  rowsEditRefusal?: string;
   pendingChanges: CellChange[];
   onCellChange: (change: CellChange) => void;
   onApplyChanges: () => void;
@@ -289,8 +330,28 @@ interface BottomPanelProps {
    * included — is unchanged, and null whenever nothing is hydrated.
    */
   agentArtifact?: AgentArtifactHydration | null;
+  /**
+   * The ways from here to the agent (#3892): the query that failed, the plan on screen and the rows on screen. Each entry
+   * is drawn only where its handler is handed, and never over rows or a plan that the agent itself read.
+   */
+  onFixWithAgent?: () => void;
+  onMakeFaster?: () => void;
+  onAskAboutResult?: () => void;
   onDismissAgentArtifact?: () => void;
   onOpenMigrationInEditor?: (sql: string) => void;
+  /**
+   * Where the schema diff reads objects, finds connections to compare and has a migration written. Absent, it goes
+   * through Studio's own routes, which only standalone Studio serves; the embedded workspace passes its host's.
+   */
+  schemaDiffSource?: SchemaDiffSource;
+  /**
+   * Where the Saved tab lists saved queries. Absent, the browser's store, which standalone Studio saves to; the embedded
+   * workspace passes its host's where the host passes a save prop. A change of its kind (none, saves only, lists) while
+   * the tab is open mounts the tab afresh, so it never keeps the earlier kind's list or read state.
+   */
+  savedQueriesSource?: SavedQueriesSource;
+  /** What the Diff tab applies a migration through, in standalone Studio alone. */
+  migration?: MigrationControl;
 }
 
 export const BottomPanel = React.memo(function BottomPanel({
@@ -303,8 +364,14 @@ export const BottomPanel = React.memo(function BottomPanel({
   runError,
   schema,
   schemaContext,
+  schemaError,
   activeConnection,
+  activeCatalog,
   metadata,
+  withholdsExplain = false,
+  withholdsCharts = false,
+  offersAiDescribe,
+  onDescribeSchema,
   historyKey,
   savedKey,
   maskingEnabled,
@@ -312,6 +379,7 @@ export const BottomPanel = React.memo(function BottomPanel({
   userRole,
   maskingConfig,
   editingEnabled,
+  rowsEditRefusal,
   pendingChanges,
   onCellChange,
   onApplyChanges,
@@ -322,8 +390,14 @@ export const BottomPanel = React.memo(function BottomPanel({
   onExportResults,
   onCopyResults,
   agentArtifact = null,
+  onFixWithAgent,
+  onMakeFaster,
+  onAskAboutResult,
   onDismissAgentArtifact,
   onOpenMigrationInEditor,
+  schemaDiffSource,
+  savedQueriesSource,
+  migration,
 }: BottomPanelProps) {
   const engineCatalog = useEngineCatalog();
   // The active engine's dialect row, as its catalog entry states it: whether the export menus offer the SQL formats.
@@ -340,7 +414,9 @@ export const BottomPanel = React.memo(function BottomPanel({
     back, rather than leaving the panel on a tab the strip no longer shows.
   */
   const offersGraph = useMemo(() => hasGraphValues(result?.rows ?? [], result?.fields ?? []), [result]);
-  const mode = requestedMode === "graph" && !offersGraph ? "results" : requestedMode;
+  // A shell can withhold the two chart tabs while one of them is the open mode; it is read as Results then, too.
+  const chartModeWithheld = withholdsCharts && (requestedMode === "charts" || requestedMode === "dashboard");
+  const mode = (requestedMode === "graph" && !offersGraph) || chartModeWithheld ? "results" : requestedMode;
 
   /*
     An agent artifact is shown in ONE surface — the one the RUN's own record names,
@@ -374,6 +450,13 @@ export const BottomPanel = React.memo(function BottomPanel({
       (mode === "charts" && hydratedChart !== null));
   const displayedResult = hydratedResult ?? result;
   /**
+   * The columns the masking rules leave alone, per surface: a run's rows by the grant of the engine the run read, the
+   * tab's own by the open connection's.
+   */
+  const tabExemption = metadata?.capabilities.maskingExemptColumns;
+  const gridExemption = hydratedResult === null ? tabExemption : agentArtifact?.maskingExemptColumns;
+  const chartExemption = hydratedChart === null ? tabExemption : agentArtifact?.maskingExemptColumns;
+  /**
    * What an export must be attributed to: the artifact when the run's rows are the
    * ones on screen, null when they are the tab's own. Only the results surface has an
    * export, so this is the grid's artifact and no other's.
@@ -396,13 +479,13 @@ export const BottomPanel = React.memo(function BottomPanel({
   // the shortfall the menu states. Derived here so both read the same numbers.
   const exportScope = describeExportScope(displayedResult ?? { rows: [] }, gridPageOffer !== undefined);
   /**
-   * The columns an export writes masked: the same detection the file builder applies, so the
+   * The columns an export writes masked: the same split the file builder applies, exemption included, so the
    * menu says exactly what the file will hold (#1433). Empty when masking is off or no column
    * of this result matches a pattern, and then nothing is claimed.
    */
   const maskedColumns =
     maskingEnabled && displayedResult
-      ? [...detectSensitiveColumnsFromConfig(displayedResult.fields, maskingConfig).keys()]
+      ? [...splitMaskedColumns(displayedResult.fields, maskingConfig, gridExemption).masked.keys()]
       : [];
   // One list for both menus, filtered once, so the file items and the clipboard items cannot disagree (#701).
   // SQL INSERT is withheld while a column is masked: its mask text would be written as the
@@ -489,22 +572,26 @@ export const BottomPanel = React.memo(function BottomPanel({
     },
   ];
 
-  const explainTabs = metadata?.capabilities.explainFormat ? tabs : tabs.filter((tab) => tab.key !== "explain");
+  const explainTabs =
+    metadata?.capabilities.explainFormat && !withholdsExplain ? tabs : tabs.filter((tab) => tab.key !== "explain");
   // The Graph tab is offered only for a result that holds a graph value (U72); every other tab is unaffected.
-  const visibleTabs = offersGraph ? explainTabs : explainTabs.filter((tab) => tab.key !== "graph");
+  const graphTabs = offersGraph ? explainTabs : explainTabs.filter((tab) => tab.key !== "graph");
+  const visibleTabs = withholdsCharts
+    ? graphTabs.filter((tab) => tab.key !== "charts" && tab.key !== "dashboard")
+    : graphTabs;
 
   return (
     /*
       A container, not the viewport: everything in this header is sized against the
       PANEL's width, and the panel loses width to things the viewport knows nothing
-      about — the agent rail opening, the sidebar staying open, a narrowed window.
+      about: the agent panel opening, the sidebar staying open, a narrowed window.
     */
     <div className="h-full flex flex-col bg-sunken @container/panel">
       <div className="h-9 bg-surface border-b border-hairline flex items-center justify-between gap-2 px-2">
         {/*
           The tab strip is the part that yields. It scrolls (without a visible bar in
           a 36px-tall row) rather than pushing the export group out of the header:
-          nine mode tabs plus a rail plus a sidebar is enough to clip the right-hand
+          nine mode tabs plus a panel plus a sidebar is enough to clip the right-hand
           side entirely, and what got clipped was the only way to save a result.
         */}
         <div className="flex items-center h-full gap-1 min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -610,7 +697,7 @@ export const BottomPanel = React.memo(function BottomPanel({
       </div>
 
       {/*
-        Provenance, stated where the rows are read rather than only in the rail: these
+        Provenance, stated where the rows are read rather than only in the panel: these
         rows were produced by a run, not by the statement in the editor above them.
       */}
       {hydratedHere && agentArtifact !== null && (
@@ -618,13 +705,19 @@ export const BottomPanel = React.memo(function BottomPanel({
           data-testid="agent-provenance"
           className="flex items-center justify-between gap-2 px-3 py-1 border-b border-hue-blue-tint/20 bg-hue-blue-tint/5"
         >
-          <span className="text-xs text-hue-blue-alt/90">
-            Stored by agent run <span className="font-mono text-[0.625rem]">{agentArtifact.runId}</span> via{" "}
-            <span className="font-mono text-[0.625rem]">{agentArtifact.operationId}</span>{" "}
-            {/* The audit correlation id: what joins these rows to the audit line for
-                the statement that produced them. */}
-            <span className="font-mono text-[0.625rem] text-fg-muted">{agentArtifact.correlationId}</span> — read-only
-          </span>
+          {agentArtifact.provenance === undefined ? (
+            <span className="text-xs text-hue-blue-alt/90">
+              Stored by agent run <span className="font-mono text-[0.625rem]">{agentArtifact.runId}</span> via{" "}
+              <span className="font-mono text-[0.625rem]">{agentArtifact.operationId}</span>{" "}
+              {/* The audit correlation id: what joins these rows to the audit line for
+                  the statement that produced them. */}
+              <span className="font-mono text-[0.625rem] text-fg-muted">{agentArtifact.correlationId}</span>, read-only
+            </span>
+          ) : (
+            <span className="min-w-0 truncate text-xs text-hue-blue-alt/90" title={agentArtifact.provenance}>
+              {agentArtifact.provenance}
+            </span>
+          )}
           <button
             type="button"
             data-testid="agent-provenance-dismiss"
@@ -655,7 +748,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                 maskingEnabled={maskingEnabled}
                 userRole={userRole}
                 maskingConfig={maskingConfig}
-                maskingExemptColumns={metadata?.capabilities.maskingExemptColumns}
+                maskingExemptColumns={tabExemption}
                 onLoadQuery={(q) => {
                   onLoadQuery(q);
                   onSetMode("results");
@@ -666,6 +759,8 @@ export const BottomPanel = React.memo(function BottomPanel({
                     ? undefined
                     : sqlWritingOf(servedEngine(engineCatalog, activeConnection.type))
                 }
+                // The statement the rows came from, which Generate SQL reads FROM (#3748).
+                sourceStatement={pivotSourceOf(engineCatalog, activeConnection, resultQuery)}
                 // Only where the engine says it reads SQL: on a JSON engine the generated statement
                 // replaces the reader's own request with something that cannot run.
                 offersGeneratedSql={
@@ -676,10 +771,16 @@ export const BottomPanel = React.memo(function BottomPanel({
               />
             ) : mode === "docs" ? (
               <DatabaseDocs
+                // A description, drawn or still awaited, belongs to the connection it was asked for.
+                key={activeConnection?.id}
                 schema={schema}
                 schemaContext={schemaContext}
                 databaseType={activeConnection?.type}
                 capabilities={metadata?.capabilities}
+                labels={metadata?.labels}
+                offersAiDescribe={offersAiDescribe}
+                onDescribeSchema={onDescribeSchema}
+                schemaError={schemaError}
               />
             ) : mode === "history" ? (
               <QueryHistory
@@ -692,7 +793,11 @@ export const BottomPanel = React.memo(function BottomPanel({
               />
             ) : mode === "saved" ? (
               <SavedQueries
+                key={
+                  savedQueriesSource === undefined ? "store" : savedQueriesSource.load === undefined ? "saves" : "lists"
+                }
                 refreshTrigger={savedKey}
+                source={savedQueriesSource}
                 connectionType={activeConnection?.type}
                 onSelectQuery={(q) => {
                   onLoadQuery(q);
@@ -706,7 +811,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                 maskingEnabled={maskingEnabled}
                 userRole={userRole}
                 maskingConfig={maskingConfig}
-                maskingExemptColumns={metadata?.capabilities.maskingExemptColumns}
+                maskingExemptColumns={chartExemption}
               />
             ) : mode === "graph" && result ? (
               <GraphView
@@ -716,17 +821,32 @@ export const BottomPanel = React.memo(function BottomPanel({
                 maskingConfig={maskingConfig}
               />
             ) : mode === "schemadiff" ? (
-              <SchemaDiff schema={schema} connection={activeConnection} onOpenInEditor={onOpenMigrationInEditor} />
+              schemaDiffSource === undefined ? (
+                <SchemaDiff
+                  schema={schema}
+                  connection={activeConnection}
+                  activeCatalog={activeCatalog}
+                  onOpenInEditor={onOpenMigrationInEditor}
+                  migration={migration}
+                />
+              ) : (
+                <SchemaDiffPanel
+                  schema={schema}
+                  connection={activeConnection}
+                  onOpenInEditor={onOpenMigrationInEditor}
+                  source={schemaDiffSource}
+                />
+              )
             ) : mode === "dashboard" ? (
               <ChartDashboard
                 result={result}
                 maskingEnabled={maskingEnabled}
                 userRole={userRole}
                 maskingConfig={maskingConfig}
-                maskingExemptColumns={metadata?.capabilities.maskingExemptColumns}
+                maskingExemptColumns={tabExemption}
               />
             ) : mode === "explain" ? (
-              <VisualExplain
+              <VisualExplainView
                 plan={hydratedPlan ?? explainInput}
                 /*
               A run's plan travels without the editor's statement. The AI analysis in
@@ -742,6 +862,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                   onLoadQuery(q);
                   onSetMode("results");
                 }}
+                onMakeFaster={hydratedPlan === null ? onMakeFaster : undefined}
               />
             ) : displayedResult ? (
               <div className="h-full flex flex-col">
@@ -766,6 +887,9 @@ export const BottomPanel = React.memo(function BottomPanel({
                     >
                       {runError}
                     </p>
+                    {onFixWithAgent && (
+                      <AskAgentButton label={FIX_WITH_AGENT} onPress={onFixWithAgent} className="mt-1 -ml-3" />
+                    )}
                   </div>
                 )}
                 {(runError === undefined || hydratedHere || displayedResult.rows.length > 0) && (
@@ -779,15 +903,19 @@ export const BottomPanel = React.memo(function BottomPanel({
                       // for a hydrated result for the same reason `onLoadMore` is: those rows
                       // are an agent run's, and the tab's own statement did not produce them.
                       resultQuery={hydratedHere ? undefined : resultQuery}
+                      // What is attached is the query of these rows, so rows without a known one are not asked about.
+                      onAskAgent={hydratedHere || resultQuery === undefined ? undefined : onAskAboutResult}
                       resultGrammar={resultGrammarOf(engineCatalog, activeConnection)}
                       maskingEnabled={maskingEnabled}
                       onToggleMasking={onToggleMasking}
                       userRole={userRole}
                       maskingConfig={maskingConfig}
                       editingEnabled={hydratedHere ? false : editingEnabled}
+                      rowsEditRefusal={rowsEditRefusal}
                       inlineEditRefusedColumns={metadata?.capabilities.inlineEditRefusedColumns}
-                      maskingExemptColumns={metadata?.capabilities.maskingExemptColumns}
-                      pendingChanges={pendingChanges}
+                      maskingExemptColumns={gridExemption}
+                      // The tab's edits are not edits of a run's rows, not even where the two rows are equal.
+                      pendingChanges={hydratedHere ? undefined : pendingChanges}
                       onCellChange={onCellChange}
                       onApplyChanges={onApplyChanges}
                       onDiscardChanges={onDiscardChanges}
@@ -800,8 +928,8 @@ export const BottomPanel = React.memo(function BottomPanel({
                 The tab's last run failed, and its failure stands where its rows would.
                 After the grid, so a hydrated result keeps its precedence, and before the
                 empty state, which would read as "nothing ran". Rendered here rather than
-                left to the toast: the embedded shell mounts no Toaster, so in that product
-                this block is the only failure signal there is.
+                left to the toast: the embedded shell shows a toast only when its host mounts
+                a sonner Toaster, so in a host without one this block is the only failure signal.
               */
               <div
                 role="alert"
@@ -830,6 +958,7 @@ export const BottomPanel = React.memo(function BottomPanel({
                 >
                   {runError}
                 </p>
+                {onFixWithAgent && <AskAgentButton label={FIX_WITH_AGENT} onPress={onFixWithAgent} className="mt-3" />}
               </div>
             ) : (
               <div className="h-full flex flex-col items-center justify-center opacity-20 bg-surface">

@@ -5,7 +5,7 @@
  *
  * Server only: it reads the installed server catalog (`servedLanguageData` in
  * src/lib/db/operations/served-language-data.ts), composing once per installed catalog. Its readers are the declared
- * goal rules (`./declared-verifiers.ts`), the run loop's account of what a run already did (`describePriorProgress`
+ * goal rules (`./declared-verifiers.ts`), the run loop's account of what a run already did (`progressLines`
  * in src/lib/agent/investigation.ts, through the shared entry `./server.ts`) and the notice it answers a held report
  * with (`declaredShortfallNotice`, the same way), the run store's read of a flat evidence line
  * (`readFlatDeclaredEvidence`, read by src/lib/agent/run-store.ts the same way), and the run loop's tool of each reading
@@ -32,7 +32,7 @@ import { servedLanguageData } from "@/lib/db/operations/served-language-data";
 import type { AgentDeclaredLanguageId } from "../agent-manifest";
 import type { AgentDeclaredShortfall, AgentDeclaredVerifierId } from "../goal-verifier";
 import type { AgentDeclaredCardChange, AgentDeclaredEvidenceKind, AgentRunEvent } from "../types";
-import { nameForPrompt } from "../untrusted-content";
+import { nameForPrompt } from "@/lib/ai/untrusted-content";
 import type { DeclaredAgentLanguage } from "./declared-client";
 import { fillAgentText } from "./declared-words";
 import { composeDeclaredLanguages } from "./declared-registry";
@@ -147,22 +147,27 @@ function inputValues(
  * event in its `priorProgress`, filled with the input values; and a spelling `language` no longer states in Studio's
  * own sentence naming it, as a plain name or quoted (`nameForPrompt`), and its artifact where one is stored.
  *
+ * @param name What the model calls the artifact (`resultNameOf`).
  * @throws {Error} The errors of `servedDeclaredReadings`.
  */
-export function declaredPriorProgress(language: string | undefined, event: DeclaredEvidenceEvent): string {
+export function declaredPriorProgress(
+  language: string | undefined,
+  event: DeclaredEvidenceEvent,
+  name = event.artifact?.correlationId,
+): string {
   for (const declared of servedDeclaredReadings()) {
     if (declared.language !== language) continue;
     const values = inputValues(declared.reading, event.values);
     if (event.artifact !== undefined && declared.evidence === event.event) {
       return fillAgentText(declared.reading.evidence.priorProgress, {
         ...values,
-        artifact: event.artifact.correlationId,
+        artifact: name ?? event.artifact.correlationId,
       });
     }
     const refused = event.artifact === undefined ? declared.refusalEvents.get(event.event) : undefined;
     if (refused !== undefined) return fillAgentText(refused.priorProgress, values);
   }
-  const artifact = event.artifact === undefined ? "" : `, artifact ${event.artifact.correlationId}`;
+  const artifact = event.artifact === undefined ? "" : `, artifact ${name}`;
   return `A reading this run took is recorded as ${nameForPrompt(event.event)}${artifact}, and its provider package no longer declares it; it is recorded, so do not take it again.`;
 }
 

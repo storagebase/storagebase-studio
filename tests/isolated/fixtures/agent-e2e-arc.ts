@@ -34,11 +34,12 @@ import { createTargetScope } from "@/lib/db/operations/policy";
 import type { EngineConnection, EngineRecord } from "@/lib/db/server-catalog";
 import type { QueryResult } from "@/lib/types";
 import { chatToolCallStream, type FetchDouble } from "./agent-transport";
+import { listedCapture } from "../../helpers/captured-inventory";
 import { ledgerFolder, localWorldAt } from "../../helpers/local-world";
 
 // An admin, because an engine that opens a host file opens it only for a trusted requester (#1523), and an arc on such
 // an engine opens on an inline connection; the other arcs read no file-access posture, so the role changes nothing there.
-export const ACTOR: AgentRunActor = { sessionId: "sess_e2e", role: "admin" };
+const ACTOR: AgentRunActor = { sessionId: "sess_e2e", role: "admin" };
 
 const OBJECTIVE = "Which order statuses dominate the orders table?";
 
@@ -53,7 +54,10 @@ interface Turn {
 }
 
 /** A model whose every turn is a function of what it was actually sent. */
-function scriptedModel(...turns: readonly ((turn: Turn) => Response)[]): { fetch: FetchDouble; turns: Turn[] } {
+function scriptedModel(...turns: readonly ((turn: Turn) => Response | Promise<Response>)[]): {
+  fetch: FetchDouble;
+  turns: Turn[];
+} {
   const seen: Turn[] = [];
   const fetchImpl: FetchDouble = async (_input, init) => {
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
@@ -88,14 +92,13 @@ const callsTool = (name: string, input: unknown, callId: string) => (): Response
   chatToolCallStream(name, JSON.stringify(input), callId);
 
 /**
- * The correlation id of the LAST read whose result is in the transcript: the one the
- * model just received, which is the artifact a report about it has to cite. Taken from
- * the transcript the way a model would have to take it: `executeAuditedOperation` mints
- * a plain UUID and it reaches the model inside the fenced result's header.
+ * The name of the LAST read whose result is in the transcript: the one the model just
+ * received, which is the artifact a report about it has to cite. Taken from the
+ * transcript the way a model would have to take it: `r2`, in the sentence that hands it over.
  */
-function lastCorrelationIdIn(transcript: string): string {
-  const matches = transcript.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g);
-  if (!matches?.length) throw new Error(`no artifact reference in the transcript: ${transcript.slice(0, 400)}`);
+function lastResultIn(transcript: string): string {
+  const matches = [...transcript.matchAll(/(?:artifact |\\n)(r[1-9]\d*)[.:]/g)].map((match) => match[1]!);
+  if (matches.length === 0) throw new Error(`no artifact reference in the transcript: ${transcript.slice(0, 400)}`);
   return matches[matches.length - 1]!;
 }
 
@@ -125,15 +128,11 @@ interface Arc {
   readonly events: readonly AgentRunEvent[];
   readonly transcripts: readonly string[];
   /** The id the model cited, read out of the transcript as a model would have to. */
-  readonly citedCorrelationId: string;
-  /**
-   * What the run's artifact store HELD for that id at the moment the report was
-   * composed, the only point from which "stored artifacts" is observable, since
-   * finishing a run releases them (`releaseExecutionRun`).
-   */
+  readonly citedResult: string;
+  /** What the run's artifact store HELD under that name's correlation id when the report was composed. */
   readonly storedAtReport: QueryResult | null;
-  /** Whether the store still holds it once the run has ended. It must not. */
-  readonly stillStoredAfterRun: boolean;
+  /** What it holds once the run has ended: the same rows, for up to an hour (`releaseExecutionRun`). */
+  readonly storedAfterRun: QueryResult | null;
 }
 
 /** A provider package engine's sessions for the actor's role, each opened through the engine's record. */
@@ -184,20 +183,22 @@ export async function driveArc(fixture: Fixture): Promise<Arc> {
     objective: OBJECTIVE,
   });
 
-  // The report turn is also the only vantage point from which the run's artifact
-  // store can be read WHILE the run is live: `finish` releases a run's artifacts with
-  // its budget, so a check after `runInvestigation` returns can only ever see the
-  // release. Reading it here is what makes "stored artifacts" an observation rather
-  // than an inference from the reference the ledger kept.
-  let citedCorrelationId = "";
+  // The report turn is the one point from which the run's artifact store can be read WHILE the run is live. Reading it
+  // here is what makes "stored artifacts" an observation rather than an inference from the reference the ledger kept.
+  let citedResult = "";
   let storedAtReport: QueryResult | null = null;
-  const composesReport = (turn: Turn): Response => {
-    citedCorrelationId = lastCorrelationIdIn(turn.transcript);
-    storedAtReport = artifacts.get(citedCorrelationId, Date.now())?.value ?? null;
+  const storedRows = async (name: string): Promise<QueryResult | null> => {
+    const events = (await store.read(run.runId))?.record.events ?? [];
+    const step = events.find((event) => event.kind === "tool-completed" && event.resultId === name);
+    return step === undefined ? null : (artifacts.get(referenceOf(step), Date.now())?.value ?? null);
+  };
+  const composesReport = async (turn: Turn): Promise<Response> => {
+    citedResult = lastResultIn(turn.transcript);
+    storedAtReport = await storedRows(citedResult);
     return chatToolCallStream(
       "compose_report",
       JSON.stringify({
-        claims: [{ claim: REPORT_CLAIM, evidence: [{ source: "artifact", correlationId: citedCorrelationId }] }],
+        claims: [{ claim: REPORT_CLAIM, evidence: [{ source: "artifact", correlationId: citedResult }] }],
       }),
       "call_report",
     );
@@ -205,7 +206,7 @@ export async function driveArc(fixture: Fixture): Promise<Arc> {
 
   const script = scriptedModel(
     callsTool("run_read_query", { sql: fixture.failingSql, rationale: "count the orders by status" }, "call_draft"),
-    callsTool("inspect_schema", { table: "orders" }, "call_schema"),
+    callsTool("describe_tables", { tables: ["orders"] }, "call_schema"),
     callsTool("run_read_query", { sql: fixture.repairedSql, rationale: "the table is named orders" }, "call_repair"),
     composesReport,
   );
@@ -216,8 +217,8 @@ export async function driveArc(fixture: Fixture): Promise<Arc> {
     resources,
   });
 
-  if (result.status === "paused") {
-    throw new Error(`run ${run.runId} paused mid-e2e`);
+  if (result.stopReason === null) {
+    throw new Error(`run ${run.runId} was ${result.status} from outside its loop mid-e2e`);
   }
 
   const view = await store.read(run.runId);
@@ -230,9 +231,9 @@ export async function driveArc(fixture: Fixture): Promise<Arc> {
     turns: result.turns,
     events: view.record.events,
     transcripts: script.turns.map((turn) => turn.transcript),
-    citedCorrelationId,
+    citedResult,
     storedAtReport,
-    stillStoredAfterRun: artifacts.get(citedCorrelationId, Date.now()) !== undefined,
+    storedAfterRun: await storedRows(citedResult),
   };
 }
 
@@ -257,9 +258,7 @@ const ARC_LEDGER = [
   "tool-invoked",
   // Beat 2: the engine refused it, a wrong identifier.
   "tool-refused",
-  // Beat 3: the schema tool, which needs no draft (the model supplies a selector).
-  "tool-invoked",
-  "tool-completed",
+  // Beat 3: the description of the table, answered from the captured inventory, which is no step of the run.
   // Beat 4: the repaired statement, verified.
   "statement-drafted",
   "tool-invoked",
@@ -277,14 +276,8 @@ interface ArcExpectation {
   readonly rowCount: number;
   /** A value from the rows, which must reach the model fenced as untrusted. */
   readonly rowValue: string;
-  /** Content the catalog read really returned, in that engine's own catalog shape. */
-  readonly catalogText: string;
-  /**
-   * Rows the NARROWED catalog read returned. Pins the `table` selector: without the
-   * composed `AND … = 'orders'` the read comes back with the other table's rows too,
-   * and every content check above would still pass.
-   */
-  readonly catalogRowCount: number;
+  /** The table as `describe_tables` writes it, in the types that engine's catalog reported. */
+  readonly described: string;
   /** The rows the engine returned, which the run's artifact store must hold verbatim. */
   readonly rows: readonly Record<string, unknown>[];
   /**
@@ -311,7 +304,7 @@ function referenceOf(event: AgentRunEvent | undefined): string {
     : "(no artifact)";
 }
 
-export function expectTheWholeArc(arc: Arc, expected: ArcExpectation): void {
+export async function expectTheWholeArc(arc: Arc, expected: ArcExpectation): Promise<void> {
   expect(arc.status).toBe("succeeded");
   expect(arc.stopReason).toBe("report-composed");
   expect(arc.turns).toBe(4);
@@ -323,8 +316,7 @@ export function expectTheWholeArc(arc: Arc, expected: ArcExpectation): void {
   // inventory carrying none. They are composed on the catalog path now, so both
   // assertions hold at once: the envelope test is unchanged and still green, and the
   // model is told what it is looking at.
-  const captured = arc.events.find((event) => event.kind === "context-captured");
-  const snapshot = captured !== undefined && "snapshot" in captured ? captured.snapshot : undefined;
+  const snapshot = (await listedCapture(arc.events))?.snapshot;
   expect(snapshot?.objects.map((object) => [object.name, object.kind])).toEqual(
     expected.groundedAs.map((entry) => [...entry]),
   );
@@ -333,7 +325,7 @@ export function expectTheWholeArc(arc: Arc, expected: ArcExpectation): void {
   expect(snapshot?.kinds?.map((kind) => kind.id)).toEqual(["table", "view"]);
   // …and the word reached the MODEL, in the first request, which is the whole of why the
   // kind is read at all.
-  expect(arc.transcripts[0]).toContain("(View)");
+  expect(arc.transcripts[0]).toContain("\\nview paid_orders(");
 
   // Beat 2: the refusal is a DATABASE error carrying the engine's own words, not a
   // policy denial. The two are different variants on purpose (`tools.ts`), and a run
@@ -349,23 +341,14 @@ export function expectTheWholeArc(arc: Arc, expected: ArcExpectation): void {
   expect(arc.transcripts[1]).toContain(`reference ${refusal?.statementFingerprint}`);
 
   const completions = arc.events.filter((event) => event.kind === "tool-completed");
-  expect(completions).toHaveLength(2);
-  const schemaRead = completions[0];
-  const verified = completions[1];
+  expect(completions).toHaveLength(1);
+  const [verified] = completions;
 
-  // Beat 3: the catalog read the repair was informed by, identified by ITS OWN
-  // correlation id in the fenced header. Content alone would not do: the T8 snapshot
-  // is fenced into the very first request and names the same tables and columns, so
-  // an `inspect_schema` result that never arrived would still leave the engine's
-  // catalog words in the transcript. The id is what only this read could have put there.
-  const schemaTurn = arc.transcripts[2] ?? "";
-  expect(schemaTurn).toContain(expected.catalogText);
-  // `reference <id>` is the fenced header's own wording, so one assertion pins BOTH
-  // that the result was fenced as untrusted content and that it is THIS read's. A bare
-  // check for the begin-marker would pin neither: the T8 snapshot is fenced into the
-  // very first request, so every transcript from index 0 already carries a fence.
-  expect(schemaTurn).toContain(`reference ${referenceOf(schemaRead)}`);
-  expect(schemaRead && "artifact" in schemaRead && schemaRead.artifact.summary.rowCount).toBe(expected.catalogRowCount);
+  // Beat 3: the description the repair was informed by, answered from the captured inventory. The fence names the
+  // tool, and content alone would not do: the schema block of the first request describes the same table. The answer
+  // is no step of the run, so the ledger holds the draft that failed and the one that worked, and nothing between.
+  expect(arc.transcripts[2]).toContain(`operation describe_tables; reference ${snapshot?.fingerprint}`);
+  expect(arc.transcripts[2]?.split("operation describe_tables")[1]).toContain(expected.described);
 
   // Beat 4: the verified statement's artifact, summarised from what the engine
   // really returned.
@@ -377,13 +360,13 @@ export function expectTheWholeArc(arc: Arc, expected: ArcExpectation): void {
   // The rows themselves reached the model, fenced under the verified read's own
   // reference, not merely present somewhere in a cumulative transcript.
   expect(arc.transcripts[3]).toContain(expected.rowValue);
-  expect(arc.transcripts[3]).toContain(`reference ${referenceOf(verified)}`);
+  expect(arc.transcripts[3]).toContain("reference r1]");
 
-  // …and the run's artifact store HELD them while the run was live, keyed by the id
-  // the model cited, then released them with the run.
-  expect(arc.citedCorrelationId).toBe(referenceOf(verified));
+  // …and the run's artifact store held them while the run was live, under the name
+  // the model cited, and holds them after it.
+  expect(arc.citedResult).toBe("r1");
   expect(arc.storedAtReport?.rows).toEqual([...expected.rows]);
-  expect(arc.stillStoredAfterRun).toBe(false);
+  expect(arc.storedAfterRun?.rows).toEqual([...expected.rows]);
 
   // Beat 5: the report's claim cites the artifact this run produced, by the id the
   // ledger records for it.
