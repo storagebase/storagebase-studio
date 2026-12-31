@@ -13,7 +13,7 @@ export const session: { current: { role: string; username: string } | null } = {
   current: { role: "admin", username: "admin" },
 };
 
-export const roleDenials: Array<Record<string, unknown>> = [];
+const roleDenials: Array<Record<string, unknown>> = [];
 
 mock.module("@/lib/api/require-session", () => ({
   guardRoute: mock(async () => {
