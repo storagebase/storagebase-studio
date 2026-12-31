@@ -40,6 +40,7 @@ export function clampLimit(limit: number): number {
 /** The lower-cased text the free-text filter searches. */
 export function searchTextOf(event: StoragebaseAuditEvent): string {
   return [
+    event.id,
     event.action,
     event.target,
     event.connectionName,

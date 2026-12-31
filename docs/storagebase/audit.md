@@ -16,8 +16,8 @@ never free text.
 
 | Field | Meaning | Filled by |
 | --- | --- | --- |
-| `id`, `timestamp` | The event's identity. Minted at record time; an S3 event keeps the upstream event's own, so the fork line joins the upstream line by id | sink |
-| `type` | `query_execution`, `resource_operation`, `export_operation`, `copy_operation`, `feature_flag`, or any upstream `AuditEventType` | all |
+| `id`, `timestamp` | The event's identity. Minted at record time; an S3 event keeps the upstream event's own, so the fork row, the upstream `/admin/audit` row and the SIEM line all join by id. The admin table shows it as **Reference ID** | sink |
+| `type` | `query_execution`, `resource_operation`, `export_operation`, `copy_operation`, `feature_flag`, `siem_config`, or any upstream `AuditEventType` | all |
 | `action` | `executed` / `explained` / `failed` / `cancelled` / `refused` for queries; the resource vocabulary (`blob.download`, `kafka.messages.read`, …) for resource actions; the upstream verb for S3 events | all |
 | `target` | The query event's source surface (`editor`, `transaction`, …); a resource action's address (bucket/key, vault path, topic); the upstream event's route | all |
 | `result` | `success` or `failure` | all |
@@ -136,10 +136,20 @@ drove — phase 2.)
 
 ## SIEM forwarding
 
-`src/storagebase/audit/siem.ts` sends every audit event the sink records to the targets named by
-`STORAGEBASE_SIEM_TARGETS` (a JSON array of `{ id, url, format, token?, tokenScheme?, headers?,
-timeoutMs?, attempts?, index?, source?, sourcetype? }`; see [`.env.example`](../../.env.example)).
-No targets means no outbound traffic. Each target gets its own well-formed structured format:
+`src/storagebase/audit/siem.ts` sends every audit event the sink records to the configured SIEM
+targets. Targets are managed from the admin screen **`/sb-admin/siem`** (linked from the audit
+page, the feature-flag page and the admin account menu): add/edit/delete targets, **Test target**
+against the real endpoint before saving, and **Save SIEM settings**. The screen saves through
+`GET/POST /api/sb/admin/siem` (`action: "save" | "test"`); saved targets live in the fork store
+(`storagebase_records`, kind `siem-targets`, id `global`) with `token` and `headers` sealed by
+upstream's AES-GCM envelope and never returned to the browser (`hasToken` / `hasHeaders` only).
+With `STORAGE_PROVIDER=local` saved targets live in process memory and the screen says so. When no
+saved record exists, `STORAGEBASE_SIEM_TARGETS` (a JSON array of `{ id, url, format, token?,
+tokenScheme?, headers?, timeoutMs?, attempts?, index?, source?, sourcetype? }`; see
+[`.env.example`](../../.env.example)) remains the fallback; saving from the screen overrides it
+until the saved record changes. Every save leaves one `siem_config` `siem.update` audit event
+(target count and ids only, never secrets or URLs). No targets means no outbound traffic.
+Each target gets its own well-formed structured format:
 
 - `ecs` — an Elastic Common Schema document (`@timestamp`, `event.*`, `user.*`, `source.*`, `db.*`,
   `host.*`, and the complete sanitized event under `storagebase`), for Elastic SIEM ingest.
@@ -170,6 +180,8 @@ Its route, `POST /api/sb/admin/audit` (`src/app/api/sb/admin/audit/route.ts`), c
 `guardRoute` (the census shape), records a role denial through upstream's `auditRoleDenial`, and
 answers:
 
+- rows carry the event `id` as **Reference ID** in the table and the detail drawer (the same id
+  upstream's `/admin/audit` shows for a mirrored event), and `text` search matches it too,
 - filters — `type`, `action`, `user`, `ip`, `engine`, `result`, `text` (case-insensitive substrings;
   `ip` also matches the forwarded chain), `from`/`to` (ISO-8601 bounds), cursor paging with
   `limit` (clamped to 1..1000, default 100),

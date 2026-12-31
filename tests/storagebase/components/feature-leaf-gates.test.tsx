@@ -2,6 +2,8 @@ import "../../setup-dom";
 import "../../helpers/mock-sonner";
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { cleanup, render, waitFor } from "@testing-library/react";
+import React from "react";
 import { mockToastError } from "../../helpers/mock-sonner";
 import { restoreGlobalFetch } from "../../helpers/mock-fetch";
 import { downloadBlob, downloadText } from "@/lib/export/download";
@@ -9,7 +11,9 @@ import { writeToClipboard } from "@/components/copy-button";
 import {
   resetStoragebaseFeatureFlagsForTests,
   setStoragebaseFeatureFlagsForTests,
+  storagebaseFeatureFlagsSnapshotForTests,
 } from "@/storagebase/features/client";
+import { FeatureFlagsGate } from "@/components/storagebase/features/FeatureFlagsGate";
 
 /**
  * The two leaf seams: `downloadBlob`/`downloadText` and `writeToClipboard` respect the installed
@@ -84,6 +88,35 @@ describe("leaf export gate", () => {
       counts: { bytes: expect.any(Number) },
     });
     expect(report?.body).not.toContain("a,b");
+  });
+});
+
+describe("installed shell gating", () => {
+  test("reads the server flags, blocks while OFF and allows after a live refresh turns them ON", async () => {
+    let flags = { export: false, copy: false, messaging: false };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/sb/feature-flags")) {
+        return new Response(JSON.stringify({ flags }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ recorded: true }), { status: 200 });
+    }) as unknown as typeof fetch;
+    resetStoragebaseFeatureFlagsForTests();
+    const view = render(<FeatureFlagsGate />);
+    await waitFor(() => expect(storagebaseFeatureFlagsSnapshotForTests().loaded).toBe(true));
+    downloadText("a,b", "text/csv", "rows.csv");
+    expect(created).toBe(0);
+    await expect(writeToClipboard("blocked")).resolves.toBe(false);
+    expect(writeText).not.toHaveBeenCalled();
+
+    flags = { export: true, copy: true, messaging: false };
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(storagebaseFeatureFlagsSnapshotForTests().flags.export).toBe(true));
+    downloadText("a,b", "text/csv", "rows.csv");
+    expect(created).toBe(1);
+    await expect(writeToClipboard("allowed")).resolves.toBe(true);
+    expect(writeText).toHaveBeenCalledWith("allowed");
+    view.unmount();
   });
 });
 

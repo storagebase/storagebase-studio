@@ -160,6 +160,9 @@ export function SectionHeader({
                   <DropdownMenuItem onClick={() => router.push("/sb-admin/settings")} className="cursor-pointer">
                     <Settings strokeWidth={1.5} className="w-3.5 h-3.5 mr-2" /> Feature flags
                   </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => router.push("/sb-admin/siem")} className="cursor-pointer">
+                    <Settings strokeWidth={1.5} className="w-3.5 h-3.5 mr-2" /> SIEM settings
+                  </DropdownMenuItem>
                 </>
               )}
               {/* The bar has no room for the theme toggle on a phone, so it is a row here instead. */}

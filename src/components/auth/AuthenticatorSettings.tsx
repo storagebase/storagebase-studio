@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { storagebaseAllowCopy } from "@/storagebase/features/client";
 import { Copy, Info } from "lucide-react";
 import { QRCodeSVG } from "qrcode.react";
 import { toast } from "sonner";
@@ -173,6 +174,7 @@ export function AuthenticatorSettings({ onChange }: { onChange?: () => void } = 
   }
 
   async function copySecret(value: string) {
+    if (!storagebaseAllowCopy({ action: "copy.authenticator_secret", target: "authenticator-secret" })) return;
     try {
       await navigator.clipboard.writeText(value);
       toast.success("Key copied");

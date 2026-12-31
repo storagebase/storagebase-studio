@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { appFetch } from "@/lib/config/base-path";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
+import { announceStoragebaseFeatureFlagsChanged } from "@/storagebase/features/client";
 import {
   DEFAULT_STORAGEBASE_FEATURE_FLAGS,
   normalizeStoragebaseFeatureFlags,
@@ -75,6 +76,7 @@ export function FeatureFlagsPanel() {
       if (!response.ok) throw new Error(errorSentence(body, `The flags could not be saved (${response.status}).`));
       setFlags(normalizeStoragebaseFeatureFlags(body?.flags));
       setPersistent(body?.persistent !== false);
+      announceStoragebaseFeatureFlagsChanged();
       setNotice("Feature flags saved.");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : String(saveError));

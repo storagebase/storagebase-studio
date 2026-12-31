@@ -9,6 +9,7 @@ import {
   storagebaseAuditCefLine,
   storagebaseAuditEcsDocument,
   storagebaseAuditSiemHeaders,
+  sendSiemTestEvent,
   storagebaseAuditSiemPayload,
   storagebaseAuditSiemSend,
   type SiemTarget,
@@ -304,6 +305,9 @@ describe("structured formats", () => {
     expect(storagebaseAuditEcsDocument(event({ type: "feature_flag" })).event).toMatchObject({
       category: ["configuration"],
     });
+    expect(storagebaseAuditEcsDocument(event({ type: "siem_config" })).event).toMatchObject({
+      category: ["configuration"],
+    });
     expect(storagebaseAuditEcsDocument(event({ type: "login_success" })).event).toMatchObject({
       category: ["authentication"],
     });
@@ -506,7 +510,7 @@ describe("delivery", () => {
     }
   });
 
-  test("a dispatcher that throws is caught and logged, never escaping", () => {
+  test("a dispatcher that throws is caught and logged, never escaping", async () => {
     process.env.STORAGEBASE_SIEM_TARGETS = "{bad json";
     resetStoragebaseSiemForTests();
     const warn = spyOn(logger, "warn").mockImplementation(() => {
@@ -515,12 +519,51 @@ describe("delivery", () => {
     const error = spyOn(logger, "error").mockImplementation(() => {});
     try {
       expect(() => storagebaseAuditSiemSend(event())).not.toThrow();
+      await flushStoragebaseSiemEvents();
       expect(error).toHaveBeenCalledTimes(1);
       expect(String(error.mock.calls[0]?.[0])).toContain("SIEM dispatch could not be started");
     } finally {
       warn.mockRestore();
       error.mockRestore();
     }
+  });
+
+  test("sendSiemTestEvent reports acceptance, refusal, timeout and network failure", async () => {
+    const target: SiemTarget = {
+      id: "probe",
+      url: "https://probe.example.com/ingest",
+      format: "json",
+      timeoutMs: 1000,
+    };
+    responses = [new Response("{}", { status: 202 })];
+    await expect(sendSiemTestEvent(target)).resolves.toEqual({
+      ok: true,
+      status: 202,
+      message: "SIEM target accepted the test event (HTTP 202).",
+    });
+
+    responses = [new Response("nope", { status: 403 })];
+    await expect(sendSiemTestEvent(target)).resolves.toEqual({
+      ok: false,
+      status: 403,
+      message: "SIEM target refused the test event (HTTP 403).",
+    });
+
+    const timeout = new Error("timed out");
+    timeout.name = "TimeoutError";
+    responses = [timeout];
+    await expect(sendSiemTestEvent(target)).resolves.toEqual({
+      ok: false,
+      status: null,
+      message: "The SIEM target timed out.",
+    });
+
+    responses = [new Error("socket closed")];
+    await expect(sendSiemTestEvent(target)).resolves.toEqual({
+      ok: false,
+      status: null,
+      message: "The SIEM target could not be reached.",
+    });
   });
 
   test("a pending delivery that outlives the shutdown deadline is cut, not waited on forever", async () => {

@@ -75,6 +75,7 @@ describe("AuditPage", () => {
     const view = render(<AuditPage />);
     await waitFor(() => expect(view.queryByText("executed")).not.toBeNull());
     expect(view.getAllByRole("row")).toHaveLength(3); // the header and two events
+    expect(view.getAllByTestId("audit-reference-id").map((node) => node.textContent)).toEqual(["a1", "a2"]);
     expect(view.getByTestId("audit-source").textContent).toBe("Durable store — kept across restarts");
     expect(sentBodies()[0]).toMatchObject({ limit: 200 });
   });
@@ -146,6 +147,8 @@ describe("AuditPage", () => {
     expect(detail.textContent).toContain("Statement (literals masked)");
     expect(detail.textContent).toContain("SELECT * FROM users WHERE password = ?");
     expect(detail.textContent).toContain("Rows Returned");
+    expect(detail.textContent).toContain("Reference ID");
+    expect(detail.textContent).toContain("a1");
     expect(detail.textContent).toContain("sub-9");
     expect(view.getByTestId("audit-source").textContent).toContain("In-memory buffer");
 

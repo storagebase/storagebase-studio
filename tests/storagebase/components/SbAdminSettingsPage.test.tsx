@@ -37,6 +37,7 @@ describe("SbAdminSettingsPage", () => {
     expect(view.getByTestId("sb-admin-settings")).not.toBeNull();
     expect(view.getByTestId("feature-flags-panel-stub")).not.toBeNull();
     expect(view.getByRole("link", { name: "Audit trail" }).getAttribute("href")).toBe("/sb-admin/audit");
+    expect(view.getByRole("link", { name: "SIEM settings" }).getAttribute("href")).toBe("/sb-admin/siem");
   });
 
   test("refuses non-admin and sessionless callers", async () => {

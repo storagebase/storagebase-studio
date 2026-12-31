@@ -43,6 +43,7 @@ const EVENT_TYPE_OPTIONS: ReadonlyArray<readonly [string, string]> = [
   ["export_operation", "Export Operation"],
   ["copy_operation", "Copy Operation"],
   ["feature_flag", "Feature Flag"],
+  ["siem_config", "SIEM Config"],
   ["login_success", "Login Success"],
   ["login_failure", "Login Failure"],
   ["logout", "Logout"],
@@ -89,6 +90,8 @@ const RESOURCE_ACTION_OPTIONS: readonly string[] = [
   "copy.selection",
   "copy.secret",
   "feature.update",
+  "siem.update",
+  "siem.test",
 ];
 
 /** One page on screen; "Load more" asks for the next. */
@@ -98,7 +101,16 @@ const FILTER_DEBOUNCE_MS = 300;
 
 /** The text a free-text search reads: everything an operator could be looking for by content. */
 function searchableText(event: StoragebaseAuditEvent): string {
-  return [event.action, event.target, event.connectionName, event.statement, event.error, event.details, event.engine]
+  return [
+    event.id,
+    event.action,
+    event.target,
+    event.connectionName,
+    event.statement,
+    event.error,
+    event.details,
+    event.engine,
+  ]
     .filter((part): part is string => typeof part === "string")
     .join("\n")
     .toLowerCase();
@@ -107,6 +119,7 @@ function searchableText(event: StoragebaseAuditEvent): string {
 /** The label/value pairs of an event's detail drawer, only for the fields it carries. */
 function detailRows(event: StoragebaseAuditEvent): Array<[string, string]> {
   const rows: Array<[string, string | number | undefined]> = [
+    ["Reference ID", event.id],
     ["Type", event.type],
     ["Timestamp", event.timestamp],
     ["Result", event.reason ? `${event.result} (${event.reason})` : event.result],
@@ -532,6 +545,7 @@ export function AuditPage() {
             <TableHeader>
               <TableRow className="border-hairline hover:bg-transparent">
                 <TableHead className="text-xs text-fg-muted font-bold uppercase w-[30px]" />
+                <TableHead className="text-xs text-fg-muted font-bold uppercase">Reference ID</TableHead>
                 <TableHead className="text-xs text-fg-muted font-bold uppercase">Time</TableHead>
                 <TableHead className="text-xs text-fg-muted font-bold uppercase">Action</TableHead>
                 <TableHead className="text-xs text-fg-muted font-bold uppercase">Target</TableHead>
@@ -571,6 +585,15 @@ export function AuditPage() {
                         )}
                       </button>
                     </TableCell>
+                    <TableCell className="py-2 font-mono text-[0.6875rem] text-fg-tertiary">
+                      <span
+                        data-testid="audit-reference-id"
+                        title={`Reference ID (matches /admin/audit): ${event.id}`}
+                        className="block max-w-[11rem] truncate"
+                      >
+                        {event.id}
+                      </span>
+                    </TableCell>
                     <TableCell className="py-2 font-mono text-xs text-fg-muted">
                       {new Date(event.timestamp).toLocaleString([], {
                         month: "short",
@@ -606,7 +629,7 @@ export function AuditPage() {
                   </TableRow>
                   {expanded.has(event.id) && (
                     <TableRow className="border-hairline bg-fill hover:bg-fill">
-                      <TableCell colSpan={10} className="py-2">
+                      <TableCell colSpan={11} className="py-2">
                         <AuditEventDetail event={event} />
                       </TableCell>
                     </TableRow>

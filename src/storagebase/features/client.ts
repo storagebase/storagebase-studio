@@ -112,6 +112,25 @@ export function useStoragebaseFeatureFlags(): StoragebaseFeatureFlagsSnapshot {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+/** Storage key other tabs watch (the `storage` event) to refresh their flags after an admin save. */
+export const FEATURE_FLAGS_CHANGED_STORAGE_KEY = "storagebase.feature-flags.changed";
+
+/** Tells other tabs in this browser that the admin saved flags; each refreshes from the server. */
+export function announceStoragebaseFeatureFlagsChanged(): void {
+  try {
+    window.localStorage.setItem(FEATURE_FLAGS_CHANGED_STORAGE_KEY, String(Date.now()));
+  } catch {
+    // Storage disabled: polling and focus refresh still pick the change up.
+  }
+}
+
+/** Re-reads the server's flags for an installed shell, updating the shared snapshot fail-closed. */
+export async function refreshStoragebaseFeatureFlags(): Promise<void> {
+  const state = clientState();
+  if (!state.snapshot.installed) return;
+  await readFromServer(state, state.generation);
+}
+
 async function readFromServer(state: ClientState, generation: number): Promise<void> {
   let flags: StoragebaseFeatureFlags = { ...DEFAULT_STORAGEBASE_FEATURE_FLAGS };
   try {
