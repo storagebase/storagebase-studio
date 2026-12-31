@@ -21,9 +21,10 @@ import { mock } from "bun:test";
  * through the REAL spine chain — base-provider, registry, factory, sdk-loader.
  */
 
-export const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+export const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 /**
  * The session reading upstream's `guardRoute` consumes (src/lib/auth's

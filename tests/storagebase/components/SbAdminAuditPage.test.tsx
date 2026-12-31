@@ -3,12 +3,10 @@ import "../../setup-dom";
 import { mock } from "bun:test";
 import * as realAuth from "@/lib/auth";
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({
-    role: "admin",
-    username: "admin@libredb.org",
-  }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin@libredb.org",
+}));
 
 mock.module("@/lib/auth", () => ({
   ...realAuth,

@@ -525,7 +525,9 @@ export class KafkaProvider implements KafkaAdminOperations {
   public async produceMessage(topic: string, input: KafkaProduceInput): Promise<KafkaProduceResult> {
     await this.withAdmin(`produce to "${topic}"`, (admin) => this.requireTopic(admin, topic));
     try {
-      const answer = await (await this.getWire()).producer.send({
+      const answer = await (
+        await this.getWire()
+      ).producer.send({
         topic,
         messages: [
           {

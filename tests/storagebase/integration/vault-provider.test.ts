@@ -120,9 +120,8 @@ export const connection: ResourceConnection = {
   token: "root",
 };
 
-const { VaultProvider, VAULT_DEFAULT_ENDPOINT, OPENBAO_DEFAULT_ENDPOINT, defaultEndpointOf } = await import(
-  "@/storagebase/resources/providers/vaults/vault"
-);
+const { VaultProvider, VAULT_DEFAULT_ENDPOINT, OPENBAO_DEFAULT_ENDPOINT, defaultEndpointOf } =
+  await import("@/storagebase/resources/providers/vaults/vault");
 
 describe("VaultProvider / OpenBaoProvider (one module, two ids)", () => {
   beforeEach(() => {

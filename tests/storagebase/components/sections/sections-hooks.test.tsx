@@ -279,6 +279,7 @@ describe("section hooks against the fork connection catalog", () => {
     const onConnect = mock(async (_conn: unknown) => {});
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness() {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({ category: "messaging", isOpen: true, onClose: () => {}, onConnect });
       if (held.form.type !== "kafka") held.form.setType("kafka");
       return <span data-testid="verdict">{held.form.testResult?.message}</span>;
@@ -311,6 +312,7 @@ describe("section hooks against the fork connection catalog", () => {
     mockGlobalFetch({ "/api/sb/resources/test": () => ({ json: answer }) });
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness({ onConnect }: { onConnect: (conn: ResourceConnection) => Promise<unknown> }) {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({ isOpen: true, onClose: () => {}, onConnect });
       return <span data-testid="verdict">{held.form.testResult?.message}</span>;
     }
@@ -358,9 +360,10 @@ describe("section hooks against the fork connection catalog", () => {
   });
 
   test("the form honours the test adapter, edit population, category correction and close reset", async () => {
-    const onTest = mock(
-      async (_conn: ResourceConnection): Promise<TestOutcome> => ({ success: true, message: "adapter" }),
-    );
+    const onTest = mock(async (_conn: ResourceConnection): Promise<TestOutcome> => ({
+      success: true,
+      message: "adapter",
+    }));
     const onConnect = mock(async (_conn: ResourceConnection) => {});
     const edit: ResourceConnection = {
       ...stored,
@@ -371,6 +374,7 @@ describe("section hooks against the fork connection catalog", () => {
     };
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness({ isOpen, editing }: { isOpen: boolean; editing: ResourceConnection | null }) {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({
         category: "vault",
         isOpen,
@@ -406,6 +410,7 @@ describe("section hooks against the fork connection catalog", () => {
     const edit: ResourceConnection = { ...stored, environment: "local", color: "#c084fc" };
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness() {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({
         category: "messaging",
         isOpen: true,
@@ -430,6 +435,7 @@ describe("section hooks against the fork connection catalog", () => {
   test("a healthy test adapter reports success with its latency", async () => {
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness() {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({
         category: "messaging",
         isOpen: true,
@@ -456,6 +462,7 @@ describe("section hooks against the fork connection catalog", () => {
     });
     const held: { form: ReturnType<typeof useResourceConnectionForm> | null } = { form: null };
     function Harness({ category }: { category: "vault" | "messaging" }) {
+      // oxlint-disable-next-line react/immutability -- the test's stand-in keeps the hook's latest render for assertions outside the component
       held.form = useResourceConnectionForm({ category, isOpen: true, onClose: () => {}, onConnect: async () => {} });
       return <span data-testid="type">{held.form.type}</span>;
     }

@@ -49,8 +49,8 @@ let records: StoredResourceConnection[] = [];
 let storeAvailable = true;
 
 const fakeStore = {
-  listRecords: mock(
-    async <T>(kind: string): Promise<T[]> => (kind === RESOURCE_CONNECTION_KIND ? (records.slice() as T[]) : []),
+  listRecords: mock(async <T>(kind: string): Promise<T[]> =>
+    kind === RESOURCE_CONNECTION_KIND ? (records.slice() as T[]) : [],
   ),
   putRecord: mock(async (kind: string, id: string, value: unknown, actor: string): Promise<void> => {
     puts.push({ kind, id, value, actor });
