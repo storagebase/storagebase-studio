@@ -351,7 +351,7 @@ export function SiemSettingsPanel() {
         </p>
       )}
       {!meta.persistent && !loading && (
-        <p data-testid="siem-persistent-warning" className="text-xs text-warning/90 leading-relaxed">
+        <p data-testid="siem-persistent-warning" className="text-xs text-warning leading-relaxed">
           Server storage is not enabled: saved targets apply to this process until restart. Set STORAGE_PROVIDER to
           sqlite or postgres to persist them.
         </p>
@@ -407,7 +407,7 @@ export function SiemSettingsPanel() {
                 aria-label="Target ID"
                 value={editing.form.id}
                 onChange={(event) => updateForm({ id: event.target.value })}
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-format" className="text-xs text-fg-muted space-y-1 block">
@@ -434,7 +434,7 @@ export function SiemSettingsPanel() {
                 value={editing.form.url}
                 onChange={(event) => updateForm({ url: event.target.value })}
                 placeholder="https://siem.example.com/ingest"
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-token" className="text-xs text-fg-muted space-y-1 block">
@@ -448,7 +448,7 @@ export function SiemSettingsPanel() {
                 placeholder={
                   editing.index !== null && targets[editing.index]?.hasToken ? "Stored token kept" : "Optional token"
                 }
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-token-scheme" className="text-xs text-fg-muted space-y-1 block">
@@ -459,7 +459,7 @@ export function SiemSettingsPanel() {
                 value={editing.form.tokenScheme}
                 onChange={(event) => updateForm({ tokenScheme: event.target.value })}
                 placeholder="Bearer / Splunk / ApiKey"
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-headers" className="text-xs text-fg-muted space-y-1 block sm:col-span-2">
@@ -481,7 +481,7 @@ export function SiemSettingsPanel() {
                 value={editing.form.timeoutMs}
                 onChange={(event) => updateForm({ timeoutMs: event.target.value })}
                 placeholder="5000"
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-attempts" className="text-xs text-fg-muted space-y-1 block">
@@ -492,7 +492,7 @@ export function SiemSettingsPanel() {
                 value={editing.form.attempts}
                 onChange={(event) => updateForm({ attempts: event.target.value })}
                 placeholder="3"
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-index" className="text-xs text-fg-muted space-y-1 block">
@@ -502,7 +502,7 @@ export function SiemSettingsPanel() {
                 aria-label="Splunk index"
                 value={editing.form.index}
                 onChange={(event) => updateForm({ index: event.target.value })}
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-source" className="text-xs text-fg-muted space-y-1 block">
@@ -512,7 +512,7 @@ export function SiemSettingsPanel() {
                 aria-label="Splunk source"
                 value={editing.form.source}
                 onChange={(event) => updateForm({ source: event.target.value })}
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
             <label htmlFor="siem-target-sourcetype" className="text-xs text-fg-muted space-y-1 block">
@@ -522,7 +522,7 @@ export function SiemSettingsPanel() {
                 aria-label="Splunk sourcetype"
                 value={editing.form.sourcetype}
                 onChange={(event) => updateForm({ sourcetype: event.target.value })}
-                className="h-8 text-xs bg-panel"
+                className="h-8 text-xs bg-panel dark:bg-panel"
               />
             </label>
           </div>

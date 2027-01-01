@@ -93,7 +93,7 @@ export function FeatureFlagsPanel() {
         audit trail.
       </p>
       {!persistent && !loading && (
-        <p data-testid="feature-flags-persistent-warning" className="text-xs text-warning/90 leading-relaxed">
+        <p data-testid="feature-flags-persistent-warning" className="text-xs text-warning leading-relaxed">
           Server storage is not enabled: changes apply to this process until restart. Set STORAGE_PROVIDER to sqlite or
           postgres to persist them.
         </p>

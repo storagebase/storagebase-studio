@@ -36,6 +36,8 @@ const GUARDS = [
   "@/lib/api/agent-run-access#accessAgentRun",
   "@/lib/api/agent-container-lists#answerContainerLists",
   "@/lib/api/agent-container-lists#answerContainerCounts",
+  "@/storagebase/resources/handle-request#handleResourceRequest",
+  "@/storagebase/resources/providers/messaging/kafka-route#handleKafkaRequest",
 ] as const;
 
 /** The methods that have no check, each with why it needs none. */

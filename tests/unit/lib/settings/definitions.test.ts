@@ -105,6 +105,7 @@ describe("the list of settings", () => {
       "LAUNCH_TOKEN_SECRET",
       "LLM_API_KEY",
       "OIDC_CLIENT_SECRET",
+      "STORAGEBASE_SIEM_TARGETS",
       "STORAGE_ENCRYPTION_KEY",
       "STORAGE_POSTGRES_URL",
       "USER_PASSWORD",

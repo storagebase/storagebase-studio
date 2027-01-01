@@ -6,8 +6,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ResourceConnection } from "@/storagebase/resources/types";
 import { errorText, parseKeyValueLines } from "../kafka/kafka-api";
-import { ErrorLine, fieldClass, textareaClass } from "../kafka/parts";
+import { ErrorLine, textareaClass } from "../kafka/parts";
 import { localToIso, postVault } from "./vault-api";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 /**
  * Create a secret, or edit one. EVERY field starts empty, the value above all:

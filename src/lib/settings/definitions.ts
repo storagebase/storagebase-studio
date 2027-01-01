@@ -7,6 +7,7 @@
  */
 import { PROVIDERS } from "@/lib/llm/model-defaults";
 import { LLM_MODEL_EFFORTS } from "@/lib/llm/types";
+import { STORAGEBASE_SETTINGS } from "@/storagebase/settings";
 import type { SettingControl, SettingGroup } from "./answer";
 
 /**
@@ -47,6 +48,7 @@ const SIGN_IN_WINDOW = {
 } as const;
 
 const DEFINITIONS = {
+  ...STORAGEBASE_SETTINGS,
   LLM_PROVIDER: {
     group: "ai",
     label: "Model provider",

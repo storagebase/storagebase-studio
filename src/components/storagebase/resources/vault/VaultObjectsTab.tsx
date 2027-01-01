@@ -7,7 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { ResourceConnection, ResourceOperation } from "@/storagebase/resources/types";
 import type { VaultObjectListing, VaultObjectSummary, VaultObjectType } from "@/storagebase/resources/operations";
-import { ErrorLine, fieldClass, Loading, SectionTabs } from "../kafka/parts";
+import { ErrorLine, Loading, SectionTabs } from "../kafka/parts";
 import { useKafkaRead } from "../kafka/use-kafka-read";
 import { CertificateImportForm } from "./CertificateImportForm";
 import { KeyCreateForm } from "./KeyCreateForm";
@@ -15,6 +15,8 @@ import { SecretForm } from "./SecretForm";
 import { VaultDeletedList } from "./VaultDeletedList";
 import { VaultObjectDetail } from "./VaultObjectDetail";
 import { formatDate, postVault, tagsText, TYPE_LABEL } from "./vault-api";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 type View = "active" | "deleted";
 

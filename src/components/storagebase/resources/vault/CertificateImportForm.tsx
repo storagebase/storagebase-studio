@@ -6,8 +6,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ResourceConnection } from "@/storagebase/resources/types";
 import { errorText, parseKeyValueLines } from "../kafka/kafka-api";
-import { ErrorLine, fieldClass, textareaClass } from "../kafka/parts";
+import { ErrorLine, textareaClass } from "../kafka/parts";
 import { postVault } from "./vault-api";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 /** The upload bound, mirrored from the route (1 MiB decoded) so an oversize file is refused before it is read. */
 export const CERTIFICATE_MAX_BYTES = 1024 * 1024;
