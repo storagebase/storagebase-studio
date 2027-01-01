@@ -1,12 +1,12 @@
 /**
- * The one core scrub of a provider's text on the agent, hand-over and MCP paths, every database route that resolves the
+ * The one core scrub of a provider's text on the agent and MCP paths, every database route that resolves the
  * calling connection and reaches its provider, the object routes, the fleet health check, the query events those
  * routes record, the provider factory's log lines about a provider's or a tunnel's failure and the VS Code extension's
  * backend child.
  *
  * This is the pass core runs over every error, warning and notice text a provider hands core on those paths, and over
  * the sentences an object read answers in a provider's words (`scrubKindCounts`, `scrubObjectDetail` and `scrubSourceDocument`, which read
- * them under the record's grant of a package's own words, `providerSentence`) and a success answer writes in them (`scrubMonitoringData`, `scrubMaintenanceResult`,
+ * them under the record's grant of a package's own words, `providerSentence`) and a success answer writes in them (`scrubOverview`, `scrubMonitoringData`, `scrubMaintenanceResult`,
  * `scrubMaintenancePreview`, `scrubKeyScanPage`, and a provider package's object edit `readObjectEditRefusal`,
  * `readObjectEditPlan` and `readObjectEditOutcome`), before any fence, prompt, ledger row, response or log line.
  * A code a record keeps goes through `recordedProviderCode`. It reads the secret-class values
@@ -54,6 +54,7 @@ import { logger } from "@/lib/logger";
 import { storedFieldClasses } from "@/lib/db/stored-field-classes";
 import { type SecretFieldRecord, secretFieldValues } from "@/lib/storage/secret-fields";
 import type {
+  DatabaseOverview,
   KeyScanPage,
   KindCount,
   MaintenancePreview,
@@ -96,8 +97,8 @@ export interface ProviderTextScrub {
 /**
  * Which providers of a connection a scrub covers, so it holds only the values those providers receive: a value a
  * provider never received is no credential of its own text, and is left out.
- * - `"profiled"`: a provider `acquireExecutionProfileProvider` builds, the statement paths' (the agent's tools, the
- *   hand-over, MCP). Where the connection configures an agent password the factory hands that provider the agent
+ * - `"profiled"`: a provider `acquireExecutionProfileProvider` builds, the statement paths' (the agent's tools and
+ *   MCP). Where the connection configures an agent password the factory hands that provider the agent
  *   password in place of the connection's own (`resolveAgentCredential`), so the connection's own is left out.
  * - `"any"`: every provider core builds for the connection, the editor's handle and a capability read included, so
  *   the connection's own password is kept beside the agent's.
@@ -139,9 +140,39 @@ export function connectionTextScrub(
   return { type, forms: secretForms(values) };
 }
 
+/** The scrub of secrets that belong to no connection, such as the key of the model's server. */
+export function secretsTextScrub(secrets: readonly string[]): ProviderTextScrub {
+  return { type: undefined, forms: secretForms(secrets) };
+}
+
 /** The text itself, or `PROVIDER_TEXT_WITHHELD` when it holds any form of the connection's credential. */
 export function scrubProviderText(scrub: ProviderTextScrub, text: string): string {
   return holdsSecretForm(text, scrub.forms) ? PROVIDER_TEXT_WITHHELD : text;
+}
+
+/** An escape and what may belong to it at any level, or a control character the logger drops: what may read as less. */
+const MAY_READ_SHORTER = /\\[\\"/0-9A-Za-z\x00-\x1f]*|[\x00-\x08\x0b\x0c\x0e-\x1f]+/g;
+
+/**
+ * How many characters of a text that is still being written can be shown: no form of the connection's credential that
+ * a later character completes begins before that length.
+ *
+ * Such a form can only begin in the tail, the last characters, as many as the longest form has. The count leaves out
+ * what a reading of `holdsSecretForm` may drop or shorten, because a form written with escapes or control characters
+ * takes more of them. Where the tail holds none of those it reads as it is written, so the text ends at the first place
+ * from which all the rest is the beginning of a form, or is free to its end. Where it holds one, the whole tail is held.
+ */
+export function secretFreeLength(scrub: ProviderTextScrub, text: string): number {
+  const longest = scrub.forms.reduce((length, form) => Math.max(length, form.length), 0);
+  const kept = text.replace(MAY_READ_SHORTER, (match) => "\0".repeat(match.length));
+  let tail = text.length;
+  for (let counted = 0; counted < longest && tail > 0; tail -= 1) if (kept[tail - 1] !== "\0") counted += 1;
+  if (kept.includes("\0", tail)) return tail;
+  for (let from = tail; from < text.length; from += 1) {
+    const rest = text.slice(from);
+    if (scrub.forms.some((form) => form.startsWith(rest))) return from;
+  }
+  return text.length;
 }
 
 /** Each warning with its message, a string code and its severity scrubbed; a numeric code is kept. */
@@ -155,7 +186,10 @@ export function scrubProviderWarnings(scrub: ProviderTextScrub, warnings: readon
 }
 
 /** The same result when it carries no warnings, otherwise a copy whose warnings are scrubbed. */
-export function withScrubbedWarnings(scrub: ProviderTextScrub, result: QueryResult): QueryResult {
+export function withScrubbedWarnings<Result extends Pick<QueryResult, "warnings">>(
+  scrub: ProviderTextScrub,
+  result: Result,
+): Result {
   if (result.warnings === undefined) return result;
   return { ...result, warnings: scrubProviderWarnings(scrub, result.warnings) };
 }
@@ -275,23 +309,42 @@ export function scrubSourceDocument(words: ProviderWords, document: ObjectSource
 }
 
 /**
- * Monitoring data with the two sentences a provider writes in a panel's answer, the overview's
- * `tableCountSampledFrom` and the performance panel's `cacheHitAdvice`, read under `words` (`providerSentence`), and
- * each panel's `errors` entry through core's scrub, since a failed panel's sentence is already the request's answer
- * of that failure (a package's through its `PackageAnswers`). Every panel key the provider answered is kept, no key is
- * added, and data holding none of the three is answered as given; the data given is never changed. The panels'
- * figures and statement texts are database content, never scrubbed.
+ * An overview with the sentences a provider writes in it, `tableCountSampledFrom` and the `detail` of each of its
+ * `metrics`, read under `words` (`providerSentence`). A metric's id, label, value, unit and status are data, kept as
+ * given, and an overview holding neither member is answered as given.
+ */
+export function scrubOverview(words: ProviderWords, overview: DatabaseOverview): DatabaseOverview {
+  const { tableCountSampledFrom: sampled, metrics } = overview;
+  if (sampled === undefined && metrics === undefined) return overview;
+  return {
+    ...overview,
+    ...(sampled === undefined ? {} : { tableCountSampledFrom: providerSentence(words, sampled) }),
+    ...(metrics === undefined
+      ? {}
+      : {
+          metrics: metrics.map((metric) =>
+            metric.detail === undefined ? metric : { ...metric, detail: providerSentence(words, metric.detail) },
+          ),
+        }),
+  };
+}
+
+/**
+ * Monitoring data with the sentences a provider writes in a panel's answer, the overview's (`scrubOverview`) and the
+ * performance panel's `cacheHitAdvice`, read under `words` (`providerSentence`), and each panel's `errors` entry
+ * through core's scrub, since a failed panel's sentence is already the request's answer of that failure (a package's
+ * through its `PackageAnswers`). Every panel key the provider answered is kept, no key is added, and data holding none
+ * of them is answered as given; the data given is never changed. The panels' figures and statement texts are database
+ * content, never scrubbed.
  */
 export function scrubMonitoringData(words: ProviderWords, data: MonitoringData): MonitoringData {
   const { overview, performance, errors } = data;
-  const sampled = overview?.tableCountSampledFrom;
+  const read = overview === undefined ? undefined : scrubOverview(words, overview);
   const advice = performance?.cacheHitAdvice;
-  if (errors === undefined && sampled === undefined && advice === undefined) return data;
+  if (errors === undefined && read === overview && advice === undefined) return data;
   return {
     ...data,
-    ...(overview === undefined || sampled === undefined
-      ? {}
-      : { overview: { ...overview, tableCountSampledFrom: providerSentence(words, sampled) } }),
+    ...(read === undefined ? {} : { overview: read }),
     ...(performance === undefined || advice === undefined
       ? {}
       : { performance: { ...performance, cacheHitAdvice: providerSentence(words, advice) } }),

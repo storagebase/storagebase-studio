@@ -2,10 +2,10 @@
  * The watch on node:diagnostics_channel's `http.server.request.start` channel, which the request drain
  * (src/lib/shutdown-drain.ts) reads and which Node.js 24 and 26 document as Stability 1 Experimental.
  *
- * It runs one Node child per binary that NODE_TRANSPORT_NODES lists (or the node on PATH), so the required
- * "Unit & Integration Tests" job runs it on Node 24 in the suite and once more on the Node release the images' runner
- * stage names (tests/unit/ci-image-node.test.ts). A release that changes the channel's shape, renames it or stops
- * publishing on it fails here by the channel's name, on the pull request that brings that release.
+ * It runs one Bun child, and one Node child per binary that NODE_TRANSPORT_NODES lists (or the node on PATH), so the
+ * required "Unit & Integration Tests" job runs it on Node 24 in the suite and once more on the Node release the images'
+ * runner stage names (tests/unit/ci-image-node.test.ts). A release that changes the channel's shape, renames it or
+ * stops publishing on it fails here by the channel's name, on the pull request that brings that release.
  *
  * Each child runs a bundle of the real drain module and starts a plain node:http server on 127.0.0.1. It records every
  * message the channel publishes with a raw subscriber of its own, and drives the real `trackRequests()` through a
@@ -18,9 +18,12 @@
  * connection whose answer's headers went out before the drain, which only `closeIdleConnections()` ends. A write is
  * known to have reached the server when the server's side of the connection has read it (`bytesRead`).
  *
- * No Bun child: Bun's node:http publishes nothing on the channel (measured on Bun 1.4.4, none of four requests), so
- * the drain has nothing to watch there, and `exitOwnerAtBoot()` in src/lib/shutdown-handler.ts refuses Studio's exit
- * on Bun (tests/unit/lib/shutdown-handler.test.ts).
+ * One Bun child, on the Bun that runs this file, which package.json `packageManager` pins. Bun's node:http published
+ * nothing on the channel before 1.5.0 (measured on 1.4.4 and 1.4.5; on 1.4.5 this child never reports), and Bun 1.5.0
+ * holds every case, so `exitOwnerAtBoot()` in src/lib/shutdown-handler.ts accepts Studio's exit from
+ * `DRAIN_MINIMUM_BUN_VERSION` on (tests/unit/lib/shutdown-handler.test.ts). That child takes about 6 s, because Bun
+ * emits `connection` for a raw connection that has sent nothing about 1 s after the accept, and the cases wait for it.
+ * A child still running after `CHILD_BOUND_MS` is killed and fails the file by its binary's name.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type diagnosticsChannel from "node:diagnostics_channel";
@@ -29,7 +32,8 @@ import type httpModule from "node:http";
 import type netModule from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import type { trackRequests } from "@/lib/shutdown-drain";
+import { DRAIN_MINIMUM_BUN_VERSION, type trackRequests } from "@/lib/shutdown-drain";
+import { platformTimeoutMs } from "../../helpers/platform-timeout";
 
 const DRAIN = join(import.meta.dir, "..", "..", "..", "src", "lib", "shutdown-drain.ts");
 
@@ -50,7 +54,10 @@ interface Answer {
 }
 
 interface Report {
+  /** The runtime a failure names: Node.js's `process.version`, or `bun <version>`. */
   readonly runtime: string;
+  /** Bun's own version, absent on Node.js. */
+  readonly bun?: string;
   readonly shapes: Shape[];
   readonly abort: { readonly inFlightWhileOpen: number; readonly inFlightAfterAbort: number };
   readonly drain: {
@@ -128,7 +135,15 @@ async function runCases(
     if (request.url === "/hang") return;
     response.end("fast");
   });
-  const closed = new Promise<boolean>((resolve) => listening.once("close", () => resolve(true)));
+  let serverClosed = false;
+  listening.once("close", () => {
+    serverClosed = true;
+  });
+  // Waits up to 100 turns of the event loop, 10 ms apart, for what this process does itself. A turn reads the pending
+  // events, so a child the machine stops for a second loses one turn and not the wait.
+  const within = async (done: () => boolean) => {
+    for (let turn = 0; turn < 100 && !done(); turn += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  };
   await new Promise<void>((resolve) => listening.listen(0, "127.0.0.1", () => resolve()));
   const port = (listening.address() as { port: number }).port;
 
@@ -156,9 +171,7 @@ async function runCases(
   const inFlightWhileOpen = drain.tracked().inFlight;
   hangRequest?.destroy();
   await hang;
-  for (let turn = 0; turn < 100 && drain.tracked().inFlight > 0; turn += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await within(() => drain.tracked().inFlight === 0);
   const inFlightAfterAbort = drain.tracked().inFlight;
 
   // A kept-alive connection with one request answered, then a request held in flight across the drain.
@@ -176,10 +189,7 @@ async function runCases(
   const outcome = await drained;
   const afterOnKeptAlive = await get("/fast", keptAlive);
   // The server's close callback fires once its last connection has ended.
-  const serverClosed = await Promise.race([
-    closed,
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
-  ]);
+  await within(() => serverClosed);
   keptAlive.destroy();
   drain.stop();
   const messagesAfterDrain = shapes.length - shapesBeforeDrain;
@@ -244,7 +254,7 @@ async function runCases(
       connection: (text.match(/^connection: .*$/gim) ?? []).map((line) => line.toLowerCase().trim()),
       ended,
     });
-    return { socket, closed, send, untilAnswers, wire };
+    return { socket, server, closed, send, untilAnswers, wire };
   };
   const open = () => connect(secondPort, serverSockets);
   const warm = "GET /warm HTTP/1.1\r\nHost: drain\r\n\r\n";
@@ -265,11 +275,16 @@ async function runCases(
   releaseSecond();
   const begunOutcome = await secondDrained;
   drainedAt = true;
-  // A connection the server keeps open after its answer would carry the begun request on: complete it and see.
-  const ends = (connection: { closed: Promise<void> }) =>
-    Promise.race([connection.closed, new Promise<void>((resolve) => setTimeout(resolve, 1000))]);
+  // Waits for the server to end its side, and then, bounded only by the child's own timeout, for the client to see it:
+  // the kernel may deliver that end late, since Bun's deferred accept leaves a retransmission timeout of about 3 s. A
+  // connection the server keeps open is reported with `ended` false, after about a second.
+  const ends = async (connection: { server: netModule.Socket; closed: Promise<void> }) => {
+    await within(() => connection.server.destroyed);
+    if (connection.server.destroyed) await connection.closed;
+  };
   await pipelined.untilAnswers(2);
   await ends(pipelined);
+  // A connection the server keeps open after its answer would carry the begun request on: complete it and see.
   if (!pipelined.wire().ended) {
     await pipelined.send("ET /after HTTP/1.1\r\nHost: drain\r\n\r\n");
     await pipelined.untilAnswers(3);
@@ -367,7 +382,9 @@ async function runCases(
   third.stop();
 
   return {
-    runtime: process.version,
+    // On Bun, process.version is the Node.js version Bun emulates.
+    runtime: process.versions.bun === undefined ? process.version : `bun ${process.versions.bun}`,
+    bun: process.versions.bun,
     shapes: shapes.slice(0, shapesBeforeDrain),
     abort: { inFlightWhileOpen, inFlightAfterAbort },
     drain: { trackedAtDrain, fresh, held: heldAnswer, outcome, afterOnKeptAlive, serverClosed, messagesAfterDrain },
@@ -384,6 +401,12 @@ function binaries(): string[] {
   }
   return nodes as string[];
 }
+
+/**
+ * How long one child may run, below the bound of the hook that runs them: the Bun child takes about 6 s, and a Node
+ * child a fraction of one.
+ */
+const CHILD_BOUND_MS = platformTimeoutMs(40_000);
 
 let dir: string;
 const runs: Report[] = [];
@@ -407,12 +430,16 @@ beforeAll(async () => {
   );
   const build = await Bun.build({ entrypoints: [at("child.ts")], target: "node", format: "esm", outdir: dir });
   if (!build.success) throw new Error(`Bun.build could not bundle the child: ${build.logs.join("\n")}`);
-  for (const binary of binaries()) {
+  // The listed Node binaries, then the Bun that runs this file.
+  for (const binary of [...binaries(), process.execPath]) {
     const child = Bun.spawn([binary, at("child.js")], {
       cwd: dir,
       stdout: "pipe",
       stderr: "pipe",
       env: { PATH: process.env.PATH ?? "", NODE_ENV: "production" },
+      // A runtime on which a case hangs is killed, exits non-zero and fails by its binary's name.
+      timeout: CHILD_BOUND_MS,
+      killSignal: "SIGKILL",
     });
     const [stdout, stderr, exitCode] = await Promise.all([
       new Response(child.stdout).text(),
@@ -422,19 +449,25 @@ beforeAll(async () => {
     if (exitCode !== 0) throw new Error(`The child ${binary} exited ${exitCode}: ${stderr}`);
     runs.push(JSON.parse(stdout.trim().split("\n").at(-1) as string) as Report);
   }
-}, 60_000);
+}, platformTimeoutMs(90_000));
 
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("the request drain on every listed Node", () => {
-  test("a Node child ran for every listed binary, each one Node 24 or 26", () => {
-    expect(runs.length).toBe(binaries().length);
-    for (const run of runs) expect(["24", "26"]).toContain(run.runtime.slice(1).split(".")[0]);
+describe("the request drain on every listed Node and on Bun", () => {
+  test("a child ran for every listed Node binary, each one Node 24 or 26, and one on the Bun that runs this file, at or above the drain's minimum", () => {
+    const onNode = runs.filter((run) => run.bun === undefined);
+    expect(onNode.length).toBe(binaries().length);
+    for (const run of onNode) expect(["24", "26"]).toContain(run.runtime.slice(1).split(".")[0]);
+
+    const bun = process.versions.bun as string;
+    const onBun = runs.filter((run) => run.bun !== undefined);
+    expect(onBun.map((run) => ({ bun: run.bun, runtime: run.runtime }))).toEqual([{ bun, runtime: `bun ${bun}` }]);
+    expect(Bun.semver.order(bun, DRAIN_MINIMUM_BUN_VERSION)).toBeGreaterThanOrEqual(0);
   });
 
-  test("node:diagnostics_channel's experimental http.server.request.start channel delivers request, response, socket and server, the server being the one that received the request, on every listed Node", () => {
+  test("node:diagnostics_channel's experimental http.server.request.start channel delivers request, response, socket and server, the server being the one that received the request, on every listed Node and on Bun", () => {
     for (const { runtime, shapes } of runs) {
       const expected = (url: string): Shape => ({
         keys: ["request", "response", "server", "socket"],
@@ -449,7 +482,7 @@ describe("the request drain on every listed Node", () => {
     }
   });
 
-  test("on every listed Node the drain closes the server to new connections, answers the request in flight, ends its kept-alive connection with that answer, and reports one server and no cut", () => {
+  test("on every listed Node and on Bun the drain closes the server to new connections, answers the request in flight, ends its kept-alive connection with that answer, and reports one server and no cut", () => {
     for (const { runtime, drain } of runs) {
       expect({ runtime, drain }).toMatchObject({
         runtime,
@@ -466,7 +499,7 @@ describe("the request drain on every listed Node", () => {
     }
   });
 
-  test("on every listed Node a connection whose next request has begun at the drain serves at most that request, answered with Connection: close, and then ends", () => {
+  test("on every listed Node and on Bun a connection whose next request has begun at the drain serves at most that request, answered with Connection: close, and then ends", () => {
     for (const { runtime, begun } of runs) {
       expect({ runtime, begun }).toEqual({
         runtime,
@@ -491,7 +524,7 @@ describe("the request drain on every listed Node", () => {
     }
   });
 
-  test("on every listed Node the drain answers every request pipelined behind an answer in flight and waits for each, ends a kept-alive connection whose answer's headers went out before it with that answer, and a request pipelined behind an answer that went out with Connection: close is never answered", () => {
+  test("on every listed Node and on Bun the drain answers every request pipelined behind an answer in flight and waits for each, ends a kept-alive connection whose answer's headers went out before it with that answer, and a request pipelined behind an answer that went out with Connection: close is never answered", () => {
     for (const { runtime, pipeline } of runs) {
       expect({ runtime, pipeline }).toEqual({
         runtime,
@@ -526,7 +559,7 @@ describe("the request drain on every listed Node", () => {
     }
   });
 
-  test("on every listed Node a request the client aborts closes its response, so the drain does not wait for it", () => {
+  test("on every listed Node and on Bun a request the client aborts closes its response, so the drain does not wait for it", () => {
     for (const { runtime, abort } of runs) {
       expect({ runtime, abort }).toEqual({ runtime, abort: { inFlightWhileOpen: 1, inFlightAfterAbort: 0 } });
     }

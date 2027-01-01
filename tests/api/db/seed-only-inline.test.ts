@@ -1,7 +1,7 @@
 /**
  * The button a user presses: Test Connection on a connection the browser supplies inline that sets a field only the
  * operator's seed file may set (the read roots, `refuseReadRoots` in src/lib/seed/resolve-connection.ts, or a field
- * its engine declares with no dialog, docs/SECURITY.md control 3.48). The route resolves the connection with the real
+ * its engine declares with no dialog, docs/SECURITY_CONTROLS.md control 3.48). The route resolves the connection with the real
  * `resolveServedConnection`, which refuses it by name with 400, so nothing is opened. The session is mocked to an
  * administrator, and the factory is replaced so an open would show here.
  */
@@ -57,7 +57,7 @@ afterAll(() => {
   rmSync(workDir, { recursive: true, force: true });
 });
 
-describe("Test Connection refuses an inline connection that sets a seed-only field, before any provider is built", () => {
+describe("control 3.48: Test Connection refuses an inline connection that sets a seed-only field, before any provider is built", () => {
   /**
    * The stand-in's record, crafted to declare three fields for itself with no dialog, which only an operator's seed file
    * sets (`connection.operatorOnlyFields`, the list the resolve reads).
@@ -108,7 +108,7 @@ describe("Test Connection refuses an inline connection that sets a seed-only fie
   });
 });
 
-describe("Test Connection refuses a provider package's engine's host path field on an inline connection", () => {
+describe("control 3.48: Test Connection refuses a provider package's engine's host path field on an inline connection", () => {
   test("an inline connection of a provider package's engine that sets a host path field is refused before any open", async () => {
     const pkg = admittedFor("acme-hostfiles", admittedManifest("acmehostgranted", withHostPathFields()));
     const other = admittedFor("acme-hostfiles-other", admittedManifest("acmehostother"));

@@ -9,9 +9,10 @@ import { AuthConfigError } from "@/lib/auth-errors";
  * destroyed, which is only possible if getSession() runs BEFORE logout() clears the cookie.
  */
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin@libredb.org" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin@libredb.org",
+}));
 const mockLogout = mock(async () => {});
 const mockLogin = mock(async () => {});
 
@@ -89,7 +90,7 @@ beforeEach(() => {
   mockDiscoverProvider.mockImplementation(async () => "mock-config");
 });
 
-describe("logout", () => {
+describe("control 1.4: logout", () => {
   test("records the identity that was destroyed, not an anonymous one", async () => {
     const spy = spyOn(console, "log").mockImplementation(() => {});
     try {
@@ -155,7 +156,7 @@ describe("logout", () => {
   });
 });
 
-describe("the OIDC callback", () => {
+describe("control 1.4: the OIDC callback", () => {
   test("records a successful federated login", async () => {
     const spy = spyOn(console, "log").mockImplementation(() => {});
     try {

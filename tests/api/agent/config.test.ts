@@ -7,7 +7,7 @@
  * prerendered, so baking an answer into the bundle at build time would answer for
  * the build rather than for the operator's running container. Discovery is therefore
  * a request, the same shape the storage mode already uses (`/api/storage/config`,
- * `init` in `src/hooks/use-storage-sync.ts`), with one deliberate difference: this one
+ * `readStorageMode` in `src/lib/storage/workspace-owner.ts`), with one deliberate difference: this one
  * requires a session, because T9 pinned that an unauthenticated caller may not learn
  * whether an agent surface exists here.
  *
@@ -32,11 +32,14 @@ import {
 } from "@/lib/agent/config";
 import { resetTuning } from "@/lib/agent/model-tuning";
 import * as realAuth from "@/lib/auth";
+import { unknownSettingSentence } from "@/lib/settings/unknown";
 import { parseResponseJSON } from "../../helpers/mock-next";
+import { NOTHING_FOR_THE_AGENT, settingsChecks, useStoredSettings } from "../../helpers/stored-settings";
 
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "user", username: "ada" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "user",
+  username: "ada",
+}));
 
 // Spread over the real module: a partial replacement stays installed process-wide
 // and breaks the next file that imports an export this one forgot (T9's lesson).
@@ -69,6 +72,7 @@ const ENV_KEYS = [
   "LLM_MODEL",
   "LLM_API_URL",
   "LLM_MODEL_EFFORT",
+  "LLM_CONTEXT_WINDOW",
 ] as const;
 
 let originalEnv: Record<string, string | undefined>;
@@ -114,6 +118,46 @@ function asAdmin(): void {
 }
 
 describe("GET /api/agent/config", () => {
+  test("has the stored settings checked after the session, before it reads any", async () => {
+    configureModel();
+    const remove = useStoredSettings(NOTHING_FOR_THE_AGENT, () => {
+      process.env[AGENT_ENABLED_ENV] = "false";
+    });
+    try {
+      mockGetSession.mockResolvedValue(null);
+      expect((await GET()).status).toBe(401);
+      expect(settingsChecks()).toBe(0);
+      mockGetSession.mockResolvedValue({ role: "user", username: "ada" });
+      expect(await parseResponseJSON<Record<string, unknown>>(await GET())).toMatchObject({
+        enabled: false,
+        reason: "OPERATOR_DISABLED",
+      });
+      expect(settingsChecks()).toBe(1);
+    } finally {
+      remove();
+    }
+  });
+
+  test("an unknown setting is named to everyone, and its sentence to an administrator", async () => {
+    const remove = useStoredSettings("refused");
+    try {
+      const asked = async () => parseResponseJSON<Record<string, unknown>>(await GET());
+      expect(await asked()).toEqual({
+        enabled: false,
+        reason: "SETTINGS_UNKNOWN",
+        detail: "the agent is unavailable on this server; an administrator can see why",
+      });
+      asAdmin();
+      expect(await asked()).toMatchObject({
+        enabled: false,
+        reason: "SETTINGS_UNKNOWN",
+        detail: unknownSettingSentence(AGENT_ENABLED_ENV, "refused"),
+      });
+    } finally {
+      remove();
+    }
+  });
+
   test("reports the runtime as enabled when a model is configured and the ledger is writable", async () => {
     configureModel();
 

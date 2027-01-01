@@ -82,7 +82,7 @@ function refusing(sentence: string | null): EngineRecord {
 /** A record granted a tunnel: LibreDB's package record, crafted so. */
 const OFFERING = refusing(null);
 
-describe("decideTunnel, the one decision core takes about a record's SSH tunnel (FND-2 slice 5)", () => {
+describe("control 3.46: decideTunnel, the one decision core takes about a record's SSH tunnel (FND-2 slice 5)", () => {
   test("answers none for a connection without a tunnel object", () => {
     const without = { ...tunnelled(), sshTunnel: undefined };
     expect(decideTunnel(without)).toBe("none");
@@ -259,7 +259,7 @@ describe("decideTunnel, the one decision core takes about a record's SSH tunnel 
   });
 });
 
-describe("decideTunnel for a package engine whose host is an endpoint URL", () => {
+describe("control 3.46: decideTunnel for a package engine whose host is an endpoint URL", () => {
   const NOT_AN_ENDPOINT =
     "Invalid host: expected an endpoint URL of the form scheme://host:port/path, of a scheme this connection type takes: acme.tcp://";
   const INVALID_HOST = "Invalid host: expected a hostname, an IPv4 address or an IPv6 address";
@@ -336,7 +336,7 @@ describe("decideTunnel for a package engine whose host is an endpoint URL", () =
   });
 });
 
-describe("a tunnel's far end meets the egress policy's always-on rules before it forwards", () => {
+describe("control 3.46: a tunnel's far end meets the egress policy's always-on rules before it forwards", () => {
   const LINK_LOCAL_HOST =
     "Invalid host: this connection never reaches a link-local address or AWS's IPv6 instance metadata address, whatever DB_HTTP_BLOCK_PRIVATE_HOSTS says";
   const INVALID_HOST = "Invalid host: expected a hostname, an IPv4 address or an IPv6 address";

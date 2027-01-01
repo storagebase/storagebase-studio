@@ -42,6 +42,13 @@
  *   result export's SQL forms, the migration or one row's inline edit bound values, for a host's server to answer its
  *   browser's workspace with. It holds its input to `SqlWritingInput` before it admits anything, and refuses a form the
  *   engine's package names no function for with the route's own sentence.
+ * - `readSchemaObjects` opens the connection's provider as `getOrCreateProvider` does, then answers the schema objects
+ *   the embedded workspace's `onSchemaFetch` answers (`schemaObjects`, ./schema-objects), read as Studio's own
+ *   connect-time schema reading reads them, for a host's server to answer its browser's workspace with.
+ * - `readObjectProfile` reads, on the session `getOrCreateProvider` opens, the data profile the embedded workspace's
+ *   `WorkspaceObjectReader.readObjectProfile` answers (`cachedSessionProfile`, ./session-backed-provider), read as the
+ *   profile route reads it, for a host's server to answer its browser's workspace with. It holds its input to
+ *   `ObjectProfileInput` before it admits anything.
  * - `readStatementVerdict` admits as the opens do, then answers the verdict on a statement of an engine whose package
  *   reads its own confirmation (`statementVerdict`, src/lib/editor/statement-analysis.ts, over the reading of the
  *   engine's record), the one Studio's run gate reads, for a host's server to answer its browser's workspace with. It
@@ -49,7 +56,7 @@
  *   browser with `VERDICT_READ_IN_BROWSER_SENTENCE`.
  *
  * This module's own `admitBundledProviders`, `createDatabaseProvider`, `getOrCreateProvider`, `withOneShotTunnel`,
- * `writeObjectRequest`, `writeEngineSql` and `readStatementVerdict`, which the providers entry exports (src/exports/providers.ts), are those of the instance over
+ * `readSchemaObjects`, `readObjectProfile`, `writeObjectRequest`, `writeEngineSql` and `readStatementVerdict`, which the providers entry exports (src/exports/providers.ts), are those of the instance over
  * `LIBRARY_BUNDLED_PACKAGES`, read on the first admission by a literal import of ./library-bundled-packages, the
  * module the library's build resolves to the list its stage step wrote. `libraryAdmission` itself is not exported by
  * the providers entry, so the list a package's manifest grants are read from has that one source. The library reserves
@@ -57,6 +64,7 @@
  * (src/workspace/library-catalog.ts): a package refused here is listed there and answered as unavailable when opened.
  */
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
+import type { DetailedObject } from "@/lib/db/detailed-object";
 import { buildPhase } from "@/lib/db/errors";
 import { withOneShotTunnel as factoryWithOneShotTunnel } from "@/lib/db/factory";
 import {
@@ -74,6 +82,7 @@ import type {
   DatabaseConnection,
   DatabaseProvider,
   EditorExecutionContext,
+  ObjectProfileInput,
   ObjectReadRange,
   ObjectRequestInput,
   ProviderExecutionContext,
@@ -82,6 +91,7 @@ import type {
   SqlWritingInput,
 } from "@/lib/db/types";
 import type { OpenWait } from "@/lib/provider-host/core/open-once";
+import type { ProfileData } from "@/lib/export/data-profile";
 import { logLateSettle } from "./admission-log";
 import { PROVIDER_IMPORT_DEADLINE_MS } from "./admission-record";
 import { type ComposedPackage, composedAdmission } from "./composed-admission";
@@ -104,8 +114,10 @@ import {
   writePackageRowAction,
   writePackageTestData,
 } from "./dialect-requests";
+import { schemaObjects } from "./schema-objects";
 import { sqlWritingInput, writeEngineSql as writeServerSql } from "./server-sql-writing";
-import { cachedSessionBackedProvider, sessionBackedProvider } from "./session-backed-provider";
+import { cachedSessionBackedProvider, cachedSessionProfile, sessionBackedProvider } from "./session-backed-provider";
+import { packageConfirmationConnection } from "./open-context";
 
 /** The route the library's admission logs a late settle under, as the composed admission logs its other lines. */
 const ROUTE = "library-admission";
@@ -145,6 +157,18 @@ export interface LibraryAdmission {
     connection: DatabaseConnection,
     run: (effective: DatabaseConnection) => Promise<T>,
   ) => Promise<T>;
+  /** The schema objects the embedded workspace's `onSchemaFetch` answers; see `readSchemaObjects`. */
+  readonly readSchemaObjects: (
+    connection: DatabaseConnection,
+    execution?: EditorExecutionContext,
+  ) => Promise<readonly DetailedObject[]>;
+  /** The data profile of one object, read on the cached session; see `readObjectProfile`. */
+  readonly readObjectProfile: (
+    connection: DatabaseConnection,
+    input: ObjectProfileInput,
+    execution?: EditorExecutionContext,
+    options?: ObjectProfileOptions,
+  ) => Promise<ProfileData>;
   /** The request a package engine's own function writes for an object or a row action; see `writeObjectRequest`. */
   readonly writeObjectRequest: (connection: DatabaseConnection, input: ObjectRequestInput) => Promise<string>;
   /** The SQL Studio's server writes with a package engine's own functions; see `writeEngineSql`. */
@@ -268,6 +292,44 @@ function objectRequestInput(input: unknown): ObjectRequestInput {
   });
 }
 
+/** What `readObjectProfile` reads besides its input: the caller's signal, which stops the profile when it aborts. */
+export interface ObjectProfileOptions {
+  readonly signal?: AbortSignal;
+}
+
+/** The members an object profile's input holds: the only ones read, so any other is refused by name. */
+const OBJECT_PROFILE_MEMBERS: readonly string[] = Object.freeze(["path", "columns"]);
+
+/**
+ * `input` held to `ObjectProfileInput` as a host's value, not trusted by its type, since a host's server passes on what
+ * its browser sent: a plain record holding `path`, a list of one or more texts, and `columns`, a list of texts, and no
+ * other member. Answers a frozen copy.
+ *
+ * @throws {TypeError} Naming the input or the member it holds wrong.
+ */
+function objectProfileInput(input: unknown): ObjectProfileInput {
+  const prototype = typeof input === "object" && input !== null ? Object.getPrototypeOf(input) : undefined;
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new TypeError("readObjectProfile's input must be a record holding a path and columns.");
+  }
+  const record = input as Record<PropertyKey, unknown>;
+  for (const key of Reflect.ownKeys(record)) {
+    if (typeof key !== "string" || !OBJECT_PROFILE_MEMBERS.includes(key)) {
+      throw new TypeError(
+        `readObjectProfile's input holds ${JSON.stringify(String(key))}, a member Studio does not read.`,
+      );
+    }
+  }
+  const { path, columns } = record;
+  if (!Array.isArray(path) || path.length === 0 || !path.every((segment) => typeof segment === "string")) {
+    throw new TypeError("readObjectProfile's input's \"path\" must be a list of one or more texts naming an object.");
+  }
+  if (!Array.isArray(columns) || !columns.every((column) => typeof column === "string")) {
+    throw new TypeError("readObjectProfile's input's \"columns\" must be a list of texts naming the object's columns.");
+  }
+  return Object.freeze({ path: Object.freeze([...path]), columns: Object.freeze([...columns]) });
+}
+
 /** Admits the packages `composed` answers and installs the catalog they compose; see the module's docblock. */
 async function admitAndInstall(composed: () => Promise<readonly ComposedPackage[]>): Promise<LibraryAdmissionSummary> {
   const answer = await composedAdmission(await composed(), {
@@ -342,6 +404,32 @@ export function libraryAdmission(composed: () => Promise<readonly ComposedPackag
       await admitFor();
       return await factoryWithOneShotTunnel(connection, run);
     },
+    readSchemaObjects: async (
+      connection: DatabaseConnection,
+      execution?: EditorExecutionContext,
+    ): Promise<readonly DetailedObject[]> => {
+      await admitFor();
+      // Opened as `getOrCreateProvider` opens it, so the read shares the host's cached session of the connection.
+      const engine = await packageEngineRecord(connection);
+      return await schemaObjects(await cachedSessionBackedProvider(connection, engine, execution ?? {}));
+    },
+    readObjectProfile: async (
+      connection: DatabaseConnection,
+      input: ObjectProfileInput,
+      execution?: EditorExecutionContext,
+      options?: ObjectProfileOptions,
+    ): Promise<ProfileData> => {
+      // Validate, then admit, then read: a malformed input admits nothing and opens nothing.
+      const held = objectProfileInput(input);
+      const signal = options?.signal;
+      if (signal !== undefined && !(signal instanceof AbortSignal)) {
+        throw new TypeError("readObjectProfile's options.signal must be an AbortSignal.");
+      }
+      await admitFor();
+      // Read on the session `getOrCreateProvider` opens, the host's cached session of the connection.
+      const engine = await packageEngineRecord(connection);
+      return await cachedSessionProfile(connection, engine, execution ?? {}, held, signal);
+    },
     writeObjectRequest: async (connection: DatabaseConnection, input: ObjectRequestInput): Promise<string> => {
       // Validate, then admit, then call: a malformed input admits nothing and calls no package.
       const request = objectRequestInput(input);
@@ -391,7 +479,11 @@ export function libraryAdmission(composed: () => Promise<readonly ComposedPackag
         throw new Error(VERDICT_READ_IN_BROWSER_SENTENCE);
       }
       // No environment is passed: the embedded workspace escalates no connection by its environment.
-      return statementVerdict(statement, readingOfRecord(engine), connection.name);
+      return statementVerdict(
+        statement,
+        readingOfRecord(engine, packageConfirmationConnection(connection, engine)),
+        connection.name,
+      );
     },
   });
 }
@@ -421,6 +513,56 @@ export const getOrCreateProvider = LIBRARY_ADMISSION.getOrCreateProvider;
 
 /** The provider factory's `withOneShotTunnel`, after the library's admission when the type asks for it. */
 export const withOneShotTunnel = LIBRARY_ADMISSION.withOneShotTunnel;
+
+/**
+ * The schema objects of `connection`, each with its columns, as standalone Studio's own schema reading reads them
+ * (`schemaObjects`, ./schema-objects): the relation kinds the engine declares, under the root container on an engine
+ * with no container level, in every container on an engine with one, and on an engine with two in the schemas of the
+ * session-default catalog, or of every catalog where no single catalog is the session's or that catalog lists no
+ * schema. It reads under the inventory's bounds, at most `INVENTORY_LIMIT` objects from at most `INVENTORY_PAIR_LIMIT`
+ * listings (src/lib/db/inventory-bounds.ts), with each column's default SQL, which the embedded Diff's migration writes;
+ * on an engine whose catalog reports a default only as a value, that can cost one more read per table that has a
+ * default, on every call. It is what a host's server answers its browser's `StudioWorkspaceProps.onSchemaFetch` with
+ * (src/workspace/types.ts). The provider is opened as `getOrCreateProvider(connection, undefined, execution)` opens it,
+ * the cached one the host's tree reads, after the library's admission when the type asks for it, so `execution` is the
+ * server-owned context `getOrCreateProvider` takes: a connection that opens a file on the host's server needs
+ * `{ allowExternalFileAccess: true }` here too. A read a bound cut answers what it read and logs the bound once at warn.
+ *
+ * @throws {UnknownProviderError} For a type that names no engine, and `ProviderUnavailableError` for one that is
+ * unavailable, by name and not-sent; and every refusal of `getOrCreateProvider`'s open as it answers it.
+ * @throws {Error} A listing's or a description's failure as the provider answers it, with no partial answer.
+ */
+export const readSchemaObjects = LIBRARY_ADMISSION.readSchemaObjects;
+
+/**
+ * The data profile of the object at `input.path` over `input.columns`, read as `POST /api/db/profile` reads it
+ * (`objectProfile`, src/lib/api/object-profile.ts): the object's row count, each column's null, distinct, min and max
+ * figures, and the first five columns' sample values, the figures an engine refuses for a column named as that
+ * column's warnings. It is what a host's server answers its browser's `WorkspaceObjectReader.readObjectProfile` with
+ * (src/workspace/types.ts). The profile reads at most 20 columns, one statement at a time, and names the rest
+ * `omittedColumns`; on an engine whose package writes its requests it reads at most 1000 documents of the object and its
+ * count request. Every read waits on the connection's statement timeout. It reads on the session
+ * `getOrCreateProvider(connection, undefined, execution)` opens, the cached one the host's tree reads, after the library's
+ * admission when the type asks for it, so `execution` is the server-owned context `getOrCreateProvider` takes.
+ * `options.signal` is the caller's: a host route passes its request's signal, and a request that leaves stops the open's
+ * wait and the read in flight and sends no further read.
+ *
+ * It holds no Studio session, no rate limit and records no query event: each call costs the engine a scan of the object
+ * per column, so a host's endpoint for it belongs behind its own session and limits.
+ *
+ * @throws {TypeError} Naming the member, for an input that is not a record of a path of one or more texts and a list of
+ * column texts, or holds another member, and for a signal that is no `AbortSignal`, before anything is admitted or
+ * opened.
+ * @throws {UnknownProviderError} For a type that names no engine, and `ProviderUnavailableError` for one that is
+ * unavailable, by name and not-sent.
+ * @throws {Error} With the query route's sentence for a statement timeout the host cannot wait on, before anything is
+ * opened; `FacetNotOfferedError`, not-sent, for an engine whose record offers no column profile, before anything is
+ * opened; "No columns to profile" for an empty column list, after the open; and Studio's sentence where a package's
+ * request function declined the object or failed, before anything is sent.
+ * @throws {DatabaseError} The open's failure and a failure that ends the profile, as Studio's routes answer them, with
+ * the connection's credentials withheld; the caller's abort as `QueryCancelledError`.
+ */
+export const readObjectProfile = LIBRARY_ADMISSION.readObjectProfile;
 
 /**
  * The request a provider package engine's own function writes for the object at `input.path` and its `input.columns`,
@@ -484,10 +626,12 @@ export const writeEngineSql = LIBRARY_ADMISSION.writeEngineSql;
  * under no declared bound is asked about unread, and a reader that fails is read as unreadable, so the verdict asks.
  * Called after the library's admission when the type asks for it.
  *
- * Only `connection.type` and `connection.name` are read; the whole connection is taken, as the other entry points take
- * it. A typed ask of the connection's name expects `connection.name`, so a host passes the connection under the name its
- * workspace lists; a connection with no name is refused with `TYPED_NAME_MISSING_REFUSAL`. The connection's environment
- * is not read: the embedded workspace asks the same on every environment.
+ * `connection.type`, `connection.name`, `connection.readOnly`, `seedId` for an operator seed, and the engine's granted
+ * non-secret declared fields (`packageConfirmationConnection`, never a secret or contract field) are read; the whole
+ * connection is taken, as the other entry points take it. A typed ask of the connection's name expects
+ * `connection.name`, so a host passes the connection under the name its workspace lists; a connection with no name is
+ * refused with `TYPED_NAME_MISSING_REFUSAL`. The connection's environment is not read: the embedded workspace asks the
+ * same on every environment.
  *
  * ADVISORY: the verdict tells the workspace what to ask the person, and authorizes nothing; what runs is the host's
  * `onQueryExecute` and, under it, the package's own session. It opens no connection, sends nothing to the engine and

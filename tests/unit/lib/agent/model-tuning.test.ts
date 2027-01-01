@@ -11,6 +11,12 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { activeTuning, operatorTuningStatus, resetTuning, tuningProvenance } from "@/lib/agent/model-tuning";
+import { endsInText } from "@/lib/agent/goal-rule-of-run";
+import { DECLARED_INVESTIGATION_TOOLS } from "@/lib/agent/languages/declared-client";
+import { SQL_CLIENT_PACK } from "@/lib/agent/languages/sql/client";
+import { AGENT_PERMISSIONS } from "@/lib/agent/permission";
+import { AGENT_WORKFLOW_PRESENTS_ANSWER, type AgentRunWorkflowType } from "@/lib/agent/types";
+import { OPERATIONS_VARIANT } from "@/lib/agent/workflow-tool-sets";
 import bundled from "@/lib/agent/model-tuning/measured-profiles.json";
 import {
   ModelTuningError,
@@ -18,18 +24,16 @@ import {
   TUNING_SETTING_KEYS,
   parseOperatorTuning,
   parseTuning,
+  PROTOCOL_2_MOST_RUNS,
+  PROTOCOL_2_TASKS,
 } from "@/lib/agent/model-tuning/schema";
 import { ceilingFor, retriesEmptyTurn } from "@/lib/agent/models";
 import { BASELINE_NOTICES } from "@/lib/agent/models/notices";
 import {
-  DEFAULT_PLAN_STATEMENT_RETRIES,
-  DEFAULT_PRESENT_REMINDER_LIMIT,
-  DEFAULT_COMPARE_HOLD_LIMIT,
   DEFAULT_VERDICT_HOLD_LIMIT,
   DEFAULT_REFUSAL_EXAMPLES,
   DEFAULT_REPORT_REMINDER_LIMIT,
   DEFAULT_RETRY_EMPTY_TURN,
-  DEFAULT_RETRY_UNREAD_STOP,
   DEFAULT_SUPPRESS_PLAN_REASONING,
   DEFAULT_SAMPLING,
   DEFAULT_UNREPORTED_CALL_CEILING,
@@ -57,24 +61,40 @@ const ENTRY = {
   settings: COMPLETE,
 };
 
+/** The defaults a document records. */
+const DEFAULTS = {
+  sampling: { temperature: 0, topP: 1 },
+  unreportedCallCeiling: 12,
+  reportReminderLimit: 1,
+  planStatementRetries: 0,
+  presentReminderLimit: 1,
+  verdictHoldLimit: 2,
+  compareHoldLimit: 1,
+  retryEmptyTurn: false,
+  retryUnreadStop: false,
+  suppressPlanReasoning: false,
+  refusalExamples: false,
+};
+
+/** A document as Studio's own is written: the two protocols once, and entries that name one of them. */
 const document = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+  schemaVersion: TUNING_SCHEMA_VERSION,
+  protocols: [
+    { id: 1, text: "six surfaces, five consecutive passing runs each" },
+    { id: 2, text: "five tasks, five consecutive passing runs each" },
+  ],
+  measuredAgainst: { turnTimeoutMs: 90_000, defaults: DEFAULTS },
+  models: [ENTRY],
+  ...overrides,
+});
+
+/** A document as an operator writes it: one sentence for the protocol, inside the basis. */
+const operatorDocument = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
   schemaVersion: TUNING_SCHEMA_VERSION,
   measuredAgainst: {
     turnTimeoutMs: 90_000,
     protocol: "six surfaces, five consecutive passing runs each",
-    defaults: {
-      sampling: { temperature: 0, topP: 1 },
-      unreportedCallCeiling: 12,
-      reportReminderLimit: 1,
-      planStatementRetries: 0,
-      presentReminderLimit: 1,
-      verdictHoldLimit: 2,
-      compareHoldLimit: 1,
-      retryEmptyTurn: false,
-      retryUnreadStop: false,
-      suppressPlanReasoning: false,
-      refusalExamples: false,
-    },
+    defaults: DEFAULTS,
   },
   models: [ENTRY],
   ...overrides,
@@ -99,8 +119,8 @@ afterEach(() => {
  * the moment a model landed - which is a test failing for arithmetic rather than for a defect.
  * Derived here, the assertions keep the meaning they were written for (an operator document that
  * cannot be read must leave the SHIPPED roster standing, whole) without pinning a number that is
- * expected to grow. `model-roster-docs.test.ts` is what guards the count itself, against the
- * sentences in `docs/llms/`.
+ * expected to grow. The count in `docs/llms/README.md` is written by `bun run models:docs`
+ * (scripts/models-doc.ts), whose check fails when it drifts.
  */
 const SHIPPED_MODELS = Object.keys(parseTuning(bundled, "roster").models).length;
 
@@ -133,15 +153,47 @@ describe("the document Studio ships with", () => {
       sampling: DEFAULT_SAMPLING,
       unreportedCallCeiling: DEFAULT_UNREPORTED_CALL_CEILING,
       reportReminderLimit: DEFAULT_REPORT_REMINDER_LIMIT,
-      planStatementRetries: DEFAULT_PLAN_STATEMENT_RETRIES,
-      presentReminderLimit: DEFAULT_PRESENT_REMINDER_LIMIT,
       verdictHoldLimit: DEFAULT_VERDICT_HOLD_LIMIT,
-      compareHoldLimit: DEFAULT_COMPARE_HOLD_LIMIT,
       retryEmptyTurn: DEFAULT_RETRY_EMPTY_TURN,
-      retryUnreadStop: DEFAULT_RETRY_UNREAD_STOP,
       suppressPlanReasoning: DEFAULT_SUPPRESS_PLAN_REASONING,
       refusalExamples: DEFAULT_REFUSAL_EXAMPLES,
     });
+  });
+
+  test("states no setting that no question reads", () => {
+    // What a permission opens, and what those runs are offered and end with, in every language.
+    const opened = new Set<AgentRunWorkflowType>(
+      Object.values(AGENT_PERMISSIONS).map(({ workflowType }) => workflowType),
+    );
+    expect([...opened].sort()).toEqual(["investigation", "operations"]);
+    const { investigation } = SQL_CLIENT_PACK.variants;
+    const offered = [...investigation.tools, ...DECLARED_INVESTIGATION_TOOLS, ...OPERATIONS_VARIANT.tools];
+    // `compareHoldLimit` waits for a run that holds this, and `presentReminderLimit` for one that presents.
+    expect(offered).not.toContain("compare_plans");
+    for (const workflow of opened) expect(AGENT_WORKFLOW_PRESENTS_ANSWER[workflow]).toBe(false);
+    // `retryUnreadStop` and `unreadStopAsks` wait for a run that files a report and holds `inspect_plan`.
+    expect(endsInText({ mode: "agent", workflowType: "investigation", verifier: investigation.verifier })).toBe(true);
+    expect([...DECLARED_INVESTIGATION_TOOLS, ...OPERATIONS_VARIANT.tools]).not.toContain("inspect_plan");
+    // `planStatementRetries` waits for a plan without the permission that every plan is opened with now.
+    const plans = Object.entries(AGENT_PERMISSIONS).filter(([, { mode }]) => mode === "planning");
+    expect(plans.map(([permission]) => permission)).toEqual(["suggest-only"]);
+
+    const unread = [
+      "planStatementRetries",
+      "presentReminderLimit",
+      "compareHoldLimit",
+      "retryUnreadStop",
+      "unreadStopAsks",
+    ];
+    for (const { id, settings, rationale } of bundled.models) {
+      const stated: Record<string, unknown> = settings;
+      const workflows = Object.keys((stated.perWorkflow as object | undefined) ?? {});
+      expect({
+        id,
+        unread: unread.filter((key) => key in stated || key in (rationale ?? {})),
+        workflows: workflows.filter((workflow) => !opened.has(workflow as AgentRunWorkflowType)),
+      }).toEqual({ id, unread: [], workflows: [] });
+    }
   });
 
   test("carries no wording, so no prompt text can arrive as data", () => {
@@ -164,8 +216,7 @@ describe("the document Studio ships with", () => {
       absence above is a fact about today's file, this is a fact about every file that will ever
       be accepted.
 
-      Note what is NOT asserted. `PLAN_NO_STATEMENT_MARKER` does appear in the shipped document —
-      inside the prose two entries use to explain why they ask for an extra plan turn. That is a
+      Note what is NOT asserted. A shipped entry's prose may quote `PLAN_NO_STATEMENT_MARKER`. That is a
       justification quoting the bar, not prompt text being shipped as data, and a test that
       confused the two would be a test nobody could satisfy while still explaining the setting.
     */
@@ -217,6 +268,138 @@ describe("what the contract refuses", () => {
   });
 });
 
+describe("which protocol an entry of Studio's own document was measured with", () => {
+  const five = { runs: 5, passed: 5, inARow: 5, rowAtEnd: 5 };
+  const TASKS = Object.fromEntries(PROTOCOL_2_TASKS.map((task) => [task, five]));
+  /** An entry of protocol 2, complete. */
+  const SECOND = {
+    ...ENTRY,
+    protocol: 2,
+    contextWindow: 32_768,
+    server: { name: "llama.cpp", version: "b1" },
+    tasks: TASKS,
+  };
+  const parsed = (entry: Record<string, unknown>) => () => parseTuning(document({ models: [entry] }), "test");
+  const without = (key: string): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(SECOND).filter(([name]) => name !== key));
+
+  test("takes one of the second protocol with its window and its server, and drives it by its settings alone", () => {
+    expect(parsed(SECOND)().models["some-model:9b"]).toEqual({ measured: ENTRY.measured, ...COMPLETE });
+  });
+
+  test("refuses one of the second protocol without its window, or without its server", () => {
+    expect(parsed(without("contextWindow"))).toThrow(/models\.0\.contextWindow: .*32768/);
+    expect(parsed(without("server"))).toThrow(/models\.0\.server/);
+    expect(parsed({ ...SECOND, server: { name: "llama.cpp" } })).toThrow(/models\.0\.server\.version/);
+  });
+
+  test("refuses the second protocol at another window than its own, which is a further row and not the entry", () => {
+    expect(parsed({ ...SECOND, contextWindow: 131_072 })).toThrow(/models\.0\.contextWindow/);
+  });
+
+  test("takes the same model at a larger window as a further row of its entry", () => {
+    const row = {
+      contextWindow: 131_072,
+      server: { name: "llama.cpp", version: "b1" },
+      measured: "35 of 35",
+      tasks: TASKS,
+    };
+    expect(parsed({ ...SECOND, largerWindows: [row] })).not.toThrow();
+    expect(parsed({ ...SECOND, largerWindows: [{ ...row, contextWindow: 32_768 }] })).toThrow(/largerWindows\.0/);
+    expect(parsed({ ...SECOND, largerWindows: [row, row] })).toThrow(/largerWindows\.1\.contextWindow: .*twice/);
+    expect(parsed({ ...SECOND, largerWindows: [{ ...row, server: undefined }] })).toThrow(/largerWindows\.0\.server/);
+    expect(parsed({ ...SECOND, largerWindows: [{ ...row, tasks: undefined }] })).toThrow(/largerWindows\.0\.tasks/);
+  });
+
+  test("states every task of the protocol with how many of its runs passed", () => {
+    expect(parsed(without("tasks"))).toThrow(/models\.0\.tasks: .*protocol 2/);
+    const { "slow on sample": _left, ...others } = TASKS;
+    expect(parsed({ ...SECOND, tasks: others })).toThrow(/models\.0\.tasks\.slow on sample/);
+    expect(parsed({ ...SECOND, tasks: { ...TASKS, "slow on app-500": five } })).toThrow(/models\.0\.tasks/);
+  });
+
+  test("takes a task that failed, with a word about it, and one that was never judged", () => {
+    const cost = {
+      runs: 10,
+      passed: 6,
+      inARow: 4,
+      rowAtEnd: 0,
+      note: "names the right department with a wrong amount",
+    };
+    const tasks = {
+      ...TASKS,
+      "cost on sample": cost,
+      "large on sample": { runs: 0, passed: 0, inARow: 0, rowAtEnd: 0 },
+    };
+    expect(parsed({ ...SECOND, tasks })).not.toThrow();
+  });
+
+  test.each([
+    ["more passes than runs", { runs: 5, passed: 6, inARow: 5, rowAtEnd: 5 }],
+    ["more in a row than passed", { runs: 10, passed: 4, inARow: 5, rowAtEnd: 0 }],
+    ["a run that failed and a row of all of them", { runs: 5, passed: 5, inARow: 4, rowAtEnd: 4 }],
+    ["passes and no row at all", { runs: 6, passed: 5, inARow: 0, rowAtEnd: 0 }],
+    ["a row shorter than one failure can leave", { runs: 6, passed: 5, inARow: 2, rowAtEnd: 0 }],
+    ["a row at the end longer than the longest", { runs: 6, passed: 4, inARow: 3, rowAtEnd: 4 }],
+    ["no failure and a shorter row at the end", { runs: 5, passed: 5, inARow: 5, rowAtEnd: 4 }],
+    ["more runs than are made", { runs: 11, passed: 5, inARow: 5, rowAtEnd: 5 }],
+  ])("refuses a task with %s", (_name, cost) => {
+    expect(parsed({ ...SECOND, tasks: { ...TASKS, "cost on sample": cost } })).toThrow(
+      /models\.0\.tasks\.cost on sample/,
+    );
+  });
+
+  test("takes the numbers of a task that runs can give, and no others", () => {
+    const possible = new Set<string>();
+    for (let runs = 0; runs <= PROTOCOL_2_MOST_RUNS; runs += 1) {
+      for (let bits = 0; bits < 2 ** runs; bits += 1) {
+        // Each digit is a run, and 1 is one that passed.
+        const rows = (runs === 0 ? "" : bits.toString(2).padStart(runs, "0")).split("0").map((row) => row.length);
+        const passed = rows.reduce((sum, row) => sum + row, 0);
+        possible.add([runs, passed, Math.max(...rows), rows.at(-1)].join(" "));
+      }
+    }
+    const taken = new Set<string>();
+    const upTo = Array.from({ length: PROTOCOL_2_MOST_RUNS + 2 }, (_, number) => number);
+    for (const runs of upTo) {
+      for (const passed of upTo) {
+        for (const inARow of upTo) {
+          for (const rowAtEnd of upTo) {
+            const cost = { runs, passed, inARow, rowAtEnd };
+            try {
+              parsed({ ...SECOND, tasks: { ...TASKS, "cost on sample": cost } })();
+              taken.add([runs, passed, inARow, rowAtEnd].join(" "));
+            } catch {
+              // Refused, which the comparison below judges.
+            }
+          }
+        }
+      }
+    }
+    expect([...taken].toSorted()).toEqual([...possible].toSorted());
+  });
+
+  test("reads an entry that names no protocol as one of the first, which recorded no window", () => {
+    // An entry that states a window and forgot its protocol would stand in the wrong list, so it is refused.
+    expect(parsed(ENTRY)).not.toThrow();
+    expect(parsed({ ...ENTRY, protocol: 1 })).not.toThrow();
+    for (const key of ["contextWindow", "server", "tasks"]) {
+      expect(parsed({ ...ENTRY, [key]: SECOND[key as "server"] })).toThrow(
+        new RegExp(`models\\.0\\.${key}: .*protocol 2`),
+      );
+    }
+    expect(parsed({ ...ENTRY, largerWindows: [] })).toThrow(/largerWindows/);
+  });
+
+  test("refuses a protocol the document does not list, and a document without the two texts", () => {
+    expect(parsed({ ...ENTRY, protocol: 3 })).toThrow(/models\.0\.protocol/);
+    const [first, second] = document().protocols as unknown[];
+    for (const protocols of [undefined, [], [first], [second, first], [first, { id: 2, text: "" }]]) {
+      expect(() => parseTuning(document({ protocols }), "test")).toThrow(/protocols/);
+    }
+  });
+});
+
 describe("what a document from outside Studio is held to instead", () => {
   /*
     The bundled document and an operator's are checked by DIFFERENT rules, and the reason is that
@@ -239,7 +422,7 @@ describe("what a document from outside Studio is held to instead", () => {
     const partial = {
       models: [{ id: "some-model:9b", measured: "one surface, five runs", settings: { turnTimeoutMs: 120_000 } }],
     };
-    const tuning = parseOperatorTuning(document(partial), "test");
+    const tuning = parseOperatorTuning(operatorDocument(partial), "test");
     expect(tuning.models["some-model:9b"]).toEqual({ measured: "one surface, five runs", turnTimeoutMs: 120_000 });
   });
 
@@ -247,7 +430,9 @@ describe("what a document from outside Studio is held to instead", () => {
     // The whole-entry promise, seen through the tolerant schema: `gemma4:26b` ships a ceiling of
     // 10, and an operator entry that does not mention the ceiling does not inherit it.
     process.env[ENV] = writeDocument(
-      document({ models: [{ id: "gemma4:26b", measured: "re-measured here", settings: { retryEmptyTurn: true } }] }),
+      operatorDocument({
+        models: [{ id: "gemma4:26b", measured: "re-measured here", settings: { retryEmptyTurn: true } }],
+      }),
     );
     resetTuning();
     expect(ceilingFor("gemma4:26b")).toBe(DEFAULT_UNREPORTED_CALL_CEILING);
@@ -258,7 +443,7 @@ describe("what a document from outside Studio is held to instead", () => {
     const tempOnly = {
       models: [{ id: "claude-haiku-4-5", measured: "temperature 0 only", settings: { sampling: { temperature: 0 } } }],
     };
-    const tuning = parseOperatorTuning(document(tempOnly), "test");
+    const tuning = parseOperatorTuning(operatorDocument(tempOnly), "test");
     expect(tuning.models["claude-haiku-4-5"]).toEqual({
       measured: "temperature 0 only",
       sampling: { temperature: 0 },
@@ -269,7 +454,7 @@ describe("what a document from outside Studio is held to instead", () => {
     const topPOnly = {
       models: [{ id: "custom-model:7b", measured: "topP 0.9 only", settings: { sampling: { topP: 0.9 } } }],
     };
-    const tuning = parseOperatorTuning(document(topPOnly), "test");
+    const tuning = parseOperatorTuning(operatorDocument(topPOnly), "test");
     expect(tuning.models["custom-model:7b"]).toEqual({
       measured: "topP 0.9 only",
       sampling: { topP: 0.9 },
@@ -282,7 +467,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "claude-sonnet-5", measured: "adaptive thinking; no sampling params", settings: { sampling: {} } },
       ],
     };
-    const tuning = parseOperatorTuning(document(emptySampling), "test");
+    const tuning = parseOperatorTuning(operatorDocument(emptySampling), "test");
     expect(tuning.models["claude-sonnet-5"]).toEqual({
       measured: "adaptive thinking; no sampling params",
       sampling: {},
@@ -293,7 +478,7 @@ describe("what a document from outside Studio is held to instead", () => {
     const misspelled = {
       models: [{ id: "some-model:9b", measured: "m", settings: { retryEmtpyTurn: true } }],
     };
-    const tuning = parseOperatorTuning(document(misspelled), "test");
+    const tuning = parseOperatorTuning(operatorDocument(misspelled), "test");
     expect(tuning.models["some-model:9b"]).toBeDefined();
     expect(tuning.ignoredKeys).toEqual(["some-model:9b: retryEmtpyTurn"]);
   });
@@ -304,7 +489,14 @@ describe("what a document from outside Studio is held to instead", () => {
     const misplaced = {
       models: [{ id: "some-model:9b", measured: "m", settings: { retryEmptyTurn: true }, sumary: ["typo"] }],
     };
-    expect(parseOperatorTuning(document(misplaced), "test").ignoredKeys).toEqual(["some-model:9b: sumary"]);
+    expect(parseOperatorTuning(operatorDocument(misplaced), "test").ignoredKeys).toEqual(["some-model:9b: sumary"]);
+  });
+
+  test("the size of a conversation is no setting any more, and a document that states it is told so (#3888)", () => {
+    const older = { models: [{ id: "some-model:9b", measured: "m", settings: { threadContextMaxChars: 8_000 } }] };
+    const tuning = parseOperatorTuning(document(older), "test");
+    expect(tuning.models["some-model:9b"]).toBeDefined();
+    expect(tuning.ignoredKeys).toEqual(["some-model:9b: threadContextMaxChars"]);
   });
 
   test("a recorded default this Studio does not implement does not refuse the document", () => {
@@ -324,7 +516,7 @@ describe("what a document from outside Studio is held to instead", () => {
       },
       models: [{ id: "some-model:9b", measured: "m", settings: { retryEmptyTurn: true } }],
     };
-    expect(parseOperatorTuning(document(newer), "test").models["some-model:9b"]?.retryEmptyTurn).toBe(true);
+    expect(parseOperatorTuning(operatorDocument(newer), "test").models["some-model:9b"]?.retryEmptyTurn).toBe(true);
   });
 
   test("a recorded default the document omits is not read as an override", () => {
@@ -337,7 +529,7 @@ describe("what a document from outside Studio is held to instead", () => {
       measuredAgainst: { turnTimeoutMs: 90_000, protocol: "six surfaces", defaults: { retryEmptyTurn: false } },
       models: [{ id: "some-model:9b", measured: "m", settings: { unreportedCallCeiling: 7 } }],
     };
-    const tuning = parseOperatorTuning(document(sparse), "test");
+    const tuning = parseOperatorTuning(operatorDocument(sparse), "test");
     expect(tuning.models["some-model:9b"]?.unreportedCallCeiling).toBe(7);
     expect(tuning.undocumentedOverrides).toEqual([]);
   });
@@ -358,13 +550,13 @@ describe("what a document from outside Studio is held to instead", () => {
         },
       ],
     };
-    const tuning = parseOperatorTuning(document(argued), "test");
+    const tuning = parseOperatorTuning(operatorDocument(argued), "test");
     expect(tuning.models["some-model:9b"]?.retryEmptyTurn).toBe(true);
     expect(tuning.ignoredKeys).toEqual(["some-model:9b: someSettingFromTomorrow"]);
   });
 
   test("Studio's own document is still refused on both, so neither relaxation leaked", () => {
-    const strayDefault = { measuredAgainst: { turnTimeoutMs: 1, protocol: "p", defaults: { ...COMPLETE, extra: 1 } } };
+    const strayDefault = { measuredAgainst: { turnTimeoutMs: 1, defaults: { ...DEFAULTS, extra: 1 } } };
     expect(() => parseTuning(document(strayDefault), "test")).toThrow(ModelTuningError);
     const strayRationale = { models: [{ ...ENTRY, rationale: { notASetting: ["because"] } }] };
     expect(() => parseTuning(document(strayRationale), "test")).toThrow(ModelTuningError);
@@ -395,6 +587,32 @@ describe("what a document from outside Studio is held to instead", () => {
     expect(() => parseTuning(withoutBasis, "test")).toThrow(ModelTuningError);
   });
 
+  test("a basis without its protocol sentence is refused as before, and with the same words", () => {
+    const basis = { turnTimeoutMs: 90_000, defaults: DEFAULTS };
+    expect(() => parseOperatorTuning(operatorDocument({ measuredAgainst: basis }), "test")).toThrow(
+      "model tuning document (test) rejected: measuredAgainst.protocol: Invalid input: expected string, received undefined",
+    );
+  });
+
+  test("a copy of Studio's own document is still a document to start from", () => {
+    // Its protocols stand in a list of their own and not in the basis, so the sentence is not asked for twice.
+    const copy = parseOperatorTuning(bundled, "test");
+    expect(Object.keys(copy.models)).toHaveLength(SHIPPED_MODELS);
+    expect(copy.skippedEntries).toEqual([]);
+    expect(() => parseOperatorTuning({ ...bundled, protocols: "two" }, "test")).toThrow(/protocols/);
+  });
+
+  test("the record of a measurement in an entry is reported as not used, because a window there sets nothing", () => {
+    const recorded = {
+      models: [
+        { id: "some-model:9b", measured: "m", settings: { retryEmptyTurn: true }, protocol: 2, contextWindow: 8 },
+      ],
+    };
+    const tuning = parseOperatorTuning(operatorDocument(recorded), "test");
+    expect(tuning.models["some-model:9b"]).toEqual({ measured: "m", retryEmptyTurn: true });
+    expect(tuning.ignoredKeys).toEqual(["some-model:9b: protocol", "some-model:9b: contextWindow"]);
+  });
+
   test("the bounds still hold, so a tolerant schema is not an unchecked one", () => {
     // Held per ENTRY rather than per document (B55/B57): the out-of-range entry is not applied,
     // which is the rule, and it is named so the operator can find the number that broke it.
@@ -404,7 +622,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "other-model:9b", measured: "m", settings: { retryEmptyTurn: true } },
       ],
     };
-    const tuning = parseOperatorTuning(document(outOfRange), "test");
+    const tuning = parseOperatorTuning(operatorDocument(outOfRange), "test");
     expect(tuning.models["some-model:9b"]).toBeUndefined();
     expect(tuning.models["other-model:9b"]?.retryEmptyTurn).toBe(true);
     expect(tuning.skippedEntries).toEqual([
@@ -426,7 +644,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "other-model:9b", measured: "m", settings: { retryEmptyTurn: true } },
       ],
     };
-    const tuning = parseOperatorTuning(document(withWording), "test");
+    const tuning = parseOperatorTuning(operatorDocument(withWording), "test");
     expect(tuning.models["some-model:9b"]).toBeUndefined();
     expect(tuning.models["other-model:9b"]).toBeDefined();
     expect(tuning.skippedEntries[0]).toContain("notices");
@@ -451,7 +669,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "third:9b", measured: "m", settings: { retryUnreadStop: true } },
       ],
     };
-    const tuning = parseOperatorTuning(document(mixed), "test");
+    const tuning = parseOperatorTuning(operatorDocument(mixed), "test");
 
     expect(Object.keys(tuning.models)).toEqual(["first:9b", "third:9b"]);
     expect(tuning.skippedEntries[0]).toContain("broken:9b: settings.unreportedCallCeiling");
@@ -462,7 +680,7 @@ describe("what a document from outside Studio is held to instead", () => {
     // they will search the file for. When the id is the fault there is nothing to search for, so
     // the position is the only honest handle — naming a model nobody configured would be worse.
     const noId = { models: [{ measured: "m", settings: { retryEmptyTurn: true } }, { ...ENTRY }] };
-    const tuning = parseOperatorTuning(document(noId), "test");
+    const tuning = parseOperatorTuning(operatorDocument(noId), "test");
 
     expect(tuning.models["some-model:9b"]).toBeDefined();
     expect(tuning.skippedEntries[0]).toContain("#0: id");
@@ -472,7 +690,7 @@ describe("what a document from outside Studio is held to instead", () => {
     // The array's element type is unread until the entry is validated, so a bare number reaches
     // the labeller. It has no `id` to read, and reading one off a non-object must not throw.
     const notAnObject = { models: [7, { ...ENTRY }] };
-    const tuning = parseOperatorTuning(document(notAnObject), "test");
+    const tuning = parseOperatorTuning(operatorDocument(notAnObject), "test");
 
     expect(tuning.models["some-model:9b"]).toBeDefined();
     expect(tuning.skippedEntries[0]).toContain("#0");
@@ -488,7 +706,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "other:9b", measured: "m", settings: { retryUnreadStop: true } },
       ],
     };
-    const tuning = parseOperatorTuning(document(twice), "test");
+    const tuning = parseOperatorTuning(operatorDocument(twice), "test");
 
     expect(tuning.models["some-model:9b"]?.measured).toBe("first");
     expect(tuning.models["other:9b"]).toBeDefined();
@@ -498,8 +716,8 @@ describe("what a document from outside Studio is held to instead", () => {
   test("a document whose ENVELOPE is wrong is still refused whole, because nothing in it survives", () => {
     // Per-entry tolerance is about entries. A wrong `schemaVersion` means Studio cannot say what
     // any entry in the file means, and `models` not being an array leaves no entries to walk.
-    expect(() => parseOperatorTuning(document({ schemaVersion: 99 }), "test")).toThrow(ModelTuningError);
-    expect(() => parseOperatorTuning(document({ models: "some-model:9b" }), "test")).toThrow(ModelTuningError);
+    expect(() => parseOperatorTuning(operatorDocument({ schemaVersion: 99 }), "test")).toThrow(ModelTuningError);
+    expect(() => parseOperatorTuning(operatorDocument({ models: "some-model:9b" }), "test")).toThrow(ModelTuningError);
   });
 
   test("Studio's own document is still refused whole on a bad entry and on a duplicate", () => {
@@ -519,7 +737,7 @@ describe("what a document from outside Studio is held to instead", () => {
         { id: "b:1b", measured: "", settings: { retryEmptyTurn: true } },
       ],
     };
-    const tuning = parseOperatorTuning(document(allBad), "test");
+    const tuning = parseOperatorTuning(operatorDocument(allBad), "test");
     expect(tuning.models).toEqual({});
     expect(tuning.skippedEntries).toHaveLength(2);
   });
@@ -562,7 +780,7 @@ describe("a document an operator supplies", () => {
       change, no settings screen.
     */
     process.env[ENV] = writeDocument(
-      document({
+      operatorDocument({
         models: [
           {
             id: "some-model-released-tomorrow:70b",
@@ -581,7 +799,7 @@ describe("a document an operator supplies", () => {
   test("replaces a bundled entry whole, never field by field", () => {
     // Half of one measurement beside half of another is a configuration nobody has ever run.
     process.env[ENV] = writeDocument(
-      document({
+      operatorDocument({
         models: [
           {
             id: "qwen3.5:9b",
@@ -601,7 +819,7 @@ describe("a document an operator supplies", () => {
   });
 
   test("leaves every model it does not name alone", () => {
-    process.env[ENV] = writeDocument(document());
+    process.env[ENV] = writeDocument(operatorDocument());
     resetTuning();
     expect(ceilingFor("gemma4:26b")).toBe(10);
   });
@@ -651,7 +869,7 @@ describe("a document an operator supplies", () => {
       to be hashed, and two serialisations of one document are the same file while two files with
       the same meaning are not the same evidence.
     */
-    const body = JSON.stringify(document());
+    const body = JSON.stringify(operatorDocument());
     process.env[ENV] = writeDocument(body);
     resetTuning();
     const status = operatorTuningStatus();
@@ -661,7 +879,7 @@ describe("a document an operator supplies", () => {
   });
 
   test("reports the document it applied, and how many models it carried", () => {
-    process.env[ENV] = writeDocument(document());
+    process.env[ENV] = writeDocument(operatorDocument());
     resetTuning();
     const status = operatorTuningStatus();
     expect(status.state).toBe("applied");
@@ -677,7 +895,7 @@ describe("a document an operator supplies", () => {
       quietness the strict schema existed to prevent.
     */
     process.env[ENV] = writeDocument(
-      document({
+      operatorDocument({
         models: [
           { id: "applied:9b", measured: "m", settings: { retryEmptyTurn: true } },
           { id: "dropped:9b", measured: "m", settings: { retryEmptyTurn: "yes" } },
@@ -723,7 +941,7 @@ describe("a document an operator supplies", () => {
       disagreed with the resolver about which entry applies would be worse than no provenance.
     */
     const body = JSON.stringify(
-      document({ models: [{ id: "Some-Model:9B", measured: "m", settings: { retryEmptyTurn: true } }] }),
+      operatorDocument({ models: [{ id: "Some-Model:9B", measured: "m", settings: { retryEmptyTurn: true } }] }),
     );
     process.env[ENV] = writeDocument(body);
     resetTuning();
@@ -765,7 +983,7 @@ describe("a document an operator supplies", () => {
   });
 
   test("is ignored when it breaks the contract, not partially applied", () => {
-    process.env[ENV] = writeDocument(document({ schemaVersion: 99 }));
+    process.env[ENV] = writeDocument(operatorDocument({ schemaVersion: 99 }));
     resetTuning();
     expect(Object.keys(activeTuning().models)).toHaveLength(SHIPPED_MODELS);
   });
@@ -785,7 +1003,7 @@ describe("a document an operator supplies", () => {
   });
 
   test("is read once, so a run cannot see the table change under it", () => {
-    process.env[ENV] = writeDocument(document());
+    process.env[ENV] = writeDocument(operatorDocument());
     resetTuning();
     const first = activeTuning();
     expect(activeTuning()).toBe(first);

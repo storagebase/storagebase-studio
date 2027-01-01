@@ -139,7 +139,7 @@ function answersEverything(engine: string): void {
 const reportOn =
   (which: "first" | "last"): ((turn: Turn) => Response) =>
   (turn) => {
-    const stored = [...turn.transcript.matchAll(/Stored as artifact ([0-9a-f-]{36})/g)].map((match) => match[1]);
+    const stored = [...turn.transcript.matchAll(/Stored as artifact (r[1-9]\d*)/g)].map((match) => match[1]);
     const cited = which === "first" ? stored[0] : stored.at(-1);
     if (cited === undefined) throw new Error("the run was handed no artifact to cite");
     const claims = [{ claim: "The widgets were read.", evidence: [{ source: "artifact", correlationId: cited }] }];
@@ -172,7 +172,7 @@ describe("what a curated reading's run is told from its declared words", () => {
       ((run.turns[2]?.body.tools ?? []) as { function?: { name?: string } }[])
         .map((tool) => tool.function?.name)
         .sort(),
-    ).toEqual(["compose_report", "sample_widgets"]);
+    ).toEqual(["compose_report", "read_result", "sample_widgets"]);
 
     // The held notice follows the turn that took the reading, after its result, and before nothing else.
     expect(userMessagesOf(run.turns[2]).join("\n")).not.toContain(HELD_NOTICE);
@@ -203,6 +203,30 @@ describe("what a curated reading's run is told from its declared words", () => {
     expect(run.events.some((event) => event.kind === "report-composed")).toBe(true);
   });
 
+  test("a question that may read data takes the reading too, and is told nothing of the workflow it belongs to", async () => {
+    answersEverything(HELD_ENGINE);
+    const run = await driveDeclaredReading(HELD_ENGINE, {
+      workflowType: "investigation",
+      permission: "read-data",
+      turns: [callsTool("sample_widgets", { space: "w1" }, "call_sample"), reportOn("last")],
+    });
+
+    const offered = ((run.turns[0]?.body.tools ?? []) as { function?: { name?: string; description?: string } }[]).map(
+      ({ function: tool }) => tool,
+    );
+    expect(offered.find((tool) => tool?.name === "sample_widgets")?.description).toBe(
+      HELD_DATA.agent?.readings?.[0]?.tool.description as string,
+    );
+    expect(run.events.some((event) => event.kind === "declared-evidence" && event.artifact !== undefined)).toBe(true);
+    // The notice says what the reading's own workflow is judged on, and names tools this run does not hold.
+    expect(run.turns.flatMap((turn) => userMessagesOf(turn)).join("\n")).not.toContain(HELD_NOTICE);
+    expect(guidance(run.events)).not.toContain("usage-bar");
+    expect(run.events.find((event) => event.kind === "run-finished")).toMatchObject({
+      status: "succeeded",
+      goalVerdict: { outcome: "answered", verifier: "agent-investigation.1" },
+    });
+  });
+
   test("a held notice is told once however many readings the run holds", async () => {
     answersEverything(HELD_ENGINE);
     const run = await driveDeclaredReading(HELD_ENGINE, {
@@ -218,5 +242,27 @@ describe("what a curated reading's run is told from its declared words", () => {
     const told = run.turns.map((turn) => userMessagesOf(turn).filter((message) => message.includes(HELD_NOTICE)));
     expect(told[1]).toHaveLength(1);
     expect(told[2]).toHaveLength(1);
+  });
+});
+
+describe("an investigation in a provider package's own language", () => {
+  test("files its report under the rule its package names, and a text does not end it (#3889)", async () => {
+    answersEverything(HELD_ENGINE);
+    const run = await driveDeclaredReading(HELD_ENGINE, {
+      workflowType: "investigation",
+      turns: [
+        callsTool("run_read_query", { statement: JSON.stringify({ read: "topics" }) }, "call_read"),
+        answersProse("There are two topics."),
+        reportOn("first"),
+      ],
+    });
+
+    expect(run.record.verifier).toBe("agent-investigation.1");
+    expect(guidance(run.events)).toEqual(["report-reminder"]);
+    expect(run.events.at(-1)).toMatchObject({
+      kind: "run-finished",
+      stopReason: "report-composed",
+      goalVerdict: { outcome: "answered", verifier: "agent-investigation.1" },
+    });
   });
 });

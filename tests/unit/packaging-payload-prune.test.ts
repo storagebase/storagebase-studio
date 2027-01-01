@@ -103,7 +103,6 @@ const EXTRA_DIRS = [
 const EXTRA_FILES = [
   ...EXTRA_DIRS.map((dir) => `${dir}/example-file`),
   "artifacthub-repo.yml",
-  "biome.json",
   "bun.lock",
   "bunfig.toml",
   "CLAUDE.md",
@@ -136,6 +135,7 @@ const EXTRA_FILES = [
   "tsup.config.ts",
   "seed-connections.yaml",
   "tsconfig.tsbuildinfo",
+  "tsconfig.bun-check.tsbuildinfo",
   "npmjs-token",
   "testdb-shm",
   "testdb-wal",

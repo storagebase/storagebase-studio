@@ -4,8 +4,9 @@
  * Every /api/mcp request presents a scoped bearer token, and the Studio session cookie opens
  * nothing on this path: a refusal is a 401 with WWW-Authenticate and no redirect, and it is
  * audited on the stdout channel, metered through the anon bucket. Driven through the real
- * proxy() here; the route's own half of the boundary is below it. Every request carries an
- * explicit Host and HOSTNAME is fixed, as csrf-origin.test.ts builds requests.
+ * proxy() here, and through proxy and route together where the route decides; the route's own
+ * half of the boundary is below it. Every request carries an explicit Host and HOSTNAME is
+ * fixed, as csrf-origin.test.ts builds requests.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, mock, spyOn, test, beforeAll } from "bun:test";
 import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
@@ -28,8 +29,9 @@ import { config, proxy } from "@/proxy";
 import { withBasePathEnv } from "../helpers/base-path";
 import { grantedSnapshot } from "../helpers/governance/granted-snapshot";
 import { countMethod, pinMcpTestEnvironment, resetMcpTestState, writeSeedFile } from "../helpers/mcp-fixtures";
-import { legacyPost, readJsonRpc, routeServe } from "../helpers/mcp-harness";
-import { mintTestToken, useMcpChannel } from "../helpers/mcp-token";
+import { connectClient, legacyPost, readJsonRpc, routeServe } from "../helpers/mcp-harness";
+import { mintTestToken, useMcpChannel, useStoredMcpChannel as setStoredMcpChannel } from "../helpers/mcp-token";
+import { mcpAnswer } from "./helpers/mcp-gate";
 import { mcpRequest, permissionDeniedLines } from "./helpers/mcp-requests";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { forgetHostCore, installHostCore } from "@/lib/provider-host/instance";
@@ -88,7 +90,7 @@ const expectChallenge = async (response: Response, description: string) => {
   expect(await response.json()).toEqual({ error: "invalid_token", error_description: description });
 };
 
-describe("through proxy(), a request to /api/mcp", () => {
+describe("control 0.3: through proxy(), a request to /api/mcp", () => {
   test("without Authorization gets 401, the challenge, a JSON body and no Location", async () => {
     await expectChallenge(await proxy(mcpRequest("POST")), "Missing Authorization header");
   });
@@ -200,7 +202,7 @@ describe("through proxy(), the rest of the application", () => {
   });
 });
 
-describe("through proxy(), a refusal on /api/mcp is audited", () => {
+describe("control 1.4: through proxy(), a refusal on /api/mcp is audited", () => {
   test("a forged bearer writes one line: anonymous, mcp_token_invalid, POST /api/mcp", async () => {
     const spy = spyOn(console, "log").mockImplementation(() => {});
     try {
@@ -219,7 +221,7 @@ describe("through proxy(), a refusal on /api/mcp is audited", () => {
       await proxy(mcpRequest("POST"));
       restoreChannel();
       restoreChannel = useMcpChannel({ label: null });
-      await proxy(mcpRequest("POST", { authorization: "Bearer any-bearer-written-in-words" }));
+      await mcpAnswer(mcpRequest("POST", { authorization: "Bearer any-bearer-written-in-words" }));
       expect(permissionDeniedLines(spy).map((line) => line.reason)).toEqual([
         "mcp_token_invalid",
         "mcp_channel_unconfigured",
@@ -235,7 +237,7 @@ describe("through proxy(), a refusal on /api/mcp is audited", () => {
     restoreChannel = useMcpChannel({ url: null });
     const spy = spyOn(console, "log").mockImplementation(() => {});
     try {
-      expect((await proxy(mcpRequest("POST", { authorization: `Bearer ${token}` }))).status).toBe(401);
+      expect((await mcpAnswer(mcpRequest("POST", { authorization: `Bearer ${token}` }))).response.status).toBe(401);
       expect(permissionDeniedLines(spy).map((line) => line.reason)).toEqual(["mcp_channel_unconfigured"]);
     } finally {
       spy.mockRestore();
@@ -320,7 +322,7 @@ function runQueryRequest(headers: Record<string, string> = {}): NextRequest {
   );
 }
 
-describe("at the route, called directly so the proxy is bypassed", () => {
+describe("control 0.3, 1.4: at the route, called directly so the proxy is bypassed", () => {
   test("a missing or a forged bearer gets a 401 byte-identical to the proxy's", async () => {
     const cases: Record<string, string>[] = [{}, { authorization: "Bearer forged-token-written-in-words" }];
     for (const headers of cases) {
@@ -397,7 +399,7 @@ describe("a DELETE with a valid bearer and a JSON content type", () => {
   });
 });
 
-describe("at the route, the kill switch is read after identity", () => {
+describe("control 0.3: at the route, the kill switch is read after identity", () => {
   const methods = ["POST", "GET", "DELETE"] as const;
 
   async function call(method: (typeof methods)[number], token: string): Promise<Response> {
@@ -533,7 +535,7 @@ describe("at the route, the kill switch is read after identity", () => {
   );
 });
 
-describe("no identity, no work", () => {
+describe("control 0.3: no identity, no work", () => {
   const dir = mkdtempSync(join(tmpdir(), "libredb-mcp-auth-"));
 
   beforeEach(() => {
@@ -583,6 +585,88 @@ describe("no identity, no work", () => {
   });
 });
 
+/** An address and a label an administrator saved on Admin, Settings, through the proxy and then the route. */
+describe("control 0.3, 1.4: with the MCP settings in the store", () => {
+  /** What a client meets: the proxy's answer, or the route's. */
+  const serve = async (request: Request): Promise<Response> => (await mcpAnswer(new NextRequest(request))).response;
+  const ask = async (token: string) => mcpAnswer(mcpRequest("GET", { authorization: `Bearer ${token}` }));
+
+  function store(...channel: Parameters<typeof setStoredMcpChannel>): void {
+    restoreChannel();
+    restoreChannel = setStoredMcpChannel(...channel);
+  }
+
+  /** The status of `token` and the reasons of the lines its request wrote. */
+  async function observed(token: string): Promise<{ status: number; body: unknown; reasons: unknown[] }> {
+    clearRateLimitState();
+    const spy = spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { by, response } = await ask(token);
+      expect(by).toBe("route");
+      const reasons = permissionDeniedLines(spy).map((line) => line.reason);
+      return { status: response.status, body: await response.json(), reasons };
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  const REFUSED = { error: "invalid_token", error_description: "The MCP token is invalid, expired or revoked" };
+
+  test.each(["admin", "user"] as const)(
+    "a token made with the address and label only in the store is accepted by the route, for the role %s",
+    async (role) => {
+      store();
+      const { client, close } = await connectClient(serve, { token: await mintTestToken({ username: "alice", role }) });
+      try {
+        expect((await client.listTools()).tools.map(({ name }) => name)).toContain("list_connections");
+      } finally {
+        await close();
+      }
+    },
+  );
+
+  test.each([
+    ["label", { LIBREDB_MCP_TOKEN_LABEL: "the-next-channel-label" }],
+    ["address", { LIBREDB_MCP_URL: "http://127.0.0.1:3000/api/mcp" }],
+  ])("a saved %s ends the tokens of the one before", async (_name, change) => {
+    store();
+    const before = await mintTestToken();
+    // 405 is the SDK's own answer to a GET, behind every check.
+    expect(await observed(before)).toMatchObject({ status: 405, reasons: [] });
+    store(change);
+    expect(await observed(before)).toEqual({ status: 401, body: REFUSED, reasons: ["mcp_token_invalid"] });
+    expect(await observed(await mintTestToken())).toMatchObject({ status: 405, reasons: [] });
+  });
+
+  test.each(["unread", "refused"] as const)(
+    "with the store %s, a token that was valid gets the 401 of a forged one",
+    async (reason) => {
+      store();
+      const token = await mintTestToken();
+      store(reason);
+      const answer = { status: 401, body: REFUSED, reasons: ["mcp_channel_unconfigured"] };
+      expect(await observed(token)).toEqual(answer);
+      expect(await observed("forged-token-written-in-words")).toEqual(answer);
+    },
+  );
+
+  test("with the address and label in the environment and an unknown switch, a valid token gets 404", async () => {
+    store({ LIBREDB_MCP_ENABLED: { unknown: "invalid" } }, { enabled: null });
+    expect(await observed(await mintTestToken())).toEqual({
+      status: 404,
+      body: { error: "MCP is not enabled on this server" },
+      reasons: [],
+    });
+  });
+
+  test("a stored lifetime that is not known leaves a token that was made valid", async () => {
+    store();
+    const token = await mintTestToken();
+    store({ LIBREDB_MCP_TOKEN_TTL_DAYS: { unknown: "invalid" } });
+    expect(await observed(token)).toMatchObject({ status: 405, reasons: [] });
+  });
+});
+
 describe("phase 1 serves no protected resource metadata", () => {
   test("no route exists under src/app/.well-known/, and the matcher leaves both metadata paths to Next.js's 404", () => {
     expect(existsSync(join(ROOT, "src/app/.well-known"))).toBe(false);
@@ -600,7 +684,7 @@ describe("phase 1 serves no protected resource metadata", () => {
   });
 });
 
-describe("MCP store outage and token refusal (#1942)", () => {
+describe("control 1.4: MCP store outage and token refusal (#1942)", () => {
   test("answers 503 with ACCOUNT_STORE_UNAVAILABLE on store outage, and writes no denial audit", async () => {
     const token = await mintTestToken();
     const ownerCheck = spyOn(accountCheck, "mcpTokenOwnerAllowed").mockResolvedValue("store_unavailable");

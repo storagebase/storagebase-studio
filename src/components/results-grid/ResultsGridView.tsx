@@ -5,6 +5,7 @@ import { QueryResult } from "@/lib/types";
 import {
   type CellSelectionRange,
   type ColumnDef,
+  type Row,
   type SortFn,
   type SortingState,
   cellSelectionFeature,
@@ -15,7 +16,6 @@ import {
   createSortedRowModel,
   flexRender,
   rowSortingFeature,
-  sortFn_alphanumeric,
   tableFeatures,
   useTable,
 } from "@tanstack/react-table";
@@ -25,7 +25,6 @@ import { ArrowUpDown, ArrowUp, ArrowDown, Eye, Funnel, Grid3x3, Lock, LockOpen, 
 import { toast } from "sonner";
 import {
   type MaskingConfig,
-  detectSensitiveColumnsFromConfig,
   maskValueByPattern,
   maskingInForce,
   canToggleMasking,
@@ -36,7 +35,8 @@ import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } 
 import { writeToClipboard } from "@/components/copy-button";
 import { ResultCard } from "@/components/results-grid/ResultCard";
 import { RowDetailSheet } from "@/components/results-grid/RowDetailSheet";
-import { StatsBar } from "@/components/results-grid/StatsBar";
+import { AskAgentButton } from "@/components/ask-agent-button";
+import { ASK_ABOUT_RESULT, StatsBar } from "@/components/results-grid/StatsBar";
 import {
   describeWarning,
   foldFilterCase,
@@ -53,20 +53,31 @@ import {
 import { type ClipboardRegion, selectionClipboardText } from "@/components/results-grid/clipboard";
 import { gridKeyCommand, gridKeyTarget, type GridPoint } from "@/components/results-grid/keyboard";
 import { isNumericColumn, numericCellComparator } from "@/components/results-grid/numeric-sort";
+import { type ShownValue, textCellOrder } from "@/components/results-grid/text-sort";
 import { hasResultOrder } from "@/lib/sql/result-order";
 import type { SqlSpanGrammar } from "@/lib/sql/spans";
 import { pageOfferFor } from "@/components/results-grid/page-offer";
 import { useDismissOnOutsideClick } from "@/hooks/use-dismiss-on-outside-click";
+import { useStableCallback } from "@/hooks/use-stable-callback";
 import type { ProviderCapabilities } from "@/lib/db/types";
+import { onlyAppendsTo } from "@/lib/results/append-page";
 import { splitMaskedColumns } from "@/lib/db/masking-exemption";
+import { cellOf } from "@/lib/export/csv";
 import { binaryCellsAsHex, jsonText } from "@/lib/export/json";
 import { exactJson } from "@/lib/results/json-texts";
+import { sameEditedRow } from "@/lib/results/same-row";
 
 export interface CellChange {
   rowIndex: number;
   columnId: string;
   originalValue: unknown;
   newValue: string;
+  /**
+   * The row the edit was made on, set on every change the grid hands out. A change that carries it is drawn only while
+   * its place holds that row with the edited cell unchanged (`sameEditedRow`); one without it is drawn at its place,
+   * whatever row is there.
+   */
+  row?: Record<string, unknown>;
 }
 
 const CLEAR_FILTER_LABEL = "Clear filter";
@@ -131,6 +142,106 @@ function rowDetailColumnId(fields: string[]): string {
   return id;
 }
 
+interface CellEditorProps {
+  value: string;
+  onChange: (value: string) => void;
+  /** Enter and a blur: the grid hands the text on and closes the editor. */
+  onCommit: () => void;
+  /** Escape: the grid closes the editor and drops the text. */
+  onCancel: () => void;
+}
+
+/**
+ * The inline editor of one cell, which the grid renders in place of the cell's content rather than through the
+ * column's `cell` function: the column definitions are memoized, and holding the edit state in them built new ones on
+ * every keystroke, which flexRender mounted as new component types, replacing this input each time (#3698).
+ */
+function CellEditor({ value, onChange, onCommit, onCancel }: CellEditorProps) {
+  return (
+    <div role="presentation" className="flex items-center gap-1 w-full" onClick={(e) => e.stopPropagation()}>
+      <input
+        autoFocus
+        className="w-full bg-overlay border border-brand-tint rounded px-1 py-0.5 text-fg outline-none"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") onCommit();
+          if (e.key === "Escape") onCancel();
+        }}
+        onBlur={onCommit}
+      />
+    </div>
+  );
+}
+
+interface ColumnFilterProps {
+  field: string;
+  /** The column's filter text, "" for none. */
+  value: string;
+  open: boolean;
+  /** The funnel: opens this column's panel, or closes it when it is the one open. */
+  onToggle: () => void;
+  /** A typed value, "" when the input is emptied. */
+  onChange: (value: string) => void;
+  /** Escape, Enter and the clear button close the panel. */
+  onClose: () => void;
+}
+
+/**
+ * A column's filter funnel and its panel, which the grid renders beside the column's header rather than through its
+ * `header` function: the column definitions are memoized, and holding the filter state in them built new ones on
+ * every keystroke, which flexRender mounted as new component types, replacing this input each time (#3700).
+ */
+function ColumnFilter({ field, value, open, onToggle, onChange, onClose }: ColumnFilterProps) {
+  const hasFilter = value !== "";
+  return (
+    <>
+      <button
+        className={cn(
+          "shrink-0 p-0.5 rounded transition-colors",
+          hasFilter ? "text-brand" : "opacity-0 group-hover/header:opacity-100 text-fg-muted hover:text-fg-secondary",
+        )}
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggle();
+        }}
+        title="Filter column"
+      >
+        <Funnel strokeWidth={1.5} className="w-3 h-3" />
+      </button>
+      {open && (
+        <div
+          role="presentation"
+          className="absolute top-full left-0 mt-1 z-30 bg-overlay border border-hairline-strong rounded-lg shadow-xl p-2 w-48"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <input
+            autoFocus
+            placeholder={`Filter ${field}...`}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" || e.key === "Enter") onClose();
+            }}
+            className="w-full bg-canvas border border-hairline-strong rounded px-2 py-1 text-xs text-fg outline-none focus:border-brand-tint/30"
+          />
+          {hasFilter && (
+            <button
+              className="mt-1 text-xs text-danger hover:text-danger-bright"
+              onClick={() => {
+                onChange("");
+                onClose();
+              }}
+            >
+              {CLEAR_FILTER_LABEL}
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 /**
  * TanStack Table 9 does not ship every feature to every table: each one is
  * opted into here, and only the opted-in features contribute code, state slices
@@ -159,8 +270,31 @@ const tableFeatureSet = tableFeatures({
   sortedRowModel: createSortedRowModel(),
 });
 
+type GridSortFn = SortFn<typeof tableFeatureSet, Record<string, unknown>>;
+
+/** The table turns the answer of a descending comparison round, so the place of a NULL needs the direction. */
+function sortsDescending(row: Row<typeof tableFeatureSet, Record<string, unknown>>, columnId: string): boolean {
+  return row.table.atoms.sorting?.get().some((sort) => sort.id === columnId && sort.desc) === true;
+}
+
+/** Orders a column by what `shown` answers for its cells. The whole column is read for that, so only once it is sorted. */
+function shownSortFn(
+  rows: readonly Record<string, unknown>[],
+  field: string,
+  shown: (value: unknown) => ShownValue,
+): GridSortFn {
+  let read: ReturnType<typeof textCellOrder> | undefined;
+  const order = () => (read ??= textCellOrder(rows, field, shown));
+  return constructSortFn<typeof tableFeatureSet, Record<string, unknown>>({
+    resolveDataValue: (value) => order().key(value),
+    sort: (a, b, row, _other, columnId) => order().compare(a, b, sortsDescending(row, columnId)),
+  });
+}
+
 export interface ResultsGridViewProps {
   result: QueryResult;
+  /** Asks the agent about this result (#3892). Absent, nothing is drawn. */
+  onAskAgent?: () => void;
   onLoadMore?: () => void;
   isLoadingMore?: boolean;
   /**
@@ -192,6 +326,8 @@ export interface ResultsGridViewProps {
   maskingConfig?: MaskingConfig;
   // Inline editing props
   editingEnabled?: boolean;
+  /** Why no cell of these rows can be edited, shown on each as a refused column's reason is; absent where they can. */
+  rowsEditRefusal?: string;
   /** The provider's columns the editor must not write (`ProviderCapabilities.inlineEditRefusedColumns`). */
   inlineEditRefusedColumns?: ProviderCapabilities["inlineEditRefusedColumns"];
   /** The provider's columns the masking rules must leave alone (`ProviderCapabilities.maskingExemptColumns`). */
@@ -242,6 +378,18 @@ function detectIdColumn(fields: string[]): string | null {
 }
 
 /**
+ * `useVirtualizer`, called here alone, for the three scroll containers of the grid.
+ *
+ * The React Compiler rules stop at a function that calls it and check nothing else there, so a call in the component
+ * would leave the whole component unchecked. The disable is scoped to this one call, so a new incompatible library still
+ * fails the lint.
+ */
+function useScrollVirtualizer(options: Parameters<typeof useVirtualizer<HTMLDivElement, Element>>[0]) {
+  // oxlint-disable-next-line react/incompatible-library -- a property of @tanstack/react-virtual, not of this hook: useVirtualizer returns functions React Compiler cannot memoize, and only dropping the virtualizer, which keeps large result sets renderable, would fix that.
+  return useVirtualizer(options);
+}
+
+/**
  * The results grid drawn from data alone: the rows, the provider's capabilities and the grammar a result's statement is
  * read under (`resultGrammar`), with no type and no engine catalog read. The published `ResultsGrid`
  * (src/components/ResultsGrid.tsx) renders it under its type's grammar, the standalone results panel (`BottomPanel`)
@@ -250,6 +398,7 @@ function detectIdColumn(fields: string[]): string | null {
  */
 export function ResultsGridView({
   result,
+  onAskAgent,
   onLoadMore,
   isLoadingMore,
   supportsResultPagination,
@@ -260,6 +409,7 @@ export function ResultsGridView({
   userRole,
   maskingConfig,
   editingEnabled,
+  rowsEditRefusal,
   inlineEditRefusedColumns,
   maskingExemptColumns,
   pendingChanges,
@@ -268,6 +418,7 @@ export function ResultsGridView({
   onApplyChanges,
 }: ResultsGridViewProps) {
   const [sorting, setSorting] = useState<SortingState>([]);
+  /** The cell the editor is open on, by its row's place in `result.rows`, which no filter moves. */
   const [editingCell, setEditingCell] = useState<{ rowIndex: number; columnId: string } | null>(null);
   const [editValue, setEditValue] = useState<string>("");
   const [viewMode, setViewMode] = useState<"card" | "table">("card");
@@ -335,8 +486,9 @@ export function ResultsGridView({
    * - A different RUN clears them all. The run is the statement that produced the rows
    *   (`resultQuery`, unchanged by Load More, which only appends a page to the same run); with none
    *   given, as for a hydrated result, the column set stands in for it.
-   * - Within one run a changed column set (Load More on a document engine re-derives it from the
-   *   rows) only drops the filters whose column is gone, so the user's filter survives the page.
+   * - Within one run a changed column set (a document engine derives it from the rows, so the same statement run
+   *   again can answer another) only drops the filters whose column is gone. Load More only adds columns, so every
+   *   filter survives the page.
    *
    * The same statement re-run keeps its filter on purpose: it is the same question asked again.
    */
@@ -357,16 +509,25 @@ export function ResultsGridView({
   }
   const columnFilters = typedFilters;
 
-  // Clear revealed cells when result changes
-  useEffect(() => {
-    setRevealedCells(new Set());
-  }, [result]);
-
-  // The copy menu names a row and a column, and a new result, a new sort or a new filter
-  // can retire either one while a menu still holds them.
-  useEffect(() => {
+  /**
+   * A reveal and the copy menu's cell name a position in one result, whatever the sort and the filters, so a new result
+   * ends both. During render, as the filters above do: ended in an effect, one frame drew the new result's masked value
+   * in clear at a position revealed in the old one (#3835).
+   *
+   * The open row sheet shows one row of the result under that result's fields and masks, so it ends with the result
+   * too, unless the new one only appends to it (Load More), where its row is still on screen under every field it had.
+   * So does the open cell editor, whose text was typed for the row at its place in the old result.
+   */
+  const [seenResult, setSeenResult] = useState(result);
+  if (seenResult !== result) {
+    setSeenResult(result);
     setContextCell(null);
-  }, [result, sorting, columnFilters]);
+    setRevealedCells(new Set());
+    if (!onlyAppendsTo(seenResult, result)) {
+      setSelectedRow(null);
+      setEditingCell(null);
+    }
+  }
 
   // Per-cell reveal with auto-hide
   const revealCell = useCallback((key: string) => {
@@ -405,7 +566,7 @@ export function ResultsGridView({
       );
     return result.rows.filter((row) => {
       for (const [col, folded, maskPattern] of wanted) {
-        const value = row[col];
+        const value = cellOf(row, col);
         const shown =
           maskPattern && value !== null && value !== undefined ? maskValueByPattern(value, maskPattern) : value;
         if (foldFilterCase(String(shown ?? "")).includes(folded)) continue;
@@ -426,27 +587,26 @@ export function ResultsGridView({
    * a column filter on, an edit was keyed to whatever row happened to sit at the same
    * position in the unfiltered result. The engine accepted it and nothing said a word.
    *
-   * Filtering keeps the row objects themselves, so their identity is the map back. With no
-   * filter the table's data IS `result.rows`, so the two numbers are the same and the map
-   * is not built at all: it is O(rows) on the thread that draws them, and this grid
-   * advertises smooth scrolling through millions.
+   * Filtering keeps the row objects themselves, so their identity is the map back. A row
+   * that sits at its table index in `result.rows` too is answered from there, which is every
+   * row when no filter is on, as the table's data then holds the same rows at the same
+   * positions: the map is built only for the first row that does not, once per result, as it
+   * is O(rows) on the thread that draws them and this grid advertises smooth scrolling
+   * through millions.
+   *
+   * Keyed on the rows alone and not on the filter, so the column definitions, whose cells
+   * read it, are not built again on every keystroke in a filter, which mounted the filter's
+   * input again with them (#3700).
    */
-  const sourceRowIndex = useMemo(() => {
-    if (columnFilters.size === 0) return null;
-    const map = new Map<Record<string, unknown>, number>();
-    result.rows.forEach((row, index) => map.set(row, index));
-    return map;
-  }, [result.rows, columnFilters]);
-
-  /**
-   * That map, applied: the position in `result.rows` of a row the table is iterating.
-   * `tableIndex` is TanStack's own number, correct whenever no filter is on.
-   */
-  const resolveSourceIndex = useCallback(
-    (row: Record<string, unknown>, tableIndex: number): number =>
-      sourceRowIndex === null ? tableIndex : (sourceRowIndex.get(row) ?? -1),
-    [sourceRowIndex],
-  );
+  const resolveSourceIndex = useMemo(() => {
+    const sourceRows = result.rows;
+    const byRow = new Map<Record<string, unknown>, number>();
+    return (row: Record<string, unknown>, tableIndex: number): number => {
+      if (sourceRows[tableIndex] === row) return tableIndex;
+      if (byRow.size === 0) sourceRows.forEach((sourceRow, index) => byRow.set(sourceRow, index));
+      return byRow.get(row) ?? -1;
+    };
+  }, [result.rows]);
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
@@ -456,17 +616,21 @@ export function ResultsGridView({
     return count;
   }, [columnFilters]);
 
-  // Check if a cell has a pending change
+  // The pending change of a cell: one made on the row now at its place, not on the row an earlier result had there.
   const getCellChange = useCallback(
     (rowIndex: number, columnId: string): CellChange | undefined => {
-      return pendingChanges?.find((c) => c.rowIndex === rowIndex && c.columnId === columnId);
+      return pendingChanges?.find((c) => {
+        if (c.rowIndex !== rowIndex || c.columnId !== columnId) return false;
+        const row = result.rows[rowIndex];
+        return c.row === undefined || (row !== undefined && sameEditedRow(c.row, row, columnId, result.fields));
+      });
     },
-    [pendingChanges],
+    [pendingChanges, result.rows, result.fields],
   );
 
   const getDisplayedCellValue = useCallback(
     (rowIndex: number, row: Record<string, unknown>, field: string): { value: unknown; isMasked: boolean } => {
-      const value = row[field];
+      const value = cellOf(row, field);
       const pattern = sensitiveColumns.get(field);
       const isRevealed = revealedCells.has(`${rowIndex}:${field}`);
 
@@ -509,14 +673,10 @@ export function ResultsGridView({
       if (effectiveMaskingEnabled && sensitiveColumns.size > 0) {
         const maskedRow = { ...row };
         for (const field of result.fields) {
+          const value = cellOf(row, field);
           const pattern = sensitiveColumns.get(field);
-          if (
-            pattern &&
-            row[field] !== null &&
-            row[field] !== undefined &&
-            !revealedCells.has(`${rowIndex}:${field}`)
-          ) {
-            maskedRow[field] = maskValueByPattern(row[field], pattern);
+          if (pattern && value !== null && value !== undefined && !revealedCells.has(`${rowIndex}:${field}`)) {
+            maskedRow[field] = maskValueByPattern(value, pattern);
           }
         }
         copyToClipboard(jsonText(binaryCellsAsHex(maskedRow), 2), "Row");
@@ -546,6 +706,16 @@ export function ResultsGridView({
     setViewMode(mode);
   }, []);
 
+  /** One column's filter text; "" removes that column's filter. */
+  const setFilterValue = (field: string, value: string) => {
+    setColumnFilters((current) => {
+      const next = new Map(current);
+      if (value) next.set(field, value);
+      else next.delete(field);
+      return next;
+    });
+  };
+
   const handleClearFilters = useCallback(() => {
     setColumnFilters(new Map());
     setActiveFilterCol(null);
@@ -554,8 +724,10 @@ export function ResultsGridView({
   // The reason a column cannot be edited inline, keyed by field, for the columns whose declared
   // type the provider refuses (K24), and for the columns the result had to name itself:
   // an edit writes the field name into `UPDATE ... SET`, and `name (2)` or `(No column name)` is
-  // no column of the table. Such a cell opens no editor and shows the reason.
+  // no column of the table. Such a cell opens no editor and shows the reason. Rows that cannot be
+  // edited at all refuse in every column.
   const editRefusals = useMemo(() => {
+    if (rowsEditRefusal !== undefined) return new Map(result.fields.map((field) => [field, rowsEditRefusal]));
     const refusals = new Map<string, string>();
     for (const field of generatedFieldNames(result.fields)) refusals.set(field, GENERATED_FIELD_EDIT_REASON);
     if (inlineEditRefusedColumns === undefined) return refusals;
@@ -565,26 +737,33 @@ export function ResultsGridView({
       if (declared !== undefined && refused.test(declared)) refusals.set(field, inlineEditRefusedColumns.reason);
     }
     return refusals;
-  }, [inlineEditRefusedColumns, result.fields, result.columnTypes]);
+  }, [rowsEditRefusal, inlineEditRefusedColumns, result.fields, result.columnTypes]);
 
-  // One comparator per numeric column, each with its own parse cache, built once per result
-  // rather than on every render or edit keystroke.
-  const numericSortFns = useMemo(() => {
-    const sortFns = new Map<string, SortFn<typeof tableFeatureSet, Record<string, unknown>>>();
+  // One sort function per column, built once per result rather than on every render or edit
+  // keystroke. A numeric column sorts as numbers, not as the strings it travels as (#1384), each
+  // with its own parse cache, and every other column by what its cells show.
+  const valueSortFns = useMemo(() => {
+    const sortFns = new Map<string, GridSortFn>();
     for (const field of result.fields) {
-      if (!isNumericColumn(declaredTypeOf(result.columnTypes, field), result.rows, field)) continue;
-      const compare = numericCellComparator();
-      sortFns.set(field, (rowA, rowB, columnId) =>
-        compare(
-          rowA.getValue(columnId),
-          rowB.getValue(columnId),
-          // The table inverts a descending comparison, so the NULL placement needs the direction.
-          rowA.table.atoms.sorting?.get().some((sort) => sort.id === columnId && sort.desc) === true,
+      if (isNumericColumn(declaredTypeOf(result.columnTypes, field), result.rows, field)) {
+        const compare = numericCellComparator();
+        sortFns.set(field, (rowA, rowB, columnId) =>
+          compare(rowA.getValue(columnId), rowB.getValue(columnId), sortsDescending(rowA, columnId)),
+        );
+        continue;
+      }
+      const context = renderContextFor(result.vectorColumns, field);
+      sortFns.set(
+        field,
+        shownSortFn(result.rows, field, (value) =>
+          typeof value === "string" || typeof value === "number" || typeof value === "bigint"
+            ? value
+            : formatCellValue(value, context).display,
         ),
       );
     }
     return sortFns;
-  }, [result.fields, result.columnTypes, result.rows]);
+  }, [result.fields, result.columnTypes, result.vectorColumns, result.rows]);
 
   /**
    * One comparator per masked column while masking is in force, ordering by the masked text
@@ -595,19 +774,16 @@ export function ResultsGridView({
    * per-cell reveal does not change this: it shows one cell, while the sort ranks every row.
    */
   const maskedSortFns = useMemo(() => {
-    const sortFns = new Map<string, SortFn<typeof tableFeatureSet, Record<string, unknown>>>();
+    const sortFns = new Map<string, GridSortFn>();
     if (!effectiveMaskingEnabled) return sortFns;
     for (const [field, pattern] of sensitiveColumns) {
       sortFns.set(
         field,
-        constructSortFn({
-          ...sortFn_alphanumeric,
-          resolveDataValue: (value) => maskValueByPattern(value, pattern).toLowerCase(),
-        }),
+        shownSortFn(result.rows, field, (value) => maskValueByPattern(value, pattern)),
       );
     }
     return sortFns;
-  }, [effectiveMaskingEnabled, sensitiveColumns]);
+  }, [effectiveMaskingEnabled, sensitiveColumns, result.rows]);
 
   /**
    * The text each of `rows` shows in `field`, for measuring a column.
@@ -715,26 +891,20 @@ export function ResultsGridView({
       // something off the prototype chain.
       id: field,
       accessorFn: (row: Record<string, unknown>) => (Object.hasOwn(row, field) ? row[field] : undefined),
-      // A masked column sorts by its masked text (#1491). Otherwise a numeric column sorts
-      // as numbers, not as the strings it travels as (#1384), and every other column keeps
-      // the table's own comparison.
-      ...(maskedSortFns.has(field)
-        ? { sortFn: maskedSortFns.get(field) }
-        : numericSortFns.has(field)
-          ? { sortFn: numericSortFns.get(field) }
-          : {}),
+      // A masked column sorts by its masked text (#1491), every other one by its values. A row
+      // without the field shows NULL, so the sort function places it as one: the table's own rule
+      // would put it first in descending order.
+      sortFn: maskedSortFns.get(field) ?? valueSortFns.get(field),
+      sortUndefined: false,
       header: ({ column }) => {
-        const hasFilter = columnFilters.has(field) && !!columnFilters.get(field);
         const isSensitive = effectiveMaskingEnabled && sensitiveColumns.has(field);
         const exemptReason = effectiveMaskingEnabled ? maskingExempt.get(field) : undefined;
         // The type the wire format declared for THIS result - the only source for a
         // computed column, which has no catalog entry the schema tree could answer with.
         const declaredType = declaredTypeOf(result.columnTypes, field);
+        // The filter's funnel and panel follow this in the grid's header cell, not here: see `ColumnFilter`.
         return (
-          <div
-            className="flex items-center gap-1 select-none group/header w-full"
-            ref={activeFilterCol === field ? filterPanelRef : undefined}
-          >
+          <>
             {/* The name is outside the sort control: pressing it selects the column, as a
                 spreadsheet's column letter does (the header cell's press handler). */}
             <span className="flex items-center gap-1 flex-1 min-w-0 cursor-default">
@@ -755,7 +925,7 @@ export function ResultsGridView({
                   answered where the reader already looks for whether it is. */}
               {exemptReason !== undefined && (
                 <span title={exemptReason}>
-                  <LockOpen strokeWidth={1.5} className="w-3 h-3 text-text-muted shrink-0" />
+                  <LockOpen strokeWidth={1.5} className="w-3 h-3 text-fg-muted shrink-0" />
                 </span>
               )}
             </span>
@@ -777,112 +947,22 @@ export function ResultsGridView({
               {column.getIsSorted() === "desc" && <ArrowDown strokeWidth={1.5} className="w-3 h-3" />}
               {!column.getIsSorted() && <ArrowUpDown strokeWidth={1.5} className="w-3 h-3" />}
             </button>
-            <button
-              className={cn(
-                "shrink-0 p-0.5 rounded transition-colors",
-                hasFilter
-                  ? "text-brand"
-                  : "opacity-0 group-hover/header:opacity-100 text-fg-muted hover:text-fg-secondary",
-              )}
-              onClick={(e) => {
-                e.stopPropagation();
-                setActiveFilterCol(activeFilterCol === field ? null : field);
-              }}
-              title="Filter column"
-            >
-              <Funnel strokeWidth={1.5} className="w-3 h-3" />
-            </button>
-            {activeFilterCol === field && (
-              <div
-                role="presentation"
-                className="absolute top-full left-0 mt-1 z-30 bg-overlay border border-hairline-strong rounded-lg shadow-xl p-2 w-48"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <input
-                  autoFocus
-                  placeholder={`Filter ${field}...`}
-                  value={columnFilters.get(field) || ""}
-                  onChange={(e) => {
-                    const next = new Map(columnFilters);
-                    if (e.target.value) next.set(field, e.target.value);
-                    else next.delete(field);
-                    setColumnFilters(next);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape" || e.key === "Enter") setActiveFilterCol(null);
-                  }}
-                  className="w-full bg-canvas border border-hairline-strong rounded px-2 py-1 text-xs text-fg outline-none focus:border-brand-tint/30"
-                />
-                {hasFilter && (
-                  <button
-                    className="mt-1 text-xs text-danger hover:text-danger-bright"
-                    onClick={() => {
-                      const next = new Map(columnFilters);
-                      next.delete(field);
-                      setColumnFilters(next);
-                      setActiveFilterCol(null);
-                    }}
-                  >
-                    {CLEAR_FILTER_LABEL}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+          </>
         );
       },
       cell: ({ row, column, getValue }) => {
         const val = getValue();
-        const isEditing = editingCell?.rowIndex === row.index && editingCell?.columnId === column.id;
         // A pending change is addressed by its position in `result.rows`, not by the one
-        // the filtered table is iterating, so the lookup and the emission below both go
-        // through the map rather than through `row.index`.
-        // `row.index` only where it is provably the same number: no filter, so the table
-        // iterates `result.rows` itself. Under a filter it is the position this map exists
-        // to stop using, and falling back to it there would restore the wrong-row write in
-        // the one path that reaches the database. Filtering keeps the row objects, so a
-        // miss cannot happen, and if it ever did, -1 addresses no row and the apply
-        // refuses rather than writing somewhere.
+        // the filtered table is iterating, so the lookup here and the edit `commitEdit`
+        // emits both go through the map rather than through `row.index`.
+        // `row.index` only where `result.rows` holds this very row at that index, which is
+        // every row with no filter; the map answers the rest. Under a filter `row.index` is
+        // the position the map exists to stop using, and trusting it without that check would
+        // restore the wrong-row write in the one path that reaches the database. Filtering keeps
+        // the row objects, so a miss cannot happen, and if it ever did, -1 addresses no row and the
+        // apply refuses rather than writing somewhere.
         const sourceIndex = resolveSourceIndex(row.original, row.index);
         const pendingChange = getCellChange(sourceIndex, column.id);
-
-        if (isEditing) {
-          return (
-            <div role="presentation" className="flex items-center gap-1 w-full" onClick={(e) => e.stopPropagation()}>
-              <input
-                autoFocus
-                className="w-full bg-overlay border border-brand-tint rounded px-1 py-0.5 text-fg outline-none"
-                value={editValue}
-                onChange={(e) => setEditValue(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    if (editValue !== String(val ?? "") && onCellChange && editingEnabled) {
-                      onCellChange({
-                        rowIndex: sourceIndex,
-                        columnId: column.id,
-                        originalValue: val,
-                        newValue: editValue,
-                      });
-                    }
-                    setEditingCell(null);
-                  }
-                  if (e.key === "Escape") setEditingCell(null);
-                }}
-                onBlur={() => {
-                  if (editValue !== String(val ?? "") && onCellChange && editingEnabled) {
-                    onCellChange({
-                      rowIndex: sourceIndex,
-                      columnId: column.id,
-                      originalValue: val,
-                      newValue: editValue,
-                    });
-                  }
-                  setEditingCell(null);
-                }}
-              />
-            </div>
-          );
-        }
 
         // Apply masking if enabled
         const sensitivePattern = sensitiveColumns.get(column.id);
@@ -961,7 +1041,7 @@ export function ResultsGridView({
           <div
             className={cn("w-full cursor-text", valueFlow, pendingChange && "bg-warning-tint/10 rounded px-0.5")}
             onDoubleClick={() => {
-              setEditingCell({ rowIndex: row.index, columnId: column.id });
+              setEditingCell({ rowIndex: sourceIndex, columnId: column.id });
               setEditValue(pendingChange ? pendingChange.newValue : String(val ?? ""));
             }}
           >
@@ -984,21 +1064,17 @@ export function ResultsGridView({
     wrapText,
     result.fields,
     maskedSortFns,
-    numericSortFns,
+    valueSortFns,
     result.columnTypes,
     result.vectorColumns,
-    editingCell,
-    editValue,
     effectiveMaskingEnabled,
     sensitiveColumns,
+    maskingExempt,
     editingEnabled,
     editRefusals,
-    onCellChange,
     getCellChange,
     getDisplayedCellValue,
     resolveSourceIndex,
-    columnFilters,
-    activeFilterCol,
     revealedCells,
     userCanReveal,
     revealCell,
@@ -1034,14 +1110,17 @@ export function ResultsGridView({
   }, []);
 
   /**
-   * The rows handed to the table, a fresh array whenever the masked comparators change.
+   * The rows handed to the table: the rows themselves while no comparator is masked, and a fresh
+   * array for each set of masked comparators.
    * TanStack caches the sorted rows on the sorting state and the rows it was given, never on
    * a column's sort function, so turning masking on under an active sort kept the clear-value
    * order on screen (#1491). Same row objects in the same order, so `row.index` and
    * `row.original` mean what they did.
    */
-  // oxlint-disable-next-line react-hooks/exhaustive-deps -- maskedSortFns is the invalidation key, not an input.
-  const tableData = useMemo(() => filteredRows.slice(), [filteredRows, maskedSortFns]);
+  const tableData = useMemo(
+    () => (maskedSortFns.size === 0 ? filteredRows : filteredRows.slice()),
+    [filteredRows, maskedSortFns],
+  );
 
   const table = useTable({
     features: tableFeatureSet,
@@ -1061,27 +1140,21 @@ export function ResultsGridView({
 
   const { rows } = table.getRowModel();
 
-  // react(incompatible-library) reports a property of @tanstack/react-virtual, not of this
-  // component: useVirtualizer returns functions React Compiler cannot memoize, so the compiler
-  // skips memoizing this component. Nothing here can fix that short of dropping the virtualizer,
-  // which is what keeps large result sets renderable. Scoped to this call so a NEW incompatible
-  // library still fails the gate rather than joining a silent warning pile.
-  // oxlint-disable-next-line react/incompatible-library
-  const rowVirtualizer = useVirtualizer({
+  const rowVirtualizer = useScrollVirtualizer({
     count: rows.length,
     getScrollElement: () => tableContainerRef.current,
     estimateSize: () => 36,
     overscan: 10,
   });
 
-  const cardVirtualizer = useVirtualizer({
+  const cardVirtualizer = useScrollVirtualizer({
     count: result.rows.length,
     getScrollElement: () => cardContainerRef.current,
     estimateSize: () => 160,
     overscan: 5,
   });
 
-  const mobileTableVirtualizer = useVirtualizer({
+  const mobileTableVirtualizer = useScrollVirtualizer({
     count: result.rows.length,
     getScrollElement: () => mobileTableContainerRef.current,
     estimateSize: () => 48,
@@ -1092,12 +1165,12 @@ export function ResultsGridView({
   // sort or a hidden column would redraw the same corners around different cells. The selection
   // ends with any of them. The table's own `autoResetCellSelection` covers new rows too, but only
   // on its next row-model pass, which can leave the old range drawn over the new result.
-  // `table` is left out on purpose: the React adapter hands back a new wrapper object on every
-  // render, so naming it would clear the selection on every render.
+  // Through a stable callback on purpose: the React adapter hands back a new `table` wrapper on
+  // every render, so naming `table` in the list would clear the selection on every render.
+  const resetSelection = useStableCallback(() => table.resetCellSelection(true));
   useEffect(() => {
-    table.resetCellSelection(true);
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- the rows, sorting and visibility are the triggers; see above.
-  }, [tableData, sorting, columnVisibility]);
+    resetSelection();
+  }, [tableData, sorting, columnVisibility, resetSelection]);
 
   /*
     The cell editor unmounts on Enter or Escape and leaves focus on the page body, where the
@@ -1193,8 +1266,27 @@ export function ResultsGridView({
     if (getDisplayedCellValue(sourceIndex, row.original, field).isMasked) return;
     const pendingChange = getCellChange(sourceIndex, field);
     const value = Object.hasOwn(row.original, field) ? row.original[field] : undefined;
-    setEditingCell({ rowIndex: row.index, columnId: field });
+    setEditingCell({ rowIndex: sourceIndex, columnId: field });
     setEditValue(pendingChange ? pendingChange.newValue : String(value ?? ""));
+  };
+
+  /**
+   * Hands the editor's text to the pending changes when it differs from the cell's value, or from an edit pending there,
+   * which the cell's own value typed back takes away, then closes the editor.
+   * `sourceIndex` is the row's place in `result.rows`, for the reason the cell's own pending-change lookup uses it.
+   */
+  const commitEdit = (sourceIndex: number, columnId: string, originalValue: unknown) => {
+    const changed = editValue !== String(originalValue ?? "") || getCellChange(sourceIndex, columnId) !== undefined;
+    if (changed && onCellChange && editingEnabled) {
+      onCellChange({
+        rowIndex: sourceIndex,
+        columnId,
+        originalValue,
+        newValue: editValue,
+        row: result.rows[sourceIndex],
+      });
+    }
+    setEditingCell(null);
   };
 
   const handleGridKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1373,6 +1465,7 @@ export function ResultsGridView({
         {affected === undefined && emptyWarnings.length === 0 && (
           <p className="text-xs text-fg-subtle mt-2 max-w-[280px] leading-relaxed">{EMPTY_RESULT_HINT}</p>
         )}
+        {onAskAgent && <AskAgentButton label={ASK_ABOUT_RESULT} onPress={onAskAgent} className="mt-3" />}
       </div>
     );
   }
@@ -1407,6 +1500,7 @@ export function ResultsGridView({
         isLoadingMore={isLoadingMore}
         hiddenColumns={hiddenColumns}
         onToggleColumn={toggleColumn}
+        onAskAgent={onAskAgent}
       />
 
       <div ref={cardContainerRef} className={cn("flex-1 overflow-auto p-4 md:hidden", viewMode !== "card" && "hidden")}>
@@ -1477,7 +1571,7 @@ export function ResultsGridView({
                   {isSensitive && <Lock strokeWidth={1.5} className="w-2.5 h-2.5 text-hue-purple" />}
                   {exemptReason !== undefined && (
                     <>
-                      <LockOpen strokeWidth={1.5} className="w-2.5 h-2.5 text-text-muted" />
+                      <LockOpen strokeWidth={1.5} className="w-2.5 h-2.5 text-fg-muted" />
                       <span className="sr-only">, {exemptReason}</span>
                     </>
                   )}
@@ -1591,7 +1685,26 @@ export function ResultsGridView({
                         : (event) => selectLine(event, { column: visibleFields.indexOf(header.column.id) })
                     }
                   >
-                    {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
+                    {header.isPlaceholder ? null : isRowDetail ? (
+                      flexRender(header.column.columnDef.header, header.getContext())
+                    ) : (
+                      <div
+                        className="flex items-center gap-1 select-none group/header w-full"
+                        ref={activeFilterCol === header.column.id ? filterPanelRef : undefined}
+                      >
+                        {flexRender(header.column.columnDef.header, header.getContext())}
+                        <ColumnFilter
+                          field={header.column.id}
+                          value={columnFilters.get(header.column.id) ?? ""}
+                          open={activeFilterCol === header.column.id}
+                          onToggle={() =>
+                            setActiveFilterCol(activeFilterCol === header.column.id ? null : header.column.id)
+                          }
+                          onChange={(value) => setFilterValue(header.column.id, value)}
+                          onClose={() => setActiveFilterCol(null)}
+                        />
+                      </div>
+                    )}
 
                     {/* A column pinned to one width has no handle to drag: rendering one
                         would offer a drag that `enableResizing: false` then refuses. */}
@@ -1701,7 +1814,16 @@ export function ResultsGridView({
                                 {virtualRow.index + 1}
                               </span>
                             )}
-                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            {editingCell?.rowIndex === sourceIndex && editingCell.columnId === cell.column.id ? (
+                              <CellEditor
+                                value={editValue}
+                                onChange={setEditValue}
+                                onCommit={() => commitEdit(sourceIndex, cell.column.id, cell.getValue())}
+                                onCancel={() => setEditingCell(null)}
+                              />
+                            ) : (
+                              flexRender(cell.column.columnDef.cell, cell.getContext())
+                            )}
                           </div>
                         );
                       })}

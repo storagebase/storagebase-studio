@@ -58,10 +58,10 @@ function summary(type: VaultObjectType, name: string): VaultObjectSummary {
   };
 }
 
-export const objects: Record<VaultObjectType, string[]> = { secret: [], key: [], certificate: [] };
-export const deletedObjects: Record<VaultObjectType, string[]> = { secret: [], key: [], certificate: [] };
+const objects: Record<VaultObjectType, string[]> = { secret: [], key: [], certificate: [] };
+const deletedObjects: Record<VaultObjectType, string[]> = { secret: [], key: [], certificate: [] };
 
-export const FULL_FLAGS = [
+const FULL_FLAGS = [
   "tree",
   "secret.read",
   "secret.write",
@@ -153,7 +153,7 @@ mock.module("@/storagebase/resources/factory", () => ({
   resourceConfigKey: mock(() => "mocked-config-key"),
 }));
 
-export const connection = {
+const connection = {
   id: "res-v",
   name: "vault",
   type: "azure-key-vault",

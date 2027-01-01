@@ -4,7 +4,8 @@ import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import { appFetch } from "@/lib/config/base-path";
 import React, { useState, useMemo, useCallback, useEffect, useRef } from "react";
 import { useReadGeneration } from "@/hooks/use-read-generation";
-import { connectionResolutionKey } from "@/hooks/use-connection-payload";
+import { buildConnectionPayload } from "@/hooks/use-connection-payload";
+import { readOwner } from "@/lib/connection-read-target";
 import {
   GitCompare,
   Plus,
@@ -16,13 +17,17 @@ import {
   ChevronDown,
   Clock,
   Database,
+  Play,
   RefreshCw,
   TriangleAlert,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
+import { BoundedMessage } from "@/components/BoundedMessage";
 import { CopyButton } from "@/components/copy-button";
+import { MigrationRunBanner } from "@/components/MigrationRunBanner";
+import { QuerySafetyDialog } from "@/components/QuerySafetyDialog";
 import { cn } from "@/lib/utils";
 import type { SchemaSnapshot, DatabaseConnection } from "@/lib/types";
 import { detailedObjects, type DetailedObject } from "@/lib/db/detailed-object";
@@ -32,75 +37,31 @@ import { storage } from "@/lib/storage";
 import { newLocalId } from "@/lib/ids";
 import { logger } from "@/lib/logger";
 import { useAllConnections } from "@/hooks/use-all-connections";
+import { typedConfirmationFor } from "@/lib/editor/statement-analysis";
+import { type MigrationControl, type MigrationPlan, planMigration } from "@/lib/schema-diff/apply-migration";
 import { diffSchemas } from "@/lib/schema-diff/diff-engine";
 import { generateMigrationSQL } from "@/lib/schema-diff/migration-generator";
-import {
-  migrationSafety,
-  type MigrationSafetySummary,
-  type MigrationSafetyWarning,
-} from "@/lib/schema-diff/migration-safety";
+import { migrationSafety, migrationWarningText, type MigrationSafetySummary } from "@/lib/schema-diff/migration-safety";
 import { migrationWrittenOnServer } from "@/lib/db/migration-ddl";
 import { httpSqlWriter } from "@/hooks/server-request";
+import { SQL_WRITER_UNAVAILABLE_SENTENCE, type ServerSqlWriter } from "@/lib/export/sql-export-chunks";
 import type { SchemaDiff as SchemaDiffType, TableDiff } from "@/lib/schema-diff/types";
 import { SnapshotTimeline } from "@/components/SnapshotTimeline";
 import { UnavailableTypeMarker } from "@/components/connection-type-label";
-import { type ClientCatalog, declaredFieldNames, servedEngine } from "@/lib/catalog/client-catalog";
+import { type ClientCatalog, servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 
 interface SchemaDiffProps {
   schema: readonly DetailedObject[];
   connection: DatabaseConnection | null;
   onOpenInEditor?: (sql: string) => void;
+  /** What the migration is applied through, in standalone Studio alone. Absent, the panel offers no Apply. */
+  migration?: MigrationControl;
 }
 
-/**
- * Read one connection's objects from the database.
- *
- * Two reads of the object surface, where this used to be one call to
- * `POST /api/db/schema-snapshot` (#789). That route read the flat schema, which no longer
- * exists, and the two things it hand-rolled around that read are things `getOrCreateProvider`
- * does for every object route already: it opens the SSH tunnel (#457), and it returns the
- * handle this connection already holds rather than opening a second one, which is what #498
- * needed on an engine that admits only one writer to its file.
- *
- * `provider-meta` decides which kinds are asked for, exactly as the object browser's own read
- * does, and for the same measured reason: a diff is over relations, and asking for every
- * declared kind would list routines and triggers this comparison cannot use.
- *
- * It sits outside the component because BOTH sides of a diff need it. The remote side always
- * called it; the "Current Schema" side read a prop instead, so a diff taken right after a DDL
- * change compared the database against a copy of itself from before the change and reported
- * no differences (#884).
- */
-function readPayload(conn: DatabaseConnection): { connectionId: string } | { connection: DatabaseConnection } {
-  return conn.managed && conn.seedId ? { connectionId: `seed:${conn.seedId}` } : { connection: conn };
-}
-
-/**
- * Which DATABASE a read of this connection would reach, as a string two renders can compare.
- *
- * The connection OBJECT cannot answer this and neither can its id, and they fail in opposite
- * directions. The object is rebuilt per render by the embedded host, so identity says "a
- * different database" about one that never moved. The id SURVIVES being pointed somewhere
- * else - a connection edited in place keeps it - so the id says "the same database" about a
- * different host. Between them sits the only question a read has: what would I be sent, and
- * would it reach the same place.
- *
- * So the key is derived from the payload `readLiveSchema` actually posts, through the same
- * function, which is what keeps the two from drifting: a field that starts or stops
- * addressing a database changes both answers at once.
- *
- * Key ORDER is not normalised. Two objects carrying the same fields in a different insertion
- * order key differently, and the cost of that is one extra read - the safe direction - so it
- * is not worth the recursion; within one panel the object comes from one builder.
- */
-function readTargetKey(conn: DatabaseConnection, catalog: ClientCatalog): string {
-  const payload = readPayload(conn);
-  // A managed connection is read BY ITS SEED: the route resolves the credentials at the
-  // other end and is sent nothing else, so nothing else about the object can change what
-  // comes back - not even a host field a caller has filled in beside it.
-  if (!("connection" in payload)) return payload.connectionId;
-  return connectionResolutionKey(payload.connection, declaredFieldNames(catalog, payload.connection.type));
+interface StandaloneSchemaDiffProps extends SchemaDiffProps {
+  /** The database a server-level connection reads (#1530), which `readLiveSchema` takes from the browser's store. */
+  activeCatalog?: string;
 }
 
 /** A diffed object's identity in the list: two schemas' `t1` are two rows (SF-047). */
@@ -179,7 +140,7 @@ async function sessionScopedContainers(
  * Which container a read of one connection is narrowed to (#1791): a name, or null for the whole connection.
  * Absent: the engine's own default, which is the container the server says the session is in.
  */
-interface DiffScope {
+export interface DiffScope {
   readonly container: string | null;
 }
 
@@ -191,17 +152,40 @@ const WHOLE_CONNECTION = "whole";
 const DATABASE_PREFIX = "db:";
 
 /** What a read of one connection answered, and the scopes it could have been narrowed to (#1791). */
-interface LiveRead {
+export interface LiveRead {
   readonly objects: DetailedObject[];
+  /** What the connection's provider answers for it; absent from an embedded host's read, which asks no provider. */
+  readonly capabilities?: ProviderCapabilities;
+  /** The database a server-level connection was read in. */
+  readonly catalog?: string;
   /** Present only on an engine that declares `schemaDiffScope: "session-container"`; `selected` null is the whole connection. */
   readonly scopes?: { readonly names: readonly string[]; readonly selected: string | null };
 }
 
 /**
- * The read the docblock above `readPayload` describes. A connection whose engine `catalog` does not serve is refused
- * first, before any request, as the server refuses it (`servedEngine`), so a pick of it in the target list fails by
- * name on the panel's own failure line.
+ * Read one connection's objects from the database.
  *
+ * Two reads of the object surface, where this used to be one call to
+ * `POST /api/db/schema-snapshot` (#789). That route read the flat schema, which no longer
+ * exists, and the two things it hand-rolled around that read are things `getOrCreateProvider`
+ * does for every object route already: it opens the SSH tunnel (#457), and it returns the
+ * handle this connection already holds rather than opening a second one, which is what #498
+ * needed on an engine that admits only one writer to its file.
+ *
+ * `provider-meta` decides which kinds are asked for, exactly as the object browser's own read
+ * does, and for the same measured reason: a diff is over relations, and asking for every
+ * declared kind would list routines and triggers this comparison cannot use.
+ *
+ * It sits outside the component because BOTH sides of a diff need it. The remote side always
+ * called it; the "Current Schema" side read a prop instead, so a diff taken right after a DDL
+ * change compared the database against a copy of itself from before the change and reported
+ * no differences (#884).
+ *
+ * A connection whose engine `catalog` does not serve is refused first, before any request, as the server refuses it
+ * (`servedEngine`), so a pick of it in the target list fails by name on the panel's own failure line.
+ *
+ * @param onDatabase Told the database a server-level connection is read in as soon as it is chosen, so a read that
+ * then fails still names it.
  * @throws {UnknownProviderError} When `conn.type` is absent, not text, or names no engine the catalog serves or names
  * unavailable.
  * @throws {ProviderUnavailableError} When `conn.type` is an engine only refused provider packages name.
@@ -210,9 +194,10 @@ async function readLiveSchema(
   conn: DatabaseConnection,
   catalog: ClientCatalog,
   requested?: DiffScope,
+  onDatabase?: (database: string) => void,
 ): Promise<LiveRead> {
   servedEngine(catalog, conn.type);
-  const payload = readPayload(conn);
+  const payload = buildConnectionPayload(conn);
   const post = (path: string, body: unknown) =>
     appFetch(path, {
       method: "POST",
@@ -230,6 +215,7 @@ async function readLiveSchema(
   // first it lists, since a read of every database on the server is refused.
   let scope: { containers?: readonly (readonly string[])[] } = {};
   let scopes: LiveRead["scopes"];
+  let database: string | undefined;
   const capabilities = meta.capabilities as ProviderCapabilities;
   if (declaresCatalogSessions(capabilities)) {
     const listRes = await post("/api/db/objects/containers", payload);
@@ -237,11 +223,14 @@ async function readLiveSchema(
     if (!listRes.ok) throw new Error(listed.error);
     const names = (listed as { name: string }[]).map((container) => container.name);
     const stored = storage.getActiveCatalog(conn.id);
-    const catalog = stored !== null && names.includes(stored) ? stored : names[0];
-    if (catalog === undefined) throw new Error(`${conn.name} lists no database this role can open`);
-    const schemasRes = await post("/api/db/objects/containers", { ...payload, parent: [catalog] });
+    database = stored !== null && names.includes(stored) ? stored : names[0];
+    if (database === undefined) throw new Error(`${conn.name} lists no database this role can open`);
+    onDatabase?.(database);
+    const schemasRes = await post("/api/db/objects/containers", { ...payload, parent: [database] });
     const schemas = await schemasRes.json();
     if (!schemasRes.ok) throw new Error(schemas.error);
+    // A database with no schema reads as empty: the inventory refuses an empty `containers`.
+    if ((schemas as unknown[]).length === 0) return { objects: [], capabilities, catalog: database };
     scope = { containers: (schemas as { path: string[] }[]).map((schema) => schema.path) };
   } else if (
     capabilities.schemaDiffScope === "agent-walk" &&
@@ -292,11 +281,93 @@ async function readLiveSchema(
   const data = await res.json();
   if (!res.ok) throw new Error(data.error);
 
-  return { objects: [...detailedObjects(data.objects ?? [], data.details ?? [])], scopes };
+  const objects = [...detailedObjects(data.objects ?? [], data.details ?? [])];
+  return { objects, scopes, capabilities, catalog: database };
 }
 
-export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffProps) {
+/**
+ * Where the panel reads a connection's objects for Current Schema and a compared connection, which connections it
+ * offers to compare against, and who writes a migration Studio's server writes (`migrationWrittenOnServer`).
+ *
+ * Standalone Studio reads through its own routes (`readLiveSchema`), lists every connection the browser and the server
+ * hold (`useAllConnections`) and posts a migration to its route (`httpSqlWriter`); the embedded workspace reads through
+ * its host's `onSchemaFetch`, lists the host's connections and asks the host's `writeEngineSql`, because a host serves
+ * none of Studio's routes. The panel's reads key on `read` and `targetKey` and its migration on `sqlWriter`, never on
+ * this object, so a source rebuilt with a new list of connections starts no read.
+ */
+export interface SchemaDiffSource {
+  readonly connections: readonly DatabaseConnection[];
+  readonly read: (conn: DatabaseConnection, catalog: ClientCatalog, requested?: DiffScope) => Promise<LiveRead>;
+  /**
+   * Which database `read` would reach for `conn`, as a string two renders can compare: what every read of the open
+   * connection is keyed on and matched against. Standalone it is `readOwner`, over the connection's id, the payload
+   * `readLiveSchema` posts and the active database it reads, so a change of any reads again (#3811); embedded it is the connection's
+   * id, the only thing the host's `onSchemaFetch` is addressed by. Called during render, so it must be pure and stable.
+   */
+  readonly targetKey: (conn: DatabaseConnection, catalog: ClientCatalog) => string;
+  /** The writer of `connection`'s migration, or undefined where the shell has none: the migration is then refused. */
+  readonly sqlWriter: (connection: DatabaseConnection) => ServerSqlWriter | undefined;
+}
+
+/** The panel in standalone Studio, reading through Studio's own routes. */
+export function SchemaDiff({ activeCatalog, ...props }: StandaloneSchemaDiffProps) {
+  const { connections } = useAllConnections();
   const engineCatalog = useEngineCatalog();
+  const reach = props.connection ? readOwner(props.connection, engineCatalog) : "";
+  /**
+   * The database the first read of what is open now reached, unknown until that read has chosen it.
+   *
+   * A server-level connection opens with no active database, and its first read chooses one, as the connection manager's
+   * own read does. The manager reports its choice while that read is in flight, so a key that took it as a move would
+   * read the same database twice and drop a snapshot saved in between. The active database is therefore in the key only
+   * once it differs from this one: a person's choice, or a first read that reached another (#3811).
+   */
+  const [opening, setOpening] = useState<{ readonly reach: string; readonly database?: string }>({ reach });
+  if (opening.reach !== reach) setOpening({ reach });
+  const chosen = opening.database === undefined || opening.database === activeCatalog ? undefined : activeCatalog;
+  /** Down once the panel is gone, so a read that ends afterwards writes nothing here either. */
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Both apart from `source`, which a new list of connections rebuilds: the panel's reads key on their identity.
+  const read = useCallback<SchemaDiffSource["read"]>(
+    (conn, catalog, requested) =>
+      readLiveSchema(conn, catalog, requested, (database) => {
+        if (!mounted.current) return;
+        // A read of a compared connection, or of the one open before, is not the opening's.
+        const reached = readOwner(conn, catalog);
+        setOpening((prev) =>
+          prev.reach === reached && prev.database === undefined ? { reach: reached, database } : prev,
+        );
+      }),
+    [],
+  );
+  const targetKey = useCallback<SchemaDiffSource["targetKey"]>(
+    (conn, catalog) => readOwner(conn, catalog, chosen),
+    [chosen],
+  );
+  const source = useMemo<SchemaDiffSource>(
+    () => ({ connections, read, targetKey, sqlWriter: httpSqlWriter }),
+    [connections, read, targetKey],
+  );
+  return <SchemaDiffPanel {...props} source={source} />;
+}
+
+/** The panel over the `SchemaDiffSource` its shell supplies. */
+export function SchemaDiffPanel({
+  schema,
+  connection,
+  onOpenInEditor,
+  migration,
+  source,
+}: SchemaDiffProps & { readonly source: SchemaDiffSource }) {
+  const engineCatalog = useEngineCatalog();
+  const { read: readSchema, targetKey, sqlWriter } = source;
   const [snapshots, setSnapshots] = useState<SchemaSnapshot[]>(() => storage.getSchemaSnapshots());
   const [sourceId, setSourceId] = useState<string>("current");
   const [targetId, setTargetId] = useState<string>("");
@@ -330,7 +401,12 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
    * Schema is fresh; that is `liveRead.error`, a different fact on its own line, and the two
    * never write each other.
    */
-  const [snapshotFailure, setSnapshotFailure] = useState<{ connectionId: string; reason: string } | null>(null);
+  const [snapshotFailure, setSnapshotFailure] = useState<{
+    connectionId: string;
+    reason: string;
+    /** True for a scope refusal's sentence and an overtaken save's; any other reason is bounded (#3832). */
+    drawnWhole: boolean;
+  } | null>(null);
 
   /**
    * Which read is the current one.
@@ -411,7 +487,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
    * holding the previous database's objects made "Current Schema" mean the OTHER connection
    * until the new read landed, and for good if that read failed.
    *
-   * The target is `readTargetKey`'s answer and not the connection object, because the object
+   * The target is the source's `targetKey` answer and not the connection object, because the object
    * is the wrong keepsake twice over: held, it is a captured copy of something the host
    * rebuilds, and compared, its identity moves when nothing about the database did.
    *
@@ -422,12 +498,22 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
   const [liveRead, setLiveRead] = useState<{
     target: string;
     objects: readonly DetailedObject[] | null;
+    capabilities?: ProviderCapabilities;
+    catalog?: string;
     /** The containers the picker offers and the one this read used (#1791). Kept across a failed read, or the picker would vanish. */
     scopes?: LiveRead["scopes"];
     error: string | null;
     /** The error is a `ScopeRefusal`: nothing was read, and Current Schema is not compared at all. */
     refused?: boolean;
+    /** A migration may have changed the schema since: Current Schema is unknown until the read it starts answers. */
+    outdated?: boolean;
   } | null>(null);
+  const changes = migration?.changes ?? 0;
+  const [readAtChanges, setReadAtChanges] = useState(changes);
+  if (readAtChanges !== changes) {
+    setReadAtChanges(changes);
+    setLiveRead((prev) => (prev === null ? null : { ...prev, outdated: true }));
+  }
 
   /**
    * What every read of this panel's own connection is keyed on, and what every read of it is
@@ -448,15 +534,15 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
    * another connection is a different entry and does not. What the id cannot answer is
    * whether the objects in hand came from where this connection now points.
    */
-  const readTarget = connection ? readTargetKey(connection, engineCatalog) : "";
+  const readTarget = connection ? targetKey(connection, engineCatalog) : "";
 
   /**
-   * The connection object itself, for the two effects below that are keyed on `readTarget`.
+   * The connection object itself, for the effects below that are keyed on `readTarget`.
    *
    * They need the object to read with and must not re-run when only its identity changes, and
    * those two cannot both be served by the dependency list. A ref serves the first. It is
    * written in an effect rather than during render - a render-phase write is impure, and this
-   * is declared ABOVE both readers so React has already run it by the time either fires on
+   * is declared ABOVE every reader so React has already run it by the time any fires on
    * the same commit - and it is read rather than captured, so a read always goes out with the
    * host's CURRENT object and never a stale copy of it.
    */
@@ -497,7 +583,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
    */
   const liveRefusal = readForThisConnection?.refused === true ? liveSchemaError : null;
   const snapshotError =
-    snapshotFailure !== null && snapshotFailure.connectionId === connection?.id ? snapshotFailure.reason : null;
+    snapshotFailure !== null && snapshotFailure.connectionId === connection?.id ? snapshotFailure : null;
 
   /**
    * Begin a read of this connection, and hand back both the promise and the question every
@@ -507,18 +593,18 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
    * reached through a helper called straight from an effect is what the React lint rules
    * forbid, and the shape they accept - settle first, then write - is also the honest one,
    * because the two callers want different things from a failure. The panel opening falls
-   * back to the explorer's copy and says so; a snapshot saves nothing at all.
+   * back to the explorer's copy and says so; a snapshot does the same and saves nothing at all.
    */
   const beginRead = useCallback(
     (conn: DatabaseConnection) => {
       // A pick made on another connection narrows nothing here.
-      const pick = pickRef.current?.target === readTargetKey(conn, engineCatalog) ? pickRef.current : null;
+      const pick = pickRef.current?.target === targetKey(conn, engineCatalog) ? pickRef.current : null;
       return {
-        read: readLiveSchema(conn, engineCatalog, pick === null ? undefined : { container: pick.container }),
+        read: readSchema(conn, engineCatalog, pick === null ? undefined : { container: pick.container }),
         isCurrent: reads.begin(),
       };
     },
-    [reads, engineCatalog],
+    [reads, engineCatalog, readSchema, targetKey],
   );
 
   // Keyed on `readTarget`, not on the connection object. A host that rebuilds the object
@@ -527,15 +613,16 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
   // user had pressed Save on, which saved nothing and blamed them for a race they did not
   // cause. Keyed on the ID instead it would never re-read a connection edited in place, and
   // the previous database's objects would stand as Current Schema for good rather than for a
-  // moment. The key is what asks neither of those wrong questions.
+  // moment. The key is what asks neither of those wrong questions; the embedded source's key is
+  // the id because its host's `onSchemaFetch` is addressed by nothing else.
   useEffect(() => {
     const conn = latestConnection.current;
     if (!conn) return;
     const { read, isCurrent } = beginRead(conn);
     read
-      .then(({ objects, scopes }) => {
+      .then((answer) => {
         if (!isCurrent()) return;
-        setLiveRead({ target: readTarget, objects, scopes, error: null });
+        setLiveRead({ target: readTarget, ...answer, error: null });
         // The snapshot report is NOT touched here, and that is the whole of this fix. This
         // write says one thing - Current Schema is fresh - and a snapshot that was not
         // written stays not written however many reads land afterwards. Clearing it here put
@@ -562,7 +649,8 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
           error: reason,
         });
       });
-  }, [readTarget, beginRead]);
+    // `changes`, because a migration that may have changed the schema makes what was read before it another schema's.
+  }, [readTarget, beginRead, changes]);
 
   /**
    * A comparison reads the database again.
@@ -582,9 +670,9 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
     if (sourceId !== "current" && targetId !== "current") return;
     const { read, isCurrent } = beginRead(conn);
     read
-      .then(({ objects, scopes }) => {
+      .then((answer) => {
         if (!isCurrent()) return;
-        setLiveRead({ target: readTarget, objects, scopes, error: null });
+        setLiveRead({ target: readTarget, ...answer, error: null });
         // Same rule as the read when the panel opens, and this is the call site that did the
         // damage: choosing a target is the commonest way a snapshot in flight gets overtaken,
         // so this read and the snapshot it superseded are two halves of one gesture. It
@@ -625,8 +713,8 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       setScopePick(pick);
       const { read, isCurrent } = beginRead(conn);
       read
-        .then(({ objects, scopes }) => {
-          if (isCurrent()) setLiveRead({ target: readTarget, objects, scopes, error: null });
+        .then((answer) => {
+          if (isCurrent()) setLiveRead({ target: readTarget, ...answer, error: null });
         })
         .catch((err) => {
           const reason = err instanceof Error ? err.message : String(err);
@@ -691,8 +779,8 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
     const { read, isCurrent } = beginRead(connection);
     setRefreshing(true);
     read
-      .then(({ objects, scopes }) => {
-        if (isCurrent()) setLiveRead({ target: readTarget, objects, scopes, error: null });
+      .then((answer) => {
+        if (isCurrent()) setLiveRead({ target: readTarget, ...answer, error: null });
       })
       .catch((err) => {
         const reason = err instanceof Error ? err.message : String(err);
@@ -727,8 +815,14 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       });
   }, [connection, readTarget, beginRead]);
 
-  /** What "Current Schema" means on both sides of the diff, and in a new snapshot. */
-  const currentSchema = liveSchema ?? schema;
+  /**
+   * What "Current Schema" means on both sides of the diff, or null until this panel's read of the open connection has
+   * answered or failed (#3752). Nothing stands in for it meanwhile: the explorer's copy may still be the previous connection's, or
+   * empty while the explorer's own read is out, and a diff against either offered a migration for objects this
+   * connection may not have. A read that failed falls back to the explorer's copy, and the banner says so.
+   */
+  const unread = readForThisConnection === null || readForThisConnection.outdated === true;
+  const currentSchema = connection !== null && unread ? null : (liveSchema ?? schema);
 
   /**
    * Freeze the schema the database holds AT THIS MOMENT, not the one the panel read when
@@ -761,7 +855,20 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       // The same read that becomes "Current Schema", so the snapshot and the side it will
       // be compared against are the same instant.
       const { read, isCurrent } = beginRead(connection);
-      const { objects, scopes } = await read;
+      const answer = await read.catch((err) => {
+        // This read superseded whatever read of Current Schema was still out, so its failure has to say what Current
+        // Schema is now, as every other read's does, or the panel would report a read that no longer exists (#3752).
+        // Said here and not in the outer `catch`, which a refused store reaches too, after a read that answered.
+        if (isCurrent())
+          setLiveRead((prev) => ({
+            target: readTarget,
+            objects: null,
+            scopes: prev?.target === readTarget ? prev.scopes : undefined,
+            error: err instanceof Error ? err.message : String(err),
+            refused: err instanceof ScopeRefusal,
+          }));
+        throw err;
+      });
       if (!isCurrent()) {
         // Something asked for a newer read while this one was in flight - choosing a target
         // does, and so does this connection being pointed at another database while the read
@@ -783,11 +890,13 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
           setSnapshotFailure({
             connectionId: connection.id,
             reason: "the schema was read again before this finished. Press Save again",
+            drawnWhole: true,
           });
         }
         return;
       }
-      setLiveRead({ target: readTarget, objects, scopes, error: null });
+      const { objects, scopes } = answer;
+      setLiveRead({ target: readTarget, ...answer, error: null });
       const snapshot: SchemaSnapshot = {
         // Random, not the clock. `Date.now()` is the id two snapshots taken in the same
         // millisecond SHARE, and every use of a snapshot id keys on it being one snapshot:
@@ -828,7 +937,8 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       // below is made either way: a log is a record of what the database said, which is the
       // rule `fetchRemoteSchema` already states, and it is the only trace left of a read
       // that failed for a panel nobody was watching.
-      if (mounted.current) setSnapshotFailure({ connectionId: connection.id, reason });
+      if (mounted.current)
+        setSnapshotFailure({ connectionId: connection.id, reason, drawnWhole: err instanceof ScopeRefusal });
       logger.warn("Nothing was saved for this snapshot", { route: "SchemaDiff", error: reason });
     } finally {
       // In `finally`, not at the end of each branch: a throw between them would otherwise
@@ -903,8 +1013,10 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
     // ends the comparison here too, rather than standing an empty array in for a schema.
     if (!sourceSchema || !targetSchema) return null;
 
-    return diffSchemas(sourceSchema, targetSchema);
-  }, [sourceId, targetId, currentSchema, snapshots, missingSnapshotId, liveRefusal]);
+    // A side read in one database is that database's schema even where it holds no table to say so.
+    const readIn = sourceId === "current" ? scopes?.selected : snapshots.find((s) => s.id === sourceId)?.scope;
+    return diffSchemas(sourceSchema, targetSchema, readIn ? [readIn] : undefined);
+  }, [sourceId, targetId, currentSchema, snapshots, missingSnapshotId, liveRefusal, scopes?.selected]);
 
   // An empty type counted as no connection before; the no-connection dialect is NO_CONNECTION_MIGRATION_DDL's. Every
   // engine is read from its served entry, and only
@@ -915,28 +1027,34 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
     return !hasChanges || type === undefined ? undefined : servedEngine(engineCatalog, type);
   }, [hasChanges, connection, engineCatalog]);
   // An engine whose provider package names its own migration function has its migration written by Studio's server
-  // (`migrationWrittenOnServer`): the panel posts the diff to POST /api/db/sql-writing (`httpSqlWriter`) and shows the
-  // text it answered for that diff, or its refusal as one comment line, and writes nothing of it in the browser.
+  // (`migrationWrittenOnServer`): the panel hands the diff to its source's writer (`httpSqlWriter` standalone, the host's
+  // `writeEngineSql` embedded) and shows the text it answered for that diff, or its refusal as one comment line, and
+  // writes nothing of it in the browser. A shell with no writer refuses it with `SQL_WRITER_UNAVAILABLE_SENTENCE`.
+  // Keyed on `readTarget` and not on the connection object, for the reason the reads are: a host that rebuilds the
+  // object on each render would otherwise be asked for the same migration once per render.
   const serverWritesMigration = migrationWrittenOnServer(migrationEngine);
   const [serverMigration, setServerMigration] = useState<{ diff: SchemaDiffType; text: string } | null>(null);
   useEffect(() => {
-    if (!serverWritesMigration || connection === null || !diff || !diff.hasChanges) return;
+    const conn = latestConnection.current;
+    if (!serverWritesMigration || !conn || !diff || !diff.hasChanges) return;
     let current = true;
-    httpSqlWriter(connection)
-      .write({ form: "migration", diff })
-      .then(
-        (answer) => {
-          if (current) setServerMigration({ diff, text: answer.text });
-        },
-        (error: unknown) => {
-          const sentence = error instanceof Error ? error.message : String(error);
-          if (current) setServerMigration({ diff, text: `-- ${sentence.replace(/[\r\n\u2028\u2029]+/g, " ")}` });
-        },
-      );
+    const writer = sqlWriter(conn);
+    (writer === undefined
+      ? Promise.reject(new Error(SQL_WRITER_UNAVAILABLE_SENTENCE))
+      : writer.write({ form: "migration", diff })
+    ).then(
+      (answer) => {
+        if (current) setServerMigration({ diff, text: answer.text });
+      },
+      (error: unknown) => {
+        const sentence = error instanceof Error ? error.message : String(error);
+        if (current) setServerMigration({ diff, text: `-- ${sentence.replace(/[\r\n\u2028\u2029]+/g, " ")}` });
+      },
+    );
     return () => {
       current = false;
     };
-  }, [serverWritesMigration, connection, diff]);
+  }, [serverWritesMigration, readTarget, diff, sqlWriter]);
 
   // Generate migration SQL
   const migrationSQL = useMemo(() => {
@@ -962,8 +1080,54 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
   // The migration changes the source side, and an editor tab runs on the active connection (#3592).
   const sourceIsCurrent = sourceId === "current";
 
-  // Get all connections for cross-connection comparison
-  const { connections: allConnections } = useAllConnections();
+  const offersApply = migration !== undefined && connection !== null && hasMigrationToOpen;
+  const liveCapabilities = readForThisConnection?.capabilities;
+  const liveCatalog = readForThisConnection?.catalog;
+  /** The migration on screen as it would be applied, or why it cannot be. */
+  const planned = useMemo(() => {
+    if (!offersApply || !connection || !diff || !migrationEngine || !liveCapabilities) return null;
+    return planMigration({
+      connection,
+      engine: migrationEngine,
+      capabilities: liveCapabilities,
+      catalog: liveCatalog,
+      diff,
+      sql: migrationSQL,
+    });
+  }, [offersApply, connection, diff, migrationEngine, liveCapabilities, liveCatalog, migrationSQL]);
+  const typedConfirmation = typedConfirmationFor(connection?.name, connection?.environment);
+  // Under governance the server lists a connection with the access it was granted, read or write.
+  const grantedReadOnly = connection !== null && "access" in connection && connection.access === "read";
+  /** Why the migration on screen cannot be applied, or null where it can. */
+  const applyRefusal = !sourceIsCurrent
+    ? "Switch the source to Current Schema to apply this migration"
+    : connection?.readOnly === true || grantedReadOnly || migrationEngine?.grants.writeReach === "none"
+      ? "This connection is read-only"
+      : liveSchemaError !== null
+        ? "Current Schema could not be read, so this migration may not fit the database. Refresh before applying it"
+        : typedConfirmation === undefined
+          ? "Set a connection name before applying a migration on a production connection"
+          : migration?.run?.outcome === null
+            ? "A migration is running on this connection"
+            : planned?.ok === false
+              ? planned.error
+              : null;
+  /**
+   * What the person is asked to confirm, and the database it was asked about. The plan as it was when they pressed
+   * Apply is what the dialog shows and what is sent, whatever a read that lands meanwhile makes of the comparison.
+   */
+  const [asked, setAsked] = useState<{
+    readonly target: string;
+    readonly plan: MigrationPlan;
+    readonly summary: MigrationSafetySummary;
+  } | null>(null);
+  const toAsk =
+    applyRefusal === null && planned?.ok === true && migrationSafetyResult?.status === "summary"
+      ? { target: readTarget, plan: planned.plan, summary: migrationSafetyResult.summary }
+      : null;
+
+  // The connections a comparison can target, as the source lists them.
+  const allConnections = source.connections;
   const [fetchingRemote, setFetchingRemote] = useState(false);
   /**
    * Why the last remote fetch brought nothing back, and which database was asked.
@@ -1009,7 +1173,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       // fetch that works leaves nothing of the one that failed behind it.
       setRemoteFailure(null);
       try {
-        const { objects, scopes } = await readLiveSchema(conn, engineCatalog);
+        const { objects, scopes } = await readSchema(conn, engineCatalog);
         // A superseded fetch writes NOTHING: not the snapshot, which would litter the list
         // with a database the user turned away from, and above all not the target.
         if (!isCurrent()) return;
@@ -1055,7 +1219,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
         if (isCurrent()) setFetchingRemote(false);
       }
     },
-    [allConnections, remoteReads, engineCatalog],
+    [allConnections, remoteReads, engineCatalog, readSchema],
   );
 
   /**
@@ -1139,7 +1303,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
         <div className="flex items-center gap-1">
           <span className="text-xs text-fg-subtle">Source</span>
           <Select value={sourceId} onValueChange={setSourceId}>
-            <SelectTrigger className="h-7 w-[180px] text-xs bg-fill border-hairline-strong">
+            <SelectTrigger className="h-7 w-[180px] text-xs bg-fill dark:bg-fill border-hairline-strong">
               <SelectValue placeholder="Select source" />
             </SelectTrigger>
             <SelectContent className="bg-overlay border-hairline-strong">
@@ -1174,7 +1338,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
               }
             }}
           >
-            <SelectTrigger className="h-7 w-[180px] text-xs bg-fill border-hairline-strong">
+            <SelectTrigger className="h-7 w-[180px] text-xs bg-fill dark:bg-fill border-hairline-strong">
               <SelectValue placeholder="Select target" />
             </SelectTrigger>
             <SelectContent className="bg-overlay border-hairline-strong">
@@ -1223,7 +1387,10 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
               value={shownScope === null ? WHOLE_CONNECTION : `${DATABASE_PREFIX}${shownScope}`}
               onValueChange={(v) => pickScope(v === WHOLE_CONNECTION ? null : v.slice(DATABASE_PREFIX.length))}
             >
-              <SelectTrigger aria-label="Scope" className="h-7 w-[150px] text-xs bg-fill border-hairline-strong">
+              <SelectTrigger
+                aria-label="Scope"
+                className="h-7 w-[150px] text-xs bg-fill dark:bg-fill border-hairline-strong"
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent className="bg-overlay border-hairline-strong">
@@ -1325,10 +1492,13 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       {liveSchemaError && (
         <div className="flex items-center gap-2 px-3 py-1.5 border-b border-hairline bg-warning-tint/10 text-warning">
           <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 shrink-0" />
-          <span className="text-xs">
-            {liveRefusal !== null
-              ? liveRefusal
-              : `Current Schema is the explorer's last copy, which may be out of date: ${liveSchemaError}`}
+          <span className="min-w-0 text-xs break-words">
+            {liveRefusal ?? (
+              <>
+                {"Current Schema is the explorer's last copy, which may be out of date: "}
+                <BoundedMessage message={liveSchemaError} />
+              </>
+            )}
           </span>
         </div>
       )}
@@ -1339,7 +1509,10 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       {snapshotError !== null && (
         <div className="flex items-center gap-2 px-3 py-1.5 border-b border-hairline bg-warning-tint/10 text-warning">
           <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 shrink-0" />
-          <span className="text-xs">{`No snapshot was saved: ${snapshotError}`}</span>
+          <span className="min-w-0 text-xs break-words">
+            {"No snapshot was saved: "}
+            {snapshotError.drawnWhole ? snapshotError.reason : <BoundedMessage message={snapshotError.reason} />}
+          </span>
           {/* The way out, and it is a button rather than a rule about which reads clear the
               report - a rule is what wiped the message in the first place. Nothing else here
               is an exit a user could rely on: pressing Save again is a retry that can fail
@@ -1368,10 +1541,15 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
       {remoteFailure !== null && (
         <div className="flex items-center gap-2 px-3 py-1.5 border-b border-hairline bg-warning-tint/10 text-warning">
           <TriangleAlert strokeWidth={1.5} className="w-3.5 h-3.5 shrink-0" />
-          <span className="text-xs">
-            {remoteFailure.refused
-              ? `Nothing was fetched from ${remoteFailure.connectionName}: ${remoteFailure.reason}`
-              : `Nothing was fetched from ${remoteFailure.connectionName}, so the comparison on screen is not that database: ${remoteFailure.reason}`}
+          <span className="min-w-0 text-xs break-words">
+            {remoteFailure.refused ? (
+              `Nothing was fetched from ${remoteFailure.connectionName}: ${remoteFailure.reason}`
+            ) : (
+              <>
+                {`Nothing was fetched from ${remoteFailure.connectionName}, so the comparison on screen is not that database: `}
+                <BoundedMessage message={remoteFailure.reason} />
+              </>
+            )}
           </span>
           <Button
             variant="ghost"
@@ -1383,6 +1561,8 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
           </Button>
         </div>
       )}
+
+      {migration?.run && <MigrationRunBanner run={migration.run} onDismiss={migration.dismiss} />}
 
       {/* Content */}
       <div className="flex-1 overflow-hidden flex">
@@ -1428,6 +1608,15 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
               {"Current Schema was not read, so there is nothing to compare"}
             </span>
           </div>
+        ) : currentSchema === null && (sourceId === "current" || targetId === "current") ? (
+          /* This panel's read of the open connection has not answered yet (#3752): no diff and no migration is offered
+             until it does. */
+          <div className="flex-1 flex items-center justify-center text-fg-subtle gap-2">
+            <RefreshCw strokeWidth={1.5} className="w-3.5 h-3.5 animate-spin" />
+            <span className="text-xs" data-testid="schema-diff-reading-current">
+              {"Reading Current Schema..."}
+            </span>
+          </div>
         ) : showMigration && migrationSQL ? (
           <div className="flex-1 overflow-auto p-4">
             {migrationSafetyResult?.status === "summary" && (
@@ -1443,7 +1632,13 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
               </div>
             )}
             <div className="relative">
-              <pre className="text-xs font-mono text-fg-secondary bg-raised border border-hairline-strong rounded-lg p-4 overflow-auto max-h-[50vh] whitespace-pre-wrap">
+              <pre
+                className={cn(
+                  "text-xs font-mono text-fg-secondary bg-raised border border-hairline-strong rounded-lg p-4 overflow-auto max-h-[50vh] whitespace-pre-wrap",
+                  // Three buttons are wider than a narrow panel leaves beside the first lines.
+                  offersApply && "pt-12",
+                )}
+              >
                 {migrationSQL}
               </pre>
               {/*
@@ -1455,6 +1650,22 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
                 scrollable `pre` (#1080) so the buttons do not scroll away with long migrations.
               */}
               <div className="absolute top-3 right-3 flex items-center gap-2">
+                {offersApply && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={toAsk === null}
+                    title={applyRefusal ?? "Apply this migration to the active connection"}
+                    onClick={() => setAsked(toAsk)}
+                    data-testid="schema-diff-migration-apply"
+                    // Pointer events stay on while disabled, or the title that says why would never show.
+                    className="h-auto gap-1.5 px-2.5 py-1 rounded-lg bg-brand-solid hover:bg-brand-solid-hover dark:hover:bg-brand-solid-hover text-white text-xs disabled:pointer-events-auto"
+                  >
+                    <Play strokeWidth={1.5} className="w-3.5 h-3.5" />
+                    Apply Migration
+                  </Button>
+                )}
                 {onOpenInEditor && hasMigrationToOpen && (
                   <Button
                     type="button"
@@ -1469,7 +1680,7 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
                     onClick={() => onOpenInEditor(migrationSQL)}
                     data-testid="schema-diff-migration-open-editor"
                     // Pointer events stay on while disabled, or the title that says why would never show.
-                    className="h-auto gap-1.5 px-2.5 py-1 rounded-lg bg-fill-strong hover:bg-edge text-xs disabled:pointer-events-auto"
+                    className="h-auto gap-1.5 px-2.5 py-1 rounded-lg bg-fill-strong hover:bg-edge dark:hover:bg-edge text-xs disabled:pointer-events-auto"
                   >
                     <FileCode strokeWidth={1.5} className="w-3.5 h-3.5" />
                     Open in Editor
@@ -1534,23 +1745,29 @@ export function SchemaDiff({ schema, connection, onOpenInEditor }: SchemaDiffPro
           </div>
         )}
       </div>
+
+      {migration && connection && asked?.target === readTarget && (
+        <QuerySafetyDialog
+          isOpen
+          query={asked.plan.sql}
+          schemaContext=""
+          databaseType={connection.type}
+          connectionName={connection.name}
+          typedConfirmation={typedConfirmation}
+          migrationConfirmation={asked}
+          onClose={() => setAsked(null)}
+          onProceed={(typed) => {
+            setAsked(null);
+            migration.apply(asked.plan, typed);
+          }}
+        />
+      )}
     </div>
   );
 }
 
 function tableNames(tables: readonly string[]): string {
   return tables.length === 0 ? "none" : tables.join(", ");
-}
-
-function safetyWarningText(warning: MigrationSafetyWarning): string {
-  switch (warning.kind) {
-    case "dropped-table":
-      return `Dropped table ${warning.table}`;
-    case "dropped-column":
-      return `Dropped column ${warning.table}.${warning.column}`;
-    case "type-change":
-      return `Column ${warning.table}.${warning.column} changes from ${warning.fromType} to ${warning.toType}: this may lose data`;
-  }
 }
 
 /** The safety summary drawn above the generated migration's SQL (#3593). */
@@ -1584,7 +1801,7 @@ function MigrationSafetySummaryView({ summary }: { summary: MigrationSafetySumma
               className="flex items-start gap-1.5 text-warning"
             >
               <TriangleAlert strokeWidth={1.5} className="mt-0.5 h-3 w-3 shrink-0" />
-              <span>{safetyWarningText(warning)}</span>
+              <span>{migrationWarningText(warning)}</span>
             </li>
           ))}
         </ul>

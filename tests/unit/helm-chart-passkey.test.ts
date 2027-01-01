@@ -26,7 +26,7 @@ interface RenderedManifest {
   data?: Record<string, string>;
 }
 
-function template(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function template(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", RELEASE, CHART_DIR, ...args], { stdout: "pipe", stderr: "pipe" });
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
@@ -114,12 +114,14 @@ describe("install notes about passkeys", () => {
   test("NOTES warn when passkeyOrigin is set but the storage provider is local", () => {
     const output = notes(ORIGIN);
     expect(output).toContain("WARNING");
-    expect(output).toContain("config.storageProvider");
+    expect(output).toContain("config.storageProvider is sqlite, libredb or postgres");
     expect(output.match(/WARNING/g)).toHaveLength(1);
   });
 
   test("NOTES stay quiet when passkeyOrigin is set with a server store and local auth", () => {
-    expect(notes([...ORIGIN, "--set", "config.storageProvider=sqlite"]).toLowerCase()).not.toContain("passkey");
+    for (const provider of ["sqlite", "libredb"]) {
+      expect(notes([...ORIGIN, "--set", `config.storageProvider=${provider}`]).toLowerCase()).not.toContain("passkey");
+    }
   });
 
   test("NOTES warn when passkeyOrigin is set with an auth provider other than local", () => {

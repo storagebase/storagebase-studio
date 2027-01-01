@@ -2,7 +2,7 @@
  * The statement language packs' client facets (#1821): what a browser bundle may hold of each language.
  *
  * Client tier. `agent-manifest.ts`, `posture.ts` and every reader of a pack's refusal headlines and shortfall
- * sentences, the rail's timeline among them, read it, so it reaches no server module: each `<id>/client.ts`
+ * sentences, the panel's timeline among them, read it, so it reaches no server module: each `<id>/client.ts`
  * imports only the leaves `workflow-tool-sets.ts` and `execution-policy.ts`. The whole pack in `index.ts` holds the
  * very objects this record holds, which `tests/unit/lib/agent/languages.test.ts` asserts.
  *
@@ -104,14 +104,6 @@ export function grantedAgentStatementLanguage(
   packs: AgentClientPacks,
 ): AgentStatementLanguageId | null {
   return agentLanguageOfGrant(engine.id, engine.grants.statementLanguage, packs);
-}
-
-/**
- * The client facet of module language `language`: the module languages' client facets, which the browser holds as
- * Studio's code. A declared language has none here; its words reach the browser in its engine's catalog entry.
- */
-export function languageClientPack(language: AgentModuleLanguageId): AgentLanguageClientPack {
-  return MODULE_CLIENT_PACKS[language];
 }
 
 /**

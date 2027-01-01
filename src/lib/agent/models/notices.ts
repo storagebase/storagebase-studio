@@ -42,6 +42,11 @@ export const BASELINE_NOTICES: AgentNotices = Object.freeze({
     "Do not work that turn out again — a turn cut for taking too long will be cut again. Act in ONE short move now: if you already know what you would say, call compose_report with what this conversation established; otherwise make one tool call and nothing else.",
     CITATION_RULE,
   ].join(" "),
+  replyRepeats: [
+    "Your last turn wrote the same passage over and over, so it was stopped, and nothing from it was kept.",
+    "Do not work it out again. Act in ONE short move now: if you already know what you would say, call compose_report with what this conversation established, and say what could not be found out; otherwise make one tool call and nothing else.",
+    CITATION_RULE,
+  ].join(" "),
   /*
     The other cut, and the one sentence that separates them is the last: this turn was stopped for
     its LENGTH, not for the time it took, so the repair is to write less rather than to wait less.
@@ -93,13 +98,13 @@ export const BASELINE_NOTICES: AgentNotices = Object.freeze({
 
       It never would. The objective names a query in prose - this repository's own optimize
       objective is "Why is the employee listing query slow?" - and the sample holds no
-      `employee_listing` object, which `composedSql`'s docblock records as the shape three other
+      `employee_listing` object, the shape three other
       families tripped on from the other side, calling `inspect_schema` for it and citing the empty
       result. No run on any surface is handed SQL; every one drafts its own from the inventory it
       was given. Saying so is what turns a reasonable question into a next step.
     */
     "No statement was given to you and none is coming: write the one you need from the schema inventory in this conversation, then inspect its plan.",
-    "Read it yourself. Call inspect_schema for the tables and their columns, and inspect_plan for how a statement will run, then call compose_report with what you found.",
+    "Read it yourself. Call describe_tables for the tables and their columns, and inspect_plan for how a statement will run, then call compose_report with what you found.",
     CITATION_RULE,
   ].join(" "),
   toolCallAsText: [

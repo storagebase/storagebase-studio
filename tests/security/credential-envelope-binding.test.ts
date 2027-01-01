@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import Database from "better-sqlite3";
-import ts from "@typescript/typescript6";
+import * as ts from "typescript/ast";
 import { STUDIO_GRANT_REGISTER } from "@/lib/db/claim-grants";
 import { forgetServerCatalog, installServerCatalog } from "@/lib/db/server-catalog";
 import { composeServerCatalog } from "@/lib/db/server-catalog-compose";
@@ -13,20 +13,23 @@ import { UNDECRYPTABLE_WARNING_PREFIX, withCredentialEncryption } from "@/lib/st
 import * as encryption from "@/lib/storage/encryption";
 import { closeStorageProvider, getStorageProvider } from "@/lib/storage/factory";
 import { ResealRefused, resealStore } from "@/lib/storage/reseal";
+import { openSetting, sealSetting } from "@/lib/storage/settings-record";
 import type { ServerStorageProvider } from "@/lib/storage/types";
 import type { DatabaseConnection } from "@/lib/types";
 import { MemoryStorageProvider } from "../helpers/memory-storage-provider";
 import { admittedFor, admittedManifest, packageRow, withDeclaredFields } from "../helpers/package-catalog";
 import { sealVersionOne, sealVersionOneSpelled } from "../helpers/storage-envelope-v1";
+import { parseSources } from "../../scripts/typescript-syntax.mjs";
 
 /**
  * Property: a credential the server store seals opens only in the place it was sealed for: the row's owner, the
  * connection (or account), the field, and the connection's identity fields (docs/STORAGE.md, "Where a sealed value
- * opens"). Anywhere else it is omitted and named, as an undecryptable value is, and never returned raw.
+ * opens"). Anywhere else it is omitted and named, as an undecryptable value is, and never returned raw. A sealed setting
+ * opens only for its name and destination, so neither kind opens in the other's place.
  *
  * The first describe edits a real SQLite store with raw SQL, as an operator's tool or a restored backup would, and reads
  * it back through the provider the storage factory hands out. The second holds that no seal or open site bypasses the
- * binding: only the three storage modules that need the key import ./encryption.ts, and every seal or open it exports
+ * binding: only the four storage modules that need the key import ./encryption.ts, and every seal or open it exports
  * takes a binding. The third holds that the operator re-seal never retires version 1 while it leaves a value only an
  * engine the server does not serve could seal for its place (docs/STORAGE.md, "Re-sealing the store"): run while the
  * engine is away, it either refuses and changes nothing, or completes, and once the engine is served every credential
@@ -35,7 +38,7 @@ import { sealVersionOne, sealVersionOneSpelled } from "../helpers/storage-envelo
 
 const KEYS = ["STORAGE_PROVIDER", "STORAGE_SQLITE_PATH", "JWT_SECRET", "STORAGE_ENCRYPTION_KEY"] as const;
 
-describe("a sealed credential opens only where it was stored", () => {
+describe("control 3.1: a sealed credential opens only where it was stored", () => {
   const saved: Record<string, string | undefined> = {};
   const dir = mkdtempSync(join(tmpdir(), "libredb-envelope-binding-"));
   const path = join(dir, "store.db");
@@ -284,6 +287,30 @@ describe("a sealed credential opens only where it was stored", () => {
     );
   });
 
+  test("a sealed setting put into a connection's password does not open", async () => {
+    const value = randomUUID();
+    const { sealed } = sealSetting({ name: "LLM_API_KEY", value, destination: { provider: "openai", address: "" } });
+    editRow("alice", (list) => {
+      list[0].password = sealed;
+    });
+
+    const { list, warnings } = await read("alice");
+
+    expect("password" in list[0]).toBe(false);
+    expect(JSON.stringify(list)).not.toContain(value);
+    expect(JSON.stringify(list)).not.toContain(sealed);
+    expect(warnings).toEqual([expect.stringContaining("c1 password (unopenable)")]);
+  });
+
+  test("a connection's sealed password put into a setting does not open", () => {
+    const sealed = String(storedList("alice")[0].password);
+
+    expect(sealed).toStartWith("v2:");
+    for (const name of ["LLM_API_KEY", "password", "c1"]) {
+      expect(openSetting(name, sealed, { provider: "openai", address: "" })).toBeNull();
+    }
+  });
+
   test("a factor moved to another account reads as unusable", async () => {
     const db = new Database(path);
     try {
@@ -304,7 +331,7 @@ describe("a sealed credential opens only where it was stored", () => {
   });
 });
 
-describe("no seal or open site bypasses the binding", () => {
+describe("control 3.1: no seal or open site bypasses the binding", () => {
   const ROOT = join(import.meta.dir, "..", "..");
   const SRC = join(ROOT, "src");
 
@@ -324,13 +351,19 @@ describe("no seal or open site bypasses the binding", () => {
     return files;
   }
 
-  function parse(file: string): ts.SourceFile {
-    const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    return ts.createSourceFile(file, readFileSync(join(ROOT, file), "utf8"), ts.ScriptTarget.Latest, false, kind);
+  /** The trees of `files`, in their order, from one parser. */
+  function parse(files: readonly string[]): Promise<ts.SourceFile[]> {
+    return parseSources(
+      files.map((file) => ({
+        path: file,
+        text: readFileSync(join(ROOT, file), "utf8"),
+        kind: file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+      })),
+    );
   }
 
-  /** Whether `file` imports src/lib/storage/encryption.ts, statically or through a dynamic import. */
-  function importsEncryption(file: string): boolean {
+  /** Whether `file`, parsed as `source`, imports src/lib/storage/encryption.ts, statically or through a dynamic import. */
+  function importsEncryption(file: string, source: ts.SourceFile): boolean {
     const dir = file.split("/").slice(0, -1).join("/");
     const resolves = (specifier: string): boolean => {
       if (specifier === "@/lib/storage/encryption") return true;
@@ -352,18 +385,21 @@ describe("no seal or open site bypasses the binding", () => {
         const [first] = node.arguments;
         if (first && ts.isStringLiteral(first) && resolves(first.text)) found = true;
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    visit(parse(file));
+    visit(source);
     return found;
   }
 
-  test("only the three storage modules that seal or open import the storage key code", () => {
-    expect(sources().filter(importsEncryption).sort()).toEqual([
+  test("only the four storage modules that seal, open or sign import the storage key code", async () => {
+    const files = sources();
+    const trees = await parse(files);
+    expect(files.filter((file, index) => importsEncryption(file, trees[index])).sort()).toEqual([
       "src/lib/storage/connection-secrets.ts",
       "src/lib/storage/encrypting-provider.ts",
       "src/lib/storage/reseal.ts",
-      // StorageBase fork (SEAMS.md S54): the fork's SIEM config module opens and seals target tokens/header values.
+      "src/lib/storage/settings-record.ts",
+      // StorageBase fork (SEAMS.md S40): the fork's SIEM config module opens and seals target tokens/header values.
       "src/storagebase/audit/siem-config.ts",
       // StorageBase fork (SEAMS.md S40): the fork's resource sealing module opens and seals envelope-bound fields.
       "src/storagebase/resources/sealing.ts",
@@ -377,7 +413,14 @@ describe("no seal or open site bypasses the binding", () => {
     expect(carriers).toEqual(["src/lib/storage/encryption.ts"]);
   }, 60_000);
 
-  test("encryption.ts exports exactly the version, the binding-taking seal and opens, the version 1 and version 2 shape checks, the read rule, the key check and reset, and its messages", () => {
+  test("no other source carries the derivation string of the settings record's key", () => {
+    const carriers = sources().filter((file) =>
+      readFileSync(join(ROOT, file), "utf8").includes("libredb-studio/settings-record/v1"),
+    );
+    expect(carriers).toEqual(["src/lib/storage/encryption.ts"]);
+  }, 60_000);
+
+  test("encryption.ts exports exactly the version, the binding-taking seal and opens, the version 1 and version 2 shape checks, the read rule, the settings signature and its check, the key check and reset, and its messages", () => {
     expect(Object.keys(encryption).sort()).toEqual(
       [
         "ENVELOPE_VERSION",
@@ -390,12 +433,14 @@ describe("no seal or open site bypasses the binding", () => {
         "requireStorageEncryptionKey",
         "resetStorageEncryptionKey",
         "sealSecret",
+        "settingsRecordHolds",
+        "signSettingsRecord",
         "storedSecretRead",
       ].sort(),
     );
   });
 
-  test("every seal or open it exports takes an EnvelopeBinding", () => {
+  test("every seal or open it exports takes an EnvelopeBinding", async () => {
     const takesBinding: Record<string, boolean> = {};
     const visit = (node: ts.Node): void => {
       if (
@@ -411,15 +456,16 @@ describe("no seal or open site bypasses the binding", () => {
             parameter.type.typeName.text === "EnvelopeBinding",
         );
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     };
-    visit(parse("src/lib/storage/encryption.ts"));
+    const [encryptionSource] = await parse(["src/lib/storage/encryption.ts"]);
+    visit(encryptionSource);
 
     expect(takesBinding).toEqual({ sealSecret: true, openSecret: true, readStoredSecret: true });
   });
 });
 
-describe("version 1 is never retired over a credential the re-seal did not seal", () => {
+describe("control 3.1: version 1 is never retired over a credential the re-seal did not seal", () => {
   /** A planted package engine's id, never a shipped one. */
   const ENGINE = "acmestore";
   const OWNER = "alice";
@@ -579,9 +625,9 @@ describe("version 1 is never retired over a credential the re-seal did not seal"
         const credentials = { password: randomUUID(), tenantToken: randomUUID() };
         serve();
         const writer = new MemoryStorageProvider();
-        await (await sealing(writer)).setCollection(OWNER, "connections", [
-          { ...base(), ...credentials } as unknown as Planted,
-        ]);
+        await (
+          await sealing(writer)
+        ).setCollection(OWNER, "connections", [{ ...base(), ...credentials } as unknown as Planted]);
         forgetServerCatalog();
         const [record] = JSON.parse(writer.row(OWNER, "connections")!) as Planted[];
         return { record: record!, credentials };

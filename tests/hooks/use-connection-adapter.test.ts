@@ -16,12 +16,14 @@ import type {
   DatabaseObject,
   KindCount,
   ObjectDetail,
+  ObjectProfileInput,
   ObjectRequestInput,
   ProviderCapabilities,
   SqlWritingAnswer,
   SqlWritingInput,
 } from "@/lib/db/types";
 import type { ColumnSchema } from "@/lib/types";
+import type { ProfileData } from "@/lib/export/data-profile";
 import { SAMPLED_MARKER } from "../fixtures/sampled-schema";
 import { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE, unknownTypeSentence } from "@/lib/db/type-id-sentences";
 
@@ -623,7 +625,7 @@ describe("useConnectionAdapter", () => {
   // ── The no-scan escape hatch, embedded (#765) ──────────────────────────────
   //
   // The two shells render different chrome and a change verified in one is not verified
-  // in the other (CLAUDE.md), so the deferral is asserted here on its own terms: this hook
+  // in the other (AGENTS.md), so the deferral is asserted here on its own terms: this hook
   // is the embedded shell's whole connection layer, and the host is the only party that
   // can declare the flag.
   describe("deferring the object scan", () => {
@@ -744,7 +746,7 @@ describe("useConnectionAdapter", () => {
 // This shell has NO object routes: it holds no credentials and calls back into its host for
 // every reading, so unlike the standalone app it cannot fetch an inventory and tag anything
 // itself. What it can do is stop flattening what the host already knows, which is what
-// `onSchemaFetch` returning `DetailedObject[]` buys. CLAUDE.md is explicit that the two
+// `onSchemaFetch` returning `DetailedObject[]` buys. AGENTS.md is explicit that the two
 // shells are different chrome and that a change verified in one is not verified in the
 // other, so the same property is asserted here rather than inferred from the other hook.
 describe("useConnectionAdapter and the object model", () => {
@@ -1173,6 +1175,7 @@ describe("useConnectionAdapter and a slow host read", () => {
     let readB: Promise<void>;
     act(() => {
       readA = result.current.fetchSchema(result.current.connections[0]);
+      result.current.setActiveConnection(result.current.connections[1]);
       readB = result.current.fetchSchema(result.current.connections[1]);
     });
 
@@ -1207,6 +1210,7 @@ describe("useConnectionAdapter and a slow host read", () => {
     let readB: Promise<void>;
     act(() => {
       readA = result.current.fetchSchema(result.current.connections[0]);
+      result.current.setActiveConnection(result.current.connections[1]);
       readB = result.current.fetchSchema(result.current.connections[1]);
     });
 
@@ -1252,8 +1256,9 @@ describe("useConnectionAdapter and a slow host read", () => {
     const { onSchemaFetch, settle } = pendingReader();
     const connections = [makeWorkspaceConnection({ id: "a" })];
 
-    const { result } = renderHook(() =>
-      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    const { result, rerender } = renderHook(
+      ({ list }) => useConnectionAdapter({ connections: list, onSchemaFetch, onObjectsFetch: noObjectReads }),
+      { initialProps: { list: connections } },
     );
 
     let readA: Promise<void>;
@@ -1262,6 +1267,8 @@ describe("useConnectionAdapter and a slow host read", () => {
     });
     expect(result.current.isLoadingSchema).toBe(true);
 
+    // The shell clears when the host's list leaves no connection open.
+    rerender({ list: [] });
     act(() => {
       result.current.clearSchema();
     });
@@ -1270,6 +1277,312 @@ describe("useConnectionAdapter and a slow host read", () => {
       await readA!;
     });
 
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.isLoadingSchema).toBe(false);
+
+    // Listed again, A is a connection nobody has read: the late answer was dropped, not kept for it.
+    rerender({ list: connections });
+    expect(result.current.activeConnection?.id).toBe("a");
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.isLoadingSchema).toBe(true);
+  });
+
+  test("a read of another connection takes the previous connection's objects off the list while it is out (#3762)", async () => {
+    const { onSchemaFetch, settle } = pendingReader();
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let readA: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table")]);
+      await readA!;
+    });
+    expect(result.current.schema.map((object) => object.name)).toEqual(["a_table"]);
+
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+      void result.current.fetchSchema(result.current.connections[1]);
+    });
+
+    // B's read is held: nothing of A's may stand as B's objects meanwhile.
+    expect(result.current.isLoadingSchema).toBe(true);
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.schemaContext).not.toContain("a_table");
+  });
+
+  test("the render that opens another connection holds none of the previous connection's objects (#3762)", async () => {
+    const { onSchemaFetch, settle } = pendingReader();
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+    const renders: { open: string | undefined; names: string[]; context: string; loading: boolean }[] = [];
+
+    const { result } = renderHook(() => {
+      const hook = useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads });
+      renders.push({
+        open: hook.activeConnection?.id,
+        names: hook.schema.map((object) => object.name),
+        context: hook.schemaContext,
+        loading: hook.isLoadingSchema,
+      });
+      return hook;
+    });
+
+    let readA: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table")]);
+      await readA!;
+    });
+    expect(result.current.schema.map((object) => object.name)).toEqual(["a_table"]);
+
+    renders.length = 0;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+
+    // No read of B has been issued: the shell issues it from an effect, after this render has painted. Every render that
+    // serves B says its objects are being read, so no surface draws B as empty meanwhile.
+    expect(onSchemaFetch).toHaveBeenCalledTimes(1);
+    const opened = renders.filter((render) => render.open === "b");
+    expect(opened.length).toBeGreaterThan(0);
+    for (const render of opened) {
+      expect(render.names).toEqual([]);
+      expect(render.context).not.toContain("a_table");
+      expect(render.loading).toBe(true);
+    }
+
+    let readB: Promise<void>;
+    act(() => {
+      readB = result.current.fetchSchema(result.current.connections[1]);
+    });
+    expect(result.current.isLoadingSchema).toBe(true);
+    await act(async () => {
+      settle.get("b")!([objectNamed("b_table")]);
+      await readB!;
+    });
+    expect(result.current.schema.map((object) => object.name)).toEqual(["b_table"]);
+    expect(result.current.isLoadingSchema).toBe(false);
+  });
+
+  test("a read of the same connection keeps its objects while it reloads", async () => {
+    const { onSchemaFetch, settle } = pendingReader();
+    const connections = [makeWorkspaceConnection({ id: "a" })];
+
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let first: Promise<void>;
+    act(() => {
+      first = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table")]);
+      await first!;
+    });
+
+    let second: Promise<void>;
+    act(() => {
+      second = result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.isLoadingSchema).toBe(true);
+    expect(result.current.schema.map((object) => object.name)).toEqual(["a_table"]);
+
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table"), objectNamed("a_other")]);
+      await second!;
+    });
+    expect(result.current.schema.map((object) => object.name)).toEqual(["a_table", "a_other"]);
+  });
+
+  test("a switch back before the other connection's read lands keeps the first one's objects, and the late answer is dropped", async () => {
+    const { onSchemaFetch, settle } = pendingReader();
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+    const renders: { open: string | undefined; names: string[]; loading: boolean }[] = [];
+
+    const { result } = renderHook(() => {
+      const hook = useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads });
+      renders.push({
+        open: hook.activeConnection?.id,
+        names: hook.schema.map((object) => object.name),
+        loading: hook.isLoadingSchema,
+      });
+      return hook;
+    });
+
+    let readA: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table")]);
+      await readA!;
+    });
+
+    // B opens and its read is held; the reader goes back to A, whose reread is held too.
+    let readB: Promise<void>;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+      readB = result.current.fetchSchema(result.current.connections[1]);
+    });
+    expect(result.current.schema).toEqual([]);
+    renders.length = 0;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[0]);
+    });
+    let reread: Promise<void>;
+    act(() => {
+      reread = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      settle.get("b")!([objectNamed("b_table")]);
+      await readB!;
+    });
+
+    // Every render since the switch back serves A its own objects, and B's late answer does not end A's reread.
+    expect(renders.length).toBeGreaterThan(0);
+    expect(renders.map((render) => [render.open, render.names])).toEqual(renders.map(() => ["a", ["a_table"]]));
+    expect(result.current.isLoadingSchema).toBe(true);
+
+    await act(async () => {
+      settle.get("a")!([objectNamed("a_table"), objectNamed("a_other")]);
+      await reread!;
+    });
+    expect(result.current.schema.map((object) => object.name)).toEqual(["a_table", "a_other"]);
+    expect(result.current.isLoadingSchema).toBe(false);
+  });
+
+  /** The hook over `connections` with A open and read, recording whether each render says it reads and what it serves. */
+  async function openOnA(
+    connections: WorkspaceConnection[],
+    onSchemaFetch: (id: string) => Promise<readonly DetailedObject[]>,
+  ) {
+    const renders: { open: string | undefined; loading: boolean }[] = [];
+    const hook = renderHook(
+      ({ list }) => {
+        const adapter = useConnectionAdapter({ connections: list, onSchemaFetch, onObjectsFetch: noObjectReads });
+        renders.push({ open: adapter.activeConnection?.id, loading: adapter.isLoadingSchema });
+        return adapter;
+      },
+      { initialProps: { list: connections } },
+    );
+    expect(hook.result.current.activeConnection?.id).toBe("a");
+    // Opened and not read yet: the shell's effect is about to read it.
+    expect(hook.result.current.isLoadingSchema).toBe(true);
+    await act(async () => {
+      await hook.result.current.fetchSchema(hook.result.current.connections[0]);
+    });
+    expect(hook.result.current.isLoadingSchema).toBe(false);
+    renders.length = 0;
+    return { ...hook, renders };
+  }
+
+  test("says it reads from the render that opens another connection until that read fails (#3762)", async () => {
+    let fail: (reason: Error) => void = () => {};
+    const onSchemaFetch = mock((id: string) =>
+      id === "a"
+        ? Promise.resolve([objectNamed("a_table")])
+        : new Promise<DetailedObject[]>((_answer, reject) => {
+            fail = reject;
+          }),
+    );
+    const { result, renders } = await openOnA(
+      [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })],
+      onSchemaFetch,
+    );
+
+    let readB: Promise<void>;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    act(() => {
+      readB = result.current.fetchSchema(result.current.connections[1]);
+    });
+    const opened = renders.filter((render) => render.open === "b");
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.map((render) => render.loading)).toEqual(opened.map(() => true));
+
+    await act(async () => {
+      fail(new Error("Connection refused"));
+      await readB!;
+    });
+    expect(result.current.isLoadingSchema).toBe(false);
+    expect(result.current.schemaError).toBe("Connection refused");
+    expect(result.current.schema).toEqual([]);
+  });
+
+  test("never says it reads a connection that defers its scan, on the render that opens it either (#3762)", async () => {
+    // A's first read answers at once; its reread is still out when B opens, and is never answered.
+    const onSchemaFetch = mock((): Promise<DetailedObject[]> =>
+      onSchemaFetch.mock.calls.length === 1 ? Promise.resolve([objectNamed("a_table")]) : new Promise(() => {}),
+    );
+    const { result, renders } = await openOnA(
+      [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b", skipObjectScan: true })],
+      onSchemaFetch,
+    );
+    act(() => {
+      void result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.isLoadingSchema).toBe(true);
+
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[1]);
+    });
+    const opened = renders.filter((render) => render.open === "b");
+    expect(opened.length).toBeGreaterThan(0);
+    expect(opened.map((render) => render.loading)).toEqual(opened.map(() => false));
+    expect(result.current.schema).toEqual([]);
+    expect(onSchemaFetch).toHaveBeenCalledTimes(2);
+  });
+
+  test("says it reads nothing while no connection is open, a read of the closed one in flight included (#3762)", async () => {
+    // The first read of A answers at once; the reread is held until the case answers it.
+    let answerReread: (objects: DetailedObject[]) => void = () => {};
+    let calls = 0;
+    const onSchemaFetch = (): Promise<DetailedObject[]> => {
+      calls += 1;
+      if (calls === 1) return Promise.resolve([objectNamed("a_table")]);
+      return new Promise((answer) => {
+        answerReread = answer;
+      });
+    };
+    const { result, renders, rerender } = await openOnA([makeWorkspaceConnection({ id: "a" })], onSchemaFetch);
+
+    let reread: Promise<void>;
+    act(() => {
+      reread = result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.isLoadingSchema).toBe(true);
+
+    rerender({ list: [] });
+    expect(result.current.activeConnection).toBeNull();
+    const closed = renders.filter((render) => render.open === undefined);
+    expect(closed.length).toBeGreaterThan(0);
+    expect(closed.map((render) => render.loading)).toEqual(closed.map(() => false));
+
+    act(() => {
+      result.current.clearSchema();
+    });
+    await act(async () => {
+      answerReread([objectNamed("a_late")]);
+      await reread!;
+    });
+    expect(result.current.isLoadingSchema).toBe(false);
+    expect(result.current.schema).toEqual([]);
+
+    // Listed again, now with its scan deferred, A holds neither the objects nor the read from before it was closed.
+    rerender({ list: [makeWorkspaceConnection({ id: "a", skipObjectScan: true })] });
+    expect(result.current.activeConnection?.id).toBe("a");
     expect(result.current.schema).toEqual([]);
     expect(result.current.isLoadingSchema).toBe(false);
   });
@@ -1291,6 +1604,9 @@ describe("useConnectionAdapter and a slow host read", () => {
     });
 
     // The deferred connection issues no request at all and must still supersede A's.
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
     await act(async () => {
       await result.current.fetchSchema(result.current.connections[1]);
       settle.get("a")!([objectNamed("a_table")]);
@@ -1299,6 +1615,176 @@ describe("useConnectionAdapter and a slow host read", () => {
 
     expect(result.current.schema).toEqual([]);
     expect(result.current.isLoadingSchema).toBe(false);
+  });
+});
+
+// =============================================================================
+// A rejected host read (#3749)
+// =============================================================================
+describe("useConnectionAdapter and a rejected host read", () => {
+  /** One deferred read per call, in call order, so a test can answer or reject each when it chooses. */
+  function pendingReads() {
+    const reads: { id: string; answer: (value: DetailedObject[]) => void; reject: (reason: unknown) => void }[] = [];
+    const onSchemaFetch = mock(
+      (id: string) =>
+        new Promise<DetailedObject[]>((answer, reject) => {
+          reads.push({ id, answer, reject });
+        }),
+    );
+    return { reads, onSchemaFetch };
+  }
+
+  test("keeps the rejection's message, and a rejection that is not an Error reads as standalone Studio's", async () => {
+    let reason: unknown = new Error("Connection refused");
+    const onSchemaFetch = mock(() => Promise.reject(reason));
+    const connections = [makeWorkspaceConnection({ id: "c1" })];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+    expect(result.current.schemaError).toBeNull();
+
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBe("Connection refused");
+
+    reason = "a host string";
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBe("Unknown error");
+  });
+
+  test("a read of the current connection withdraws the message as it starts, and its answer keeps it withdrawn", async () => {
+    const { reads, onSchemaFetch } = pendingReads();
+    const connections = [makeWorkspaceConnection({ id: "a" })];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let first: Promise<void>;
+    act(() => {
+      first = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      reads[0].reject(new Error("Connection refused"));
+      await first!;
+    });
+    expect(result.current.schemaError).toBe("Connection refused");
+
+    let second: Promise<void>;
+    act(() => {
+      second = result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBeNull();
+    await act(async () => {
+      reads[1].answer([]);
+      await second!;
+    });
+    expect(result.current.schemaError).toBeNull();
+  });
+
+  test("a superseded read that rejects states nothing about the current connection", async () => {
+    const { reads, onSchemaFetch } = pendingReads();
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let readA: Promise<void>;
+    let readB: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+      readB = result.current.fetchSchema(result.current.connections[1]);
+    });
+    await act(async () => {
+      reads[1].answer([]);
+      await readB!;
+      reads[0].reject(new Error("Connection refused"));
+      await readA!;
+    });
+
+    expect(result.current.schemaError).toBeNull();
+  });
+
+  test("closing the connection, or moving to one that defers its scan, withdraws the message", async () => {
+    const onSchemaFetch = mock(() => Promise.reject(new Error("Connection refused")));
+    const connections = [
+      makeWorkspaceConnection({ id: "a" }),
+      makeWorkspaceConnection({ id: "b", skipObjectScan: true }),
+    ];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBe("Connection refused");
+    act(() => {
+      result.current.clearSchema();
+    });
+    expect(result.current.schemaError).toBeNull();
+
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBe("Connection refused");
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[1]);
+    });
+    expect(result.current.schemaError).toBeNull();
+  });
+
+  test("a rejected read of another connection takes the previous connection's objects off the list", async () => {
+    const { reads, onSchemaFetch } = pendingReads();
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    let readA: Promise<void>;
+    act(() => {
+      readA = result.current.fetchSchema(result.current.connections[0]);
+    });
+    await act(async () => {
+      reads[0].answer([makeSchema()[0]]);
+      await readA!;
+    });
+    expect(result.current.schema).toHaveLength(1);
+
+    let readB: Promise<void>;
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+      readB = result.current.fetchSchema(result.current.connections[1]);
+    });
+    await act(async () => {
+      reads[1].reject(new Error("Connection refused"));
+      await readB!;
+    });
+
+    expect(result.current.schema).toEqual([]);
+    expect(result.current.schemaError).toBe("Connection refused");
+  });
+
+  test("the message belongs to the connection whose read rejected, and is null once another one is open", async () => {
+    const onSchemaFetch = mock(() => Promise.reject(new Error("Connection refused")));
+    const connections = [makeWorkspaceConnection({ id: "a" }), makeWorkspaceConnection({ id: "b" })];
+    const { result } = renderHook(() =>
+      useConnectionAdapter({ connections, onSchemaFetch, onObjectsFetch: noObjectReads }),
+    );
+
+    await act(async () => {
+      await result.current.fetchSchema(result.current.connections[0]);
+    });
+    expect(result.current.schemaError).toBe("Connection refused");
+
+    // No read of b has started yet: the shell starts one only after this render, so a message here would be a's.
+    act(() => {
+      result.current.setActiveConnection(result.current.connections[1]);
+    });
+    expect(result.current.activeConnection?.id).toBe("b");
+    expect(result.current.schemaError).toBeNull();
   });
 });
 
@@ -1562,6 +2048,147 @@ describe("useConnectionAdapter and the object request seam", () => {
     for (const answer of answers) {
       const { error } = await outcome(new HostWritingRequests(async () => answer));
       expect({ answer, message: (error as Error | undefined)?.message }).toEqual({ answer, message: UNREADABLE });
+    }
+  });
+});
+
+describe("useConnectionAdapter and the object profile seam", () => {
+  /**
+   * A host as a CLASS whose `readObjectProfile` reaches its answer through `this`, so a seam that called it with no
+   * receiver gets a TypeError rather than the profile.
+   */
+  class HostProfiling implements WorkspaceObjectReader {
+    public readonly asked: { connectionId: string; input: ObjectProfileInput; receiver: unknown }[] = [];
+    constructor(private readonly answer: () => Promise<unknown>) {}
+    async listContainers(): Promise<readonly Container[]> {
+      return [];
+    }
+    async countObjects(): Promise<Record<string, KindCount>> {
+      return {};
+    }
+    async listObjects(): Promise<readonly DatabaseObject[]> {
+      return [];
+    }
+    readObjectProfile(connectionId: string, input: ObjectProfileInput): Promise<ProfileData> {
+      this.asked.push({ connectionId, input, receiver: this });
+      return this.answer() as Promise<ProfileData>;
+    }
+  }
+
+  function adapterFor(onObjectsFetch: WorkspaceObjectReader) {
+    const connections = [makeWorkspaceConnection({ id: "host-conn-1" })];
+    return renderHook(() => useConnectionAdapter({ connections, onSchemaFetch: async () => [], onObjectsFetch }));
+  }
+
+  /** A profile as a host's server answers it after JSON, every optional member of a column present. */
+  const PROFILE: ProfileData = {
+    tableName: "orders",
+    totalRows: 3,
+    columns: [
+      {
+        name: "id",
+        type: "integer",
+        totalRows: 3,
+        nullCount: 0,
+        nullPercent: 0,
+        distinctCount: 3,
+        minValue: "1",
+        maxValue: "3",
+        sampleValues: ["1", "2", "3"],
+        warnings: ["Min/max: refused"],
+      },
+      { name: "blob", totalRows: 3, error: "Could not profile this column" },
+    ],
+    omittedColumns: ["late"],
+  };
+
+  /** What the seam answered for a profile of `["app", "orders"]` over `columns`, or the error it rejected with. */
+  async function outcome(
+    host: WorkspaceObjectReader,
+    columns: readonly string[] = ["id", "blob"],
+  ): Promise<{ profile?: ProfileData; error?: unknown }> {
+    const { result } = adapterFor(host);
+    const reader = result.current.profileReader;
+    if (reader === undefined) throw new Error("the host declared a profile reader and the seam holds none");
+    try {
+      return { profile: await reader("host-conn-1", { path: ["app", "orders"], columns }) };
+    } catch (error) {
+      return { error };
+    }
+  }
+
+  const UNREADABLE = "This host answered no profile this workspace can draw for this object.";
+  const WITHOUT_SENTENCE = "This host's profile reader failed without a sentence.";
+
+  test("a host that declares no profile reader gives the seam none", () => {
+    expect(adapterFor(noObjectReads).result.current.profileReader).toBeUndefined();
+  });
+
+  test("a profile reaches the host's method, bound, with the connection id and a frozen input, and answers a copy of its figures", async () => {
+    const answered = structuredClone(PROFILE);
+    const host = new HostProfiling(async () => answered);
+    const columns = ["id", "blob"];
+    const { profile } = await outcome(host, columns);
+    expect(profile).toEqual(PROFILE);
+    expect(profile).not.toBe(answered);
+    expect(profile?.columns[0]).not.toBe(answered.columns[0]);
+    expect(host.asked).toHaveLength(1);
+    const [asked] = host.asked;
+    expect(asked?.connectionId).toBe("host-conn-1");
+    expect(asked?.input).toEqual({ path: ["app", "orders"], columns });
+    expect(asked?.input.columns).not.toBe(columns);
+    expect([asked?.input, asked?.input.path, asked?.input.columns].every((value) => Object.isFrozen(value))).toBe(true);
+    expect(asked?.receiver).toBe(host);
+  });
+
+  test("an answer whose optional members are absent or undefined is read as a profile without them", async () => {
+    const answer = { tableName: "t", totalRows: 0, columns: [{ name: "a", totalRows: 0, minValue: undefined }] };
+    expect(await outcome(new HostProfiling(async () => answer))).toEqual({
+      profile: { tableName: "t", totalRows: 0, columns: [{ name: "a", totalRows: 0 }] },
+    });
+  });
+
+  test.each([
+    ["no record", 42],
+    ["null", null],
+    ["a missing total", { tableName: "t", columns: [] }],
+    ["a total that is no finite number", { tableName: "t", totalRows: Number.NaN, columns: [] }],
+    ["a missing table name", { totalRows: 1, columns: [] }],
+    ["columns that are no list", { tableName: "t", totalRows: 1, columns: {} }],
+    ["a column with no name", { tableName: "t", totalRows: 1, columns: [{ totalRows: 1 }] }],
+    ["a column that is no record", { tableName: "t", totalRows: 1, columns: ["id"] }],
+    [
+      "a figure that is no finite number",
+      { tableName: "t", totalRows: 1, columns: [{ name: "a", totalRows: 1, nullCount: "0" }] },
+    ],
+    ["a min that is no text", { tableName: "t", totalRows: 1, columns: [{ name: "a", totalRows: 1, minValue: 1 }] }],
+    [
+      "sample values holding a non-text",
+      { tableName: "t", totalRows: 1, columns: [{ name: "a", totalRows: 1, sampleValues: [1] }] },
+    ],
+    [
+      "omitted columns that are no list of texts",
+      { tableName: "t", totalRows: 1, columns: [], omittedColumns: "late" },
+    ],
+  ])("an answer that is %s is refused in the seam's own sentence", async (_label, answer) => {
+    const { error } = await outcome(new HostProfiling(async () => answer));
+    expect((error as Error | undefined)?.message).toBe(UNREADABLE);
+  });
+
+  test("a host's Error is relayed with its sentence, and any other throw is answered in the seam's own", async () => {
+    const sentence = `refused ${crypto.randomUUID()}`;
+    const withError = await outcome(new HostProfiling(() => Promise.reject(new Error(sentence))));
+    expect((withError.error as Error).message).toBe(sentence);
+    const thrown = await outcome(
+      new HostProfiling(() => {
+        throw new Error(sentence);
+      }),
+    );
+    expect((thrown.error as Error).message).toBe(sentence);
+    for (const reason of ["a string", { sentence }, new Error("")]) {
+      const { error } = await outcome(new HostProfiling(() => Promise.reject(reason)));
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe(WITHOUT_SENTENCE);
     }
   });
 });

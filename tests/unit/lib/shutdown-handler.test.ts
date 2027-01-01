@@ -7,7 +7,7 @@
  * code and resolves a promise the case awaits; no real signal is ever sent and the real `process.exit` is never bound.
  * Where Studio owns the exit the handler drains the requests in flight first: a case that needs a request in flight
  * hands it a stand-in source of request starts (tests/helpers/request-starts-stand-in.ts), and the others use
- * node:diagnostics_channel itself, on which Bun publishes nothing, so their drain sees no server and ends at once.
+ * node:diagnostics_channel itself, and no case starts a server, so their drain sees no server and ends at once.
  * Deadlines run on fake timers, and a case waits on the stand-in's exit, never on a timer-settled promise assertion.
  * The session in the cache is the fake package's (tests/helpers/fake-package-provider.ts), served through the host core
  * by the file's catalog, so what a hook sees shows what ran before it and nothing opens a file or a network.
@@ -28,7 +28,7 @@ import {
   SHUTDOWN_HOOKS_DEADLINE_MS,
 } from "@/lib/shutdown";
 import * as drainModule from "@/lib/shutdown-drain";
-import { DRAIN_DEADLINE_MS, REQUEST_START_CHANNEL } from "@/lib/shutdown-drain";
+import { DRAIN_DEADLINE_MS, DRAIN_MINIMUM_BUN_VERSION, REQUEST_START_CHANNEL } from "@/lib/shutdown-drain";
 import {
   exitOwnerAtBoot,
   installShutdownHandler,
@@ -821,16 +821,44 @@ describe("exitOwnerAtBoot", () => {
     }
   });
 
-  test("on Bun, NEXT_MANUAL_SIG_HANDLE true refuses the boot naming the variable and the runtime, since the drain sees no request there, and unset or empty leaves the exit to Next.js", () => {
-    // This file runs under Bun, so the default reads Bun's own process.versions.
+  test("on Bun at or above the drain's minimum, NEXT_MANUAL_SIG_HANDLE true gives Studio the exit, and unset or empty leaves it to Next.js", () => {
+    for (const bun of [DRAIN_MINIMUM_BUN_VERSION, "1.5.1", "1.6.0", "2.0.0"]) {
+      const versions = { node: "26.12.1", bun };
+      expect({ bun, ...ownerWith("true", versions) }).toEqual({ bun, owner: "studio", exits: [], banner: "" });
+      expect({ bun, ...ownerWith(undefined, versions) }).toEqual({ bun, owner: "nextjs", exits: [], banner: "" });
+      expect({ bun, ...ownerWith("", versions) }).toEqual({ bun, owner: "nextjs", exits: [], banner: "" });
+    }
+    // This file runs under the pinned Bun, so the default reads Bun's own process.versions.
     expect(typeof process.versions.bun).toBe("string");
-    const refused = ownerWith("true");
-    expect(refused.owner).toBeUndefined();
-    expect(refused.exits).toEqual([1]);
-    expect(refused.banner).toContain(`NEXT_MANUAL_SIG_HANDLE is set to "true" on Bun ${process.versions.bun}`);
+    expect(ownerWith("true")).toEqual({ owner: "studio", exits: [], banner: "" });
+  });
+
+  /** Holds that `true` on Bun `bun` refuses the boot, naming the variable, the runtime, the minimum and the section. */
+  function expectRefusedOnBun(bun: string): void {
+    const refused = ownerWith("true", { node: "26.12.1", bun });
+    expect({ bun, owner: refused.owner, exits: refused.exits }).toEqual({ bun, owner: undefined, exits: [1] });
+    expect(refused.banner).toContain(`NEXT_MANUAL_SIG_HANDLE is set to "true" on Bun ${bun}`);
+    expect(refused.banner).toContain(`Bun ${DRAIN_MINIMUM_BUN_VERSION} or later`);
     expect(refused.banner).toContain("docs/DISTRIBUTION.md#stopping-the-server");
-    expect(ownerWith(undefined)).toEqual({ owner: "nextjs", exits: [], banner: "" });
-    expect(ownerWith("")).toEqual({ owner: "nextjs", exits: [], banner: "" });
+  }
+
+  test("on a Bun before the minimum, true refuses the boot naming the variable, the runtime and the minimum", () => {
+    for (const bun of ["1.4.5", "1.4.99", "0.9.9"]) expectRefusedOnBun(bun);
+  });
+
+  test("a Bun version that cannot be parsed as x.y.z is refused too, and the banner says so", () => {
+    for (const bun of ["1.5", "1.5.1-unparseable", "v1.5.1", ""]) {
+      expectRefusedOnBun(bun);
+      expect(ownerWith("true", { node: "26.12.1", bun }).banner).toContain(
+        "version that is not exactly x.y.z is refused",
+      );
+    }
+  });
+
+  test("the banner says a canary counts as its core version, the only version it reports", () => {
+    expect(ownerWith("true", { node: "26.12.1", bun: "1.4.5" }).banner).toContain(
+      "a canary counts as\n      its core version",
+    );
   });
 });
 

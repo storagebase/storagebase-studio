@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, sep } from "node:path";
-import ts from "@typescript/typescript6";
+import * as ts from "typescript/ast";
+import { parseSources } from "../../../../scripts/typescript-syntax.mjs";
 
 /**
  * The one scrub of provider text, and who wrote a refusal, held by the syntax tree.
  *
- * On the paths the census covers (`PROVIDER_TEXT_PATHS`: the agent, hand-over and MCP paths, every database route, the
+ * On the paths the census covers (`PROVIDER_TEXT_PATHS`: the agent and MCP paths, every database route, the
  * object routes, the fleet health check, the query events those routes record, the provider factory's log lines, a
  * provider package's paste reading and the VS Code extension's backend child) every text a provider hands core (an error's message, name, stack, detail or fix
  * statement, a result's warnings, an object read's sentences, the sentences a success answer carries in the provider's
@@ -21,8 +22,7 @@ import ts from "@typescript/typescript6";
  * syntactic and keyed on names (`error`, `refusal`, `warnings`, `logger.error`, `createErrorResponse`); a provider
  * text carried under another name escapes it, which tests/security/provider-text-scrub.test.ts catches by behaviour.
  * Every log line of the provider factory that renders a value the code around it caught renders it through
- * `withholdProviderError`, or is classified as rendering no provider text (`FACTORY_LOG_NOT_PROVIDER_TEXT`); which scrub
- * it is given is held by behaviour, in tests/isolated/factory.test.ts.
+ * `withholdProviderError`, or is classified as rendering no provider text (`FACTORY_LOG_NOT_PROVIDER_TEXT`).
  *
  * Who wrote a refusal, held by class.
  *
@@ -67,13 +67,14 @@ function sourceFiles(directory: string): string[] {
   return found;
 }
 
-function parse(file: string, text: string): ts.SourceFile {
-  return ts.createSourceFile(
-    file,
-    text,
-    ts.ScriptTarget.Latest,
-    true,
-    file.endsWith(".tsx") ? ts.ScriptKind.TSX : undefined,
+/** The trees of `sources`, in their order, from one parse: a `.tsx` file is read as TSX, any other by its extension. */
+function parseAll(sources: readonly { readonly file: string; readonly text: string }[]): Promise<ts.SourceFile[]> {
+  return parseSources(
+    sources.map(({ file, text }) => ({
+      path: file,
+      text,
+      kind: file.endsWith(".tsx") ? ts.ScriptKind.TSX : undefined,
+    })),
   );
 }
 
@@ -217,7 +218,7 @@ function caughtValues(call: ts.CallExpression, source: ts.SourceFile): string[] 
       values.push(`${node.getText(source)}${withheldArgument(node) ? ", scrub" : ""}`);
       return;
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   for (const argument of call.arguments) visit(argument);
   return values;
@@ -237,8 +238,13 @@ function givenScrub(context: ts.Expression | undefined): boolean {
   );
 }
 
-function scan(file: string, text: string): Census {
-  const source = parse(file, text);
+async function scan(file: string, text: string): Promise<Census> {
+  const [source] = await parseAll([{ file, text }]);
+  return scanSource(file, source);
+}
+
+/** The census of one parsed source file, as `scan` takes it. */
+function scanSource(file: string, source: ts.SourceFile): Census {
   const found: Census = {
     constructions: new Map(),
     identifiers: new Set(),
@@ -311,16 +317,17 @@ function scan(file: string, text: string): Census {
         found.calls.set(declaration, (found.calls.get(declaration) ?? new Set()).add(name));
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   visit(source);
   return found;
 }
 
-const FILES = SOURCE_ROOTS.flatMap(sourceFiles).map((file) => ({
-  file,
-  census: scan(file, readFileSync(join(ROOT, file), "utf8")),
-}));
+const FILES = await (async () => {
+  const files = SOURCE_ROOTS.flatMap(sourceFiles);
+  const sources = await parseAll(files.map((file) => ({ file, text: readFileSync(join(ROOT, file), "utf8") })));
+  return files.map((file, index) => ({ file, census: scanSource(file, sources[index]) }));
+})();
 
 const CENSUS = new Map(FILES.map(({ file, census }) => [file, census]));
 
@@ -336,14 +343,16 @@ function constructed(className: string, where: (file: { file: string }) => boole
   return FILES.filter(where).flatMap(({ census }) => census.constructions.get(className) ?? []);
 }
 
-describe("who wrote a refusal", () => {
-  test("the scan finds a construction and not a comment naming one", () => {
+describe("control 3.43: who wrote a refusal", () => {
+  test("the scan finds a construction and not a comment naming one", async () => {
     const planted = [
       "// new ExecutionProfileError('x', 'UNSUPPORTED_PROFILE')",
       "/** new ExecutionProfileError */",
       "function acquire() { throw new ExecutionProfileError('x', 'UNSUPPORTED_PROFILE'); }",
     ].join("\n");
-    expect(scan("planted.ts", planted).constructions.get("ExecutionProfileError")).toEqual(["planted.ts: acquire"]);
+    expect((await scan("planted.ts", planted)).constructions.get("ExecutionProfileError")).toEqual([
+      "planted.ts: acquire",
+    ]);
   });
 
   test("no module but the answer of a package's raised kind constructs a plain ExecutionProfileError", () => {
@@ -407,7 +416,7 @@ describe("who wrote a refusal", () => {
 });
 
 /**
- * The paths the census covers: the agent, the hand-over and MCP, and the core read path they share; every database
+ * The paths the census covers: the agent and MCP, and the core read path they share; every database
  * route, the object routes' and the maintenance routes' shared handlers, the fleet health check and the shared steps behind them (the caller
  * facades among them), the query events those routes record, the provider factory's log lines, and the VS Code
  * extension's backend child.
@@ -425,15 +434,19 @@ const PROVIDER_TEXT_PATHS = [
   join("src", "lib", "api", "editor-query.ts"),
   join("src", "lib", "api", "read-only-execute.ts"),
   join("src", "lib", "api", "editor-provider.ts"),
+  join("src", "lib", "api", "object-profile.ts"),
   join("src", "lib", "api", "editor-transaction.ts"),
   join("src", "lib", "api", "object-tree.ts"),
   join("src", "lib", "api", "provider-maintenance.ts"),
   join("src", "lib", "api", "provider-monitoring.ts"),
   join("src", "lib", "provider-host"),
+  join("src", "lib", "api", "one-shot-session.ts"),
   join("src", "lib", "api", "test-connection.ts"),
+  join("src", "lib", "api", "connection-containers.ts"),
   join("src", "lib", "api", "connection-paste.ts"),
   join("src", "lib", "query-events"),
   join("src", "lib", "db", "factory.ts"),
+  join("src", "lib", "db", "inventory-scan.ts"),
   join("vscode-extension", "src", "backend", "handlers.ts"),
 ];
 
@@ -451,9 +464,12 @@ const fleetHealth = join("src", "app", "api", "admin", "fleet-health", "route.ts
 const recordedRun = join("src", "lib", "query-events", "recorded-run.ts");
 const editorQuery = join("src", "lib", "api", "editor-query.ts");
 const readOnlyExecute = join("src", "lib", "api", "read-only-execute.ts");
+const objectProfile = join("src", "lib", "api", "object-profile.ts");
 const editorProvider = join("src", "lib", "api", "editor-provider.ts");
 const providerHost = (...path: string[]) => join("src", "lib", "provider-host", ...path);
+const oneShotSession = join("src", "lib", "api", "one-shot-session.ts");
 const testConnectionCore = join("src", "lib", "api", "test-connection.ts");
+const connectionContainersCore = join("src", "lib", "api", "connection-containers.ts");
 const routeEvents = join("src", "lib", "query-events", "route-events.ts");
 const childHandlers = join("vscode-extension", "src", "backend", "handlers.ts");
 const factory = join("src", "lib", "db", "factory.ts");
@@ -469,18 +485,23 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   [agent("tools.ts"), "runAuditedAgentCall", "withScrubbedWarnings"],
   [agent("tools.ts"), "runAuditedAgentCall", "fenceProviderText"],
   [agent("tools.ts"), "unreadPartRule", "scrubProviderText"],
-  [agent("tools.ts"), "walkObjectInventory", "providerSentence"],
+  [agent("inventory-walk.ts"), "walkObjectInventory", "providerSentence"],
+  [agent("inventory-walk.ts"), "count", "providerSentence"],
+  [agent("inventory-walk.ts"), "describe", "providerSentence"],
+  [agent("inventory-walk.ts"), "putInPlace", "providerSentence"],
   [agent("investigation.ts"), "describeSettled", "scrubProviderText"],
   [agent("context-snapshot.ts"), "scrubSnapshotSentences", "scrubProviderText"],
   [agent("investigation.ts"), "describeSettled", "fenceProviderText"],
+  // What the model wrote, which can repeat a secret a provider text held: a turn's text, and its words to a tool.
+  [agent("answer-text.ts"), "release", "scrubProviderText"],
+  [agent("model-words.ts"), "words", "scrubProviderText"],
   [agent("runtime.ts"), "driveAgentRun", "withholdProviderError"],
   [agent("runtime.ts"), "driveAgentRunOutcome", "connectionTextScrub"],
   // A provider package's own profile refusal sentence, recorded on the run's ending under its record's grant of its own
   // words (`packageRefusalSentence`), through core's scrub of the run's connection.
   [agent("runtime.ts"), "packageRefusalSentence", "scrubProviderText"],
   [api("runs", "route.ts"), "POST", "connectionTextScrub"],
-  [api("runs", "[runId]", "handover", "route.ts"), "POST", "connectionTextScrub"],
-  [api("runs", "[runId]", "handover", "route.ts"), "POST", "withScrubbedWarnings"],
+  [api("runs", "[runId]", "results", "[resultId]", "read", "route.ts"), "POST", "connectionTextScrub"],
   [mcp("context.ts"), "mcpTextScrub", "connectionTextScrub"],
   [mcp("output.ts"), "engineMessage", "scrubProviderText"],
   [mcp("tools", "run-statement.ts"), "execute", "textScrub"],
@@ -502,15 +523,19 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   [dbRoute("multi-query"), "POST", "connectionTextScrub"],
   [dbRoute("multi-query"), "runStatement", "withScrubbedWarnings"],
   [dbRoute("multi-query"), "statementError", "withholdProviderError"],
+  [dbRoute("schema-migration"), "POST", "connectionTextScrub"],
   [dbRoute("transaction"), "POST", "connectionTextScrub"],
   [dbRoute("transaction"), "runScriptInTransaction", "withholdProviderError"],
   [dbRoute("transaction"), "eventError", "withheldProviderError"],
   [dbRoute("transaction"), "rollBackOnProvider", "withholdProviderError"],
   [dbRoute("test-connection"), "POST", "connectionTextScrub"],
+  [oneShotSession, "withOneShotSession", "connectionTextScrub"],
   [testConnectionCore, "testConnection", "connectionTextScrub"],
   [testConnectionCore, "test", "scrubProviderWarnings"],
   [testConnectionCore, "healthFailureSentence", "withheldProviderError"],
   [testConnectionCore, "packageCheckCautions", "withholdProviderError"],
+  [dbRoute("connection-containers"), "POST", "connectionTextScrub"],
+  [connectionContainersCore, "connectionContainers", "connectionTextScrub"],
   // A provider package's warnings reach the client by its record's grant of its own words, a statement's page and a
   // unit of the editor's script alike: through core's scrub, or only as Studio's count sentence, each logged through
   // core's scrub (`packageWarnings` in src/lib/api/package-errors.ts, which calls `scrubProviderWarnings`).
@@ -539,19 +564,25 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   [dbRoute("keys", "scan"), "POST", "scrubKeyScanPage"],
   [dbRoute("statement", "analyze"), "POST", "connectionTextScrub"],
   [dbRoute("profile"), "POST", "connectionTextScrub"],
-  [dbRoute("profile"), "reasonOf", "withheldProviderError"],
+  [objectProfile, "reasonOf", "withheldProviderError"],
   [fleetHealth, "POST", "connectionTextScrub"],
   [fleetHealth, "POST", "withheldProviderError"],
   [objectRoute, "handleObjectRequest", "connectionTextScrub"],
+  // The failure of an object route's request, before its response and after it began: rendered under the scrub the
+  // handler took of the resolved connection.
+  [objectRoute, "failureResponse", "createErrorResponse"],
+  [dbRoute("objects", "content"), "stat", "providerSentence"],
   [dbRoute("objects", "counts"), "POST", "scrubKindCounts"],
   [dbRoute("objects", "describe"), "POST", "scrubObjectDetail"],
-  [dbRoute("objects", "inventory"), "POST", "scrubObjectDetail"],
+  [dbRoute("objects", "inventory"), "describe", "scrubObjectDetail"],
   [dbRoute("objects", "inventory"), "POST", "providerSentence"],
   [dbRoute("objects", "source"), "POST", "scrubSourceDocument"],
   // A provider package's object edit: its sentences under the record's grant of its words, its failures withheld.
   [dbRoute("objects", "edit-plan"), "packagePlan", "readObjectEditRefusal"],
   [dbRoute("objects", "edit-plan"), "packagePlan", "readObjectEditPlan"],
   [dbRoute("objects", "edit-apply"), "comparedApply", "withholdProviderError"],
+  // A provider package's upload whose outcome is not known: its error withheld for the log, Studio's sentence answered.
+  [dbRoute("objects", "upload"), "recordedWrite", "withholdProviderError"],
   [dbRoute("objects", "edit-apply"), "packageWords", "readObjectEditOutcome"],
   [dbRoute("objects", "edit-apply"), "grantedCode", "recordedProviderCode"],
   // A provider package's paste reading: its notices and cautions through core's scrub of the secret fields it read, for
@@ -575,7 +606,7 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   [sessionBacked, "readObjectSource", "scrubSourceDocument"],
   [sessionBacked, "scanKeysPage", "scrubKeyScanPage"],
   [sessionBacked, "getMonitoringData", "scrubMonitoringData"],
-  [sessionBacked, "getOverview", "providerSentence"],
+  [sessionBacked, "getOverview", "scrubOverview"],
   [sessionBacked, "getPerformanceMetrics", "providerSentence"],
   [sessionBacked, "runMaintenance", "scrubMaintenanceResult"],
   [sessionBacked, "previewMaintenance", "scrubMaintenancePreview"],
@@ -586,9 +617,16 @@ const CROSSINGS: readonly (readonly [file: string, declaration: string, callee: 
   [factory, "openCachedSession", "connectionTextScrub"],
 ];
 
+/**
+ * The reason the library's schema read (`readSchemaObjects`) is no crossing of its own: the provider it reads is the
+ * session-backed one, whose describeObjects crossings scrub each detail and the column bound before it answers them.
+ */
+const SCHEMA_READ_SCRUBBED =
+  "a describeObjects answer of the session-backed provider, whose describeObjects crossings scrub it before readSchemaObjects reads it";
+
 /** The reason a read of an inventory snapshot's provider sentence is no crossing of its own. */
 const SNAPSHOT_SENTENCE =
-  "a snapshot's provider sentence: walkObjectInventory read it under the record's grant of its words at the capture, scrubSnapshotSentences before a prompt";
+  "a snapshot's provider sentence: the walk (inventory-walk.ts) read it under the record's grant of its words at the capture, scrubSnapshotSentences before a prompt";
 
 /**
  * The reason the server engine catalog's refusal of a connection's type is no provider text: `servedEngineRefusal`
@@ -634,6 +672,8 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${providerHost("package-functions.ts")}: logFailure: logger.error(named)`]:
     "Studio's own names of a package function's failure, its request reader's among them: its engine, its slot and Studio's word for how it failed",
   [`${agent("model-tuning", "index.ts")}: readOperatorDocument: error.message`]: "an operator document's parse error",
+  [`${agent("tools.ts")}: resultText: result.warnings`]:
+    "a stored result's warnings, which runAuditedAgentCall scrubbed (withScrubbedWarnings) before the store took them",
   [`${agent("inventory-objects.ts")}: unlistedInventoryReason: kinds[0].unavailable`]: SNAPSHOT_SENTENCE,
   [`${agent("inventory-objects.ts")}: unlistedInventoryReason: kind.unavailable`]: SNAPSHOT_SENTENCE,
   [`${agent("inventory-objects.ts")}: inventoryGaps: kind.unavailable`]: SNAPSHOT_SENTENCE,
@@ -648,22 +688,27 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${agent("provider-registry.ts")}: openAIResponsesRequestWarnings: prepared.warnings`]: "the model SDK's warnings",
   [`${agent("provider-registry.ts")}: openAIResponsesReasoningWarnings: prepared.warnings`]: "the model SDK's warnings",
   [`${agent("run-service.ts")}: releaseDrive: logger.error(error)`]: "the run ledger's own failure",
-  [`${agent("run-service.ts")}: finalize: logger.error(error)`]: "the run ledger's own failure",
+  [`${agent("run-service.ts")}: end: logger.error(error)`]: "the run ledger's own failure",
   [`${agent("investigation.ts")}: describeSettled: refusal.detail`]: "Studio's own not-sent and unavailable sentences",
   [`${agent("investigation.ts")}: takeTurn: error.message`]: "an LLM stream error",
   [`${agent("capability-gate.ts")}: admitAgentModel: error.name`]: "an LLM probe error's class",
+  [`${agent("column-values.ts")}: readValues: error.name`]:
+    "the name of a class core constructs, which Studio's log says in place of the error's text",
   [`${agent("runtime.ts")}: recordDriveFailure: logger.error(recordingError)`]: "the run ledger's own failure",
-  [`${agent("tools.ts")}: readCatalog: outcome.refusal.message`]:
+  [`${agent("tools.ts")}: readCatalogForGrounding: outcome.refusal.message`]:
     "a refusal the funnel already scrubbed, read only to decide a catalog retry",
+  [`${agent("catalog-reading.ts")}: unreadReason: outcome.refusal.message`]:
+    "a refusal the funnel already scrubbed, kept as the reason of an unread catalog part, which scrubSnapshotSentences scrubs before a prompt",
   [`${agent("tools.ts")}: runReadQueryTool: refusal.message`]: "the language reader's own refusal, Studio's",
   [`${agent("plan-draft-request-check.ts")}: planDraftRequestReader: refusal.message`]:
     "the language reader's own refusal, handed to the scrub its caller passes (recordPlanStatement's scrubProviderText)",
-  [`${agent("workflow-classifier.ts")}: classifyAgentWorkflow: error.name`]: "an LLM error's class",
   [`${agent("resume-sweep.ts")}: runResumeSweepOnce: logger.error(error)`]:
     "a drive's failure, which driveAgentRun already withheld",
   [`${mcp("output.ts")}: recordOrRefuse: logger.error(redactError(error))`]: "the audit sink's own failure",
   [`${mcp("preprocess.ts")}: meter: logger.error(auditError)`]: "the audit sink's own failure",
   [`${dbRoute("objects", "edit-apply")}: recordOutcome: logger.error(auditError)`]: "the audit sink's own failure",
+  [`${dbRoute("objects", "upload")}: emitOutcome: logger.error(auditError)`]: "the audit sink's own failure",
+  [`${dbRoute("schema-migration")}: recordOutcome: logger.error(auditError)`]: "the audit sink's own failure",
   [`${mcp("preprocess.ts")}: meter: createErrorResponse(new RateLimitError(decision.retryAfterSeconds))`]:
     "Studio's rate limit",
   [`${mcp("preprocess.ts")}: recordInvalidArguments: logger.error(auditError)`]: "the audit sink's own failure",
@@ -679,7 +724,9 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${mcp("bearer.ts")}: authenticateMcpRequest: logger.error(redactError(error))`]: "the token store's own failure",
   [`${mcp("bearer.ts")}: auditMcpDenial: logger.error(auditError)`]: "the audit sink's own failure",
   [`${mcp("account-check.ts")}: mcpTokenOwnerAllowed: logger.error(error)`]: "the account store's own failure",
-  [`${api("classify", "route.ts")}: POST: createErrorResponse(error)`]: "an LLM classification error",
+  [`${api("conversations", "route.ts")}: GET: createErrorResponse(error)`]: "the run ledger's own failure",
+  [`${api("conversations", "[conversationId]", "route.ts")}: GET: createErrorResponse(error)`]:
+    "the run ledger's own failure",
   [`${api("runs", "route.ts")}: GET: createErrorResponse(error)`]: "the run ledger's own failure",
   [`${api("runs", "route.ts")}: POST: gate.refusal.message`]: "the capability gate's own refusal, Studio's",
   [`${api("runs", "route.ts")}: POST: logger.error(error)`]:
@@ -690,17 +737,19 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${api("runs", "[runId]", "route.ts")}: PATCH: error.message`]:
     "an AgentRunServiceError, the run service's own sentence",
   [`${api("runs", "[runId]", "route.ts")}: PATCH: createErrorResponse(error)`]: "the run ledger's own failure",
-  [`${api("runs", "[runId]", "handover", "route.ts")}: POST: createErrorResponse(error)`]:
-    "the connection's resolution, before any provider is built",
   [`${join("src", "app", "api", "mcp", "token", "route.ts")}: POST: logger.error(auditError)`]:
     "the audit sink's own failure",
   [`${join("src", "app", "api", "mcp", "route.ts")}: admit: logger.error(undefined)`]: "a fixed log line with no error",
   [`${dbRoute("multi-query")}: carriedChannels: source.warnings`]: "a statement result runStatement scrubbed",
+  [`${editorQuery}: packagePage: held.warnings`]:
+    "Studio's own sentence, that an answer goes without the texts of its rows' documents (rowsHeldWithTexts)",
+  [`${dbRoute("objects", "content")}: POST: stated.unavailable`]:
+    "the reason `stat` answered in the same declaration, already through providerSentence",
   [`${dbRoute("objects", "request")}: answeredRequest: error.message`]:
     "Studio's own sentence: a package's declined request (PACKAGE_REQUEST_DECLINED_SENTENCE) or PackageFunctionError's, which quotes nothing the package's function wrote",
   [`${dbRoute("sql-writing")}: POST: error.message`]:
     "Studio's own sentence: a malformed input (SqlWritingInputError), a form written in the browser (SQL_WRITTEN_IN_BROWSER_SENTENCE), or PackageFunctionError's or AgentComposedSqlError's, which quote nothing the package's function wrote or was handed",
-  [`${dbRoute("profile")}: packageRequest: error.message`]:
+  [`${objectProfile}: packageRequest: error.message`]:
     "Studio's own sentence: a package's declined request (PACKAGE_REQUEST_DECLINED_SENTENCE) or PackageFunctionError's, which quotes nothing the package's function wrote",
   [`${dbRoute("disconnect")}: POST: createErrorResponse(error)`]:
     "a seed resolution or unknown-provider refusal, Studio's own; removeProvider logs a provider's disconnect failure itself and never throws it",
@@ -713,10 +762,10 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
   [`${childHandlers}: runTarget: error.message`]: "the run target rule's RangeError, Studio's",
   [`${childHandlers}: packageStatementOf: error.message`]:
     "Studio's own sentence for a package's declined request (PACKAGE_REQUEST_DECLINED_SENTENCE), read only off a GeneratorRefusedError",
-  [`${agent("tools.ts")}: walkObjectInventory: tree.countObjects`]:
-    "the grounding's counts, read through the host core's tree call, whose sentences walkObjectInventory reads under the record's grant of its words with providerSentence",
-  [`${agent("tools.ts")}: walkObjectInventory: tree.describeObjects`]:
-    "a batch read through the host core's tree call, whose sentences walkObjectInventory reads field by field under the record's grant of its words with providerSentence",
+  [`${agent("inventory-walk.ts")}: count: this.tree.countObjects`]:
+    "the grounding's counts, read through the host core's tree call, whose sentences the walk reads under the record's grant of its words with providerSentence",
+  [`${agent("inventory-walk.ts")}: describe: this.tree.describeObjects`]:
+    "a batch read through the host core's tree call, whose sentences the walk reads field by field (describe, putInPlace) under the record's grant of its words with providerSentence",
   [`${mcp("tools", "inspect-schema.ts")}: inspectTable: tree.describeObject`]:
     "a description of which inspectTable answers only the index sentence, through engineMessage, which scrubs it",
   [`${mcp("tools", "list-connections.ts")}: listed: refusal.message`]: ENGINE_CATALOG_REFUSAL,
@@ -737,6 +786,8 @@ const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
     "core's own egress refusal sentence, read when core's socket egress service raises it, before any package holds the object",
   [`${providerHost("package-read-allowance.ts")}: recordReadAllowanceRefusal: refusal.message`]:
     "core's own read allowance sentence, read when core's ledger raises it for a package's charge, before any package holds the object",
+  [`${providerHost("schema-objects.ts")}: schemaObjects: provider.describeObjects`]: SCHEMA_READ_SCRUBBED,
+  [`${providerHost("schema-objects.ts")}: schemaObjects: scan.truncated.reason`]: SCHEMA_READ_SCRUBBED,
 };
 
 /**
@@ -748,8 +799,8 @@ const FACTORY_LOG_NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
     "closeSSHTunnel's AggregateError, whose name and message are Studio's (the count of forwards that failed to close and the connection id); String renders none of its inner errors",
 };
 
-describe("the one scrub of provider text", () => {
-  test("the scan finds a provider text read, an error handed to a log line or an error response, and not a comment naming one", () => {
+describe("control 3.43: the one scrub of provider text", () => {
+  test("the scan finds a provider text read, an error handed to a log line or an error response, and not a comment naming one", async () => {
     const planted = [
       "// catch (error) { error.message; logger.error('x', error); createErrorResponse(error) }",
       "function answer(result) {",
@@ -765,7 +816,7 @@ describe("the one scrub of provider text", () => {
       "}",
       "function read(provider) { return provider.getMonitoringData(); }",
     ].join("\n");
-    expect(scan("planted.ts", planted).providerTextReads).toEqual([
+    expect((await scan("planted.ts", planted)).providerTextReads).toEqual([
       "planted.ts: answer: logger.error(error)",
       "planted.ts: answer: createErrorResponse(error)",
       "planted.ts: answer: failure.message",
@@ -840,7 +891,7 @@ describe("the one scrub of provider text", () => {
     expect(withoutTheirScrubs).toEqual([]);
   });
 
-  test("the scan finds a log line that renders a caught failure, marked when withholdProviderError withholds it", () => {
+  test("the scan finds a log line that renders a caught failure, marked when withholdProviderError withholds it", async () => {
     const planted = [
       "function closeAll(entry, settled) {",
       "  try { run(); } catch (error) {",
@@ -853,7 +904,7 @@ describe("the one scrub of provider text", () => {
       '  logger.info("u", { error: other.error });',
       "}",
     ].join("\n");
-    expect(scan("planted.ts", planted).caughtLogs).toEqual([
+    expect((await scan("planted.ts", planted)).caughtLogs).toEqual([
       "planted.ts: closeAll: logger.warn(error)",
       "planted.ts: closeAll: logger.warn(error, scrub)",
       "planted.ts: closeAll: logger.error(error)",

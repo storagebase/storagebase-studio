@@ -17,10 +17,10 @@ import { absentReading } from "@libredb/provider-sdk/absent-readings";
 import type {
   ComposedObjectKind,
   ComposedObjectModel,
+  ComposedRowAction,
   ComposedWalkScope,
   ContainerLevel,
   KeyScanShape as DeclaredKeyScanShape,
-  KindRowAction as DeclaredRowAction,
   SqlStatements,
   WritingForms,
 } from "@libredb/provider-sdk/manifest";
@@ -503,8 +503,8 @@ export function capabilityKeyScan(shape: DeclaredKeyScanShape): KeyScanCapabilit
  * @throws {Error} A host defect, naming the engine and the count, when `levels` states more than two.
  */
 function capabilityLevels(engine: EngineRecord, levels: readonly ContainerLevel[]): ContainerLevels {
-  const specs = levels.map(
-    (level): ContainerLevelSpec => Object.freeze({ id: level.id, label: level.label, labelPlural: level.labelPlural }),
+  const specs = levels.map((level): ContainerLevelSpec =>
+    Object.freeze({ id: level.id, label: level.label, labelPlural: level.labelPlural }),
   );
   const [outer, inner, ...beyond] = specs;
   if (beyond.length > 0) {
@@ -525,6 +525,8 @@ function capabilityKind(kind: ComposedObjectKind): ObjectKindSpec {
     labelPlural: kind.labelPlural,
     ...(kind.hasSource ? { hasSource: true } : {}),
     ...(kind.sourceLanguage === null ? {} : { sourceLanguage: kind.sourceLanguage }),
+    ...(kind.hasContent ? { hasContent: true } : {}),
+    ...(kind.takesUpload === null ? {} : { takesUpload: Object.freeze({ maxBytes: kind.takesUpload.maxBytes }) }),
     ...(kind.hasColumns ? { hasColumns: true } : {}),
     ...(kind.acceptsSourceEdits ? { acceptsSourceEdits: true } : {}),
     ...(kind.childKinds.length === 0 ? {} : { childKinds: Object.freeze([...kind.childKinds]) }),
@@ -538,7 +540,7 @@ function capabilityKind(kind: ComposedObjectKind): ObjectKindSpec {
 }
 
 /** `action` as Studio's row action, `activates` written only where it is true. */
-function capabilityRowAction(action: DeclaredRowAction): KindRowAction {
+function capabilityRowAction(action: ComposedRowAction): KindRowAction {
   return Object.freeze({
     id: action.id,
     label: action.label,

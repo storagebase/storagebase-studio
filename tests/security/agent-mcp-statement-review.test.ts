@@ -36,9 +36,8 @@ afterAll(forgetHostCore);
 // before any of them loads, and forgotten when the file ends.
 const { craftedCatalog } = await import("../helpers/package-catalog");
 const { servingCommittedPackages } = await import("../helpers/committed-package-catalog");
-const { forgetServerCatalog, installServerCatalog, serverCatalogInstalled, servedEngineRecord } = await import(
-  "@/lib/db/server-catalog"
-);
+const { forgetServerCatalog, installServerCatalog, serverCatalogInstalled, servedEngineRecord } =
+  await import("@/lib/db/server-catalog");
 installServerCatalog(
   craftedCatalog({ [NARROWED]: { agentExecution: false } }, {}, await fakePackageCatalogBeside("provider-postgres")),
 );
@@ -102,7 +101,7 @@ function expectNotReviewed(error: unknown, type: string): void {
   expect(seen).toEqual(["StudioProfileRefusal", "PROFILE_ENGINE_NOT_REVIEWED", notReviewed(type)]);
 }
 
-describe("an engine the review record does not list, though its provider implements queryReadOnly", () => {
+describe("control 3.42: an engine the review record does not list, though its provider implements queryReadOnly", () => {
   test("the record this process reads is the shipped one without the package stand-in's engine", async () => {
     // The stand-in's committed package row grants the narrowed engine, so the installed record's false grant is this
     // file's narrowing.
@@ -137,7 +136,7 @@ describe("an engine the review record does not list, though its provider impleme
   // move into its provider package (#3182): a package engine's statements run on its read-only statement session,
   // whose open reads the same grant, so this case holds that open, and the agent-operations half, a legacy acquisition
   // only, left with it (backlog PP398).
-  test("the agent-read-only and agent-handover acquisitions of a connection of the narrowed engine are refused by name though its provider implements queryReadOnly, and nothing is connected; agent-operations still opens it", async () => {
+  test("a read-only statement session on a connection of the narrowed engine is refused by name though its provider implements queryReadOnly, and nothing is connected", async () => {
     const connection: DatabaseConnection = {
       id: "review-narrowed",
       name: "review narrowed",

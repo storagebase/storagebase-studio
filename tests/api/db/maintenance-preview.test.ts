@@ -46,9 +46,10 @@ const mockPreviewMaintenance = mock(
   async (_type: MaintenanceOperation, _path: readonly string[]): Promise<MaintenancePreview> => SYNTHETIC_PREVIEW,
 );
 const mockGetOrCreateProvider = mock(async () => mockProvider as never);
-const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 const mockAuditPush = mock((_event?: unknown) => ({}));
 
 // The spread form, not a hand-written five-key stub: `src/lib/auth.ts` exports more
@@ -154,7 +155,7 @@ async function errorOf(response: Response): Promise<string> {
   return (await parseResponseJSON<{ error: string }>(response)).error;
 }
 
-describe("POST /api/db/maintenance/preview", () => {
+describe("control 3.43: POST /api/db/maintenance/preview", () => {
   beforeEach(() => {
     clearRateLimitState();
     mockGetSession.mockImplementation(async () => ({ role: "admin", username: "admin" }));

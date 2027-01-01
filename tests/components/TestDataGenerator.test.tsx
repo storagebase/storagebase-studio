@@ -96,6 +96,41 @@ describe("TestDataGenerator", () => {
     else Object.defineProperty(globalThis.document, "execCommand", originalExecCommand);
   });
 
+  test("a failed schema read is stated in place of the statement, with nothing to copy or run (#3749)", () => {
+    const dialog = (tableSchema: DetailedObject | null, schemaError: string | null) => (
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={["employees"]}
+        tableSchema={tableSchema}
+        schemaError={schemaError}
+        databaseType="postgres"
+        onExecuteQuery={mock(() => {})}
+      />
+    );
+    const { container, getByRole, getByTestId, getByText, getByTitle, queryByTestId, queryByText, rerender } = render(
+      dialog(null, "permission denied"),
+    );
+    expect(getByTestId("test-data-schema-error").textContent).toContain("The schema could not be read");
+    expect(getByTitle("permission denied").className).toContain("line-clamp-6");
+    expect(container.textContent).not.toContain("0 columns");
+    expect(queryByTestId("test-data-copy")).toBeNull();
+    expect(queryByText("Execute")).toBeNull();
+    // Nothing is written, so nothing sets its rows, writes it again or lists its columns.
+    expect(queryByText("Rows:")).toBeNull();
+    expect(queryByText("Regenerate")).toBeNull();
+    expect(queryByTestId("test-data-columns")).toBeNull();
+    // Nor does a bar with no text and no button in it close the dialog (#3832): the failure is the last thing drawn.
+    expect(getByRole("dialog").lastElementChild?.contains(getByTestId("test-data-schema-error"))).toBe(true);
+
+    // The read answers while the dialog is open.
+    rerender(dialog(schema, null));
+    expect(queryByTestId("test-data-schema-error")).toBeNull();
+    expect(getByText("Rows:")).toBeTruthy();
+    expect(getByText("Regenerate")).toBeTruthy();
+    expect(getByTestId("test-data-columns").textContent).toContain("email");
+  });
+
   test("does not render when isOpen is false", () => {
     const { container } = render(
       <TestDataGenerator
@@ -262,12 +297,10 @@ describe("TestDataGenerator", () => {
     expect(container.textContent ?? "").toContain("INSERT INTO shop.employees (`order date`, salary)");
   });
 
-  test("quotes a generated value that does not match its column's numeric type", () => {
-    // The generator is chosen by column NAME and the quoting by column TYPE, so
-    // the two can disagree: `phone BIGINT` produces `+1-555-…`, which used to be
-    // written into the statement unquoted because the type said numeric. Same
-    // shape as the import defect (PR #304 review) — here it makes broken SQL
-    // rather than an injection, because the vocabulary is the generator's own.
+  test("writes an integer into an integer column whose name picks a generator of text (#3748)", () => {
+    // The generator was chosen by column NAME and the quoting by column TYPE, so `phone BIGINT` was written
+    // `'+1-555-…'`, quoted so the engine objected rather than reading statement grammar (PR #304 review). The type now
+    // overrules a name generator whose values are of another kind, so the column is written a number.
     const mismatched: DetailedObject = {
       name: "contacts",
       kind: "table",
@@ -286,8 +319,9 @@ describe("TestDataGenerator", () => {
     );
 
     const text = container.textContent || "";
-    expect(text).toContain("('+1-555-");
-    expect(text).not.toContain("(+1-555-");
+    expect(text).toContain("phone: integer");
+    expect(text).toMatch(/\(\d+\)/);
+    expect(text).not.toContain("+1-555-");
   });
 
   test("quotes a numeric-looking value for an ENUM whose values spell a number type (#1033)", () => {
@@ -1006,7 +1040,7 @@ describe("TestDataGenerator value typing (#1468)", () => {
       { name: "born", type: "DATE", nullable: true, isPrimary: false },
       { name: "created_at", type: "TIMESTAMP", nullable: true, isPrimary: false },
       { name: "ref", type: "UUID", nullable: true, isPrimary: false },
-      { name: "tags", type: "TEXT[]", nullable: true, isPrimary: false },
+      { name: "tags", type: "TEXT", nullable: true, isPrimary: false },
       { name: "meta", type: "JSONB", nullable: true, isPrimary: false },
     ],
   };
@@ -1632,6 +1666,36 @@ describe("TestDataGenerator on an engine whose package writes the request", () =
     expect(asked.map(([, , scope]) => scope.rows)).toEqual([10, 25, 25]);
   });
 
+  test("an equal path in a new array asks nothing again, and another object's path does", async () => {
+    const marker = randomUUID();
+    const { asked, writer } = recordingWriter(marker);
+    const view = (tablePath: readonly string[]) => (
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={tablePath}
+        tableSchema={users}
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />
+    );
+    const { findByText, queryByText, rerender } = render(view(["shop", "users"]));
+    await findByText(`request ${marker} for 10 rows, ask 1`);
+
+    rerender(view(["shop", "users"]));
+    expect(queryByText(`request ${marker} for 10 rows, ask 1`)).not.toBeNull();
+    expect(asked).toHaveLength(1);
+
+    rerender(view(["archive", "users"]));
+    await findByText(`request ${marker} for 10 rows, ask 2`);
+    expect(asked.map(([path]) => path)).toEqual([
+      ["shop", "users"],
+      ["archive", "users"],
+    ]);
+  });
+
   test("offers neither Copy nor Execute while the request is asked for", () => {
     const { queryByText, queryByTestId } = render(
       <TestDataGenerator
@@ -1721,6 +1785,25 @@ describe("TestDataGenerator on an engine whose package writes the request", () =
     );
     await findByText(`request ${marker} for 10 rows, ask 1`);
     expect(asked[0]?.[2].unique).toEqual(["_id", "email"]);
+  });
+
+  test("a failed schema read asks the package for no request of an object with unknown columns (#3749)", () => {
+    const writer = mock(() => Promise.resolve("a request"));
+    const { getByTestId } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={users.path}
+        tableSchema={null}
+        schemaError="permission denied"
+        databaseType="mongodb"
+        capabilities={jsonCaps}
+        writeTestDataRequest={writer}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    expect(getByTestId("test-data-schema-error").textContent).toContain("permission denied");
+    expect(writer).not.toHaveBeenCalled();
   });
 
   test("a refused request draws the writer's sentence in place of the request, and offers neither Copy nor Execute", async () => {
@@ -2239,6 +2322,34 @@ describe("TestDataGenerator waits for the run and stays open on a refusal (#3316
     expect(view.queryByText("Test Data Generator")).toBeNull();
   });
 
+  test("Escape during a run drops it: its late failure is neither drawn nor closes the dialog again (#3825)", async () => {
+    const pending = deferred<boolean>();
+    const onClose = mock(() => {});
+    // The host keeps the dialog open, so a run Escape did not drop would draw its failure in it.
+    const view = render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={() => pending.promise}
+      />,
+    );
+    await clickExecute(view);
+    expect(view.queryByText("Running...")).not.toBeNull();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(view.queryByText("Running...")).toBeNull();
+
+    await act(async () => {
+      pending.reject(new Error("A late rejection."));
+    });
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.queryByText("A late rejection.")).toBeNull();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   test("a rejection that arrives after the dialog was closed changes nothing", async () => {
     const pending = deferred<boolean>();
     const onExecuteQuery = mock(() => pending.promise);
@@ -2380,5 +2491,243 @@ describe("TestDataGenerator waits for the run and stays open on a refusal (#3316
     );
     await clickExecute(view);
     expect(view.getByRole("alert").textContent).toContain(message);
+  });
+});
+
+describe("TestDataGenerator closes on Escape, as the Code Generator does (#3748)", () => {
+  afterEach(() => cleanup());
+
+  function renderOpen(onClose: () => void) {
+    return render(
+      <TestDataGenerator
+        isOpen
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+  }
+
+  test("Escape closes the test data generator", () => {
+    const onClose = mock(() => {});
+    renderOpen(onClose);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  test("a key other than Escape leaves the test data generator open", () => {
+    const onClose = mock(() => {});
+    renderOpen(onClose);
+
+    fireEvent.keyDown(document, { key: "Enter" });
+
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("a handled Escape does not close the test data generator underneath", () => {
+    const onClose = mock(() => {});
+    renderOpen(onClose);
+    const event = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    event.preventDefault();
+
+    document.dispatchEvent(event);
+
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  test("removes the Escape listener when the test data generator closes", () => {
+    const onClose = mock(() => {});
+    const { rerender } = renderOpen(onClose);
+
+    rerender(
+      <TestDataGenerator
+        isOpen={false}
+        onClose={onClose}
+        tablePath={["employees"]}
+        tableSchema={schema}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+// A name picks a generator only where its values fit the column's type (#3748): measured on a SQLite connection,
+// `price_cents INTEGER` was written `701.28` by the price generator its name picks.
+describe("TestDataGenerator writes each column a value of its type's kind (#3748)", () => {
+  afterEach(() => cleanup());
+
+  const column = (name: string, type: string) => ({ name, type, nullable: false, isPrimary: false });
+
+  const products: DetailedObject = {
+    name: "products",
+    kind: "table",
+    path: ["products"],
+    indexes: [],
+    columns: [
+      column("price_cents", "INTEGER"),
+      column("hotel_rating", "DECIMAL(3,1)"),
+      column("shipping_date", "DATE"),
+      column("status", "BOOLEAN"),
+      column("company_id", "INTEGER"),
+      column("sku", "TEXT"),
+      column("zip", "INTEGER"),
+    ],
+  };
+
+  function statementOf(tableSchema: DetailedObject): { text: string; rows: string[][] } {
+    const { container } = render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={tableSchema.path}
+        tableSchema={tableSchema}
+        databaseType="postgres"
+        capabilities={postgresCaps}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+    const text = container.querySelector("pre")?.textContent ?? "";
+    const rows = text
+      .split("\n")
+      .filter((line) => line.startsWith("  ("))
+      .map((line) => line.replace(/^ {2}\(|\)[,;]?$/g, "").split(", "));
+    return { text: container.textContent ?? "", rows };
+  }
+
+  test("a column's type overrides a name generator whose values are of another kind", () => {
+    const { text } = statementOf(products);
+    for (const chip of [
+      "price_cents: integer",
+      "hotel_rating: decimal",
+      "shipping_date: date",
+      "status: boolean",
+      "sku: text",
+      "zip: zipCode",
+    ]) {
+      expect(text).toContain(chip);
+    }
+    // `company_id` is a key by its name once its type refuses the company generator, so the INSERT leaves it out.
+    expect(text).toContain("company_id: autoIncrement");
+  });
+
+  test("an integer column is written integers, a decimal one numbers, a date dates and a boolean booleans", () => {
+    const { rows } = statementOf(products);
+    expect(rows).toHaveLength(10);
+    for (const [priceCents, rating, shipped, status, sku, zip] of rows) {
+      expect(priceCents).toMatch(/^\d+$/);
+      expect(rating).toMatch(/^\d+(\.\d+)?$/);
+      expect(shipped).toMatch(/^'\d{4}-\d{2}-\d{2}'$/);
+      expect(status).toMatch(/^(true|false)$/);
+      expect(sku).toMatch(/^'.+'$/);
+      expect(zip).toMatch(/^\d+$/);
+    }
+  });
+});
+
+// A type Studio generates no value of (#3825): `sample_point POINT` was written an integer, which every engine refuses.
+describe("TestDataGenerator leaves out a column whose type has no generator (#3825)", () => {
+  afterEach(() => cleanup());
+
+  const column = (name: string, type: string, extra: Partial<DetailedObject["columns"][number]> = {}) => ({
+    name,
+    type,
+    nullable: true,
+    isPrimary: false,
+    ...extra,
+  });
+
+  const places = (columns: DetailedObject["columns"]): DetailedObject => ({
+    name: "places",
+    kind: "table",
+    path: ["places"],
+    indexes: [],
+    columns,
+  });
+
+  function renderGenerator(tableSchema: DetailedObject) {
+    return render(
+      <TestDataGenerator
+        isOpen
+        onClose={mock(() => {})}
+        tablePath={tableSchema.path}
+        tableSchema={tableSchema}
+        databaseType="postgres"
+        capabilities={postgresCaps}
+        onExecuteQuery={mock(() => {})}
+      />,
+    );
+  }
+
+  test("the INSERT leaves the column out, and the dialog names it, its type and why", () => {
+    const view = renderGenerator(
+      places([column("label", "text"), column("home", "point"), column("stay", "interval"), column("tags", "text[]")]),
+    );
+    expect(view.container.querySelector("pre")?.textContent).toContain("INSERT INTO places (label)\n");
+    expect(view.getByTestId("test-data-no-generator").textContent).toBe(
+      "Left out of the INSERT, because Studio generates no values of their type: home (point), stay (interval), tags (text[]).",
+    );
+    const struck = Array.from(view.container.querySelectorAll("span.line-through")).map((s) => s.textContent);
+    expect(struck).toEqual(["home: none", "stay: none", "tags: none"]);
+    expect(view.container.textContent).toContain("1 columns");
+  });
+
+  test("a NOT NULL column with no default is named as one the INSERT fails without", () => {
+    const view = renderGenerator(
+      places([
+        column("label", "text"),
+        column("home", "point", { nullable: false }),
+        column("stay", "interval", { nullable: false, defaultValue: "'1 day'::interval" }),
+        column("tags", "text[]"),
+      ]),
+    );
+    expect(view.getByTestId("test-data-no-generator").textContent).toContain(
+      "The INSERT fails until you add a value for each that is NOT NULL, has no default and is not computed by the engine: home.",
+    );
+  });
+
+  test("a table whose every type has a generator shows no such note", () => {
+    const view = renderGenerator(places([column("label", "text"), column("weight", "real")]));
+    expect(view.queryByTestId("test-data-no-generator")).toBeNull();
+  });
+
+  test("a table with no column left to write has no statement to copy or run", () => {
+    const view = renderGenerator(places([column("home", "point")]));
+    expect(view.container.querySelector("pre")?.textContent).toBe("");
+    expect((view.getByText("Execute").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    expect(view.queryByTestId("test-data-copy")).toBeNull();
+    expect(view.getByTestId("test-data-no-generator").textContent).toContain("home (point)");
+  });
+
+  // Some engines read an INSERT that names no column, one row of defaults per empty pair of parentheses.
+  test("a table whose only column is its auto-increment key keeps the statement that names none", () => {
+    const view = renderGenerator(places([column("id", "integer", { isPrimary: true, nullable: false })]));
+    expect(view.container.querySelector("pre")?.textContent).toBe(
+      `INSERT INTO places ()\nVALUES\n  ${Array(10).fill("()").join(",\n  ")};`,
+    );
+    expect((view.getByText("Execute").closest("button") as HTMLButtonElement).disabled).toBe(false);
+    expect(view.getByTestId("test-data-copy")).toBeTruthy();
+  });
+
+  test("an integer domain is written unquoted integers, whatever the column's name", () => {
+    const statement = executed(
+      places([column("phone", "positive_int"), column("hits", "app.point_count")]),
+      postgresCaps,
+    );
+    const rows = statement.split("\n").filter((line) => line.startsWith("  ("));
+    expect(rows).toHaveLength(10);
+    for (const row of rows) expect(row).toMatch(/^ {2}\(\d+, \d+\)[,;]$/);
+  });
+
+  test("a REAL and a MONEY column are written unquoted numbers, whatever their names", () => {
+    const statement = executed(places([column("phone", "real"), column("state", "money")]), postgresCaps);
+    const rows = statement.split("\n").filter((line) => line.startsWith("  ("));
+    expect(rows).toHaveLength(10);
+    for (const row of rows) expect(row).toMatch(/^ {2}\(\d+\.\d{2}, \d+\.\d{2}\)[,;]$/);
   });
 });

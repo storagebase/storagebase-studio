@@ -11,6 +11,7 @@ import { guardRoute } from "@/lib/api/require-session";
 import { editorExecutionContext } from "@/lib/api/execution-context";
 import { analyzeStatement, type StatementAnalysis } from "@/lib/editor/statement-analysis";
 import { servedEditorLanguageOf } from "@/lib/catalog/served-editor-language";
+import { packageConfirmationConnection } from "@/lib/provider-host/open-context";
 import { readingOfRecord } from "@/lib/sql/dangerous-query";
 import { type RunTargetRange, RunTargetRangeError } from "@/lib/sql/run-target";
 
@@ -29,7 +30,7 @@ export const dynamic = "force-dynamic";
  *
  * The bound does not stop one signed-in user from holding much of the event loop: at one slot per request, the `query`
  * bucket's default 120 a minute buy up to about 26 s of CPU time in every minute. That is a known limit in
- * docs/SECURITY.md.
+ * docs/SECURITY_CONTROLS.md.
  *
  * An engine whose statement language's confirmation reader is its package's own is read here by that reader, through
  * its record's row, on the event loop as every other reader is: the row hands it a text of at most the SDK's
@@ -159,7 +160,7 @@ export async function POST(req: NextRequest) {
         selection: fields.selection,
         cursor: fields.cursor,
         // The reading of the engine's record, never of the connection's type.
-        reading: readingOfRecord(engine),
+        reading: readingOfRecord(engine, packageConfirmationConnection(named, engine)),
         capabilities,
         editorLanguage: servedEditorLanguageOf(engine),
         connectionName: named.name,

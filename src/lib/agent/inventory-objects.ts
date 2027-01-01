@@ -34,9 +34,19 @@ import type {
   AgentInventory,
   AgentInventoryGap,
   AgentInventoryGaps,
+  AgentInventoryLeftOut,
   AgentInventoryObject,
+  AgentLeftOutContainer,
+  AgentLeftOutCount,
+  AgentUnreadCatalogPart,
   AgentUnreadPart,
 } from "./types";
+
+/** An inventory as the ledger records it, or as the stream route sends it (`streamedLedgerEntry` in streamed-entry.ts). */
+export interface InventoryReading extends AgentInventory {
+  /** How many objects the reading listed, stated only where `objects` was emptied to be sent. It decides over the list. */
+  readonly objectCount?: number;
+}
 
 export function addressableObjects(inventory: AgentInventory): readonly AgentInventoryObject[] {
   const addressable = new Set(
@@ -53,11 +63,11 @@ export function addressableObjects(inventory: AgentInventory): readonly AgentInv
  * walk wrote from `DatabaseProvider.inventoryNeedsConfiguration`. `undefined` for every other inventory, an empty one
  * included, so "reported no tables" stays the answer where the engine was asked and answered none.
  *
- * Here rather than beside the packing because the rail reads it too, and this module imports nothing but types.
+ * Here rather than beside the packing because the panel reads it too, and this module imports nothing but types.
  */
-export function unlistedInventoryReason(inventory: AgentInventory): string | undefined {
+export function unlistedInventoryReason(inventory: InventoryReading): string | undefined {
   const kinds = inventory.kinds ?? [];
-  if (inventory.objects.length > 0 || kinds.length === 0) return undefined;
+  if ((inventory.objectCount ?? inventory.objects.length) > 0 || kinds.length === 0) return undefined;
   const reason = kinds[0].unavailable;
   return kinds.every((kind) => kind.unavailable === reason) ? reason : undefined;
 }
@@ -79,11 +89,18 @@ export function unreadPartSubject(inventory: AgentInventory, part: AgentUnreadPa
   return where === undefined ? `the ${plural}` : `the ${plural} of ${where}`;
 }
 
+/** What an unread part of a composed catalog reading is called, in the prompt and in the panel. */
+export const UNREAD_CATALOG_PART_NAMES: Readonly<Record<AgentUnreadCatalogPart["part"], string>> = Object.freeze({
+  "foreign-keys": "the foreign keys",
+  indexes: "the indexes",
+});
+
 /**
  * What a reading of `inventory` did not read (#3377), as a Plan run's preface counts it, a reuse entry records it and
- * the rail names it: each kind whose count was refused, each parent a scoped walk could not list, then each read the walk
- * could not make, in that order and each with the sentence it carries; `notNamed` is how many of the last two the
- * inventory only counted. A kind refused because nothing could be listed without configuration the connection lacks
+ * the panel names it: each kind whose count was refused, each parent a scoped walk could not list, then each read the walk
+ * could not make, then each part of a composed catalog reading, in that order and each with the sentence it carries;
+ * `notNamed` is how many of the parents and the reads of the walk the inventory only counted.
+ * A kind refused because nothing could be listed without configuration the connection lacks
  * (`unlistedInventoryReason`) is no gap here: that inventory has its own wording, and asking it named nothing.
  */
 export function inventoryGaps(inventory: AgentInventory): AgentInventoryGaps {
@@ -100,8 +117,66 @@ export function inventoryGaps(inventory: AgentInventory): AgentInventoryGaps {
     const subject = unreadPartSubject(inventory, part);
     named.push({ part: part.read === "describeMany" ? `the columns of ${subject}` : subject, reason: part.reason });
   }
+  for (const { part, reason } of inventory.unreadCatalogParts ?? []) {
+    named.push({ part: UNREAD_CATALOG_PART_NAMES[part], reason });
+  }
   return {
     named,
     notNamed: (inventory.unreadContainers?.unlistedParentsNotNamed?.count ?? 0) + (inventory.unreadPartsNotNamed ?? 0),
   };
+}
+
+/** Whether an inventory holds something of a container that was left out or read in part. */
+export const isHeldInPart = ({ kinds }: AgentLeftOutContainer): boolean => kinds.some(({ held }) => held > 0);
+
+/**
+ * The containers a reader of `leftOut` gives no name, where it names the first `named`. `whole` are those the inventory
+ * holds nothing of, by level: the ones that were reached and those of the same level that were not are one number.
+ * `inPart` are those it holds a part of.
+ */
+export function leftOutCounts(
+  { level, containers, notNamed = 0, notNamedInPart = 0, notReached = [] }: AgentInventoryLeftOut,
+  named: number,
+): { readonly whole: readonly AgentLeftOutCount[]; readonly inPart?: AgentLeftOutCount } {
+  if (level === undefined) return { whole: [] };
+  const others = containers.slice(named);
+  const othersInPart = others.filter(isHeldInPart).length;
+  const count = notReached
+    .filter(({ label }) => label === level.label)
+    .reduce((sum, at) => sum + at.count, notNamed + others.length - othersInPart);
+  const inPart = notNamedInPart + othersInPart;
+  return {
+    whole: [...(count === 0 ? [] : [{ count, ...level }]), ...notReached.filter(({ label }) => label !== level.label)],
+    ...(inPart === 0 ? {} : { inPart: { count: inPart, ...level } }),
+  };
+}
+
+/** Whether a walk left names out, and not only columns: then a name the inventory does not hold may still exist. */
+export const leavesNamesOut = ({ containers, notReached }: AgentInventoryLeftOut): boolean =>
+  containers.length > 0 || notReached !== undefined;
+
+/**
+ * Whether the reading left nothing out that would be an object of this inventory. Otherwise no absence here is one in
+ * the database, and no count here is the database's. Unread keys, indexes or columns leave no object out.
+ */
+export function holdsEveryName(inventory: AgentInventory): boolean {
+  const { unreadCatalogParts: _parts, ...objects } = inventory;
+  const { named, notNamed } = inventoryGaps(objects);
+  return (
+    inventory.onlyIn === undefined &&
+    inventory.truncated === undefined &&
+    (inventory.leftOut === undefined || !leavesNamesOut(inventory.leftOut)) &&
+    inventory.unreadContainers === undefined &&
+    named.length === 0 &&
+    notNamed === 0
+  );
+}
+
+/**
+ * Whether the reading left nothing out of what the question covers (`AgentInventory.onlyIn`), or of the database where
+ * it covers everything.
+ */
+export function holdsAllItCovers(inventory: AgentInventory): boolean {
+  const { onlyIn: _covered, ...rest } = inventory;
+  return holdsEveryName(rest);
 }

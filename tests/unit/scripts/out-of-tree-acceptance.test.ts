@@ -98,6 +98,7 @@ import {
   CHAT_COMPLETIONS_PATH,
   type EndpointRequest,
   endpointRequestProblems,
+  MODELS_PATH,
   STAND_IN_MODEL,
   startModelEndpoint,
 } from "../../../scripts/out-of-tree-model-endpoint";
@@ -136,8 +137,12 @@ import {
 import { shippedEngineIds } from "../../helpers/shipped-engines";
 import { checkBuildOutput, hostOf, regularFiles } from "../../../scripts/check-build-output";
 import { moduleSpecifiers } from "../lib/db/provider-imports/scan";
+import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 /** The two npm majors the acceptance reads, at the versions their pack answers were recorded with. */
+// The fixture refuses a handle denied file access, so an administrator opens it only where the server grants it.
+process.env.LIBREDB_ADMIN_FILE_ACCESS = "full";
+
 const NPM_11: Npm = { version: "11.19.1", major: 11 };
 const NPM_12: Npm = { version: "12.2.3", major: 12 };
 const ROOT = path.resolve(import.meta.dir, "../../..");
@@ -260,7 +265,7 @@ const SAMPLES = {
       workflowType: "investigation",
       workflowSource: "chosen",
       workflowReading: "unrecorded",
-      autoExecute: false,
+      permission: "suggest-only",
       engine: engineId,
       thread: { threadId: LEG.runId, steps: [], text: "" },
       status: "succeeded",
@@ -305,7 +310,7 @@ const SAMPLES = {
       workflowType: "investigation",
       workflowSource: "chosen",
       workflowReading: "unrecorded",
-      autoExecute: false,
+      permission: "suggest-only",
       engine: engineId,
       thread: { threadId: LEG.runId, steps: [], text: "" },
       status: "failed",
@@ -352,7 +357,7 @@ const SAMPLES = {
     "",
   ].join("\n"),
   notReviewedBody: {
-    error: `Agent mode runs statements only on the engines whose read-only statement path Studio has reviewed, and ${displayName} is not one of them, so a run whose workflow sends a statement is not opened on it. Plan mode drafts here.`,
+    error: `The agent runs queries only on the engines whose read-only path Studio has reviewed, and ${displayName} is not one of them, so a question that reads data is not taken on it. Use "Only suggests queries" here.`,
     refused: "engine-unsupported",
   },
   mintBody: (token: string) => ({
@@ -497,10 +502,11 @@ describe("the out-of-tree acceptance's command line", () => {
       new Response(child.stderr).text(),
       child.exited,
     ]);
+    assertOwnExit(child, "out-of-tree-acceptance.ts");
     expect(exitCode).toBe(2);
     expect(stderr).toContain("Usage: heavy bun scripts/out-of-tree-acceptance.ts [--standalone <dir>]");
     expect(stdout).not.toContain("step 1");
-  });
+  }, 60_000);
 
   // Windows is refused by `platformProblem` before the payload is read, so the refusal below is reached on Linux and
   // macOS only. The payload is planted under the temporary directory's real path, so macOS's /var link changes nothing.
@@ -530,6 +536,7 @@ describe("the out-of-tree acceptance's command line", () => {
           new Response(child.stderr).text(),
           child.exited,
         ]);
+        assertOwnExit(child, "out-of-tree-acceptance.ts");
         expect(exitCode).toBe(1);
         expect(stderr).toContain("refused before step 1");
         expect(stderr).toContain(other);
@@ -874,9 +881,10 @@ describe("the out-of-tree fixture", () => {
     expect(filesNaming(files, [...ids, fixture.language.name], readText)).toEqual([]);
   });
 
-  test("its entry imports only the SDK's calls, errors and values subpaths and its own manifest", () => {
+  test("its entry imports only the SDK's calls, errors and values subpaths and its own manifest", async () => {
     const entry = readText(path.join(FIXTURE, fixture.acceptance.entrySource));
-    expect(moduleSpecifiers(entry).sort()).toEqual([
+    const [specifiers] = await moduleSpecifiers([{ path: fixture.acceptance.entrySource, text: entry }]);
+    expect((specifiers as string[]).sort()).toEqual([
       "../libredb-provider.json",
       "@libredb/provider-sdk/calls",
       "@libredb/provider-sdk/errors",
@@ -884,7 +892,7 @@ describe("the out-of-tree fixture", () => {
     ]);
   });
 
-  test("nothing in the repository imports a file of the fixture", () => {
+  test("nothing in the repository imports a file of the fixture", async () => {
     const listed = Bun.spawnSync(["git", "ls-files", "-z"], { cwd: ROOT, stdout: "pipe", stderr: "pipe" });
     expect(listed.exitCode).toBe(0);
     const code = new TextDecoder()
@@ -892,13 +900,13 @@ describe("the out-of-tree fixture", () => {
       .split("\0")
       .filter((file) => /\.(c|m)?(t|j)sx?$/.test(file) && !file.startsWith("tests/fixtures/out-of-tree-provider/"));
     expect(code.length).toBeGreaterThan(1000);
-    const importing = code.filter((file) => {
-      const text = readText(path.join(ROOT, file));
-      return (
-        text.includes("out-of-tree-provider") &&
-        moduleSpecifiers(text).some((specifier) => specifier.includes("out-of-tree-provider"))
-      );
-    });
+    const naming = code
+      .map((file) => ({ path: file, text: readText(path.join(ROOT, file)) }))
+      .filter((file) => file.text.includes("out-of-tree-provider"));
+    const specifiers = await moduleSpecifiers(naming);
+    const importing = naming
+      .filter((_, at) => (specifiers[at] as string[]).some((specifier) => specifier.includes("out-of-tree-provider")))
+      .map((file) => file.path);
     expect(importing).toEqual([]);
   });
 
@@ -2250,6 +2258,14 @@ describe("the out-of-tree acceptance's agent and MCP legs", () => {
           .map((frame) => frame.slice("data: ".length))
           .map((data) => (data === "[DONE]" ? data : JSON.parse(data)));
 
+      // A drive reads its model's window before its first turn (#3883): answered, and no part of the script.
+      const models = await ask("GET", MODELS_PATH);
+      expect(await models.json()).toEqual({
+        object: "list",
+        data: [{ id: STAND_IN_MODEL, object: "model", max_model_len: 32_768 }],
+      });
+      expect(endpoint.requests).toEqual([]);
+
       const first = await ask("POST", CHAT_COMPLETIONS_PATH, chat);
       expect(first.status).toBe(200);
       expect(first.headers.get("content-type")).toStartWith("text/event-stream");
@@ -2268,7 +2284,9 @@ describe("the out-of-tree acceptance's agent and MCP legs", () => {
       const elsewhere = await ask("GET", CHAT_COMPLETIONS_PATH);
       expect(elsewhere.status).toBe(404);
       expect(await elsewhere.json()).toEqual({
-        error: { message: `The stand-in model endpoint answers only POST ${CHAT_COMPLETIONS_PATH}, not GET.` },
+        error: {
+          message: `The stand-in model endpoint answers only POST ${CHAT_COMPLETIONS_PATH} and GET ${MODELS_PATH}, not GET ${CHAT_COMPLETIONS_PATH}.`,
+        },
       });
       expect((await ask("POST", "/v1/models", chat)).status).toBe(404);
       for (const body of ["not json", "[1]"]) {
@@ -2410,10 +2428,11 @@ describe("the out-of-tree acceptance's pack, lock and build output steps", () =>
   // built with path.join and taken by real path, so macOS's /var to /private/var link changes nothing.
   test.skipIf(process.platform === "win32")(
     "step 3 builds the fixture through the pack step",
-    () => {
+    async () => {
       // Studio holds no bundler configuration of its fixture: the acceptance imports no esbuild and names no option.
       const source = readText(SCRIPT);
-      expect(moduleSpecifiers(source).filter((specifier) => specifier.startsWith("esbuild"))).toEqual([]);
+      const [specifiers] = await moduleSpecifiers([{ path: SCRIPT, text: source }]);
+      expect((specifiers as string[]).filter((specifier) => specifier.startsWith("esbuild"))).toEqual([]);
       for (const option of ["--bundle", "--format=", "--platform=", "--target="]) {
         expect([option, source.includes(option)]).toEqual([option, false]);
       }
@@ -2672,7 +2691,7 @@ describe("the out-of-tree acceptance's pack, lock and build output steps", () =>
     }
   });
 
-  test("the no-argument mode places the build's .next/static in the standalone it built, as the payload script does, so the build output step reads the client chunks there", () => {
+  test("the no-argument mode places the build's .next/static in the standalone it built, as the payload script does, so the build output step reads the client chunks there", async () => {
     // A build as `bun run build` leaves it: Next.js writes the client tree beside the standalone output, not in it.
     const build = realpathSync(mkdtempSync(path.join(tmpdir(), "acceptance-static-")));
     try {
@@ -2686,10 +2705,17 @@ describe("the out-of-tree acceptance's pack, lock and build output steps", () =>
       const standalone = path.join(build, "standalone");
       write("standalone/.next/server/chunks/core.js", "export const core = 1;\n");
       write("standalone/node_modules/clean-dep/index.js", "module.exports = {};\n");
-      const checked = () =>
-        checkBuildOutput({ repositoryRoot: ROOT, standalone, packageDirectories: [], exceptions: [], host: hostOf() })
-          .problems;
-      expect(checked()).toEqual([`check-build-output: ${standalone} holds no .next/static directory`]);
+      const checked = async () =>
+        (
+          await checkBuildOutput({
+            repositoryRoot: ROOT,
+            standalone,
+            packageDirectories: [],
+            exceptions: [],
+            host: hostOf(),
+          })
+        ).problems;
+      expect(await checked()).toEqual([`check-build-output: ${standalone} holds no .next/static directory`]);
 
       // A client tree an earlier run left in the standalone is replaced, not merged into.
       write("standalone/.next/static/stale.js", "self.stale = 1;\n");
@@ -2700,7 +2726,7 @@ describe("the out-of-tree acceptance's pack, lock and build output steps", () =>
         ".next/static/chunks/app.js",
         ".next/static/media/font.woff2",
       ]);
-      expect(checked()).toEqual([]);
+      expect(await checked()).toEqual([]);
 
       // A build that wrote no client tree is refused by name.
       rmSync(path.join(build, "static"), { recursive: true });

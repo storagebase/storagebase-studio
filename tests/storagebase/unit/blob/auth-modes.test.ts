@@ -16,9 +16,8 @@ import type { AzureBlobConnection } from "@/storagebase/resources/providers/blob
  * may echo one — an operator reading a 400 must not learn the token.
  */
 
-const { AZURE_BLOB_AUTH_MODES, AzureBlobProvider, parseAzureBlobSasUrl, resolveAzureBlobAuthMode } = await import(
-  "@/storagebase/resources/providers/blob/azure-blob"
-);
+const { AZURE_BLOB_AUTH_MODES, AzureBlobProvider, parseAzureBlobSasUrl, resolveAzureBlobAuthMode } =
+  await import("@/storagebase/resources/providers/blob/azure-blob");
 
 const base: AzureBlobConnection = {
   id: "res-auth",

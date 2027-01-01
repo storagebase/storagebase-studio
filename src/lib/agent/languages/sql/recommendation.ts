@@ -8,6 +8,7 @@ import { z } from "zod";
 import { inspectAgentStatement } from "@/lib/db/operations/statement-guard";
 import { PLAN_ESTIMATE_OPERATIONS } from "../../agent-manifest";
 import { offersRefusalExamples } from "../../models";
+import { resultNameOf } from "../../result-ids";
 import { AGENT_EVIDENCE_CONTRACT, evidenceSchema, unavailable } from "../../tool-contracts";
 import type { AgentRecommendChangeDefinition } from "../../tools";
 import type { AgentEvidenceReference, AgentRunEvent } from "../../types";
@@ -275,17 +276,15 @@ function isRecommendationShapeFailure(problems: string): boolean {
  * one would be this server writing a recommendation and attributing it to the model.
  */
 function exampleRecommendCall(events: readonly AgentRunEvent[]): string | undefined {
-  let plan: string | undefined;
-  for (const event of events) {
-    if (event.kind === "tool-completed" && PLAN_ESTIMATE_OPERATIONS.has(event.artifact.operationId))
-      plan = event.artifact.correlationId;
-  }
-  if (plan === undefined) return undefined;
+  const plan = events.findLast(
+    (event) => event.kind === "tool-completed" && PLAN_ESTIMATE_OPERATIONS.has(event.artifact.operationId),
+  );
+  if (plan?.kind !== "tool-completed") return undefined;
   return JSON.stringify({
     change: "index",
     statement: "CREATE INDEX <name> ON <table> (<column>)",
     rationale: "<why this index answers the objective>",
-    evidence: [{ source: "artifact", correlationId: plan }],
+    evidence: [{ source: "artifact", correlationId: resultNameOf(events, plan.artifact.correlationId) }],
   });
 }
 
@@ -294,9 +293,9 @@ const CREATE_INDEX_STATEMENT = /^\s*CREATE\s+(UNIQUE\s+)?INDEX\b/i;
 /**
  * Does the statement match the card it is offered under? Found by review on #344.
  *
- * The headline the rail renders — "Index recommended" — is the APP's own words, and
+ * The headline the panel renders, "Index recommended", is the APP's own words, and
  * it has to be true. Without this, a model could file a `DROP TABLE` under an index
- * card, and the rail would assert the app's claim over it and offer the statement to
+ * card, and the panel would assert the app's claim over it and offer the statement to
  * the user's editor. Nothing here executes anything, so this is not a security
  * boundary; it is the app refusing to say something it cannot support.
  *

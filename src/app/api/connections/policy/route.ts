@@ -5,6 +5,7 @@ import { customConnectionsAllowed } from "@/lib/config/custom-connections";
 import { governanceEnabled } from "@/lib/governance/config";
 import { runtimeSetting } from "@/lib/governance/settings";
 import { ownConnectionsAvailability } from "@/lib/own-connections/availability";
+import { settingsUpToDate } from "@/lib/settings/values";
 
 /**
  * What Studio captures when the control plane set no valid `queryLog.statementCapture`: the default
@@ -34,7 +35,7 @@ export const dynamic = "force-dynamic";
  *
  * Both answers carry `ownConnections`, whether Agent, Plan and MCP may use a connection the user keeps in
  * Studio's server storage and every condition that keeps them off (`ownConnectionsAvailability`, #3632), so
- * the connection dialog, the agent rail and the MCP settings page can name what the operator would change.
+ * the connection dialog, the agent panel and the MCP settings page can name what the operator would change.
  *
  * The answer only decides what the editor offers. The rule itself is enforced in
  * `resolveServedConnection`, on every route that builds a provider, whatever a client believes.
@@ -44,6 +45,7 @@ export async function GET() {
   if (!session) {
     return NextResponse.json(sessionRequiredBody("Authentication required"), { status: 401 });
   }
+  await settingsUpToDate();
   const customConnections = customConnectionsAllowed();
   const ownConnections = ownConnectionsAvailability();
   if (!governanceEnabled()) return NextResponse.json({ customConnections, ownConnections });

@@ -35,6 +35,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { bundledList, bundledPackages } from "../../scripts/bundled-set.mjs";
+import { importedModuleNames, withSyntaxParser } from "../../scripts/typescript-syntax.mjs";
 import { isSourcePath, moduleSpecifiers, resolveSpecifier } from "./lib/db/provider-imports/scan";
 
 const ROOT = join(import.meta.dir, "..", "..");
@@ -105,10 +106,10 @@ function packageOf(specifier: string): string {
 
 /**
  * Every package the server's boot reaches: the bare specifiers of `src/instrumentation.ts` and of every `src` file it
- * reaches through `@/` and relative imports, static or dynamic, read with the scanner of
- * `tests/unit/lib/db/provider-imports/scan.ts`.
+ * reaches through `@/` and relative imports, static or dynamic, read from each file's syntax tree as the scanner of
+ * `tests/unit/lib/db/provider-imports/scan.ts` reads them, one import distance at a time.
  */
-function packagesReachedFromInstrumentation(): Set<string> {
+function packagesReachedFromInstrumentation(): Promise<Set<string>> {
   const listed = new Set(
     readdirSync(join(ROOT, "src"), { recursive: true, withFileTypes: true })
       .filter((entry) => entry.isFile() && isSourcePath(entry.name))
@@ -122,17 +123,24 @@ function packagesReachedFromInstrumentation(): Set<string> {
   );
   const packages = new Set<string>();
   const seen = new Set<string>();
-  const queue = ["src/instrumentation.ts"];
-  for (let file = queue.shift(); file !== undefined; file = queue.shift()) {
-    if (seen.has(file)) continue;
-    seen.add(file);
-    for (const specifier of moduleSpecifiers(readRepoFile(file))) {
-      const resolution = resolveSpecifier(file, specifier, listed);
-      if (resolution.kind === "package") packages.add(packageOf(specifier));
-      else if (resolution.kind === "file") queue.push(resolution.path);
+  return withSyntaxParser(async (parser) => {
+    for (let level = ["src/instrumentation.ts"]; level.length > 0;) {
+      const unseen = [...new Set(level)].filter((file) => !seen.has(file));
+      for (const file of unseen) seen.add(file);
+      // Which files come next depends on what this distance imports, so each distance waits for the one before it.
+      // oxlint-disable-next-line no-await-in-loop -- the next distance is read from this distance's trees
+      const trees = await Promise.all(unseen.map((file) => parser.parse(file, readRepoFile(file))));
+      level = [];
+      for (const [at, file] of unseen.entries()) {
+        for (const specifier of importedModuleNames(trees[at] as (typeof trees)[number])) {
+          const resolution = resolveSpecifier(file, specifier, listed);
+          if (resolution.kind === "package") packages.add(packageOf(specifier));
+          else if (resolution.kind === "file") level.push(resolution.path);
+        }
+      }
     }
-  }
-  return packages;
+    return packages;
+  });
 }
 
 /** The bundled step's RUN instruction, capturing its `--out` directory. */
@@ -212,8 +220,8 @@ function bundledPackageDrivers(): string[] {
 }
 
 /** The local packages in serverExternalPackages that the server's boot reaches. */
-function bootExternals(): string[] {
-  const reached = packagesReachedFromInstrumentation();
+async function bootExternals(): Promise<string[]> {
+  const reached = await packagesReachedFromInstrumentation();
   const local = new Set(localPackageNames());
   return serverExternalPackages().filter((name) => local.has(name) && reached.has(name));
 }
@@ -445,7 +453,7 @@ describe("published image variants", () => {
       if (bundled !== undefined) env.LIBREDB_BUNDLED_PROVIDERS_DIR = bundled;
       const result = spawnSync("node", ["--max-old-space-size=256", join(directory, "libredb-studio.mjs"), ...args], {
         encoding: "utf8",
-        timeout: 60_000,
+        timeout: 30_000,
         env,
       });
       if (result.error) throw result.error;
@@ -500,15 +508,13 @@ describe("published image variants", () => {
     for (const args of [[], ["start"], ["--help"], ["providers"], ["providers", "key"], ["lock", "providers"]]) {
       expect([args, run(...args)]).toEqual([args, { code: 2, out: [], err: [STUB_USAGE] }]);
     }
-  });
+  }, 60_000);
 
-  test("the image wrapper imports only the lock and installer modules beside it", () => {
+  test("the image wrapper imports only the lock and installer modules beside it", async () => {
     const source = join(ROOT, "docker", "libredb-studio.mjs");
     expect(existsSync(source)).toBe(true);
-    expect([...moduleSpecifiers(readFileSync(source, "utf8"))].sort()).toEqual([
-      "./providers-install.mjs",
-      "./providers-lock.mjs",
-    ]);
+    const [specifiers] = await moduleSpecifiers([{ path: source, text: readFileSync(source, "utf8") }]);
+    expect([...(specifiers as string[])].sort()).toEqual(["./providers-install.mjs", "./providers-lock.mjs"]);
   });
 
   test.each(VARIANTS)("%s starts as root so the entrypoint can chown the volume and drop privileges", (variant) => {
@@ -750,15 +756,17 @@ describe("published image variants", () => {
   });
 
   test.each(VARIANTS)(
-    "%s caps V8's young generation at 8 MB semi-spaces beside its old-space limit in its runner stage",
+    "%s caps V8's young generation at 8 MB semi-spaces in its runner stage and leaves the old space to Node.js",
     (variant) => {
       // At boot and after request bursts V8 grows the young generation to 64 MB (Node 26) or 128 MB (Node 24) of
       // semi-space and keeps it resident; with --max-semi-space-size=8 the standalone server is ready at 191 MB
-      // instead of 243 MB (#3532). Only the runner stage runs the server, so no other stage sets it.
+      // instead of 243 MB (#3532). Only the runner stage runs the server, so no other stage sets it. No old-space limit
+      // stands beside it: a fixed one is wrong for every container but one size, and Node.js derives its own from the
+      // container's memory (docs/MEMORY.md).
       const [before, runner] = readRepoFile(variant).split(/^FROM .* AS runner$/m);
       const settings = (text: string) => instructions(text ?? "").filter((line) => /^ENV\s+NODE_OPTIONS\b/.test(line));
 
-      expect(settings(runner)).toEqual(['ENV NODE_OPTIONS="--max-old-space-size=384 --max-semi-space-size=8"']);
+      expect(settings(runner)).toEqual(['ENV NODE_OPTIONS="--max-semi-space-size=8"']);
       expect(settings(before)).toEqual([]);
     },
   );
@@ -770,21 +778,21 @@ describe("published image variants", () => {
     for (const variant of muslVariants) expect(tunablesSettings(readRepoFile(variant))).toEqual([]);
   });
 
-  test("the server's boot reaches a package this repository builds and Next.js leaves to Node's require", () => {
+  test("the server's boot reaches a package this repository builds and Next.js leaves to Node's require", async () => {
     // Without one the check below holds nothing: the provider loader is that package today, reached through
     // src/lib/provider-host/boot.ts (docs/TOOLCHAIN.md, "The provider loader").
-    expect(bootExternals()).toContain("@libredb/provider-loader");
+    expect(await bootExternals()).toContain("@libredb/provider-loader");
   });
 
   test.each(VARIANTS)(
     "%s carries into its runner every local package the boot reaches that Next.js leaves to Node's require",
-    (variant) => {
+    async (variant) => {
       // An external package is required by name at run time, so a runner without it boots to "Cannot find module":
       // on PR 2530 the -alpine-slim image deleted the traced @libredb scope to drop a duplicate @libredb/libredb, took
       // the provider loader with it, and never answered /api/db/health.
       const dockerfile = readRepoFile(variant);
 
-      expect(bootExternals().filter((name) => !runnerCarries(dockerfile, name))).toEqual([]);
+      expect((await bootExternals()).filter((name) => !runnerCarries(dockerfile, name))).toEqual([]);
     },
   );
 

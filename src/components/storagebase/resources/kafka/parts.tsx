@@ -70,7 +70,7 @@ export function Notice({ notice }: { notice: string | null }) {
   return <output className="block text-xs text-success">{notice}</output>;
 }
 
-export const fieldClass = "h-8 bg-panel border-hairline focus:border-brand-tint/50 text-xs";
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 export const selectClass =
   "h-8 rounded-md bg-panel border border-hairline focus:border-brand-tint/50 text-xs text-fg-secondary px-2";
@@ -106,7 +106,7 @@ export function ConfirmByName({
       <Button
         variant="outline"
         size="sm"
-        className="text-xs text-danger border-danger-tint/30"
+        className="text-xs text-danger border-danger-tint/30 dark:border-danger-tint/30"
         disabled={!!disabledReason}
         title={disabledReason ?? undefined}
         onClick={() => setOpen(true)}
@@ -131,7 +131,7 @@ export function ConfirmByName({
         <Button
           variant="outline"
           size="sm"
-          className="text-xs text-danger border-danger-tint/30"
+          className="text-xs text-danger border-danger-tint/30 dark:border-danger-tint/30"
           disabled={typed !== name || busy}
           onClick={async () => {
             setBusy(true);

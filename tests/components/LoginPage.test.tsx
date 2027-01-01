@@ -1,6 +1,7 @@
 import "../setup-dom";
 import React from "react";
 import { loginCatalogFacts } from "@/lib/catalog/served-client-catalog";
+import ReactDOMServer from "react-dom/server";
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 import {
@@ -304,6 +305,53 @@ describe("LoginPage", () => {
   });
 });
 
+describe("LoginPage before the page's scripts run", () => {
+  const loginForm = () => <LoginForm authProvider="local" passkey={null} catalog={loginCatalogFacts()} />;
+
+  /** The page as the server draws it, which stands on screen until the scripts have arrived. */
+  function serverDrawn() {
+    const container = document.createElement("div");
+    container.innerHTML = ReactDOMServer.renderToString(loginForm());
+    document.body.append(container);
+    const field = (id: string) => container.querySelector<HTMLInputElement>(`#${id}`)!;
+    return { container, email: field("email"), password: field("password") };
+  }
+
+  afterEach(() => {
+    cleanup();
+    // `cleanup` knows no container that was never hydrated.
+    document.body.replaceChildren();
+  });
+
+  test("the sign-in button is off in the server's drawing and on once the page is live", () => {
+    const { container } = serverDrawn();
+    const button = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(button.textContent).toBe("Sign in");
+    expect(button.disabled).toBe(true);
+
+    render(loginForm(), { container, hydrate: true });
+    expect(button.isConnected).toBe(true);
+    expect(button.disabled).toBe(false);
+  });
+
+  test("signs in with what was typed before the page was live", async () => {
+    const mockFetch = mock(() => Promise.resolve(new Response(JSON.stringify({ success: true, role: "admin" }))));
+    globalThis.fetch = mockFetch as never;
+    const { container, email, password } = serverDrawn();
+    email.value = "admin@libredb.org";
+    password.value = "LibreDB.2026";
+
+    const { getByRole } = render(loginForm(), { container, hydrate: true });
+    expect(email.value).toBe("admin@libredb.org");
+    expect(password.value).toBe("LibreDB.2026");
+    fireEvent.click(getByRole("button", { name: "Sign in" }));
+
+    await waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    const [, options] = mockFetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(options.body as string)).toEqual({ email: "admin@libredb.org", password: "LibreDB.2026" });
+  });
+});
+
 describe("LoginPage route (app/login/page)", () => {
   const savedAuthProvider = process.env.NEXT_PUBLIC_AUTH_PROVIDER;
 
@@ -536,7 +584,7 @@ describe("LoginPage showcase (issue #425)", () => {
 
   test("shows no pending or deprecated channel anywhere on the page", () => {
     // channels.yaml is the inventory; anything not `live` is a listing that does not exist
-    // yet (or no longer does), and docs/CHANNELS.md is explicit that a deprecated channel
+    // yet (or no longer does), and distribution/channels.yaml is explicit that a deprecated channel
     // renders nothing at all. Parsed from the YAML rather than listed here, so a newly
     // promoted or newly retired row is covered without touching this test.
     // Resolved against this file rather than against the cwd, the way the test "shares a branded static image with matching Open Graph and Twitter metadata" in RootLayout.test.tsx
@@ -598,10 +646,10 @@ describe("LoginPage showcase (issue #425)", () => {
     expect(container.textContent).not.toContain("deploy anywhere with Docker in seconds");
   });
 
-  test("pins the agent claim: two modes, and auto-execution only where agent mode runs", () => {
+  test("pins the agent claim: two permissions, and reads only where the agent may read", () => {
     // This pins the CLAIM, not the wording, so a future copy edit is free to rewrite the
-    // sentence but not free to overclaim. docs/AGENT.md: plan mode executes nothing on any
-    // engine, and agent mode executes only where the provider implements `queryReadOnly`.
+    // sentence but not free to overclaim. docs/AGENT.md: with "Only suggests queries" the agent
+    // executes nothing on any engine, and with "Can read data" only where the provider implements `queryReadOnly`.
     // The engines are the published catalog's records Studio grants agent execution: the legacy register rows stood
     // here before LibreDB, the last legacy engine, moved into its provider package (#3182).
     withPublishedCatalog(() => {
@@ -616,19 +664,19 @@ describe("LoginPage showcase (issue #425)", () => {
       for (const claim of claims) {
         const sentences = (claim.textContent ?? "").split(/(?<=\.)\s+/);
 
-        const planSentence = sentences.find((sentence) => /plan mode/i.test(sentence));
-        expect(planSentence).toBeDefined();
-        expect(/(executes|runs) nothing/i.test(planSentence!)).toBe(true);
+        const suggestSentence = sentences.find((sentence) => sentence.includes("Only suggests queries"));
+        expect(suggestSentence).toBeDefined();
+        expect(/(executes|runs) nothing/i.test(suggestSentence!)).toBe(true);
 
-        const agentSentence = sentences.find((sentence) => /agent mode/i.test(sentence));
-        expect(agentSentence).toBeDefined();
+        const readSentence = sentences.find((sentence) => sentence.includes("Can read data"));
+        expect(readSentence).toBeDefined();
         for (const db of loginCatalogFacts().showcase) {
           if (allowed.has(db.label)) continue;
-          expect(agentSentence).not.toContain(db.label);
+          expect(readSentence).not.toContain(db.label);
         }
-        // A count, not the names: every engine that joins agent mode would otherwise add a word
+        // A count, not the names: every engine the agent comes to read would otherwise add a word
         // to the hero, and the hero must fit a 1280x800 screen without scrolling.
-        expect(agentSentence).toContain(`runs read-only on ${granted.length} engines`);
+        expect(readSentence).toContain(`runs read-only on ${granted.length} engines`);
       }
     });
   });

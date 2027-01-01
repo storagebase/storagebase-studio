@@ -1,9 +1,9 @@
-import type { AgentContextCharge } from "@/lib/agent/context-snapshot";
+import type { ModelWindow } from "@/lib/agent/context/window/model-window";
+import { windowRangeSentence } from "@/lib/agent/context/window/ranges";
 import { mergeDisjoint } from "@/lib/agent/disjoint-merge";
-import { AGENT_MAX_REPAIR_ATTEMPTS, AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
 import type { AgentGoalShortfall } from "@/lib/agent/goal-verifier";
 import { type AgentInventoryNoun, TABLE_INVENTORY_NOUN } from "@/lib/agent/inventory-noun";
-import { inventoryGaps, unlistedInventoryReason } from "@/lib/agent/inventory-objects";
+import { inventoryGaps, leavesNamesOut, unlistedInventoryReason } from "@/lib/agent/inventory-objects";
 import type { AgentPlanAccess, AgentPlanSummary } from "@/lib/agent/plan-summary";
 import { AGENT_PACK_READING_REFUSAL_HEADLINES, AGENT_PACK_SHORTFALL_SENTENCES } from "@/lib/agent/languages/client";
 import { fillAgentText, readDeclaredCardEvent } from "@/lib/agent/languages/declared-words";
@@ -12,24 +12,17 @@ import type { ClientAgentEventWords, ClientAgentReadingWords } from "@/lib/catal
 import { isPlanRefusal } from "@/lib/agent/plan-draft";
 import type { PlanDraftRequestCheck } from "@/lib/agent/plan-statement";
 import type { AgentLedgerEntry } from "@/lib/agent/run-store";
-import type { AgentInventoryGaps } from "@/lib/agent/types";
+import type { AgentInventory, AgentInventoryGaps } from "@/lib/agent/types";
 import {
-  type AgentChartSpec,
-  type AgentEvidenceReference,
   type AgentReadingDenyCode,
-  type AgentReportClaim,
   type AgentRunEvent,
   type AgentRunFailureReason,
+  type RequestPart,
   type AgentRunMode,
   type AgentRunStatus,
   type AgentRunStopReason,
-  type AgentRunWorkflowReading,
-  type AgentRunWorkflowSource,
   type AgentRunWorkflowType,
   type AgentToolRefusal,
-  DEFAULT_AGENT_WORKFLOW_READING,
-  DEFAULT_AGENT_WORKFLOW_SOURCE,
-  DEFAULT_AGENT_WORKFLOW_TYPE,
   isStudioRecommendation,
 } from "@/lib/agent/types";
 
@@ -38,14 +31,14 @@ import {
  *
  * Mostly types from the runtime modules: this file runs in the browser, and the
  * modules that define these contracts reach the durable backend and the database
- * drivers. `import type` erases, so the rail carries the vocabulary without
+ * drivers. `import type` erases, so the panel carries the vocabulary without
  * carrying the runtime (the boundary T12 pins mechanically).
  *
  * Two properties of the translation are deliberate and tested:
  *
  *  - **Wording the app chose and text that came from elsewhere never share a
  *    field.** `headline`/`detail` are this repository's own words; `quoted` is
- *    verbatim content from the model, the engine or the user, and the rail renders
+ *    verbatim content from the model, the engine or the user, and the panel renders
  *    it as a quoted block. Database content is untrusted input — the same rule the
  *    prompts follow — so it is never spliced into a sentence the user would read as
  *    the app speaking.
@@ -54,39 +47,33 @@ import {
  *    A database error is the only variant with a message, and that message is
  *    `quoted`, not narrated.
  *
- * The value imports from the runtime modules are each deliberate (#329 T10b, the
- * per-workflow ceilings, #396 and #414): `execution-policy.ts`, because the budget
- * meter's ceilings have to be the numbers the server actually enforces rather than a
- * second copy that can drift from them; `DEFAULT_AGENT_WORKFLOW_TYPE` from `types.ts`,
- * because a header written before the workflow field must fold to the same workflow
- * the server reads it as; `TABLE_INVENTORY_NOUN` from `inventory-noun.ts`, because a
+ * The value imports from the runtime modules are each deliberate (#396 and #414):
+ * `TABLE_INVENTORY_NOUN` from `inventory-noun.ts`, because a
  * ledger written before the noun existed must fold to the word it was written under,
  * and spelling "table"/"tables" a second time here is exactly the drift that default
- * exists to prevent; `isPlanRefusal` from `plan-draft.ts`, because the rail must
+ * exists to prevent; `isPlanRefusal` from `plan-draft.ts`, because the panel must
  * read a plan run's refusal with the scan the server reads its deliverable with; and
  * `languages/client.ts`, the packs' client tier, for the refusal headlines and shortfall
- * sentences a language pack declares, so the rail names none of their codes.
+ * sentences a language pack declares, so the panel names none of their codes.
  *
  * Some of these modules have value imports of their own (a query limit, the SQL
  * splitter, the packs' client facets and their leaves), so "types only" is not what
  * keeps server code out of the browser bundle. What does is measured, not described:
  * the walk in `client-import-boundary.test.ts` follows every value import from
- * `AgentRail.tsx`, this file included, and fails on any server module it reaches;
+ * `AgentPanel.tsx`, this file included, and fails on any server module it reaches;
  * `plan-draft-boundary.test.ts` pins `plan-draft.ts` on its own; and the client tier
  * of `language-boundary.test.ts` keeps every pack's client facet from reaching a
  * server module.
  */
 
-export type AgentTimelineTone = "neutral" | "progress" | "refused" | "done";
-
 type PlanStatementEvent = Extract<AgentRunEvent, { kind: "plan-statement-drafted" }>;
 
 /**
- * What each sentence the drive says is called in the rail, in the reader's terms.
+ * What each sentence the drive says is called in the panel, in the reader's terms.
  *
  * A table rather than the notice's own text. This maps an identifier to a label and is not
  * coupled to model tuning at all: the wording lives in `lib/agent/models/notices.ts`, one baseline
- * every model is told, and a rail that printed the paragraph would be handing the user prose
+ * every model is told, and a panel that printed the paragraph would be handing the user prose
  * written for a model to act on.
  */
 const GUIDANCE_HEADLINE: Record<Extract<AgentRunEvent, { kind: "guidance-issued" }>["notice"], string> = {
@@ -95,6 +82,7 @@ const GUIDANCE_HEADLINE: Record<Extract<AgentRunEvent, { kind: "guidance-issued"
   // Named for what the reader can see happened rather than for the limit that did it: the turn
   // produced nothing and the run kept going.
   "turn-cut-off": "A turn ran long and was cut; asked again",
+  "reply-repeats": "A reply repeated itself and was stopped; asked again",
   // The same shape and the same wording, for the other limit: this turn produced nothing because
   // the answer itself was too long, and the run kept going.
   "model-output-limit": "An answer was cut at its length limit; asked again",
@@ -106,10 +94,14 @@ const GUIDANCE_HEADLINE: Record<Extract<AgentRunEvent, { kind: "guidance-issued"
   "tool-call-as-text": "Wrote a tool call as text; asked to make it properly",
   "unread-stop": "Asked to read the database itself",
   "tool-call-unreadable": "Told its tool call could not be read",
+  "answer-due": "Asked for its answer",
+  "announced-call": "Announced a tool call; asked to make it",
+  "query-not-run": "Wrote a query without running it; asked to run it",
+  "json-reply": "Replied with JSON or brackets only; asked for its answer",
   /*
     The three notices delivered INSTEAD of running a call. They reach a reader through the
-    `call-held` entry that records the hold, which is where the rail shows them — one entry
-    per delivery, and the tone that says the server did not run the call. Their names are
+    `call-held` entry that records the hold, which is where the panel shows them: one entry
+    per delivery, under a headline that says the server did not run the call. Their names are
     here because the vocabulary is one union (B51) and a reader of a ledger written by a
     later build must not meet an id this table has no word for.
   */
@@ -118,51 +110,10 @@ const GUIDANCE_HEADLINE: Record<Extract<AgentRunEvent, { kind: "guidance-issued"
   "compare-before-report": "Asked to compare the plans it holds",
 };
 
-/**
- * What a surface needs to render the statement a PLAN run drafted, taken from the
- * ledger's own record of it (item 7 of the plan-mode SQL-generator design of
- * 2026-08-15).
- *
- * A `Pick` of the event rather than a shape written out again: every field here is a
- * claim the SERVER made about the statement — the guard's verdict, what the identifier
- * check found — and a second declaration is a place where the rail could come to say
- * something the run never established.
- *
- * It carries the SQL and the findings and no rendering decision at all. How a write is
- * marked, and in what words, is the card's question (`AgentRail`), because that is
- * where the marking has to survive a screen reader as well as a colour.
- *
- * `guardApplicable` is the one field that is NOT picked, and is required here where the
- * event has it optional. Absent on the event means the guard applied — a ledger written
- * before #414 carries no value and every draft in one was SQL the guard did read — and
- * that default belongs in the fold below, decided once. Preserving the absence would
- * leave each consumer to re-derive it, and the obvious spelling of the derivation
- * (`if (!draft.guardApplicable)`) is the WRONG one: it would tell a reader that this
- * engine's statements are not SQL about every SQL draft recorded before #414.
- */
-export type AgentPlanStatementView = Pick<
-  PlanStatementEvent,
-  "sql" | "readOnly" | "guardViolation" | "identifiers" | "language" | "requestCheck"
-> & {
-  /** Whether the SQL statement guard could read this draft at all. */
-  readonly guardApplicable: boolean;
-  /**
-   * What this run's own inventory called the objects the name check looked in
-   * (#414), taken from its `context-captured` entry and defaulted to
-   * `TABLE_INVENTORY_NOUN` for a run that captured nothing.
-   *
-   * Required here where the event's is optional, for the reason `guardApplicable` is:
-   * the reading of an absent value belongs in the fold, decided once, rather than in
-   * every surface that renders a card.
-   */
-  readonly noun: AgentInventoryNoun;
-};
-
 export interface AgentTimelineItem {
   /** Stable within one render, unique even when two entries share a timestamp. */
   readonly id: string;
   readonly atMs: number;
-  readonly tone: AgentTimelineTone;
   /** The app's own words. */
   readonly headline: string;
   /** The app's own words, secondary. */
@@ -187,170 +138,10 @@ export interface AgentTimelineItem {
   readonly prose?: string;
   /**
    * The statement this entry drafted, when it drafted one (#329 T11). Present is
-   * what makes the rail offer to apply it to the editor; a user action is still what
-   * applies it.
+   * what makes the panel offer to open it in a new tab; a user action is still what
+   * opens it.
    */
   readonly applySql?: string;
-  /**
-   * The artifact this entry produced, when it produced one. Its rows are fetched
-   * from the run's own artifact route and hydrated into the bottom panel — the rail
-   * itself renders no grid.
-   */
-  readonly artifactId?: string;
-  /**
-   * How the run said to DRAW the artifact above, when this entry is an answer composed
-   * as a chart. Carried here so the surface a shown result opens in comes from what
-   * the run RECORDED rather than from what its rows happen to look like — the same
-   * rule the explain surface follows. Absent on a table answer and on every other
-   * entry, because neither recorded a chart.
-   */
-  readonly chartSpec?: AgentChartSpec;
-  /**
-   * Set on the ONE entry that is the run's own answer, and on nothing else.
-   *
-   * A read the run took along the way and the answer it composed both carry an
-   * `artifactId`, and the surface that shows the answer as it arrives (`AgentRail`)
-   * must not tell them apart by which optional fields happen to sit beside it: an
-   * answer with a table presentation and no hand-over carries exactly what a
-   * `statement-drafted` plus `tool-completed` pair carries between them. So the fold
-   * names the entry rather than leaving the browser to infer it.
-   */
-  readonly isAnswer?: true;
-  /**
-   * What the RUN already did with this entry's statement, when the entry is an
-   * answer the run handed to the editor (see the "Handing the answer to the editor
-   * (auto-execute)" section of `docs/AGENT.md`).
-   *
-   * Present only for a handover that happened: `none` is the setting being off, and
-   * carrying it here would ask the rail to act on a decision to do nothing. The
-   * statement rides along rather than being read off `applySql`, so the text the host
-   * receives is the one THIS decision was recorded with and the field is total —
-   * there is no handover here without the statement it handed over.
-   *
-   * `applySql` stays beside it and means what it always meant: the user may take the
-   * statement themselves. This field is the run's own action, and the rail performs
-   * it once per entry rather than offering it.
-   */
-  readonly handover?: {
-    readonly kind: Exclude<Extract<AgentRunEvent, { kind: "answer-composed" }>["handover"], "none">;
-    readonly sql: string;
-  };
-  /**
-   * The statement a PLAN run drafted, when this entry is the ledger's record of one.
-   *
-   * Deliberately NOT `applySql`, which is the field the shared hydration control
-   * reads: that control's "Apply to editor" carries no mark, and the one thing this
-   * entry may not do is put a `DELETE` one unremarkable click from the user's editor.
-   * A surface that renders this field renders the mark with it, or it renders neither.
-   */
-  readonly planStatement?: AgentPlanStatementView;
-  /**
-   * Set on the closing entry of a plan run that produced no statement and SAID SO —
-   * the `NO STATEMENT:` outcome its rules define (item 3 of the design).
-   *
-   * A flag rather than the words, because the words are the model's and are already in
-   * `prose`. What this says is that the entry is that outcome, so a surface can present
-   * it as the ending it is instead of as a closing statement that happens to begin
-   * oddly. The marker itself is stripped out of `prose` before it gets here: it is a
-   * protocol token the model was instructed to emit, not something it wrote for a
-   * reader.
-   */
-  readonly planRefusal?: true;
-  /**
-   * Set on the closing entry of a plan run whose ledger records a drafted statement:
-   * the run's deliverable is already offered, MARKED, from the card below this entry.
-   *
-   * The prose this flag sits on is the text the statement was read out of, so the same
-   * SQL is in both places. #389's per-block "Apply to editor" inside the prose carries
-   * no mark, no accessible name and no colour — it was written for a mode that had no
-   * ledger record to mark from — so a surface rendering this entry withholds it and
-   * lets the card be the hand-off. That is the whole point of item 4 of the design:
-   * the user must never be handed a statement unlabelled when the run knows what it
-   * found in it.
-   *
-   * Only the editor control goes. The block still renders and still copies.
-   */
-  readonly planStatementRecorded?: true;
-  /**
-   * Set on the entries that are the run's own scaffolding rather than anything it
-   * found: the header it opened with, the drive starting, and the schema capture that
-   * grounded it.
-   *
-   * The FOLD names them, for the reason it names `isAnswer` rather than leaving the
-   * browser to infer it: a surface that collapsed them by matching their headlines
-   * would be reading the app's own copy as a protocol, and the first reworded
-   * headline would silently promote a chrome entry to a substantive one. What is
-   * chrome is a property of the EVENT KIND, which is a fact this function holds and a
-   * rendered string is not, with one fact of the event beside it: a capture that left a
-   * part of the inventory unread is not chrome (#3377), because what the run was not
-   * given is a fact a reader needs before the answer, not scaffolding.
-   *
-   * It is a presentation hint and not a claim: every one of these entries is still
-   * folded in full, still carries its detail and its quoted objective, and a surface
-   * is free to render them exactly as it renders the rest.
-   */
-  readonly chrome?: true;
-}
-
-/**
- * One bound the server enforces, and what the run's ledger says it has spent.
- *
- * `limit` comes from `execution-policy.ts` itself, and `used` is counted from the
- * durable entries the enforcement layer produced — never from a client-side
- * estimate of what a call "probably" cost.
- */
-export interface AgentBudgetGauge {
-  readonly id: "statements" | "database-time" | "repairs";
-  /** The app's own words. */
-  readonly label: string;
-  readonly used: number;
-  readonly limit: number;
-  readonly unit: "count" | "ms";
-}
-
-/** What one claim in a report rests on, resolved out of the run's own ledger. */
-export interface AgentEvidenceCitation {
-  readonly id: string;
-  /** The app's own words: which artifact or which capture. */
-  readonly label: string;
-  /**
-   * The same words, at the length a chip can carry them.
-   *
-   * A correlation id is a UUID in a real run — `Artifact
-   * 722b2a10-e3f2-4b9c-8177-367359a21500` was measured filling a chip in a 384px
-   * panel on 2026-08-21, leaving no room for `detail`, which is the half that says
-   * what the read actually returned. So the identifier is cut to the eight characters
-   * this rail prints an identifier at everywhere else, `label` keeps the whole one for
-   * the surface that has the width for it, and both are written by one author so they
-   * cannot come to name different things.
-   */
-  readonly shortLabel: string;
-  /** The app's own words about what the ledger holds for it. */
-  readonly detail: string;
-  /** False when this timeline holds no entry the reference names. */
-  readonly resolved: boolean;
-  /** Verbatim: the statement that produced the cited artifact, when there is one. */
-  readonly quoted?: string;
-  /** Verbatim: where in the evidence the model says the claim is. */
-  readonly locator?: string;
-  /**
-   * The artifact whose rows this citation can be shown from (#329 T11). Set only on
-   * a RESOLVED artifact citation: a reference this timeline holds no entry for is
-   * also one whose rows there is no point asking the server for, and a snapshot is
-   * not an artifact at all.
-   */
-  readonly artifactId?: string;
-}
-
-export interface AgentReportClaimView {
-  readonly id: string;
-  /** The model's own words. Rendered as quoted content, never as the app speaking. */
-  readonly quoted: string;
-  readonly citations: readonly AgentEvidenceCitation[];
-}
-
-export interface AgentRunReport {
-  readonly claims: readonly AgentReportClaimView[];
 }
 
 /**
@@ -377,8 +168,7 @@ export interface AgentRunTimeline {
   readonly status: AgentRunStatus;
   /**
    * A stop has been asked for and the run has not reached its checkpoint yet.
-   * Read by the rail's stop control, which is why it exists at all (#329 T10b) —
-   * T10a left it out precisely because nothing read it then.
+   * `fold-turn.ts` reads the question as stopped from here on.
    */
   readonly stopRequested: boolean;
   /**
@@ -387,88 +177,25 @@ export interface AgentRunTimeline {
    * gone past. `agent` for a ledger holding neither, which is the wording such a fold
    * has always been described with.
    *
-   * It is on the run record because the rail's own `mode` state is a SELECTION: the
-   * header toggle is frozen only while a start is held, so it is live again the moment
-   * the run opens and decides the NEXT run. A surface describing THIS run — the safety
-   * strip's posture, and the workflow-and-mode line under the objective — reads it here,
-   * or one click on Plan relabels a run that is executing reads.
+   * It is on the run record because the permission menu is a SELECTION: it decides the
+   * NEXT question. What describes THIS one reads it here.
    */
   readonly mode: AgentRunMode;
   /**
-   * Why the run failed, when the server classified a cause; null otherwise.
-   *
-   * Folded alongside `status` rather than derived from the last item, so the rail
-   * can say why a run ended without walking the timeline it renders.
-   */
-  readonly failureReason: AgentRunFailureReason | null;
-  /**
-   * The provider package's own sentence for the profile refusal `failureReason` names, as `run-finished` recorded it
+   * The provider package's own sentence for the profile refusal the run failed for, as `run-finished` recorded it
    * (`packageSentence`); null on every other ending and on a ledger written before the member existed.
    *
    * The one text on the ending Studio did not write. The server records it only under the engine's grant of the
    * package's own words and through core's scrub of the run's connection, so a sentence holding a credential arrives
-   * as the scrub's withheld marker. Read only beside a reason a package's refusal is recorded under, so every surface
-   * that shows it shows the reason's heading beside it (`PACKAGE_REFUSAL_HEADINGS`), and shown quoted, never inside a
-   * sentence of Studio's.
+   * as the scrub's withheld marker. Read only beside a reason a package's refusal is recorded under, so the panel shows
+   * the reason's own words beside it (`failure-copy.ts`), and shown quoted, never inside a sentence of Studio's.
    */
   readonly packageRefusal: string | null;
   /**
-   * How the loop ended, as `run-finished` recorded it; null before the run finishes or for a
-   * ledger written before the field existed.
-   *
-   * Folded beside `failureReason` because a run the loop itself ended as `failed` (a model
-   * timeout, a deadline) carries a stop reason and NO failure reason, and a surface that read
-   * only the failure reason called that run unclassified (#1461).
+   * The sentence with the numbers of a run the model's window ended, where the ending recorded them; null on every other
+   * run (`windowEndingOf`).
    */
-  readonly stopReason: AgentRunStopReason | null;
-  readonly budget: readonly AgentBudgetGauge[];
-  /**
-   * How many of this run's CHARGED statements carry no duration on the ledger, so the
-   * database-time gauge above is missing whatever they cost (#512).
-   *
-   * A count rather than a flag, and a fact rather than an estimate: it is the number of
-   * settled steps whose entry the tracker charged and which record no `elapsedMs`. That
-   * is every refusal written before the field existed, and it is why the gauge does not
-   * simply sum a zero for them — a zero would state that a failed statement cost the
-   * database no time, and #477's rule is that an unknown measurement may not be
-   * presented as a measured one.
-   *
-   * Zero for a run whose every charged statement carries its duration, which is what a
-   * run driven by this build produces — so the rail says nothing about missing durations
-   * on such a run. The caveat is per RUN for that reason: a standing claim would keep
-   * describing a defect the run in front of the reader does not have.
-   */
-  readonly statementsWithoutDuration: number;
-  /**
-   * What the run was opened FOR, folded from its header — and therefore which row of
-   * `AGENT_WORKFLOW_BUDGETS` the server is enforcing on it. The gauges above are
-   * built from that row, and the rail states the ceilings nothing counts from the
-   * same one, so meter and server cannot disagree.
-   */
-  readonly workflowType: AgentRunWorkflowType;
-  /**
-   * WHERE that workflow came from, folded from the same header.
-   *
-   * The surface owes a user who was handed a workflow a sentence it does not owe one
-   * who picked it, plus the way out of it. That sentence is read from HERE rather than
-   * from the rail's memory of the request it sent, which is the whole reason the field
-   * is on the run record: a rail that reloads, or a second surface that joins the
-   * stream after the run opened, holds no such memory and would otherwise present an
-   * inferred run as one the user chose.
-   */
-  readonly workflowSource: AgentRunWorkflowSource;
-  /**
-   * How that reading went, folded from the same header.
-   *
-   * The surface says a different sentence for a workflow a classifier NAMED and for one
-   * it fell back to, and both of those are different again from a run whose record does
-   * not say. Folded here rather than remembered by the rail that made the request: the
-   * rail's memory dies with the page, and the sentence it leaves behind — a fallback
-   * read back as a verdict — is a claim about the run that its own record contradicts.
-   */
-  readonly workflowReading: AgentRunWorkflowReading;
-  /** The run's composed report, or null while it has composed none. */
-  readonly report: AgentRunReport | null;
+  readonly windowEnding: string | null;
   /** What the run's schema capture covered, or null for a run that captured nothing. */
   readonly capture: AgentCaptureView | null;
 }
@@ -504,62 +231,28 @@ export function parseLedgerLine(line: string): AgentLedgerEntry | null {
   return parsed as AgentLedgerEntry;
 }
 
-const TERMINAL_TONES = {
-  succeeded: "done",
-  failed: "refused",
-  cancelled: "refused",
-} as const satisfies Record<string, AgentTimelineTone>;
+const tokenFigure = (tokens: number): string => tokens.toLocaleString("en-US");
 
-/**
- * The app's own words for each reason the server may record.
- *
- * A total map rather than a lookup with a fallback: a reason added to
- * `AgentRunFailureReason` and not given a sentence here fails to compile, which is
- * the only way this stays in step with a union that lives on the server. The
- * failure's own message is absent from these sentences: it is written by a model provider
- * or a driver, and the server keeps it in the log for exactly that reason. The one
- * provider text an ending carries, a provider package's own profile refusal sentence, is
- * shown quoted beside the reason's heading instead (`PACKAGE_REFUSAL_HEADINGS`), never here.
- */
-const FAILURE_SENTENCES = {
-  "model-unavailable": "The model provider is not configured or could not be reached.",
-  // Says what to do, because for this one there is something to do and it is not
-  // opening the settings: the provider answered, and asked for less traffic.
-  "model-rate-limited": "The model provider is limiting this key's requests. Waiting a minute usually clears it.",
-  "model-unauthorized": "The model provider rejected the configured credentials.",
-  "engine-unsupported": "The agent cannot run on this database engine: it offers no read-only execution profile.",
-  // Names the credential, because that is the only thing to fix and the engine is
-  // not at fault: this refusal reaches SQL engines too (B47).
-  // Names the seed entry's field, because that is the only thing to fix: the engine and the credential are not at fault.
-  "read-roots-required":
-    "This connection declares no read roots, so agent mode cannot read it: an operator adds agentReadRoots to its seed entry. Plan mode still drafts requests for the editor.",
-  "agent-credential-unusable":
-    "This connection's agent credential cannot be used: check that it has the form its database takes (an agent user and password; an agent token or service-account key alone where the database takes one; an agent user other than the connection's own where it asks for one; none where it takes none), that the password still decrypts under the current secret key, and that no connection string is set beside it.",
-  // Names the principal, because the engine is supported and the credential was
-  // applied: the profile refused the principal it opened as. Folded into the engine
-  // sentence, an operator connected as `sa` was told to change engines. The principal
-  // is a database user or a token depending on the engine, so the sentence names both
-  // and the repair is a narrower credential: the connection's own, or the agent credential
-  // its seed sets, which the run signs in as whenever there is one.
-  "agent-principal-refused":
-    "The credential this run would execute as, a database user or a token, holds privileges the read-only boundary cannot contain, so the profile refused it. Connect with a credential that holds only read privileges.",
-  // The opposite repair to the sentence above: one more privilege, never a narrower credential.
-  "agent-principal-underprivileged":
-    "The credential this run would execute as, a database user or a token, lacks a privilege the read-only path needs, so the profile refused it. Grant it that privilege, or connect with a credential that holds it.",
-  // Neither user repair helps on a server that holds no user read-only, so this names the
-  // server setting, in words true of every engine that can refuse a run for it.
-  "server-authorization-off":
-    "This database server does not enforce authorization, so no user's read-only boundary holds there and agent mode cannot run. Turn on the server's authorization and connect as a read-only user.",
-  // One code for several targets on several engines, so it names each kind of target
-  // and claims nothing about the engine itself, which does run agent mode.
-  "profile-target-unsupported":
-    "Agent mode runs on this engine, but not against this server or target: a compatible server whose read-only enforcement is not measured, or an in-memory database. Plan mode and the operations workflow still work.",
-  "connection-unresolvable": "This run's database connection no longer resolves on the server.",
-  "connection-changed":
-    "This run's database connection was changed while the run was open: its address, its login or its connection string is not the one the run started on, so the run stopped before reading it. Start a new run to read the connection as it is now.",
-  "provider-unknown": "No provider for this run's connection type is installed in this LibreDB Studio.",
-  internal: "The server could not carry this run. The reason is in the server log.",
-} as const satisfies Record<AgentRunFailureReason, string>;
+const OVERFLOW_FACT = "This question and its data did not fit the model's context window";
+const LARGER_WINDOW = "or serve the model with a larger window.";
+const OVERFLOW_REPAIR = `Ask for fewer rows or columns, ${LARGER_WINDOW}`;
+
+/** What each part of a request is called where it was the largest of one that did not fit (`context/assemble.ts`). */
+const LARGEST_PART = {
+  question: "The question itself is",
+  instructions: "The agent's instructions and tools are",
+  schema: "What the agent is told of the schema is",
+  conversation: "The earlier questions are",
+  notes: "The notes about the database are",
+  attachments: "The text attached to the question is",
+  steps: "What this question has read is",
+} as const satisfies Record<RequestPart, string>;
+
+/** What a person can do about a part that is theirs. */
+const OVERFLOW_REPAIR_OF: Readonly<Partial<Record<RequestPart, string>>> = {
+  question: `Ask a shorter question, ${LARGER_WINDOW}`,
+  attachments: `Remove the attached text or attach less of it, ${LARGER_WINDOW}`,
+};
 
 /** The reasons a provider package's own profile refusal is recorded under, one per deny code the SDK lets it raise. */
 type PackageRefusalReason =
@@ -569,52 +262,58 @@ type PackageRefusalReason =
   | "agent-principal-underprivileged"
   | "server-authorization-off";
 
-/**
- * The heading each of those reasons is shown with where the ending records the package's own sentence.
- *
- * It states what the reason code states and nothing else: no repair and no example, because the package's sentence
- * beside it names the repair for its engine, and a repair of Studio's next to it could only contradict it (measured
- * 2026-12-09: the full sentence named a compatible server or an in-memory database to an operator whose package said
- * the server needed another edition). Total over the reasons, so a reason added there fails to compile until it has one.
- */
-const PACKAGE_REFUSAL_HEADINGS = {
-  "engine-unsupported":
-    "This connection's provider package grants no read-only execution profile here, so agent mode cannot run on it.",
-  "profile-target-unsupported":
-    "Agent mode runs on this engine, but its provider package does not grant the read-only profile against this server or target.",
-  "agent-principal-refused":
-    "The credential this run would execute as, a database user or a token, holds privileges the read-only boundary cannot contain, so the profile refused it.",
-  "agent-principal-underprivileged":
-    "The credential this run would execute as, a database user or a token, lacks a privilege the read-only path needs, so the profile refused it.",
-  "server-authorization-off":
-    "This database server does not enforce what a read-only boundary needs, so no user is held read-only there and agent mode cannot run.",
-} as const satisfies Record<PackageRefusalReason, string>;
-
-/** Studio's label over the package's quoted sentence, so the reader sees where Studio stopped speaking. */
-export const PACKAGE_REFUSAL_LABEL = "The provider package's reason, in its own words:";
-
-const isPackageRefusalReason = (reason: string): reason is PackageRefusalReason =>
-  Object.hasOwn(PACKAGE_REFUSAL_HEADINGS, reason);
+const PACKAGE_REFUSAL_REASONS: ReadonlySet<string> = new Set<PackageRefusalReason>([
+  "engine-unsupported",
+  "profile-target-unsupported",
+  "agent-principal-refused",
+  "agent-principal-underprivileged",
+  "server-authorization-off",
+]);
 
 /**
  * The package's sentence a `run-finished` event carries, or null.
  *
  * A wire value, so narrowed as the fold narrows the rest: a non-empty string, and only beside a reason a package's
- * refusal is recorded under, so a surface that quotes it always has the reason's heading to show beside it.
+ * refusal is recorded under, so the panel always has the reason's own words (`failure-copy.ts`) to show beside it.
  */
 function packageSentenceOf(event: Extract<AgentRunEvent, { kind: "run-finished" }>): string | null {
   const sentence: unknown = event.packageSentence;
   if (typeof sentence !== "string" || sentence === "") return null;
-  return event.reason !== undefined && isPackageRefusalReason(event.reason) ? sentence : null;
+  return event.reason !== undefined && PACKAGE_REFUSAL_REASONS.has(event.reason) ? sentence : null;
 }
 
+const isTokenCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
+
 /**
- * The sentence a failure reason is described with: the reason's heading where the provider package's own sentence is
- * shown beside it, the full sentence otherwise. The one reader of both maps, so the card, the status line, the strip
- * and the timeline entry cannot drift.
+ * The sentence of an ending the model's window caused, with its numbers, or null where the ending does not hold them.
+ *
+ * A pair of numbers or none: "40,012 of" an unknown window says nothing to a reader. Wire values, narrowed like the
+ * package's sentence above. `driverWindow` is the window the drive recorded before it, read for one fact: whether
+ * `LLM_CONTEXT_WINDOW` is what made it small.
  */
-function failureSentence(reason: AgentRunFailureReason, packageSpoke: boolean): string {
-  return packageSpoke && isPackageRefusalReason(reason) ? PACKAGE_REFUSAL_HEADINGS[reason] : FAILURE_SENTENCES[reason];
+function windowEndingOf(
+  event: Extract<AgentRunEvent, { kind: "run-finished" }>,
+  driverWindow: ModelWindow | undefined,
+): string | null {
+  const limit: unknown = event.modelWindow?.limitTokens;
+  if (event.reason === "context-window-too-small") {
+    const basis = driverWindow?.basis === "setting" ? "setting" : "served";
+    return isTokenCount(limit) ? windowRangeSentence({ total: limit, basis }) : null;
+  }
+  if (event.reason !== "context-overflow") return null;
+
+  const requested: unknown = event.modelWindow?.requestedTokens;
+  if (!isTokenCount(requested)) return null;
+  const part: unknown = event.modelWindow?.largest?.part;
+  const tokens: unknown = event.modelWindow?.largest?.tokens;
+  if (typeof part === "string" && Object.hasOwn(LARGEST_PART, part) && isTokenCount(tokens)) {
+    const repair = OVERFLOW_REPAIR_OF[part as RequestPart] ?? OVERFLOW_REPAIR;
+    // The window is named only where the server or the setting stated it.
+    const window = isTokenCount(limit) ? ` of ${tokenFigure(limit)} tokens` : "";
+    return `${OVERFLOW_FACT}${window}, which also holds the reply. ${LARGEST_PART[part as RequestPart]} ${tokenFigure(tokens)} tokens. ${repair}`;
+  }
+  if (!isTokenCount(limit)) return null;
+  return `${OVERFLOW_FACT} (${tokenFigure(requested)} of ${tokenFigure(limit)} tokens). ${OVERFLOW_REPAIR}`;
 }
 
 /**
@@ -648,7 +347,6 @@ function describeRecommendation(
   const declared = readDeclaredCardEvent(card, event);
   if (declared !== null && declared.kind === "declared" && card !== undefined) {
     return {
-      tone: "progress",
       headline: fillAgentText(card.headline, {}),
       detail: `${event.rationale} ${fillAgentText(card.caveat, {})}`,
       quoted: fillAgentText(card.quoted, declared.fills),
@@ -656,7 +354,6 @@ function describeRecommendation(
   }
   if (declared !== null || !isStudioRecommendation(event)) {
     return {
-      tone: "progress",
       headline: "Change recommended",
       detail: `A change was recommended under the card ${event.change}, which its provider package no longer declares. The run made no change.`,
     };
@@ -665,7 +362,6 @@ function describeRecommendation(
     case "index":
     case "rewrite":
       return {
-        tone: "progress",
         headline: event.change === "index" ? "Index recommended" : "Rewrite recommended",
         detail: `${event.rationale} ${NOT_APPLIED_CAVEAT}`,
         quoted: event.statement,
@@ -684,17 +380,17 @@ function describeRecommendation(
  * what stops a sentence outliving its truth.
  *
  * The `auto-executed` wording is the distinction §2.3 says must be stated rather
- * than glossed. The run handed the statement over; the editor ran it on the user's
- * own connection, against a route this runtime does not own, so there is no ledger
- * entry for what happened next and this entry does not pretend to one. What the
- * editor did is visible in the editor.
+ * than glossed. The run handed the statement over; whether the editor took it, and
+ * what it did with it on the user's own connection, is the editor's (#3881). The
+ * ledger has no entry for that, so both hand-over sentences say only what the run
+ * did, which stays true when the editor declined and after a reload.
  */
 const HANDOVER_SENTENCES: Readonly<Record<Extract<AgentRunEvent, { kind: "answer-composed" }>["handover"], string>> =
   Object.freeze({
-    none: "Nothing was sent to the editor; applying the statement is the user's own action.",
-    applied: "The statement is in your editor and was not run there.",
+    none: "Nothing was sent to the editor; opening the statement is the user's own action.",
+    applied: "This run handed the statement to your editor, not to be run there.",
     "auto-executed":
-      "This run handed the statement to your editor to run: it ran on your connection, under the editor's own limits, and what it did with it is visible there rather than here.",
+      "This run handed the statement to your editor to run on your connection, under the editor's own limits. What the editor did with it is visible there rather than here.",
   });
 
 /**
@@ -809,6 +505,10 @@ function identifierSentence(identifiers: PlanStatementEvent["identifiers"], noun
     return "No schema inventory was read for this run, so the names it used were not checked at all.";
   }
   const unknown = identifiers.unknownTables.length;
+  if (identifiers.outside !== undefined) {
+    const others = unknown === 0 ? "" : ` ${unknown} more are not in the inventory this run read.`;
+    return `${identifiers.outside.length} name(s) it uses are in a part of the database that the question did not cover.${others}`;
+  }
   return unknown === 0
     ? `Every ${noun.singular} it names is in the inventory this run read, which records what exists, not what your role is permitted to read.`
     : `${unknown} name(s) it uses are not in the inventory this run read, so it may not run as written.`;
@@ -857,21 +557,10 @@ function requestCheckedDraft(
   noun: AgentInventoryNoun,
 ): Omit<AgentTimelineItem, "id" | "atMs"> {
   return {
-    tone: "progress",
     headline:
       check.verdict === "refused" ? "Statement drafted, refused by the engine's request check" : "Statement drafted",
     detail: `${requestCheckSentence(check)} ${requestCheckedIdentifierSentence(event.identifiers, noun)}`,
     ...(check.verdict === "refused" ? { quoted: check.sentence } : {}),
-    planStatement: {
-      sql: event.sql,
-      readOnly: event.readOnly,
-      guardApplicable: event.guardApplicable ?? true,
-      ...(event.guardViolation === undefined ? {} : { guardViolation: event.guardViolation }),
-      identifiers: event.identifiers,
-      ...(event.language === undefined ? {} : { language: event.language }),
-      noun,
-      requestCheck: check,
-    },
   };
 }
 
@@ -923,9 +612,6 @@ const WORKFLOW_WORDS: Readonly<Record<AgentRunWorkflowType, string>> = {
   "data-analysis": "a data analysis",
 };
 
-/** The step-limit sentence, shared by the timeline entry and the off-timeline wording below. */
-const TURN_LIMIT_SENTENCE = "The run reached its step limit before it finished.";
-
 /**
  * How the loop ended, said plainly. Total over the union, so a stop reason added to
  * the durable contract cannot reach a user as an unlabelled ending.
@@ -939,7 +625,7 @@ const TURN_LIMIT_SENTENCE = "The run reached its step limit before it finished."
  * planning is toolless by contract, `compose_report` does not exist there, and
  * stopping once the plan is written is exactly how a good planning run ends. A live
  * planning run on 2026-08-12 was recorded `answered` by its own verifier and the
- * rail rendered "Run answered" above "The model stopped without composing a cited
+ * panel rendered "Run answered" above "The model stopped without composing a cited
  * report." — a headline and a sentence about the same run that contradicted each
  * other. The earlier docblock here asserted the assumption that broke ("the rest are
  * all cases where the run stopped WITHOUT answering"); it held for one mode and was
@@ -950,26 +636,21 @@ const TURN_LIMIT_SENTENCE = "The run reached its step limit before it finished."
  */
 const AGENT_STOP_SENTENCES = {
   "report-composed": null,
+  // The answer itself is what is shown.
+  "answered-in-text": null,
   "model-stopped": "The model stopped without composing a cited report.",
   cancelled: "Stopped because it was cancelled.",
+  "agent-switched-off": "Stopped because an administrator switched the agent off.",
+  "own-connections-switched-off":
+    "Stopped because an administrator no longer lets the agent use connections that people added themselves.",
   "deadline-exceeded": "The run reached its time limit before it finished.",
   "model-timeout": "The model did not answer in time. Starting the run again is reasonable.",
-  "turn-limit": `${TURN_LIMIT_SENTENCE} What it had gathered is above.`,
+  "turn-limit": "The run reached its step limit before it finished. What it had gathered is above.",
   // Names the limit that did it, because the reader's next question is why an answer stopped
   // mid-sentence, and says it is the answer's LENGTH rather than the run's clock: a run read as
   // out of time would be restarted for the wrong reason.
   "model-output-limit": "The model's answer was cut at the model server's length limit for one reply.",
 } as const satisfies Record<AgentRunStopReason, string | null>;
-
-/**
- * The endings whose timeline sentence points at the entries above it, said without
- * that clause for a surface that sits ABOVE the timeline: the answer card and the
- * rail's status line. Read by `describeRunFailure` before `STOP_SENTENCES`, so the
- * base wording lives once and only the position changes.
- */
-const OFF_TIMELINE_STOP_SENTENCES: Readonly<Partial<Record<AgentRunStopReason, string>>> = {
-  "turn-limit": TURN_LIMIT_SENTENCE,
-};
 
 const STOP_SENTENCES: Readonly<Record<AgentRunMode, Record<AgentRunStopReason, string | null>>> = {
   agent: AGENT_STOP_SENTENCES,
@@ -980,32 +661,30 @@ const STOP_SENTENCES: Readonly<Record<AgentRunMode, Record<AgentRunStopReason, s
 };
 
 /**
- * The one sentence an ending gets, from at most one of its two accounts.
+ * The one sentence an ending of the loop gets: what the verdict found missing, else how the loop stopped.
  *
- * `reason` wins: it means the drive died before or outside the loop, which is a more
- * specific thing to have happened than any way the loop can exit. Neither present is
- * the normal case for a ledger written before these fields existed, and it yields no
- * detail rather than an invented one.
- *
- * The verdict's shortfall still wins over the stop reason in BOTH modes, so a
- * planning run that produced no plan is told that rather than told it stopped.
+ * The verdict's shortfall wins over the stop reason in BOTH modes, so a planning run that produced no plan is told that
+ * rather than told it stopped. Only a run that a switch of an administrator ended is told of the switch. Neither present
+ * is the normal case for a ledger written before these fields existed, and it yields no detail rather than an invented
+ * one.
  */
 function endingSentence(
-  reason: AgentRunFailureReason | undefined,
-  packageSpoke: boolean,
   stopReason: AgentRunStopReason | undefined,
   verdict: AgentGoalVerdictRecord | undefined,
   mode: AgentRunMode,
   withdrawn: string | undefined,
   words: ClientAgentReadingWords | undefined,
 ): { detail?: string } {
-  if (reason !== undefined) return { detail: failureSentence(reason, packageSpoke) };
   // No rule judged the run, because its provider package no longer states the one its header names: said in the
   // verdict's place, since a reader would otherwise find no verdict and no reason for its absence.
   if (withdrawn !== undefined) {
     return {
       detail: `This run is judged by the goal rule "${withdrawn}", which its provider package no longer states, so it has no goal verdict.`,
     };
+  }
+  // A switch ended the run, and the verdict on what is missing would say nothing about that.
+  if (stopReason === "agent-switched-off" || stopReason === "own-connections-switched-off") {
+    return { detail: AGENT_STOP_SENTENCES[stopReason] };
   }
   // What the run was missing, when a verifier said. More specific than the stop
   // reason: "the model stopped" says how the loop ended, and this says what the run
@@ -1017,7 +696,7 @@ function endingSentence(
   // entry kind and deliberately nothing else, so a mode and a stop reason alike are
   // whatever a possibly-newer server wrote — the unions describe what this bundle
   // knows, not what the line holds. An unrecognised value in either position yields
-  // no sentence, which is a run read without a line under it rather than a rail torn
+  // no sentence, which is a run read without a line under it rather than a panel torn
   // down mid-read.
   const sentence = STOP_SENTENCES[mode]?.[stopReason];
   return sentence === null || sentence === undefined ? {} : { detail: sentence };
@@ -1026,23 +705,18 @@ function endingSentence(
 /**
  * What a run that was asked to stop and ended anyway owes the reader (#356).
  *
- * Twice on 2026-08-12 a Stop was pressed, the request was recorded, and 2.4 seconds
- * later the run composed its report and ended `succeeded / answered`. That is
- * correct by contract — cancellation is enforced at the run's own checkpoint, and
- * the checkpoint is in the step that reaches a database, so a report already being
- * composed is not abandoned — but the rail said "Run answered" and the ending said
- * nothing about the stop. The user pressed a button that promises the run stops,
- * and read a screen that never mentioned it again.
- *
- * So the ending accounts for it. Not by calling an answered run cancelled: it
- * answered, and the verdict is about the run's output rather than about who asked
- * for what. What was missing is the fact, and the fact is on the ledger.
+ * A run that is asked to stop ends as stopped now, whatever arrives after it (#3890). Until then a report that was
+ * being composed ended the run as answered, and such runs stay on their ledgers: the ending says that a stop had been
+ * asked for, and does not call an answered run cancelled.
  */
 const STOP_ARRIVED_LATE =
   "A stop was requested before this ending: the run took no further database step, and finished what it already had in hand.";
 
 /**
  * The ending's sentence, plus the stop that did not change it.
+ *
+ * None where the server recorded a `reason`: the drive died before or outside the loop, which is a more specific thing
+ * to have happened than any way the loop can exit, and the panel words it from the reason (`failure-copy.ts`).
  *
  * `stopUnhonoured` is false for a run that ended `cancelled`, where the stop IS the
  * ending and `STOP_SENTENCES` already says so — repeating it there would tell a
@@ -1056,15 +730,11 @@ function describeEnding(
   stopUnhonoured: boolean,
   withdrawn: string | undefined,
   words: ClientAgentReadingWords | undefined,
-  packageSentence: string | null,
-): { detail?: string; quoted?: string } {
-  const ending = endingSentence(reason, packageSentence !== null, stopReason, verdict, mode, withdrawn, words);
-  let detail = ending.detail;
-  if (stopUnhonoured) detail = detail === undefined ? STOP_ARRIVED_LATE : `${detail} ${STOP_ARRIVED_LATE}`;
-  // The package's sentence is quoted under Studio's label, the label last, so the reader sees where Studio stopped
-  // speaking. `packageSentenceOf` reads one only beside a reason, so `detail` holds that reason's heading here.
-  if (packageSentence !== null) return { detail: `${detail} ${PACKAGE_REFUSAL_LABEL}`, quoted: packageSentence };
-  return detail === undefined ? {} : { detail };
+): { detail?: string } {
+  if (reason !== undefined) return {};
+  const ending = endingSentence(stopReason, verdict, mode, withdrawn, words);
+  if (!stopUnhonoured) return ending;
+  return { detail: ending.detail === undefined ? STOP_ARRIVED_LATE : `${ending.detail} ${STOP_ARRIVED_LATE}` };
 }
 
 /** The verdict as the ledger carries it. Optional everywhere, like the fields beside it. */
@@ -1111,8 +781,7 @@ const CORE_SHORTFALL_SENTENCES: Readonly<Record<CoreShortfall, string>> = {
   // naming what is in it. `no-table-profile` below keeps its word on purpose.
   "no-reading":
     "The report rests only on the schema inventory this run read, and on no reading of what the engine is doing, so nothing it says was measured on this server.",
-  "no-answer":
-    "The run reported what it found but never produced an answer to show, so there is nothing to put in front of you.",
+  "no-answer": "The run never produced an answer to show, so there is nothing to put in front of you.",
   "answer-uncited":
     "The run presented one result as the answer and its report rests on other evidence entirely, so the claims and the picture are not about the same thing.",
   cancelled: "The run was stopped before it could finish.",
@@ -1156,7 +825,7 @@ function declaredEventWords(
 }
 
 /**
- * What a refused reading is called in the rail. The reason code is shown as the
+ * What a refused reading is called in the panel. The reason code is shown as the
  * detail, so the headline says which one happened in the reader's own terms rather
  * than repeating the constant.
  *
@@ -1174,62 +843,10 @@ const READING_REFUSAL_HEADLINES: Readonly<Record<AgentReadingDenyCode, string>> 
   "READING_REFUSAL_HEADLINES",
 );
 
-/**
- * The sentence for a reason, for a surface that shows it outside the timeline: the reason's
- * heading where the run's ending recorded the provider package's own sentence beside it.
- *
- * Read through `describeRunFailure` below, so the rail's status line, the answer card and
- * the timeline entry cannot drift into two wordings of the same failure.
- */
-function describeFailureReason(reason: AgentRunFailureReason, packageRefusal: string | null): string {
-  return failureSentence(reason, packageRefusal !== null);
-}
-
-/**
- * The failures that are a refusal of the CONNECTION as it is configured, before the run read anything: its user, its
- * credential, or the server behind it. Any run on that connection meets the same refusal until it is changed.
- */
-const CONNECTION_REFUSALS: ReadonlySet<AgentRunFailureReason> = new Set<AgentRunFailureReason>([
-  "agent-credential-unusable",
-  "read-roots-required",
-  "agent-principal-refused",
-  "agent-principal-underprivileged",
-  "server-authorization-off",
-  "profile-target-unsupported",
-]);
-
-/** The sentence a run that failed for its connection was refused with, or null for every other run. */
-export function connectionRefusalSentence(timeline: AgentRunTimeline): string | null {
-  const reason = timeline.failureReason;
-  return reason !== null && CONNECTION_REFUSALS.has(reason)
-    ? describeFailureReason(reason, timeline.packageRefusal)
-    : null;
-}
-
-/**
- * The sentence a FAILED run is described with outside the timeline, or null when its record
- * names no cause at all (#1461).
- *
- * The failure reason wins, as it does in `endingSentence`. Without one, a run the loop ended as
- * `failed` still says how: `model-timeout` and `deadline-exceeded` are on the record, and the
- * sentence is the one the timeline entry shows for the run's mode, from the same map, so the
- * card, the rail and the timeline cannot disagree. `turn-limit` reads its off-timeline
- * wording, because "is above" is true of the timeline entry and false of the card and the
- * rail, which sit above the timeline. A run that did not fail never gets a stop
- * sentence here, because the surfaces that read this are failure lines.
- */
-export function describeRunFailure(timeline: AgentRunTimeline): string | null {
-  if (timeline.failureReason !== null) return describeFailureReason(timeline.failureReason, timeline.packageRefusal);
-  if (timeline.status !== "failed" || timeline.stopReason === null) return null;
-  return (
-    OFF_TIMELINE_STOP_SENTENCES[timeline.stopReason] ?? STOP_SENTENCES[timeline.mode]?.[timeline.stopReason] ?? null
-  );
-}
-
 function describeRefusal(
   refusal: AgentToolRefusal,
   words: ClientAgentReadingWords | undefined,
-): Omit<AgentTimelineItem, "id" | "atMs" | "tone"> {
+): Omit<AgentTimelineItem, "id" | "atMs"> {
   // Narrowed by class, which is what makes the engine's text unreachable on the two
   // variants that have none: `refusal.message` does not compile before this switch.
   switch (refusal.class) {
@@ -1277,23 +894,34 @@ function capturedCount(event: Extract<AgentRunEvent, { kind: "context-captured" 
   return `${event.tableCount} ${event.tableCount === 1 ? noun.singular : noun.plural}`;
 }
 
+/** What the count of an inventory is of, where the question covers a part of the database. */
+const coveredPart = ({ onlyIn }: Pick<AgentInventory, "onlyIn">): string =>
+  onlyIn === undefined ? "" : " of the part of the database that the question covers";
+
 /**
  * A capture's or a reuse's entry where its inventory was read in part (#3377): its headline says so, its detail says
  * which parts the run was not given, the named ones then how many more, and each distinct reason is quoted on a line of
- * its own as the inventory carries it. `undefined` where every part was read, so that entry folds as it always did.
+ * its own as the inventory carries it. One that left something out says so. `undefined` where the whole was read, so
+ * that entry folds as it always did.
  */
 function partialInventory(
   gaps: AgentInventoryGaps | undefined,
+  { leftOut, onlyIn }: Pick<AgentInventory, "leftOut" | "onlyIn">,
   headline: string,
   detail: string,
 ): Omit<AgentTimelineItem, "id" | "atMs"> | undefined {
-  if (gaps === undefined || (gaps.named.length === 0 && gaps.notNamed === 0)) return undefined;
+  const said =
+    leftOut === undefined
+      ? detail
+      : `${detail}. It does not hold ${!leavesNamesOut(leftOut) ? "every column" : onlyIn === undefined ? "the whole database" : "all of that part"}`;
+  if (gaps === undefined || (gaps.named.length === 0 && gaps.notNamed === 0)) {
+    return leftOut === undefined ? undefined : { headline: `${headline} in part`, detail: `${said}.` };
+  }
   const parts = [...gaps.named.map((gap) => gap.part), ...(gaps.notNamed > 0 ? [`${gaps.notNamed} more`] : [])];
   const which = parts.length === 1 ? `it: ${parts[0]}` : `them: ${parts.slice(0, -1).join("; ")}; and ${parts.at(-1)}`;
   return {
-    tone: "progress",
     headline: `${headline} in part`,
-    detail: `${detail}. Not given to this run, because the server could not read ${which}.`,
+    detail: `${said}. Not given to this run, because the server could not read ${which}.`,
     ...(gaps.named.length === 0 ? {} : { quoted: [...new Set(gaps.named.map((gap) => gap.reason))].join("\n") }),
   };
 }
@@ -1333,7 +961,7 @@ function describeEvent(
 ): Omit<AgentTimelineItem, "id" | "atMs"> {
   switch (event.kind) {
     case "run-started":
-      return { tone: "neutral", chrome: true, headline: `Run started in ${event.mode} mode` };
+      return { headline: `Run started in ${event.mode} mode` };
     case "driver-resolved":
       /*
         The model, and ONLY the model.
@@ -1351,32 +979,29 @@ function describeEvent(
         A resume writes a second one of these, so a run whose model changed mid-flight shows both
         lines rather than one. That is the fact, not a duplicate.
       */
-      return { tone: "neutral", chrome: true, headline: `Driven by ${event.modelId}` };
+      return { headline: `Driven by ${event.modelId}` };
     case "context-captured": {
-      // Counted in the engine's own word (#414). The rail said "17 tables" over a
+      // Counted in the engine's own word (#414). The panel said "17 tables" over a
       // key-value keyspace while the sidebar beside it said Key Patterns and the model
       // had been told key patterns: the same defect the prompt half of #414 fixed,
       // in the half a user actually reads.
-      const detail = `${capturedCount(event, noun)}, fingerprint ${event.fingerprint.slice(0, 8)}`;
+      const detail = `${capturedCount(event, noun)}${coveredPart(event.snapshot ?? {})}, fingerprint ${event.fingerprint.slice(0, 8)}`;
       const gaps = event.snapshot === undefined ? undefined : inventoryGaps(event.snapshot);
       return (
-        partialInventory(gaps, "Schema captured", detail) ?? {
-          tone: "progress",
-          chrome: true,
+        partialInventory(gaps, event.snapshot ?? {}, "Schema captured", detail) ?? {
           headline: "Schema captured",
           detail,
         }
       );
     }
     case "context-reused": {
-      const detail = `${event.tableCount} ${event.tableCount === 1 ? noun.singular : noun.plural}, fingerprint ${event.fingerprint.slice(0, 8)}, read by an earlier run and ${ageText(event.ageMs)}`;
-      const partial = partialInventory(event.unread, "Schema reused", detail);
+      const detail = `${event.tableCount} ${event.tableCount === 1 ? noun.singular : noun.plural}${coveredPart(event)}, fingerprint ${event.fingerprint.slice(0, 8)}, read by an earlier run and ${ageText(event.ageMs)}`;
+      const partial = partialInventory(event.unread, event, "Schema reused", detail);
       if (partial !== undefined) return partial;
       return {
         /*
-          The inventory this run did NOT read (B56). `progress` for the same reason a
-          capture is: the run is grounded and got there, and the entry exists so a reader
-          can see WHERE the ground came from.
+          The inventory this run did NOT read (B56): the entry exists so a reader can see
+          WHERE the ground came from.
 
           The age is the whole point of the line. `heldSnapshotForConnection` has no
           expiry, so on a long-lived server a plan run can be grounded on a reading taken
@@ -1384,16 +1009,13 @@ function describeEvent(
           entry the ledger held nothing at all about such a run's grounding, which reads as
           a run that needed none.
         */
-        tone: "progress",
         headline: "Schema reused",
         detail,
       };
     }
     case "context-unavailable":
       /*
-        The capture that did not happen (B54). `progress` would claim the run got
-        somewhere and a failure tone would claim the run is broken; it is neither — an
-        ungrounded run continues, and on several engines that is its ordinary state.
+        The capture that did not happen (B54). It is no failure: an ungrounded run continues, and on several engines that is its ordinary state.
 
         The row budget is named where there is one, because "refused" and "refused at
         536 rows against a bound of 200" ask the reader for different things. The
@@ -1402,8 +1024,6 @@ function describeEvent(
         rather than in a one-line timeline entry.
       */
       return {
-        tone: "neutral",
-        chrome: true,
         headline: "Schema not captured",
         detail:
           event.rowBudget === undefined
@@ -1412,7 +1032,6 @@ function describeEvent(
       };
     case "statement-drafted":
       return {
-        tone: "neutral",
         headline: "Statement drafted",
         detail: event.rationale,
         quoted: event.sql,
@@ -1420,30 +1039,25 @@ function describeEvent(
       };
     case "tool-invoked":
       return {
-        tone: "neutral",
         headline: "Tool invoked",
         detail: event.operationId === undefined ? event.tool : `${event.tool} via ${event.operationId}`,
       };
     case "tool-completed": {
       const stored = `${event.artifact.summary.rowCount} ${event.artifact.summary.rowCount === 1 ? "row" : "rows"}, ${event.artifact.summary.columnNames.length} ${event.artifact.summary.columnNames.length === 1 ? "column" : "columns"}, ${event.artifact.summary.elapsedMs} ms (${event.artifact.correlationId})`;
       return {
-        tone: "progress",
         headline: "Result stored",
         detail: event.artifact.operationId === OPERATIONS_OPERATION_ID ? `${stored} ${POINT_IN_TIME_CAVEAT}` : stored,
-        artifactId: event.artifact.correlationId,
       };
     }
     case "tool-refused":
-      return { tone: "refused", ...describeRefusal(event.refusal, words) };
+      return describeRefusal(event.refusal, words);
     case "report-composed":
       return {
-        tone: "progress",
         headline: "Report composed",
         detail: `${event.claims.length} ${event.claims.length === 1 ? "claim" : "claims"}, each citing evidence`,
       };
     case "plan-comparison":
       return {
-        tone: "progress",
         headline: "Plans compared",
         // The server's own reading of two plans the run asked for, plus the sentence
         // a reader is owed about what those plans are: nothing here was executed, and
@@ -1465,33 +1079,26 @@ function describeEvent(
       if (event.artifact !== undefined && words !== undefined && Object.hasOwn(words.evidence, event.event)) {
         const stated = words.evidence[event.event] as ClientAgentEventWords;
         return {
-          tone: "progress",
           ...declaredEventWords(stated, event.values, event.artifact.summary.rowCount),
-          artifactId: event.artifact.correlationId,
         };
       }
       if (event.artifact === undefined && words !== undefined && Object.hasOwn(words.refusalEvents, event.event)) {
         return {
-          tone: "neutral",
           ...declaredEventWords(words.refusalEvents[event.event] as ClientAgentEventWords, event.values),
         };
       }
       return event.artifact === undefined
         ? {
-            tone: "neutral",
             headline: "The provider package recorded a fact about the engine",
             detail: event.event,
           }
         : {
-            tone: "progress",
             headline: "Recorded a reading its provider package declares",
             detail: `${event.event}: ${event.artifact.summary.rowCount} row(s).`,
-            artifactId: event.artifact.correlationId,
           };
     }
     case "table-profiled":
       return {
-        tone: "progress",
         headline: `Profiled ${event.profile.table}`,
         // Counts and the app's own words for what they mean. No value from the
         // column is here, because none was read — see `table-profile.ts`.
@@ -1504,7 +1111,6 @@ function describeEvent(
       };
     case "answer-composed":
       return {
-        tone: "progress",
         // The app's own words for the app's own decision. The chart TYPE is one of
         // this repository's own vocabulary, so it may be spoken here; the columns
         // are the engine's text and may not, which is why none of them appear.
@@ -1514,22 +1120,11 @@ function describeEvent(
         // that says nothing is indistinguishable from the feature being broken.
         detail: `Shown as a ${event.presentation.kind === "chart" ? `${event.presentation.spec.type} chart` : "table"}, from ${event.artifact.summary.rowCount} row(s). ${HANDOVER_SENTENCES[event.handover]}${event.handoverWarning === undefined ? "" : ` ${event.handoverWarning}`}`,
         // The model's own prose about what the chart shows, quoted as model prose. A
-        // table answer has no caption, so there is nothing to quote — and it carries
-        // no spec either, so showing it opens the surface a table belongs in.
-        ...(event.presentation.kind === "chart"
-          ? { quoted: event.presentation.spec.caption, chartSpec: event.presentation.spec }
-          : {}),
+        // table answer has no caption, so there is nothing to quote.
+        ...(event.presentation.kind === "chart" ? { quoted: event.presentation.spec.caption } : {}),
         // The statement the answer rests on, offered to the editor. A user action is
         // still what applies it, and the run itself sent it nowhere.
         applySql: event.sql,
-        artifactId: event.artifact.correlationId,
-        // This entry IS the answer, said rather than inferred: the rail shows an
-        // answer as it arrives and shows no other stored result on its own.
-        isAnswer: true,
-        // What the run itself did with the statement, for the host to carry out. The
-        // gate's outcome is the ledger's, so the rail acts on what was RECORDED
-        // rather than deciding again in the browser what may be run.
-        ...(event.handover === "none" ? {} : { handover: { kind: event.handover, sql: event.sql } }),
       };
     case "call-held":
       return {
@@ -1540,52 +1135,42 @@ function describeEvent(
           something, and tried again — and on the runs where the model declines the offer,
           this entry is the only place the offer exists at all.
         */
-        // `refused` is the existing tone for "the server did not run this", which is
-        // exactly what happened here; a new tone would be a second colour for one fact.
-        tone: "refused",
         headline: `Held back ${event.tool}`,
         detail: event.reason,
       };
     case "call-declined":
       return {
         /*
-          The tool said no. Same tone as a held call, because the user-visible fact is the
-          same — this server did not run it — and a second colour for one fact would make the
-          rail harder to read rather than more precise.
+          The tool said no, so this server did not run it.
 
           The reason CODE is shown rather than a translation of it. A reader looking at a run
           that produced no answer needs the word the server used, because that word is what a
           search of this repository finds; a friendlier paraphrase would be a third name for
           something that already has two.
         */
-        tone: "refused",
         headline: `Declined ${event.tool}`,
         detail: event.reasonCode,
       };
     case "guidance-issued":
       return {
         /*
-          Something this server said, on a turn where it refused nothing. Neutral, because
-          nothing was turned back — a held call gets the `refused` tone and says so — and named
+          Something this server said, on a turn where it refused nothing. Named
           rather than quoted: the wording is one baseline in `lib/agent/models/notices.ts`, and a
-          rail that printed the whole sentence would be repeating a paragraph the user did not ask
+          panel that printed the whole sentence would be repeating a paragraph the user did not ask
           to read.
         */
-        tone: "neutral",
         headline: GUIDANCE_HEADLINE[event.notice],
       };
     case "model-stopped-saying":
       return {
         /*
-          What the model said as it stopped without filing anything. Neutral rather than
-          refused: nothing was turned back and nothing failed — the run simply ended, and the
-          entry exists so a reader can see WHY rather than staring at a run that trails off.
+          What the model said as it stopped without filing anything. Nothing was turned back and nothing failed: the run
+          simply ended, and the entry exists so a reader can see why.
 
           Carried as `prose`, because these are the model's own words: `detail` is the field
           for this application's sentences, and putting a model's paragraph there once rendered
           an entire markdown answer as one run of literal characters.
         */
-        tone: "neutral",
         headline: "Stopped after saying",
         prose: event.text,
       };
@@ -1593,7 +1178,6 @@ function describeEvent(
       return {
         // Content the run produced, so it reads like the report entry rather than
         // like an ending — but under its own name, because it cites nothing.
-        tone: "progress",
         headline: "Closing statement",
         // The model's own words, and carried as such: this used to be a `detail`,
         // which is the field for the application's sentences, and the surface rendered
@@ -1608,7 +1192,6 @@ function describeEvent(
       const guardApplicable = event.guardApplicable ?? true;
       if (event.requestCheck !== undefined) return requestCheckedDraft(event, event.requestCheck, noun);
       return {
-        tone: "progress",
         // The mark rides in the HEADLINE, not only in the detail: a statement the
         // guard would not pass reaching the editor unnoticed is the one failure this
         // entry exists to prevent.
@@ -1639,42 +1222,19 @@ function describeEvent(
         // names are model and engine text and are therefore COUNTED rather than
         // spoken. The statement itself is in the closing prose beside this entry.
         detail: `${guardSentence(event.readOnly, event.guardViolation, guardApplicable)} ${identifierSentence(event.identifiers, noun)}`,
-        // The ledger's own record, carried whole so the card can show the statement
-        // AND what was found about it in one place (item 7). Still no `applySql`: that
-        // field drives the shared hydration control, whose "Apply to editor" says
-        // nothing about what it is applying, and a write reaching the editor unmarked
-        // is the one failure this entry exists to prevent. The card offers the
-        // statement through a control whose accessible name carries the mark.
-        planStatement: {
-          sql: event.sql,
-          readOnly: event.readOnly,
-          // Normalised rather than copied through: the card reads a plain boolean.
-          guardApplicable,
-          ...(event.guardViolation === undefined ? {} : { guardViolation: event.guardViolation }),
-          identifiers: event.identifiers,
-          // Copied where the server recorded it, and left absent where it did not: the card reads
-          // an absent language the way it always has (#1089).
-          ...(event.language === undefined ? {} : { language: event.language }),
-          // The word this run's own capture used, so the card's marks and this
-          // entry's detail cannot describe one inventory in two vocabularies.
-          noun,
-        },
       };
     }
     case "run-paused":
       return {
-        tone: "progress",
         headline: "Paused",
         detail: "The run is paused; resume it to continue from where it stopped.",
       };
     case "run-resumed":
       return {
-        tone: "progress",
         headline: "Resumed",
       };
     default:
       return {
-        tone: TERMINAL_TONES[event.status],
         // The headline answers the question a user actually has. `succeeded` and
         // `answered` are different facts (B24) and the status word alone has been
         // observed saying the wrong one: a run that stopped without reporting ends
@@ -1684,8 +1244,6 @@ function describeEvent(
         headline: event.goalVerdict === undefined ? `Run ${event.status}` : answeredHeadline(event.goalVerdict),
         // Absent unless the ledger recorded one. A sentence supplied by default
         // would be this component inventing a cause for every ending that had none.
-        // `reason` wins when both are present: a drive that died outside the loop is
-        // a more specific account of the ending than the loop's own exit.
         ...describeEnding(
           event.reason,
           event.stopReason,
@@ -1694,7 +1252,6 @@ function describeEvent(
           stopRequested && event.status !== "cancelled",
           event.goalRuleWithdrawn,
           words,
-          packageSentenceOf(event),
         ),
       };
   }
@@ -1711,8 +1268,6 @@ function describeEntry(
     case "run-opened":
       return {
         atMs: entry.atMs,
-        tone: "neutral",
-        chrome: true,
         // The workflow is named only when the header carries one. A ledger written
         // before the field says exactly what it always said, rather than being
         // narrated as an investigation it never declared itself to be.
@@ -1727,7 +1282,6 @@ function describeEntry(
     default:
       return {
         atMs: entry.atMs,
-        tone: "neutral",
         headline: "Stop requested",
         // Deliberately not "cancelled": the run holds its budget and whatever it has
         // in flight until its own loop reaches a checkpoint (T7a).
@@ -1736,158 +1290,15 @@ function describeEntry(
         // ends at its next checkpoint" was read as a promise the run ends, and twice
         // it then composed a report and answered — because the checkpoint sits in
         // the step that reaches a database, and composing a report reaches none.
-        detail: "the run takes no further database step; work already in hand, such as a report, still finishes",
+        detail: "the run takes no further step and ends as stopped; what it had read stays",
       };
   }
 }
 
 /**
- * What the ledger holds about one artifact, so a citation can be resolved to the
- * read that produced it — and, when the run drafted one, to its statement.
- */
-interface CitedArtifact {
-  readonly operationId: string;
-  readonly rowCount: number;
-  readonly stepId: string;
-}
-
-/**
- * What one capture covered, and what its engine calls those rows.
- *
- * The noun is held PER CAPTURE rather than once for the run, because a citation is
- * resolved by fingerprint: it points at one particular reading, and it is that
- * reading's own vocabulary the detail should be written in.
- */
-interface CitedCapture {
-  readonly tableCount: number;
-  readonly noun: AgentInventoryNoun;
-}
-
-interface LedgerIndex {
-  readonly artifacts: ReadonlyMap<string, CitedArtifact>;
-  /** step id → the statement the model drafted for it. */
-  readonly statements: ReadonlyMap<string, string>;
-  /** snapshot fingerprint → what that capture covered. */
-  readonly captures: ReadonlyMap<string, CitedCapture>;
-}
-
-/**
- * How much of an identifier a surface too narrow for the whole one shows.
- *
- * Not a new convention: the schema-snapshot label below has been written at this
- * length since it was added, and the answer card prints a capture's fingerprint at it.
- * Named once so the artifact label cut to the same length is visibly the same rule
- * rather than a second guess at what fits.
- */
-const SHORT_IDENTIFIER_CHARS = 8;
-
-function citationOf(reference: AgentEvidenceReference, id: string, index: LedgerIndex): AgentEvidenceCitation {
-  const locator = reference.locator === undefined ? {} : { locator: reference.locator };
-
-  if (reference.source === "artifact") {
-    const artifact = index.artifacts.get(reference.correlationId);
-    /*
-      One author for the word, so the whole identifier and the chip-length one cannot
-      drift into naming different things — the reason `shortLabel` is derived here at
-      all rather than by whoever renders the chip.
-    */
-    const name = (identifier: string): string => `Artifact ${identifier}`;
-    const label = name(reference.correlationId);
-    const shortLabel = name(reference.correlationId.slice(0, SHORT_IDENTIFIER_CHARS));
-    if (artifact === undefined)
-      return { id, label, shortLabel, detail: UNRESOLVED_DETAIL, resolved: false, ...locator };
-    const sql = index.statements.get(artifact.stepId);
-    return {
-      id,
-      label,
-      shortLabel,
-      detail: `${artifact.rowCount} ${artifact.rowCount === 1 ? "row" : "rows"} via ${artifact.operationId}`,
-      resolved: true,
-      artifactId: reference.correlationId,
-      ...(sql === undefined ? {} : { quoted: sql }),
-      ...locator,
-    };
-  }
-
-  const capture = index.captures.get(reference.fingerprint);
-  // Already written at chip length, so the two labels are the same string: a
-  // fingerprint is this product's own value and nothing reads more of it than this.
-  const label = `Schema snapshot ${reference.fingerprint.slice(0, SHORT_IDENTIFIER_CHARS)}`;
-  if (capture === undefined)
-    return { id, label, shortLabel: label, detail: UNRESOLVED_DETAIL, resolved: false, ...locator };
-  return {
-    id,
-    label,
-    shortLabel: label,
-    detail: `${capture.tableCount} ${capture.tableCount === 1 ? capture.noun.singular : capture.noun.plural}`,
-    resolved: true,
-    ...locator,
-  };
-}
-
-/*
- * The server verified every reference against the run's own log before recording
- * the report (`composeReportTool` refuses a claim it cannot verify), so a citation
- * that does not resolve HERE means this timeline is missing the entry — a line the
- * reader skipped, or a stream joined after it. Saying that is honest; rendering the
- * reference as if the rail had checked it would not be.
- */
-const UNRESOLVED_DETAIL = "not in the part of this run's timeline the rail has read";
-
-function reportOf(claims: readonly AgentReportClaim[], index: LedgerIndex): AgentRunReport {
-  return {
-    claims: claims.map((claim, claimIndex) => ({
-      id: `claim-${claimIndex}`,
-      quoted: claim.claim,
-      citations: claim.evidence.map((reference, evidenceIndex) =>
-        citationOf(reference, `claim-${claimIndex}-evidence-${evidenceIndex}`, index),
-      ),
-    })),
-  };
-}
-
-/**
- * Folds a ledger into what the rail renders. The status comes from the ledger and
+ * Folds a ledger into what the panel renders. The status comes from the ledger and
  * nowhere else — the same rule the routes follow, so a run reported here says the
  * same thing as a run reported to the process that resumes it.
- *
- * The budget is counted the same way, and the counting rules are the enforcement
- * layer's rather than this file's inventions:
- *
- *  - A statement is charged once per execution the pipeline ALLOWED and invoked.
- *    `execution.ts` charges `statements: 1` on the success path and on the failure
- *    path alike, so a completed read and an engine error each cost one. Note that
- *    this is wider than "reached the database": `tools.ts` acquires the provider
- *    inside the allowed callback on purpose, so an acquisition failure is accounted
- *    as a spent statement although nothing ran — and it settles no step, so this
- *    fold cannot see it either.
- *  - A policy denial and an approval requirement charge nothing at all:
- *    `execution.ts` returns before `tracker.beginExecution` on any non-allow, and
- *    `AgentRepairLedger` consumes a repair attempt only for a database error.
- *  - A refused operational reading charges a STATEMENT and no repair. It is decided
- *    inside the invoke callback, after the pipeline allowed the call and
- *    `beginExecution` ran, so the tracker has already counted it; and no rewording
- *    could have changed the answer, so the repair ledger does not.
- *  - A schema capture contributes the statements and the span the TRACKER charged it,
- *    read off its own entry (B13). Its reads settle no step and write no
- *    `tool-completed`, so before that measurement was recorded a run whose first two or
- *    three statements were catalog reads folded to zero.
- *  - Database time is the elapsed time each CHARGED statement recorded: a completed
- *    read's own `summary.elapsedMs`, and, for the two refusal classes the tracker
- *    charged, the span it charged them (#512). An entry carrying no
- *    duration — every refusal written before that field existed — contributes nothing
- *    rather than a zero, and is counted into `statementsWithoutDuration` so the rail
- *    can name what the figure is missing instead of presenting an invented one (#477).
- *
- * Every figure this produces is therefore a FLOOR on what the run has spent, and
- * the rail says so rather than presenting it as exact. Two of the three ways B13
- * recorded the ledger as narrower than the tracker remain: an acquisition failure is
- * charged a statement and settles no step, so nothing here can see it; and a completed
- * read reports the engine's own elapsed time while the tracker charges the span around
- * the whole call. The third — the schema capture's charged reads — is folded above from
- * the measurement the capture now records, which leaves a ledger written before that
- * field as the case where a capture still contributes nothing. The list is what is
- * KNOWN, not a proof that nothing else is missing.
  *
  * `words` are the reading words of the run's engine, as its catalog entry carries them (`ClientAgentRail.readings`):
  * the declared evidence events, refusals and shortfalls of a provider package's curated readings are shown in them, and
@@ -1901,52 +1312,19 @@ export function foldLedgerEntries(
   const items: AgentTimelineItem[] = [];
   let status: AgentRunStatus = "queued";
   let stopRequested = false;
-  let failureReason: AgentRunFailureReason | null = null;
   let packageRefusal: string | null = null;
-  let stopReason: AgentRunStopReason | null = null;
-  let statements = 0;
-  let databaseMs = 0;
-  /** Charged statements whose entry records no duration (#512). See the field's doc. */
-  let statementsWithoutDuration = 0;
-  let repairs = 0;
-  let claims: readonly AgentReportClaim[] | null = null;
-
-  /**
-   * What a schema capture spent, folded from the entry's own measurement (B13).
-   *
-   * The capture's catalog reads never wrote a `tool-completed` entry — they reach the
-   * execution layer through `captureContextSnapshot` rather than through `runStep` —
-   * so a run that had spent two or three statements before its first model turn read
-   * "0 statements" here. There is one figure per capture and not one per read, because
-   * the tracker charges the run and not the statement, and an itemised list would be
-   * this fold inventing reads it never saw.
-   *
-   * An entry carrying NO charge contributes nothing, which is the same rule the missing
-   * durations follow: a ledger written before the field measured no spend, and folding a
-   * zero would state that its reading was free (#477).
-   *
-   * A refused capture is folded too. It was admitted and charged before it was answered,
-   * so leaving it out would put the meter below the ceiling being enforced.
-   */
-  const chargeCapture = (charged: AgentContextCharge | undefined): void => {
-    if (charged === undefined) return;
-    statements += charged.statements;
-    databaseMs += charged.elapsedMs;
-  };
-
-  const artifacts = new Map<string, CitedArtifact>();
-  const statementsByStep = new Map<string, string>();
-  const captures = new Map<string, CitedCapture>();
+  let windowEnding: string | null = null;
+  /** The window of the latest drive, as it recorded it. */
+  let driverWindow: ModelWindow | undefined;
   /** The run's grounding, for the surfaces that state where an answer came from. */
   let capture: AgentCaptureView | null = null;
 
   /*
     What this run's engine calls the rows of its inventory (#414), carried through the
     walk so that every sentence written ABOUT that inventory uses the engine's own
-    word: the capture line itself, the citations resolved out of it, and the name
-    check on a plan run's draft.
+    word: the capture line itself and the name check on a plan run's draft.
 
-    Read off the capture entry and from nowhere else. The alternative was for the rail
+    Read off the capture entry and from nowhere else. The alternative was for the panel
     to ask the connection for its labels and pass them in, and it is a worse answer for
     reasons this function's own shape makes plain: it is pure over entries, and it
     renders a run resumed long after it ran. A connection can be retyped, edited or
@@ -1983,52 +1361,14 @@ export function foldLedgerEntries(
     `agent` is the default rather than an absence, and deliberately so: a fold that
     never saw either has always shown the agent wording, and this must not change
     what such a ledger reads as. The default is only reachable for a ledger whose
-    beginning the rail does not hold.
-
-    It is also what the rail describes an OPEN run with, on the strip and on the line
-    under the objective — see `AgentRunTimeline.mode` for why a selection cannot answer
-    that question.
+    beginning the panel does not hold.
   */
   let mode: AgentRunMode = "agent";
-
-  /*
-    What the run may SPEND depends on this, so the gauges below cannot be built from
-    a module-level constant: the server enforces the run's own workflow row, and a
-    meter stating another row's numbers would be stating a ceiling nothing enforces.
-
-    It is read from the header alone, unlike `mode`, because the header is the only
-    entry that carries it — `run-started` names the mode and not the workflow. A
-    ledger whose beginning the rail has not read therefore shows the default, which
-    is the same reading `run-store.ts` takes: an investigation is the only thing the
-    runtime could do when a header without the field was written.
-  */
-  let workflowType: AgentRunWorkflowType = DEFAULT_AGENT_WORKFLOW_TYPE;
-
-  /*
-    And where it came from, off the same entry and defaulted the same way
-    (`DEFAULT_AGENT_WORKFLOW_SOURCE`): a header written before the field, or a ledger
-    whose beginning this reader never saw, describes a workflow nobody can show was
-    inferred. `"chosen"` is the reading that claims the least — it costs such a run the
-    "opened as" sentence and the way out of it, where the opposite default would offer
-    a user the way out of a classification that never happened.
-  */
-  let workflowSource: AgentRunWorkflowSource = DEFAULT_AGENT_WORKFLOW_SOURCE;
-
-  /*
-    And how the reading went, off the same entry and defaulted to
-    `DEFAULT_AGENT_WORKFLOW_READING`: a header that records no outcome is one nothing
-    can be read out of, so it folds to `"unrecorded"` rather than to either of the
-    answers a reader would then state as fact. The rail has a sentence for it.
-  */
-  let workflowReading: AgentRunWorkflowReading = DEFAULT_AGENT_WORKFLOW_READING;
 
   entries.forEach((entry, index) => {
     if (entry.kind === "cancellation-requested") stopRequested = true;
     if (entry.kind === "run-opened") {
       mode = entry.mode;
-      workflowType = entry.workflowType ?? DEFAULT_AGENT_WORKFLOW_TYPE;
-      workflowSource = entry.workflowSource ?? DEFAULT_AGENT_WORKFLOW_SOURCE;
-      workflowReading = entry.workflowReading ?? DEFAULT_AGENT_WORKFLOW_READING;
     }
     if (entry.kind === "event") {
       const { event } = entry;
@@ -2039,62 +1379,29 @@ export function foldLedgerEntries(
         status = "paused";
       } else if (event.kind === "run-resumed") {
         status = "running";
+      } else if (event.kind === "driver-resolved") {
+        driverWindow = event.window;
       } else if (event.kind === "run-finished") {
         status = event.status;
-        failureReason = event.reason ?? null;
         packageRefusal = packageSentenceOf(event);
-        stopReason = event.stopReason ?? null;
+        windowEnding = windowEndingOf(event, driverWindow);
       } else if (event.kind === "closing-statement") closings.push({ index: items.length, mode });
       else if (event.kind === "plan-statement-drafted") drafted = true;
       else if (event.kind === "context-captured") {
         // Before the entry is described, so the capture line is written in the word it
         // itself recorded rather than in the one the entry before it was written with.
         noun = event.noun ?? TABLE_INVENTORY_NOUN;
-        captures.set(event.fingerprint, { tableCount: event.tableCount, noun });
         // Overwritten rather than kept, so a run that captured twice reports the
         // reading that was in hand when it finished. See `AgentCaptureView`.
         capture = { fingerprint: event.fingerprint, tableCount: event.tableCount, noun };
-        chargeCapture(event.charged);
       } else if (event.kind === "context-reused") {
         /*
           A reused inventory grounds the run exactly as a captured one does, so the
-          provenance surfaces read it the same way (B56): the fingerprint a claim cites
-          resolves, and the word the later entries are written in is this reading's own.
-
-          It charges NOTHING, and that is the fact rather than an omission — the reuse is
-          why the run performed no catalog read at all.
+          provenance surfaces read it the same way (B56), and the word the later entries
+          are written in is this reading's own.
         */
         noun = event.noun ?? TABLE_INVENTORY_NOUN;
-        captures.set(event.fingerprint, { tableCount: event.tableCount, noun });
         capture = { fingerprint: event.fingerprint, tableCount: event.tableCount, noun };
-      } else if (event.kind === "context-unavailable") chargeCapture(event.charged);
-      else if (event.kind === "statement-drafted") statementsByStep.set(event.stepId, event.sql);
-      else if (event.kind === "report-composed") claims = event.claims;
-      else if (event.kind === "tool-completed") {
-        statements += 1;
-        databaseMs += event.artifact.summary.elapsedMs;
-        artifacts.set(event.artifact.correlationId, {
-          operationId: event.artifact.operationId,
-          rowCount: event.artifact.summary.rowCount,
-          stepId: event.stepId,
-        });
-      } else if (event.kind === "tool-refused" && event.refusal.class === "database-error") {
-        statements += 1;
-        repairs += 1;
-        // The span the tracker charged this failed execution (#512), which it charges
-        // exactly as it charges a completed one's. An entry from before the refusal
-        // carried it adds nothing and is counted as unmeasured instead: a zero here
-        // would claim the statement cost the database no time.
-        if (event.refusal.elapsedMs === undefined) statementsWithoutDuration += 1;
-        else databaseMs += event.refusal.elapsedMs;
-      } else if (event.kind === "tool-refused" && event.refusal.class === "reading-refused") {
-        // Counted as a statement and NOT as a repair, which is what actually happened:
-        // the call was admitted and executed against the run's budget, and no repair
-        // attempt was spent because no rewording could have changed the answer.
-        statements += 1;
-        // And charged the same time, read the same way and absent for the same reason.
-        if (event.refusal.elapsedMs === undefined) statementsWithoutDuration += 1;
-        else databaseMs += event.refusal.elapsedMs;
       }
     }
     // Indexed, because two entries can legitimately be identical in content and
@@ -2103,66 +1410,31 @@ export function foldLedgerEntries(
   });
 
   /*
-    What a plan run's closing entry IS, decided after the walk rather than during it
-    (item 7 of the plan-mode SQL-generator design of 2026-08-15). Two outcomes, and
-    the ledger's statement event settles which:
-
-     - it recorded one, so this prose is the text that statement was read out of. The
-       entry is flagged, and the surface stops offering the blocks inside it through a
-       control that cannot say what it is applying — the card below does that with the
-       mark on it.
-     - it recorded none, so the run may have taken its other legitimate ending and
-       said `NO STATEMENT:`.
-
-    Afterwards because both decisions need the whole ledger: the statement event is
-    written immediately AFTER the closing statement it was read out of, so neither is
-    knowable at the moment that entry is folded. And they need the run's MODE, because
-    only a plan run's contract gives either fact any meaning — an agent run's closing
-    prose was never asked for the token and never has a card beneath it.
-
-    The ledger decides, and this pass only presents: where the server recorded a
-    statement nothing is re-read, so the fence-aware reader on the server and the
-    line-wise one here cannot end up describing the same run differently.
+    What a plan run's closing entry is (item 7 of the plan-mode SQL-generator design of 2026-08-15), decided after the
+    walk because the statement event is written after the closing statement it was read out of. Where the ledger
+    recorded a statement nothing is read again; where it recorded none, the run may have said `NO STATEMENT:`.
+    Only a plan run's contract gives either a meaning.
   */
   for (const { index, mode: at } of closings) {
     // The mode as it stood at THAT entry, which is the same reading the entry's own
     // wording was folded with, rather than the mode a later line might have set.
-    if (at !== "planning") continue;
+    if (at !== "planning" || drafted) continue;
     const item = items[index];
-    if (drafted) {
-      // The prose the statement was read OUT of, so the deliverable is in this text
-      // as well as on the card below it. The surface is told, because the per-block
-      // control inside prose cannot say what it is applying.
-      items[index] = { ...item, planStatementRecorded: true };
-      continue;
-    }
     const refused = readPlanRefusal(item.prose);
     if (refused === null) continue;
     // The headline is the app's own account of the ending, and it is a different
     // ending: "Closing statement" over a run that says it could not answer reads as
     // an answer the reader has to find in the text.
-    items[index] = { ...item, headline: "No statement drafted", prose: refused, planRefusal: true };
+    items[index] = { ...item, headline: "No statement drafted", prose: refused };
   }
 
-  const budgets = AGENT_WORKFLOW_BUDGETS[workflowType].policy.budgets;
   return {
     items,
     status,
     stopRequested,
     mode,
-    failureReason,
     packageRefusal,
-    stopReason,
-    workflowType,
-    workflowSource,
-    workflowReading,
-    budget: [
-      { id: "statements", label: "Statements", used: statements, limit: budgets.maxStatementsPerRun, unit: "count" },
-      { id: "database-time", label: "Database time", used: databaseMs, limit: budgets.maxTotalRunMs, unit: "ms" },
-      { id: "repairs", label: "Repair attempts", used: repairs, limit: AGENT_MAX_REPAIR_ATTEMPTS, unit: "count" },
-    ],
-    statementsWithoutDuration,
-    report: claims === null ? null : reportOf(claims, { artifacts, statements: statementsByStep, captures }),
+    windowEnding,
     capture,
   };
 }

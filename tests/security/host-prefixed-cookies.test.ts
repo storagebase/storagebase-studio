@@ -1,5 +1,5 @@
 /**
- * Host-prefixed cookie names (docs/SECURITY.md, control 1.13).
+ * Host-prefixed cookie names (docs/SECURITY_CONTROLS.md, control 1.13).
  *
  * Whenever Studio's auth cookies carry the Secure flag, every cookie Studio sets has a `__Host-` name, so a browser
  * holds it only with Secure, host-only, at Path=/ and without a Domain; every reader and deleter uses that name alone.
@@ -43,9 +43,8 @@ const { POST: logoutRoute } = await import("@/app/api/auth/logout/route");
 const { GET: openShiftLogin } = await import("@/app/api/auth/openshift/login/route");
 const { GET: openShiftCallback } = await import("@/app/api/auth/openshift/callback/route");
 const { getSession } = await import("@/lib/auth");
-const { openRegistrationCeremony, openSignInCeremony, takeRegistrationCeremony, takeSignInCeremony } = await import(
-  "@/lib/passkey/ceremony"
-);
+const { openRegistrationCeremony, openSignInCeremony, takeRegistrationCeremony, takeSignInCeremony } =
+  await import("@/lib/passkey/ceremony");
 const { resetOpenShiftMetadataCache } = await import("@/lib/openshift-auth/metadata");
 const { resetOpenShiftSessions } = await import("@/lib/openshift-auth/token-store");
 const { clearRateLimitState } = await import("@/lib/api/rate-limit");
@@ -128,7 +127,7 @@ function firstArgument(source: string, open: number): string {
   throw new Error("unbalanced call");
 }
 
-describe("every module that touches a cookie store takes the cookie's name from its scope", () => {
+describe("control 1.13: every module that touches a cookie store takes the cookie's name from its scope", () => {
   test("the guard sees every cookie API, under any variable name", () => {
     for (const source of [
       "const res = NextResponse.next(); res.cookies.set('x', '1');",
@@ -216,7 +215,7 @@ function hostPrefixProblems(line: string): string[] {
   return problems;
 }
 
-describe("with Secure on, every cookie the real routes write is a __Host- cookie", () => {
+describe("control 1.13: with Secure on, every cookie the real routes write is a __Host- cookie", () => {
   let cluster: FakeCluster;
   const OIDC_ENV = ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_LOGOUT_HINT", "AUTH_COOKIE_SECURE"];
   const saved = new Map<string, string | undefined>();

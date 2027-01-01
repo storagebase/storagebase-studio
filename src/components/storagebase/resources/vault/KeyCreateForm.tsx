@@ -6,8 +6,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import type { ResourceConnection } from "@/storagebase/resources/types";
 import { errorText, parseKeyValueLines } from "../kafka/kafka-api";
-import { ErrorLine, fieldClass, selectClass, textareaClass } from "../kafka/parts";
+import { ErrorLine, selectClass, textareaClass } from "../kafka/parts";
 import { localToIso, postVault } from "./vault-api";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 const KEY_SPECS = [
   { id: "RSA-2048", label: "RSA 2048", body: { keyType: "RSA", keySize: 2048 } },

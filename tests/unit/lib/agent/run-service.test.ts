@@ -360,7 +360,7 @@ describe("AgentRunService — what drove the run", () => {
 });
 
 describe("AgentRunService — finishing a run", () => {
-  test("a finished run is terminal and releases its budget and its artifacts together", async () => {
+  test("a finished run is terminal and releases its budget, and an artifact no step recorded as its result", async () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
     await h.service.markRunning(runId);
@@ -382,9 +382,8 @@ describe("AgentRunService — finishing a run", () => {
     // the operator's first instrument is the server log, and until this line the log
     // could tell you a run had FINISHED but not whether it had ANSWERED. Reported
     // rather than persisted: the status vocabulary is B24's, and the owner's.
-    // Spied on the logger OBJECT, not on `console.info`: `tests/api/db/disconnect.test.ts`
-    // replaces `@/lib/logger` process-wide, and `bun run test` puts it in this process.
-    // Spying the export works whether the module is the real one or that stub.
+    // Spied on the logger OBJECT, not on `console.info`: the assertion reads the call the code
+    // makes, whatever the logger then writes.
     const info = spyOn(logger, "info").mockImplementation(() => {});
     try {
       const h = harness();
@@ -474,6 +473,30 @@ describe("AgentRunService — finishing a run", () => {
     if (silentEnding?.kind !== "run-finished") throw new Error("expected an ending");
     expect(silentEnding.reason).toBe("profile-target-unsupported");
     expect("packageSentence" in silentEnding).toBe(false);
+  });
+
+  test("finish records the model's window beside the reason, and an ending without one writes no such member", async () => {
+    const h = harness();
+    const stated = await h.service.start(START_INPUT);
+    const silent = await h.service.start(START_INPUT);
+    const modelWindow = { limitTokens: 32_768, requestedTokens: 40_012 };
+
+    await h.service.finish(stated.runId, "failed", { reason: "context-overflow", modelWindow });
+    await h.service.finish(silent.runId, "failed", { reason: "context-overflow" });
+
+    const statedEnding = (await h.service.status(stated.runId))?.record.events.at(-1);
+    expect(statedEnding).toMatchObject({ kind: "run-finished", reason: "context-overflow", modelWindow });
+    const silentEnding = (await h.service.status(silent.runId))?.record.events.at(-1);
+    if (silentEnding?.kind !== "run-finished") throw new Error("expected an ending");
+    expect("modelWindow" in silentEnding).toBe(false);
+  });
+
+  test("finish records what the last request took of the window", async () => {
+    const h = harness();
+    const { runId } = await h.service.start(START_INPUT);
+    const contextUse = { usedTokens: 21_400, windowTokens: 32_768, measured: true };
+    await h.service.finish(runId, "succeeded", { contextUse });
+    expect((await h.service.status(runId))?.record.events.at(-1)).toMatchObject({ kind: "run-finished", contextUse });
   });
 
   test("the log says a run ended before it began, rather than that it failed to answer", async () => {
@@ -568,7 +591,7 @@ describe("AgentRunService — finishing a run", () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
     await h.service.markRunning(runId);
-    const reader = (await h.service.stream(runId)).getReader();
+    const reader = (await h.service.follow(runId)).getReader();
 
     await h.service.finish(runId, "succeeded");
 
@@ -590,7 +613,7 @@ describe("AgentRunService — finishing a run", () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
     await h.service.markRunning(runId);
-    const reader = (await h.service.stream(runId)).getReader();
+    const reader = (await h.service.follow(runId)).getReader();
     const boom = new Error("accounting is corrupt");
     spyOn(h.tracker, "endRun").mockImplementation(() => {
       throw boom;
@@ -601,21 +624,6 @@ describe("AgentRunService — finishing a run", () => {
     let next = await reader.read();
     while (!next.done) next = await reader.read();
     expect(next.done).toBe(true);
-  });
-
-  test("finishing a run with a stop pending records what happened, not what was asked for", async () => {
-    // Deliberate: the loop got to the end before it reached a checkpoint, so the
-    // work did succeed. The request stays visible in the report rather than being
-    // rewritten into the outcome.
-    const h = harness();
-    const { runId } = await h.service.start(START_INPUT);
-    await h.service.markRunning(runId);
-    await h.service.cancel(runId, OTHER_ACTOR);
-
-    const record = await h.service.finish(runId, "succeeded");
-
-    expect(record.status).toBe("succeeded");
-    expect((await h.service.status(runId))?.cancellationRequested).toBe(true);
   });
 });
 
@@ -645,7 +653,7 @@ describe("AgentRunService — cancellation", () => {
     expect(report.cancellationRequested).toBe(true);
   });
 
-  test("the run loop honours the request at its next step, and releases budget and artifacts together", async () => {
+  test("the run loop honours the request at its next step, and releases its budget and what no step recorded", async () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
     await h.service.markRunning(runId);
@@ -680,6 +688,35 @@ describe("AgentRunService — cancellation", () => {
       COMPLETED(runId),
     );
     expect(result.kind).toBe("cancelled");
+  });
+
+  test("a run that was asked to stop ends as stopped, also where its drive reports a failure afterwards", async () => {
+    const h = harness();
+    const { runId } = await h.service.start(START_INPUT);
+    await h.service.markRunning(runId);
+    await h.service.cancel(runId, OTHER_ACTOR);
+
+    const ended = await h.service.finish(runId, "failed", { reason: "model-unavailable" });
+
+    expect(ended.status).toBe("cancelled");
+    const ending = ended.events.at(-1);
+    expect(ending).toMatchObject({ kind: "run-finished", status: "cancelled", stopReason: "cancelled" });
+    expect(ending).not.toHaveProperty("reason");
+  });
+
+  test("a stop reaches the drive that claimed the run, also through another service, and no drive after it", async () => {
+    const h = harness();
+    const { runId } = await h.service.start(START_INPUT);
+    await h.service.markRunning(runId);
+    const first = await h.service.claimDrive(runId);
+    await h.service.releaseDrive(runId);
+    const second = await h.service.claimDrive(runId);
+
+    await new AgentRunService({ store: h.store, resources: h }).cancel(runId, OTHER_ACTOR);
+
+    expect(first.aborted).toBe(false);
+    expect(second.aborted).toBe(true);
+    expect((await h.service.status(runId))?.cancellationRequested).toBe(true);
   });
 
   test("cancelling a terminal run changes nothing and writes nothing at all", async () => {
@@ -743,6 +780,23 @@ describe("AgentRunService — cancellation", () => {
 });
 
 // ─── the write-ahead invariant ──────────────────────────────────────────────
+
+describe("AgentRunService: two endings at the same moment", () => {
+  test.each(["queued", "paused"] as const)("two stops of a %s run write one ending, and both see it", async (state) => {
+    const h = harness();
+    const { runId } = await h.service.start(START_INPUT);
+    if (state === "paused") {
+      await h.service.markRunning(runId);
+      await h.service.pause(runId);
+    }
+    // A service is built for each request, so the second stop comes from another one.
+    const other = new AgentRunService({ store: h.store, resources: { tracker: h.tracker, artifacts: h.artifacts } });
+    const reports = await Promise.all([h.service.cancel(runId, ACTOR), other.cancel(runId, ACTOR)]);
+    expect(reports.map(({ record }) => record.status)).toEqual(["cancelled", "cancelled"]);
+    const events = (await h.reader().read(runId))!.record.events;
+    expect(events.filter(({ kind }) => kind === "run-finished")).toHaveLength(1);
+  });
+});
 
 describe("AgentRunService — a tool execution is in the ledger before its effect", () => {
   test("a reader sees the invocation before the effect happens, and the outcome only after", async () => {
@@ -1045,7 +1099,7 @@ describe("AgentRunService — streaming a run's timeline", () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
 
-    const stream = await h.service.stream(runId);
+    const stream = await h.service.follow(runId);
     const reader = stream.getReader();
     try {
       expect((await reader.read()).value).toMatchObject({ kind: "run-opened", mode: "agent" });
@@ -1058,7 +1112,7 @@ describe("AgentRunService — streaming a run's timeline", () => {
 
   test("refuses to stream a run that does not exist", async () => {
     const h = harness();
-    expect((await captureServiceError(() => h.service.stream("arun_ff"))).reasonCode).toBe("RUN_NOT_FOUND");
+    expect((await captureServiceError(() => h.service.follow("arun_ff"))).reasonCode).toBe("RUN_NOT_FOUND");
   });
 });
 
@@ -1136,7 +1190,7 @@ describe("AgentRunService — drive ownership", () => {
     expect(refusal.message).toBe(`agent run "${runId}" is already being driven`);
   });
 
-  test("a release the ledger cannot record is logged, and the claim lapses at its expiry instead", async () => {
+  test("a release the ledger cannot record is logged, and the next claim in this process records it", async () => {
     const h = harness();
     const { runId } = await h.service.start(START_INPUT);
     await h.service.claimDrive(runId);
@@ -1149,15 +1203,18 @@ describe("AgentRunService — drive ownership", () => {
       await h.service.releaseDrive(runId);
 
       expect(error).toHaveBeenCalledWith(
-        `agent run ${runId}: failed to record the drive release; the claim lapses at its expiry`,
+        `agent run ${runId}: failed to record the drive release; the next claim here records it, or it lapses`,
         failure,
         { runId },
       );
-      // The durable claim is still there, so the next drive is refused until it lapses.
+      // The durable claim is still there, and a next drive cannot take it while the ledger is not written.
       expect((await h.reader().read(runId))?.driveClaim).not.toBeNull();
-      expect((await captureServiceError(async () => h.service.claimDrive(runId))).reasonCode).toBe(
-        "RUN_ALREADY_DRIVEN",
-      );
+      await expect(h.service.claimDrive(runId)).rejects.toBe(failure);
+
+      release.mockRestore();
+      await h.service.claimDrive(runId);
+      await h.service.releaseDrive(runId);
+      expect((await h.reader().read(runId))?.driveClaim).toBeNull();
     } finally {
       release.mockRestore();
       error.mockRestore();
@@ -1180,6 +1237,20 @@ describe("AgentRunService — run history", () => {
     expect(page.conversations[0]?.threadId).toBe(runId);
     expect(page.conversations[0]?.steps[0]).toMatchObject({ runId, status: "succeeded" });
     expect(page.nextCursor).toBeNull();
+  });
+
+  test("a finished run is indexed with the database it read", async () => {
+    const h = harness();
+    const recorded = spyOn(h.store, "recordHistoryFinish");
+    for (const over of [{ catalog: "sales" }, {}]) {
+      const { runId } = await h.service.start({ ...START_INPUT, ...over });
+      await h.service.markRunning(runId);
+      await h.service.finish(runId, "succeeded");
+    }
+    const [named, unnamed] = recorded.mock.calls.map(([line]) => line);
+    expect(named?.catalog).toBe("sales");
+    expect(unnamed).not.toHaveProperty("catalog");
+    recorded.mockRestore();
   });
 
   test("a history-index write that fails is logged, not fatal to the finish", async () => {

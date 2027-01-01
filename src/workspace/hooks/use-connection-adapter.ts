@@ -2,7 +2,14 @@
 
 import { useState, useCallback, useMemo } from "react";
 import type { DatabaseConnection } from "@/lib/types";
-import type { ObjectRequestInput, SqlWritingAnswer, SqlWritingAnswerOf, SqlWritingInput } from "@/lib/db/types";
+import type {
+  ObjectProfileInput,
+  ObjectRequestInput,
+  SqlWritingAnswer,
+  SqlWritingAnswerOf,
+  SqlWritingInput,
+} from "@/lib/db/types";
+import type { ColumnProfile, ProfileData } from "@/lib/export/data-profile";
 import { answerOfForm } from "@/lib/db/sql-writing-answer";
 import { schemaContextOf, type DetailedObject } from "@/lib/db/detailed-object";
 import type { ProviderMetadata } from "@/hooks/use-provider-metadata";
@@ -86,6 +93,88 @@ const UNREADABLE_SQL_ANSWER = "This host answered no SQL this workspace can read
 
 /** OURS: the host's SQL writer rejected with no `Error` sentence of its own to draw. */
 const SQL_WRITER_FAILED = "This host's SQL writer failed without a sentence.";
+
+/** OURS: the host answered no data profile of the profile's shape, so nothing is drawn and nothing quoted. */
+const UNREADABLE_PROFILE_ANSWER = "This host answered no profile this workspace can draw for this object.";
+
+/** OURS: the host's profile reader rejected with no `Error` sentence of its own to draw. */
+const PROFILE_READER_FAILED = "This host's profile reader failed without a sentence.";
+
+/**
+ * Asks the host for the data profile of one object: what its `readObjectProfile` answered for the connection
+ * `connectionId` names and `input`, the id the profiler is handed with its connection. Always rejects with an `Error`
+ * whose message is a sentence the user reads.
+ */
+type ObjectProfileReader = (connectionId: string, input: ObjectProfileInput) => Promise<ProfileData>;
+
+/** `value` as a record whose members can be read, or null. */
+function recordOf(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Whether `value` is a finite number. */
+const isFigure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+/** Whether `value` is a list of texts. */
+const isTexts = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/**
+ * `answer` copied as one column's profile, each member read once, or null where it is not one: a text `name` and a
+ * finite `totalRows`, then each optional member, absent or undefined alike, and otherwise a finite number for a figure,
+ * a text for `type`, `minValue`, `maxValue` and `error`, and a list of texts for `sampleValues` and `warnings`.
+ */
+function columnProfileOf(answer: unknown): ColumnProfile | null {
+  const record = recordOf(answer);
+  if (record === null) return null;
+  const { name, totalRows, type, nullCount, nullPercent, distinctCount, minValue, maxValue, sampleValues } = record;
+  const { error, warnings } = record;
+  if (typeof name !== "string" || !isFigure(totalRows)) return null;
+  const column: ColumnProfile = { name, totalRows };
+  for (const [key, value] of Object.entries({ nullCount, nullPercent, distinctCount })) {
+    if (value === undefined) continue;
+    if (!isFigure(value)) return null;
+    column[key as "nullCount" | "nullPercent" | "distinctCount"] = value;
+  }
+  for (const [key, value] of Object.entries({ type, minValue, maxValue, error })) {
+    if (value === undefined) continue;
+    if (typeof value !== "string") return null;
+    column[key as "type" | "minValue" | "maxValue" | "error"] = value;
+  }
+  for (const [key, value] of Object.entries({ sampleValues, warnings })) {
+    if (value === undefined) continue;
+    if (!isTexts(value)) return null;
+    column[key as "sampleValues" | "warnings"] = [...value];
+  }
+  return column;
+}
+
+/**
+ * `answer` copied as a data profile, each member read once, or null where it is not one: a text `tableName`, a finite
+ * `totalRows`, a list of column profiles (`columnProfileOf`), and `omittedColumns`, absent or undefined, or a list of
+ * texts.
+ */
+function profileOf(answer: unknown): ProfileData | null {
+  const record = recordOf(answer);
+  if (record === null) return null;
+  const { tableName, totalRows, columns, omittedColumns } = record;
+  if (typeof tableName !== "string" || !isFigure(totalRows) || !Array.isArray(columns)) return null;
+  const copied: ColumnProfile[] = [];
+  for (const column of columns) {
+    const read = columnProfileOf(column);
+    if (read === null) return null;
+    copied.push(read);
+  }
+  if (omittedColumns !== undefined && !isTexts(omittedColumns)) return null;
+  return {
+    tableName,
+    totalRows,
+    columns: copied,
+    ...(omittedColumns === undefined ? {} : { omittedColumns: [...omittedColumns] }),
+  };
+}
 
 /**
  * Asks the host for the SQL Studio's server writes with a provider package engine's own functions: what its
@@ -219,6 +308,24 @@ function withinAnswerBound(answer: unknown, sentence: string): unknown {
   return copyWithin(answer, { left: EMBEDDED_ANSWER_CHARACTER_LIMIT, sentence, seen: new Map() });
 }
 
+/**
+ * What the last catalog read that ended wrote: the objects, and the id of the connection the read was for, whether it
+ * answered or ended with nothing read, or null for none (#3762).
+ */
+interface SchemaRead {
+  readonly owner: string | null;
+  readonly objects: readonly DetailedObject[];
+}
+
+/** No objects. One value, so every render that hands out none hands out the same empty list. */
+const NO_OBJECTS: readonly DetailedObject[] = Object.freeze([]);
+
+/** No read has ended. */
+const NO_SCHEMA_READ: SchemaRead = Object.freeze({ owner: null, objects: NO_OBJECTS });
+
+/** A read of `owner` that ended with no objects: it failed, or nothing of it is read. */
+const nothingRead = (owner: string | null): SchemaRead => Object.freeze({ owner, objects: NO_OBJECTS });
+
 interface UseConnectionAdapterParams {
   connections: WorkspaceConnection[];
   onSchemaFetch: (connectionId: string) => Promise<readonly DetailedObject[]>;
@@ -254,8 +361,26 @@ export function useConnectionAdapter({
   // kept being served the captured one — the "still in the list?" test matched on
   // id, so nothing re-synced.
   const [activeConnectionId, setActiveConnectionId] = useState<string | null>(null);
-  const [schema, setSchema] = useState<readonly DetailedObject[]>([]);
-  const [isLoadingSchema, setIsLoadingSchema] = useState(false);
+  /**
+   * The objects the last catalog read that ended wrote, with the id of the connection that read was for, written together,
+   * or none (#3762). `schema` below hands them out only while that connection is the open one, and `isLoadingSchema`
+   * reads from it whether the open connection's read has ended yet. The owner of the objects is the connection id, and
+   * by decision not the database a read would reach, as it is in standalone Studio (`readOwner` in
+   * src/lib/connection-read-target.ts, #3811): the host's `onSchemaFetch` is addressed by the id alone, and a
+   * `WorkspaceConnection` carries no host or database this hook could tell a move by. So a connection the host re-points
+   * in place keeps its objects until its next read ends, and a host that re-points one gives it a new id, as
+   * docs/EMBEDDING.md says.
+   */
+  const [schemaRead, setSchemaRead] = useState<SchemaRead>(NO_SCHEMA_READ);
+  /** The id of the connection whose catalog read is in flight, or null while none is. */
+  const [readingFor, setReadingFor] = useState<string | null>(null);
+  /**
+   * Why the current connection's last catalog read was rejected, in the rejection's own words, and which connection that
+   * read was for, or null (#3749). An empty `schema` alone reads the same as a database with no objects, so the
+   * shell's schema-error line and the surfaces that draw the schema are handed the message too, as standalone Studio
+   * hands them its `schemaError`.
+   */
+  const [failedRead, setFailedRead] = useState<{ connectionId: string; message: string } | null>(null);
   /** The connection whose deferred catalog read the user has explicitly asked for, by id. */
   const [scanRequested, setScanRequested] = useState<string | null>(null);
 
@@ -403,18 +528,28 @@ export function useConnectionAdapter({
   const readSchema = useCallback(
     async (conn: DatabaseConnection) => {
       const isCurrent = reads.begin();
-      setIsLoadingSchema(true);
+      setReadingFor(conn.id);
+      // This read is now the current one, so an earlier read's failure no longer describes what is on screen. Standalone
+      // Studio keeps its message until the read ends (`schemaError` in src/hooks/use-connection-manager.ts), and the
+      // difference is intended (#3832): this shell mounts no toaster, so its line above the tabs going away is all that
+      // says Try again was taken, and its coming back all that says a second read failed with the same message. Until that
+      // read ends the Docs tab and the dialogs draw an empty schema.
+      setFailedRead(null);
       try {
         const result = await onSchemaFetch(conn.id);
-        if (isCurrent()) setSchema(result);
-      } catch {
+        if (isCurrent()) setSchemaRead({ owner: conn.id, objects: result });
+      } catch (error) {
         // A read the reader has moved on from reports nothing at all: clearing the list here
         // would blame the CURRENT connection for a read that was never issued against it.
-        if (isCurrent()) setSchema([]);
+        if (isCurrent()) {
+          setSchemaRead(nothingRead(conn.id));
+          // A non-Error rejection carries no sentence to quote; standalone's `readSchema` says the same for one.
+          setFailedRead({ connectionId: conn.id, message: error instanceof Error ? error.message : "Unknown error" });
+        }
       } finally {
         // Only the current read owns the flag; a superseded one clearing it would report the
         // newer read as finished while it is still in flight.
-        if (isCurrent()) setIsLoadingSchema(false);
+        if (isCurrent()) setReadingFor(null);
       }
     },
     [onSchemaFetch, reads],
@@ -443,11 +578,12 @@ export function useConnectionAdapter({
         reads.supersede();
         // Nothing was read for THIS connection, so the previous one's tables may not stay
         // on screen under its name (D31). `readSchema` is the only other writer.
-        setSchema([]);
+        setSchemaRead(nothingRead(conn.id));
+        setFailedRead(null);
         // The superseded read will not clear this: its own `finally` asks whether it is still
         // current and it is not. Nothing is being read here, so a spinner would report a read
         // that is never going to answer.
-        setIsLoadingSchema(false);
+        setReadingFor(null);
         return;
       }
       await readSchema(conn);
@@ -461,8 +597,9 @@ export function useConnectionAdapter({
    */
   const clearSchema = useCallback(() => {
     reads.supersede();
-    setSchema([]);
-    setIsLoadingSchema(false);
+    setSchemaRead(nothingRead(null));
+    setFailedRead(null);
+    setReadingFor(null);
   }, [reads]);
 
   /** Read what opening this connection would have read, because the user asked. */
@@ -621,6 +758,39 @@ export function useConnectionAdapter({
   }, [onObjectsFetch]);
 
   /**
+   * The PROFILE seam, built beside `requestWriter` and for its reasons: what the shell's profiler asks for the data
+   * profile of one object (`WorkspaceObjectReader`'s `readObjectProfile`).
+   *
+   * `undefined` when the host declared no `readObjectProfile`, which is B76's answer: the shell then offers no Profile
+   * item, rather than asking a method that is not there.
+   *
+   * BOUND, and `async`, for `requestWriter`'s reasons. The host is handed a frozen input whose path and columns are
+   * frozen copies, so it cannot write into the shell's own. The answer is copied as a data profile (`profileOf`), so the
+   * profiler draws only figures of the profile's shape and never the host's own objects; anything else rejects with
+   * `UNREADABLE_PROFILE_ANSWER`, quoting nothing. A rejection is the host's own `Error` where it carries a sentence, else
+   * `PROFILE_READER_FAILED`, so the profiler always has a sentence to draw.
+   */
+  const profileReader = useMemo<ObjectProfileReader | undefined>(() => {
+    const read = onObjectsFetch.readObjectProfile;
+    if (read === undefined) return undefined;
+    return async (connectionId, input) => {
+      const handed: ObjectProfileInput = Object.freeze({
+        path: Object.freeze([...input.path]),
+        columns: Object.freeze([...input.columns]),
+      });
+      let answer: unknown;
+      try {
+        answer = await read.call(onObjectsFetch, connectionId, handed);
+      } catch (error) {
+        throw error instanceof Error && error.message !== "" ? error : new Error(PROFILE_READER_FAILED);
+      }
+      const profile = profileOf(answer);
+      if (profile === null) throw new Error(UNREADABLE_PROFILE_ANSWER);
+      return profile;
+    };
+  }, [onObjectsFetch]);
+
+  /**
    * The SQL WRITING seam, built beside `requestWriter` and for its reasons: what the shell asks for the SQL Studio's
    * server writes with a provider package engine's own SQL writing functions (`WorkspaceObjectReader`'s
    * `writeEngineSql`), an export's chunks among them.
@@ -700,6 +870,25 @@ export function useConnectionAdapter({
     };
   }, [onObjectsFetch]);
 
+  /**
+   * The open connection's objects: the last read's only while it was a read of the connection open now, none otherwise
+   * (#3762). Derived during render, so the render that opens another connection, before the shell's effect has issued
+   * its read, already hands no surface the previous connection's objects under the new one's name.
+   */
+  const schema =
+    activeConnection !== null && schemaRead.owner === activeConnection.id ? schemaRead.objects : NO_OBJECTS;
+
+  /**
+   * Whether the open connection's objects are being read: its read is in flight, or no read of it has ended yet and one is
+   * coming, because the shell reads every connection it opens unless its scan is deferred (#3762). Derived during render
+   * like `schema`, so the render that opens another connection, before the shell's effect has issued its read, already
+   * shows the loading state rather than an empty database. False with no connection open.
+   */
+  const isLoadingSchema =
+    activeConnection !== null &&
+    (readingFor === activeConnection.id ||
+      (schemaRead.owner !== activeConnection.id && !scanDeferred(activeConnection)));
+
   // The same derivation as the standalone shell's, so a host's `readRanges` reaches the
   // generators and never the AI panels (spec E13).
   const schemaContext = useMemo(() => schemaContextOf(schema), [schema]);
@@ -729,8 +918,12 @@ export function useConnectionAdapter({
     activeConnection,
     setActiveConnection,
     schema,
-    setSchema,
     isLoadingSchema,
+    /**
+     * Why the open connection's last catalog read was rejected, or null. Read against the open connection, so the render
+     * that opens another one, before its own read starts, draws nothing about the connection it left.
+     */
+    schemaError: failedRead !== null && failedRead.connectionId === activeConnection?.id ? failedRead.message : null,
     connectionPulse: null as "healthy" | "degraded" | "error" | null,
     fetchSchema,
     /** Whether the active connection is holding its catalog reads back. */
@@ -747,6 +940,8 @@ export function useConnectionAdapter({
     requestWriter,
     /** The host's own SQL writer, its answer held to its form, or `undefined` where it declared none. */
     sqlWriter,
+    /** The host's own profile reader, its answer held to the profile's shape, or `undefined` where it declared none. */
+    profileReader,
     schemaContext,
     clearSchema,
     /**

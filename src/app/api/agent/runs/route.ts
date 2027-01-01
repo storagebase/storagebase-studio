@@ -1,44 +1,36 @@
 import { NextResponse } from "next/server";
 import { sessionPrincipal } from "@/lib/session-principal";
 import { persistedRunFacts, workflowAvailability } from "@/lib/agent/agent-manifest";
+import { attachmentsOf } from "@/lib/agent/attachment-request";
 import { admitAgentModel } from "@/lib/agent/capability-gate";
-import { isAgentRuntimeEnabled, isThreadContextEnabled } from "@/lib/agent/config";
+import { isThreadContextEnabled } from "@/lib/agent/config";
+import { columnValuesOf } from "@/lib/agent/column-values-body";
 import { connectionIdentity } from "@/lib/agent/context-snapshot";
-import {
-  AGENT_HISTORY_PAGE_DEFAULT,
-  AGENT_HISTORY_PAGE_MAX,
-  AGENT_MAX_OBJECTIVE_LENGTH,
-} from "@/lib/agent/execution-policy";
-import { decodeHistoryCursor, type AgentHistoryCursor } from "@/lib/agent/history";
-import { threadContextMaxCharsFor } from "@/lib/agent/models";
+import { AGENT_MAX_OBJECTIVE_LENGTH } from "@/lib/agent/execution-policy";
 import { servedAvailabilityTables } from "@/lib/agent/languages/server";
 import { startRefusalSentence } from "@/lib/agent/posture";
 import { servedClientCatalog } from "@/lib/catalog/served-client-catalog";
 import { runActorOf } from "@/lib/agent/run-actor";
-import type { AgentRunStatusReport } from "@/lib/agent/run-service";
-import { AgentRunStoreError, AgentRunUnavailableError } from "@/lib/agent/run-store";
+import { oneAtATime } from "@/lib/agent/one-at-a-time";
+import { AGENT_PERMISSIONS, isAgentPermission } from "@/lib/agent/permission";
+import type { AgentRunStartInput } from "@/lib/agent/run-service";
 import { driveAgentRun, getAgentRunService } from "@/lib/agent/runtime";
 import { threadContextFor } from "@/lib/agent/thread-context";
 import {
-  AGENT_TERMINAL_STATUSES,
-  AGENT_WORKFLOW_PRESENTS_ANSWER,
   AGENT_WORKFLOW_SENDS_STATEMENTS,
-  DEFAULT_AGENT_WORKFLOW_TYPE,
+  type AgentChosenContainers,
   type AgentRunFailureReason,
-  type AgentRunMode,
-  type AgentRunWorkflowReading,
-  type AgentRunWorkflowSource,
-  type AgentRunWorkflowType,
+  type AgentRunRecord,
   type AgentThreadHeader,
 } from "@/lib/agent/types";
+import { admitChosenContainers, containersRefusal, requestedContainers } from "@/lib/api/agent-chosen-containers";
+import { admitAgentDatabase, requestedDatabase } from "@/lib/api/agent-database";
+import { historyPageRequest } from "@/lib/api/agent-history-page";
+import { agentOff } from "@/lib/api/agent-off";
 import { createErrorResponse } from "@/lib/api/errors";
-import { openWithinBudget } from "@/lib/api/editor-query";
-import { editorExecutionContext } from "@/lib/api/execution-context";
-import { catalogServerLevel, catalogSessionConnection } from "@/lib/db/catalog-scope";
+import { noSuchConversation, questionAtWork } from "@/lib/api/conversation-answers";
+import { type PackageAnswers, packageAnswers } from "@/lib/api/package-errors";
 import { READ_ROOTS_REQUIRED_SENTENCE } from "@/lib/db/compatibility";
-import { admitCatalog } from "@/lib/db/factory";
-import { packageConnectBudget } from "@/lib/provider-host/open-context";
-import { resolveConfig } from "@/lib/llm/utils/config";
 import { guardRoute } from "@/lib/api/require-session";
 import { logger } from "@/lib/logger";
 import { resolveServedConnection } from "@/lib/seed/resolve-connection";
@@ -60,91 +52,53 @@ import { connectionTextScrub, type ProviderTextScrub } from "@/lib/db/operations
  *  - A connection supplied inline in the body is refused. A run persists a
  *    connection ID and no credential (T2), so a resumed drive re-resolves the
  *    connection on the server; one that only a browser knows cannot be rebuilt.
- *  - The mode is fixed at start. Tool selection is a server-side function of the
- *    run's PERSISTED mode, so a later request cannot widen a planning run.
- *  - **The workflow type is fixed at start too, and for the same reason.** It is
- *    what the run is FOR, and both the tool set and the goal verifier read it off
- *    the run's own record. It is optional in the body — omitting it opens an
- *    investigation, which is what every run before the field was — and there is no
- *    other route that accepts it, so a run cannot change what it is for after it
- *    has been opened.
- *  - **The workflow source records how that workflow was decided**, not what it is:
- *    `"inferred"` when a classifier read it off the objective, `"chosen"` when the
- *    caller named it. Optional here — absent means the caller named it, which is what
- *    every run before a classifier existed did — and an unrecognised value is refused
- *    on the same grounds as the type, because the surface reads this field back to
- *    decide whether to offer the user a workflow they were never shown.
- *  - **The workflow reading records how that decision WENT**: `"classified"` when the
- *    classifier named the workflow, `"unclassified"` when it reached its fallback,
- *    `"unrecorded"` when nothing classified anything. Optional, absent meaning
- *    `"unrecorded"`, and unrecognised values refused like the two above. It is here
- *    rather than in the surface's memory because the fallback and the verdict are
- *    different sentences and a reloaded rail can only know which it owes from the run.
+ *  - A run is opened with a `permission` (#3890), which is fixed at start: `AGENT_PERMISSIONS` says which mode and
+ *    workflow it opens. Tool selection and the goal verifier are server-side functions of the run's PERSISTED mode and
+ *    workflow, so a later request cannot widen a run or change what it is for.
  *  - **A run whose workflow sends a statement is refused on an engine whose provider
  *    has no read-only statement path**, from the connection's own type and before a run
  *    id exists (#512). It is the one refusal here that is about the
  *    DATABASE rather than the request's own consistency, and it is narrowed by the
  *    workflow: `operations` sends no statement, so it opens on every engine that offers
  *    agent mode a curated reading.
- *  - **Auto-execute is fixed at start, and that is the reason it is a run field at
- *    all.** It is what the run may hand to the editor to RUN, on a path with none of
- *    the agent's own bounds, so it is decided once by the request that opens the run
- *    and read from the run's own record for the rest of its life. Absent means off;
- *    a value that is not a boolean is refused rather than coerced.
  */
 
 const ROUTE = "POST /api/agent/runs";
 
 /**
  * Bounded because it is written to the ledger and into every prompt the run makes.
- * Imported rather than written here: the rail bounds the same value, and the two used
- * to be separate constants kept in step by a comment (see the constant's docblock).
+ * Imported rather than written here: the panel bounds the same value.
  */
 const MAX_OBJECTIVE_LENGTH = AGENT_MAX_OBJECTIVE_LENGTH;
-
-const MODES: ReadonlySet<string> = new Set<AgentRunMode>(["planning", "agent"]);
-
-const WORKFLOW_TYPES: ReadonlySet<string> = new Set<AgentRunWorkflowType>([
-  "investigation",
-  "query-optimization",
-  "database-assessment",
-  "operations",
-  "data-analysis",
-]);
-
-const WORKFLOW_SOURCES: ReadonlySet<string> = new Set<AgentRunWorkflowSource>(["inferred", "chosen"]);
-
-const WORKFLOW_READINGS: ReadonlySet<string> = new Set<AgentRunWorkflowReading>([
-  "classified",
-  "unclassified",
-  "unrecorded",
-]);
 
 /**
  * A refusal a CLIENT has to be able to tell apart from the route's other `400`s, as a
  * code rather than as prose (#513).
  *
- * One member, and adding a second is a decision rather than a convenience: every other
- * refusal here is a rule the caller can read off the message, and the rail renders the
- * message. This one is different because the rail is already showing the same paragraph
- * in a standing amber card, so it needs to know WHICH refusal this is in order to say
- * something else — and `400` cannot tell it, being also the status of the mode
- * validation, the unresolvable connection and the `autoExecute` cross-check.
- *
- * The string is `AgentRunFailureReason`'s own `engine-unsupported`, deliberately: the
- * same fact already travels under that name on a run that ended this way, and
- * `src/components/agent/timeline.ts` already has a sentence for it, so no new wire
- * vocabulary enters. `Extract` rather than a bare literal, and that is the enforcement
- * of the sentence above: renaming the union member used to break `timeline.ts` and
- * `runtime.ts` while leaving THIS wire value silently on the old name (measured, five
- * TS errors and none of them here), so the doc's claim that the two names are one could
- * go false with every gate green. Narrowed to that one member rather than aliased to the
- * whole union, because the other members are outcomes of a run that OPENED and none of
- * them can be refused with here. The other end of the wire is `use-agent-run.ts`'s admit
- * list, which is a `"use client"` module a route may not import, so the extraction is
- * written twice on purpose and the two must stay equal.
+ * Every other refusal here is a rule the caller reads off the message. Two of these the panel answers with the permission
+ * that works on the engine, so it needs to know WHICH refusal this is, and `400` cannot tell it. Their names are
+ * `AgentRunFailureReason`'s own, because the same facts travel under them on a run that ended this way. The third is
+ * answered with the way to choose again. The other end of the wire is `conversation-wire.ts`.
  */
-type AgentStartRefusalCode = Extract<AgentRunFailureReason, "engine-unsupported" | "read-roots-required">;
+type AgentStartRefusalCode =
+  Extract<AgentRunFailureReason, "engine-unsupported" | "read-roots-required"> | "containers-not-listed";
+
+/**
+ * The thread of a further question of a conversation. It stays the conversation's also where nothing of the earlier
+ * questions can be handed over, because the person asked in this conversation and reads the answer there.
+ */
+function continuedThread(
+  conversationId: string,
+  last: AgentRunRecord | null,
+  connectionIdentityOfRun: string,
+): AgentThreadHeader {
+  const alone = { threadId: conversationId, steps: [], text: "" };
+  if (!isThreadContextEnabled()) return { ...alone, declined: "disabled" };
+  // Opened by a Studio with an engine or a language this one does not have.
+  if (last === null) return { ...alone, declined: "error" };
+  const context = threadContextFor(last, connectionIdentityOfRun);
+  return { ...context, threadId: conversationId };
+}
 
 function badRequest(message: string, refused?: AgentStartRefusalCode): NextResponse {
   return NextResponse.json({ error: message, ...(refused === undefined ? {} : { refused }) }, { status: 400 });
@@ -156,47 +110,21 @@ function badRequest(message: string, refused?: AgentStartRefusalCode): NextRespo
  * The list is scoped to the verified session — `guardRoute` above — and the
  * session id is the one a run's `actor.sessionId` records, so one user can only
  * ever list their own runs. An absent runtime answers the same `404` as every
- * other agent route, so an unauthenticated caller learns nothing.
+ * other agent route (`agentOff`), so an unauthenticated caller learns nothing.
  */
 export async function GET(req: Request) {
-  const guard = await guardRoute({ route: "GET /api/agent/runs", bucket: "ai", request: req });
+  const guard = await guardRoute({ route: "GET /api/agent/runs", bucket: "query", aiAssistance: true, request: req });
   if ("response" in guard) return guard.response;
 
-  if (!isAgentRuntimeEnabled()) {
-    return NextResponse.json({ error: "The agent runtime is not enabled on this server" }, { status: 404 });
-  }
+  const off = agentOff();
+  if (off !== null) return off;
 
-  const url = new URL(req.url);
-  const rawLimit = url.searchParams.get("limit");
-  let limit = AGENT_HISTORY_PAGE_DEFAULT;
-  if (rawLimit !== null) {
-    // A plain decimal spelling only: `Number.parseInt` would accept "1.5" as 1,
-    // and a value that is not the integer it claims to be must be refused rather
-    // than coerced into the page the caller happened to ask for.
-    if (!/^\d+$/.test(rawLimit)) {
-      return badRequest("limit must be a positive integer");
-    }
-    const parsed = Number(rawLimit);
-    if (parsed <= 0) {
-      return badRequest("limit must be a positive integer");
-    }
-    // Clamped rather than refused: a caller asking for a page larger than the
-    // bounded index is served the bounded page, and a refusal would teach it a
-    // number it does not need to know.
-    limit = Math.min(parsed, AGENT_HISTORY_PAGE_MAX);
-  }
-
-  const rawCursor = url.searchParams.get("cursor");
-  let cursor: AgentHistoryCursor | undefined;
-  if (rawCursor !== null) {
-    const decoded = decodeHistoryCursor(rawCursor);
-    if (decoded === null) return badRequest("cursor is not a valid history cursor");
-    cursor = decoded;
-  }
+  const wanted = historyPageRequest(req);
+  if ("refusal" in wanted) return badRequest(wanted.refusal);
 
   try {
     const service = await getAgentRunService();
-    const page = await service.listConversations(sessionPrincipal(guard.session), { limit, cursor });
+    const page = await service.listConversations(sessionPrincipal(guard.session), wanted);
     return NextResponse.json({ conversations: page.conversations, nextCursor: page.nextCursor });
   } catch (error) {
     return createErrorResponse(error, { route: "api/agent/runs" });
@@ -210,15 +138,16 @@ export async function POST(req: Request) {
   // Ahead of the body, behind the session: an operator who has not enabled the
   // runtime has no agent surface, and an unauthenticated caller cannot tell
   // whether one exists.
-  if (!isAgentRuntimeEnabled()) {
-    return NextResponse.json({ error: "The agent runtime is not enabled on this server" }, { status: 404 });
-  }
+  const off = agentOff();
+  if (off !== null) return off;
 
   // Set once the connection resolves: from then on a session may open (the database the run reads, on the
   // connection's own credential), so a failure answered below passes core's scrub of every provider of that
   // connection ("any") to `createErrorResponse`, which keeps the failure's own status, code, kind and outcome when its
   // text is withheld.
   let scrub: ProviderTextScrub | undefined;
+  // The failures of the engine's package that were answered, and logged, while the chosen containers were checked.
+  let answers: PackageAnswers | undefined;
   try {
     let body: Record<string, unknown>;
     try {
@@ -227,91 +156,30 @@ export async function POST(req: Request) {
       return badRequest("Request body must be JSON");
     }
 
-    const { mode, workflowType, workflowSource, workflowReading, autoExecute, objective, connectionId, previousRunId } =
-      body;
-    const { catalog } = body;
-    if (typeof mode !== "string" || !MODES.has(mode)) {
-      return badRequest('mode must be "planning" or "agent"');
+    const { permission, objective, conversationId } = body;
+    if (!isAgentPermission(permission)) {
+      return badRequest(`permission must be one of ${Object.keys(AGENT_PERMISSIONS).join(", ")}`);
     }
-    // Absent is allowed and means an investigation. An unrecognised one is REFUSED
-    // rather than defaulted: a caller who names a workflow this server does not
-    // serve has asked for something it will not get, and silently running a
-    // different one is how a user reads a report about work nobody requested.
-    if (workflowType !== undefined && (typeof workflowType !== "string" || !WORKFLOW_TYPES.has(workflowType))) {
-      return badRequest(`workflowType must be one of ${[...WORKFLOW_TYPES].join(", ")}`);
-    }
-    // Absent means the caller chose the workflow itself, which is what every request
-    // written before there was a classifier did. An unrecognised one is REFUSED for
-    // the same reason as the type above: this field is what the surface reads back to
-    // decide whether to tell the user their run's workflow was inferred and can be
-    // changed, so folding an unknown value into one of the two answers would have the
-    // UI report a decision nobody made.
-    if (workflowSource !== undefined && (typeof workflowSource !== "string" || !WORKFLOW_SOURCES.has(workflowSource))) {
-      return badRequest(`workflowSource must be one of ${[...WORKFLOW_SOURCES].join(", ")}`);
-    }
-    // Absent means no classifier outcome is recorded for this run, which is the truth
-    // for every request that named its own workflow and for every request written
-    // before there was a classifier at all. Refused rather than defaulted for the
-    // third time and the same reason: the surface reads this field back to choose
-    // which sentence it says about the run, and folding an unknown value into one of
-    // the three would have it state an outcome nobody recorded.
-    if (
-      workflowReading !== undefined &&
-      (typeof workflowReading !== "string" || !WORKFLOW_READINGS.has(workflowReading))
-    ) {
-      return badRequest(`workflowReading must be one of ${[...WORKFLOW_READINGS].join(", ")}`);
-    }
-    // Absent means off. Anything that is not a boolean is REFUSED rather than
-    // coerced: `"false"`, `0` and `null` are all truthy or falsy by accident in some
-    // serialiser, and guessing wrong here gives away the editor's time limit on a
-    // statement nobody agreed to run.
-    if (autoExecute !== undefined && typeof autoExecute !== "boolean") {
-      return badRequest("autoExecute must be a boolean");
-    }
-    // The setting only means something where the run can present an answer, because
-    // the hand-over IS `present_answer`'s. Accepting it elsewhere would persist a run
-    // record claiming a hand-over that nothing could ever perform, and would have the
-    // system prompt tell the model to inspect the plan of a presentation it has no
-    // tool to make. Refused rather than quietly normalised to `false`: a caller that
-    // asked for this got a run that will not do it, and a silent downgrade is how a
-    // user comes to believe a feature ran.
-    const requestedWorkflow = (workflowType ?? DEFAULT_AGENT_WORKFLOW_TYPE) as AgentRunWorkflowType;
-    if (autoExecute === true && !AGENT_WORKFLOW_PRESENTS_ANSWER[requestedWorkflow]) {
-      return badRequest(
-        `autoExecute is only available on workflows that present an answer: ${Object.keys(
-          AGENT_WORKFLOW_PRESENTS_ANSWER,
-        )
-          .filter((candidate) => AGENT_WORKFLOW_PRESENTS_ANSWER[candidate as AgentRunWorkflowType])
-          .join(", ")}`,
-      );
-    }
-    // Planning is toolless whatever the run is for, so the same argument applies to
-    // it in full: there is no `present_answer` in an empty tool set.
-    if (autoExecute === true && mode !== "agent") {
-      return badRequest("autoExecute is only available in agent mode: a planning run is offered no tools");
-    }
+    const { mode, workflowType } = AGENT_PERMISSIONS[permission];
     if (typeof objective !== "string" || objective.trim().length === 0) {
       return badRequest("objective must be a non-empty string");
     }
     if (objective.length > MAX_OBJECTIVE_LENGTH) {
       return badRequest(`objective must be at most ${MAX_OBJECTIVE_LENGTH} characters`);
     }
-    if (body.connection !== undefined) {
-      return badRequest("An agent run needs a server-resolvable connectionId; an inline connection cannot be resumed");
+    const attached = attachmentsOf(body.attachments);
+    if ("refusal" in attached) return badRequest(attached.refusal);
+    const values = columnValuesOf(body.columnValues, permission);
+    if ("refusal" in values) return badRequest(values.refusal);
+    const database = requestedDatabase(body);
+    if ("refusal" in database) return badRequest(database.refusal);
+    const { connectionId, catalog } = database;
+    if (conversationId !== undefined && (typeof conversationId !== "string" || conversationId.trim().length === 0)) {
+      return badRequest("conversationId must be a non-empty string when provided");
     }
-    if (typeof connectionId !== "string" || connectionId.trim().length === 0) {
-      return badRequest("connectionId must be a non-empty string");
-    }
-    // Absent means the run is opened on its own, which is the ordinary case. A
-    // supplied id is REFUSED rather than coerced when it is not a string: it names
-    // a run, and guessing at a run id is how one session could hand another's report
-    // into its own prompt.
-    if (previousRunId !== undefined && (typeof previousRunId !== "string" || previousRunId.trim().length === 0)) {
-      return badRequest("previousRunId must be a non-empty string when provided");
-    }
-    if (catalog !== undefined && (typeof catalog !== "string" || catalog.trim().length === 0)) {
-      return badRequest("catalog must be a non-empty string when provided");
-    }
+
+    const limited = requestedContainers(body, permission);
+    if ("refusal" in limited) return badRequest(limited.refusal);
 
     const { connection, engine } = await resolveServedConnection({ connectionId }, guard.session);
     scrub = connectionTextScrub(connection, undefined, "any");
@@ -335,18 +203,14 @@ export async function POST(req: Request) {
          so an unsupported engine is no reason to refuse one.
        - **The WORKFLOW.** `operations` sends no statement at all, and refusing it for
          want of a statement path would withhold a workflow over a claim that is not true
-         of it (#411), which is the same reason the rail's amber pre-start card does not
-         gate Start. It is refused only on an engine that offers agent mode no curated
-         reading, with the `agent-readings` requirement's sentence. The workflow has to be
-         known first, and under Automatic it is: the rail classifies at
-         `POST /api/agent/classify` and names the workflow in this request, so the
-         refusal lands after the classify call and before the open.
+         of it (#411). It is refused only on an engine that offers agent mode no curated
+         reading, with the `agent-readings` requirement's sentence.
        - **The ENGINE'S LANGUAGE**, from Studio's grant in the connection's engine record
          (`grants.statementLanguage`). Read here rather than probed
          off a constructed provider, because a construction is not free on the engines
          this refusal is about: on a single-writer file the second handle throws rather
-         than opening (B49), and it is the same grant the rail and the safety strip
-         read, so the notice and the refusal cannot disagree about which engines they
+         than opening (B49), and it is the same grant the panel's permission menu
+         reads, so the notice and the refusal cannot disagree about which engines they
          are talking about.
        - **The REVIEW**, the engine record's `grants.agentExecution`, the grant the
          provider factory's statement profiles and the core read path read again at run time. An
@@ -361,11 +225,10 @@ export async function POST(req: Request) {
          workflow, or a variant whose tools need a reading this engine does not serve;
          either is refused with the manifest's own sentence.
 
-      An engine with no language is answered with `noAdapterSentence`, the body of the
-      posture the rail's own amber card shows as its reason: it names the
+      An engine with no language is answered with `noAdapterSentence`: it names the
       engines of the served catalog that DO have such a path, that `operations` runs here
-      where it opens, and that plan mode
-      drafts here, so a refused user is told both ways forward rather than a third phrasing
+      where it opens, and that the agent
+      can suggest queries here, so a refused user is told both ways forward rather than a third phrasing
       of the same fact. Every refusal names the engine by its record's display name
       (`startRefusalSentence`). The other three refusals carry the same marker, because they are the same kind
       of fact: the request has to change its workflow, its mode or its connection.
@@ -374,19 +237,11 @@ export async function POST(req: Request) {
       which is a model call. The engine fact needs no model to establish, so it is
       answered before one is spent.
 
-      400 and not 422, and the difference is not cosmetic: `use-agent-run.ts` reads a
-      422 from THIS route as the capability gate's verdict and renders "This model
-      cannot drive an agent run", which would be false here. The request is what has to
-      change — its workflow, its mode or its connection — and that is what 400 says; it
-      is the same status the route's other cross-field refusal (`autoExecute` on a
-      workflow that presents no answer) answers with.
+      400 and not 422, and the difference is not cosmetic: `conversation-wire.ts` reads a
+      422 from THIS route as the capability gate's verdict on the model, which would be false here. The request is what has to
+      change, its workflow, its mode or its connection, and that is what 400 says.
     */
-    const availability = workflowAvailability(
-      mode as AgentRunMode,
-      requestedWorkflow,
-      engine,
-      servedAvailabilityTables(),
-    );
+    const availability = workflowAvailability(mode, workflowType, engine, servedAvailabilityTables());
     if (!availability.open) {
       return badRequest(
         startRefusalSentence(availability, engine, servedClientCatalog().catalog),
@@ -406,54 +261,46 @@ export async function POST(req: Request) {
     */
     if (
       mode === "agent" &&
-      AGENT_WORKFLOW_SENDS_STATEMENTS[requestedWorkflow] &&
+      AGENT_WORKFLOW_SENDS_STATEMENTS[workflowType] &&
       engine.grants.readRootsRequired &&
       connection.agentReadRoots === undefined
     ) {
       return badRequest(READ_ROOTS_REQUIRED_SENTENCE, "read-roots-required");
     }
-    // The hand-over replays the answer's statement in the user's editor; a variant that cannot auto-execute (a
-    // command-line variant whose answer is never run on the editor's terms) refuses the setting rather than persisting
-    // a run that would promise it. The workflow check above answers before the connection is resolved; this one is
-    // the engine's, read from the same variant the rail and the system prompt read.
-    if (autoExecute === true && availability.variant?.canAutoExecute !== true) {
-      return badRequest(
-        "autoExecute is not offered for this workflow on this engine: its answer is never run in the editor.",
-      );
+    if (limited.containers !== undefined) {
+      const refusal = containersRefusal(engine, limited.containers);
+      if (refusal !== null) return badRequest(refusal);
     }
+    // On a server-level connection, the database the question names in `catalog`, admitted before the run exists.
+    const admittedDatabase = await admitAgentDatabase({
+      session: guard.session,
+      connection,
+      engine,
+      catalog,
+      caller: req.signal,
+    });
+    if ("refusal" in admittedDatabase) return badRequest(admittedDatabase.refusal);
+    const runConnection = admittedDatabase.connection;
 
     /*
-      ON A SERVER-LEVEL CONNECTION A RUN READS ONE DATABASE (#1530), named in `catalog` and
-      decided here, once: the connection itself names none, and a run that walked every
-      database on the server to ground itself would open a session in each. Required exactly
-      where the connection serves catalog sessions (`catalogServerLevel`: its record grants
-      the server level, and it leaves the level's field empty and names no connection string), and refused on
-      every other connection. The catalog is admitted on the server session's listing
-      (`admitCatalog`) before the run exists, so a database the connection cannot open (one
-      the package's listing leaves out, a template among them) is refused here rather than
-      after the run's first drive. The admission waits within the engine's connect budget and
-      the request's own signal: a client that leaves is answered 499 at once and an open past
-      the budget 504, both not-sent, and no run is opened.
+      WHAT THE QUESTION IS LIMITED TO, held to what the agent's own user is listed before the run exists, as the
+      database above is, and on the connection that names it.
     */
-    const serverLevel = catalogServerLevel(engine, connection);
-    /** The connection the run reads through: the one naming `catalog` on a server-level connection, else its own. */
-    let runConnection = connection;
-    if (serverLevel !== null && catalog === undefined) {
-      return badRequest(
-        "This connection reaches every database on its server: name the database the run reads in catalog",
-      );
-    }
-    if (catalog !== undefined) {
-      if (serverLevel === null) {
-        return badRequest(
-          "catalog names a database only on a connection that reaches a whole server, and this one names its own",
-        );
-      }
-      const execution = editorExecutionContext(guard.session, connection);
-      await openWithinBudget(req.signal, packageConnectBudget(engine), (wait) =>
-        admitCatalog(connection, engine, execution, catalog, wait),
-      );
-      runConnection = catalogSessionConnection(serverLevel, connection, catalog);
+    let chosen: AgentChosenContainers | undefined;
+    if (limited.containers !== undefined) {
+      answers = packageAnswers(engine, scrub, "api/agent/runs");
+      const admitted = await admitChosenContainers({
+        session: guard.session,
+        connection: runConnection,
+        engine,
+        permission,
+        containers: limited.containers,
+        caller: req.signal,
+        scrub,
+        answers,
+      });
+      if ("refusal" in admitted) return badRequest(admitted.refusal, "containers-not-listed");
+      chosen = admitted.chosen;
     }
 
     /*
@@ -474,10 +321,11 @@ export async function POST(req: Request) {
       key, an unreachable endpoint) reaches here as a refusal; those still start, and
       the drive reports them in its own vocabulary. 422 rather than 400: the request is
       well-formed, and it is the server's configuration that cannot honour it. A
-      configuration the model refused (a reasoning effort it does not take) is thrown
-      instead, and the catch below answers it as the configuration error it is.
+      configuration the model refused (a reasoning effort it does not take) and a setting
+      that became unknown are thrown instead, and the catch below answers them as the
+      configuration errors they are.
     */
-    const gate = await admitAgentModel(mode as AgentRunMode);
+    const gate = await admitAgentModel(mode);
     if (gate.kind === "refused") {
       // `disproved` travels beside `missing` because they answer different questions.
       // `missing` is what this run needed and did not get; `disproved` is what the
@@ -491,124 +339,53 @@ export async function POST(req: Request) {
 
     const service = await getAgentRunService();
 
-    /*
-      A run may CONTINUE a conversation. The context is DERIVED on the server from the
-      predecessor's own ledger, never trusted from the request body, and a caller may
-      only continue a run its own session opened, on this connection, that has ended.
-
-      The rule that governs the failures is: a SHAPE error refuses, a RUNTIME condition
-      DEGRADES. `previousRunId` is attached by the rail on its own — the user never
-      typed it — so a predecessor that cannot be reached must not take down the question
-      they DID type. Continuing a conversation is an enhancement, never a precondition
-      for asking. The run opens, carries no conversation, and says so.
-
-      Nothing is leaked by degrading that refusing did not leak: the same five reasons
-      collapsed into one refusal before and collapse into one `declined: "unavailable"`
-      now, so a caller guessing ids learns exactly what it could learn already. The sixth
-      way a continuation does not happen - a predecessor established against another
-      database - is `threadContextFor`'s own `"repointed"`, and it is split out because it
-      is the only one that is not a FAILURE: it is reached only after all five checks
-      below have PASSED, and the carry is then refused on purpose. That is also why it
-      leaks nothing. It is NOT split out for a longer remedy - see the `connectionIdentity`
-      field of the `start` call below, which writes the identity of the connection as it
-      points NOW even for the declined run, so the follow-up after this one continues that
-      run and carries (#512).
-    */
-    let thread: AgentThreadHeader | undefined;
-    if (previousRunId !== undefined) {
-      if (!isThreadContextEnabled()) {
-        // No `threadId`: a refused continuation starts a conversation of its OWN, and
-        // the fold names it after this run. Naming it after the run it was refused
-        // would hand a later follow-up a root that was never part of the conversation.
-        thread = { steps: [], text: "", declined: "disabled" };
-      } else {
-        let previous: AgentRunStatusReport | null = null;
-        let failed: "unavailable" | "error" | null = null;
-        try {
-          previous = await service.status(previousRunId);
-        } catch (error) {
-          // Two KINDS of failure, recorded apart because they say different things: a
-          // malformed id is about what the caller sent, an unreadable ledger is about
-          // this server and says nothing about the id at all. Neither reaches the caller
-          // as a distinction, and neither stops the run. Recorded rather than logged
-          // because a fail-open decision has to carry its reason as data.
-          // A ledger naming an id this Studio does not have is the owner's unreadable
-          // run, and anyone else's run that is not theirs: its persisted actor decides,
-          // so the 202 body tells no one else that such a run exists.
-          if (error instanceof AgentRunUnavailableError) {
-            failed = error.actor.sessionId === sessionPrincipal(guard.session) ? "error" : "unavailable";
-          } else if (error instanceof AgentRunStoreError && error.reasonCode === "INVALID_RUN_ID") {
-            failed = "unavailable";
-          } else {
-            failed = "error";
-          }
-        }
-        if (
-          failed === null &&
-          (previous === null ||
-            previous.record.actor.sessionId !== sessionPrincipal(guard.session) ||
-            previous.record.connectionId !== connection.id ||
-            !AGENT_TERMINAL_STATUSES.has(previous.record.status))
-        ) {
-          failed = "unavailable";
-        }
-        thread =
-          failed === null && previous !== null
-            ? // Sized for the model that will actually read it. The budget is resolved
-              // HERE rather than at drive time because the context is derived and
-              // persisted at open, and a resumed drive must reason from what its first
-              // drive was handed. `resolveConfig` is synchronous and reaches nothing.
-              // The database check is inside: a predecessor that read another database
-              // declines here rather than handing its claims to a run reading this one,
-              // under its own `declined: "repointed"` rather than this route's
-              // `"unavailable"`.
-              threadContextFor(
-                previous.record,
-                connectionIdentityOfRun,
-                threadContextMaxCharsFor(resolveConfig().model),
-              )
-            : { steps: [], text: "", declined: failed ?? "unavailable" };
-      }
-    }
-
-    const record = await service.start({
-      mode: mode as AgentRunMode,
-      // Spread rather than passed as `undefined`, so a body that named no workflow
-      // reaches the store exactly as one written before the field did, and the
-      // store's own default is the single place the answer is decided.
-      ...(workflowType === undefined ? {} : { workflowType: workflowType as AgentRunWorkflowType }),
-      // Spread for the same reason: absent must reach the store as the request that
-      // predates the field, and the store's default decides what that means.
-      ...(workflowSource === undefined ? {} : { workflowSource: workflowSource as AgentRunWorkflowSource }),
-      // Spread for the same reason again: absent reaches the store as the request that
-      // predates the field, and the store's default decides what that means.
-      ...(workflowReading === undefined ? {} : { workflowReading: workflowReading as AgentRunWorkflowReading }),
-      // Spread for the same reason, and it matters more here: the store's `false` is
-      // the single place "nobody asked" is turned into an answer.
-      ...(autoExecute === undefined ? {} : { autoExecute }),
+    const input: AgentRunStartInput = {
+      mode,
+      permission,
+      workflowType,
       // The gate's own verdict, carried onto the run rather than re-derived later: a
       // resumed drive must ask this model the way the first drive asked, and only the
       // start path is in a position to have probed.
       ...(gate.protocol === "native" ? {} : { toolProtocol: gate.protocol }),
-      // Spread for the same reason as the fields above: absent reaches the store as
-      // the request that predates the field, so a run that starts its own conversation
-      // writes the same bytes a run opened before conversations existed did.
-      ...(thread === undefined ? {} : { thread }),
-      // The connection's engine, and the language and the verifier the run was opened under,
-      // the last two written only where they differ from what their absence reads as.
-      ...persistedRunFacts(mode as AgentRunMode, requestedWorkflow, connection.type, availability),
+      // The connection's engine, the language the run was opened under where it is not SQL, and the rule it is judged by.
+      ...persistedRunFacts(mode, connection.type, availability),
       actor: runActorOf(guard.session),
       connectionId: connection.id,
       // The database this run is ACTUALLY reading, written unconditionally - including
       // on a run whose conversation was just declined as `"repointed"`. That is what
-      // makes the decline one question long: the rail's next follow-up continues this
+      // makes the decline one question long: the next follow-up continues this
       // run, and this identity is the one it will be compared against. Writing the
-      // predecessor's instead would keep declining, which is what the rail's copy used
-      // to promise and the code never did (#512).
+      // predecessor's instead would keep declining (#512).
       connectionIdentity: connectionIdentityOfRun,
       ...(catalog === undefined ? {} : { catalog }),
+      ...(chosen === undefined ? {} : { chosen }),
       objective,
-    });
+      ...(attached.attachments.length === 0 ? {} : { attachments: attached.attachments }),
+      ...values,
+    };
+
+    /*
+      ONE QUESTION WORKS AT A TIME IN A CONVERSATION (#3890). Looking and opening are one step for each conversation of
+      a person, so of two questions that arrive together the second sees the run of the first. It is one step in this
+      process only: two replicas can let two questions pass, and both are then kept and shown in their order.
+    */
+    const opened =
+      conversationId === undefined
+        ? await service.start(input)
+        : await oneAtATime([input.actor.sessionId, conversationId], async () => {
+            const head = await service.conversationHead(input.actor.sessionId, conversationId);
+            if (head === null) return noSuchConversation();
+            if (head.connectionId !== connection.id || head.catalog !== catalog) {
+              return badRequest("This conversation is about another connection or database: start a new one");
+            }
+            if (head.workingRunId !== null) return questionAtWork(head.workingRunId);
+            return service.start({
+              ...input,
+              thread: continuedThread(conversationId, head.last, connectionIdentityOfRun),
+            });
+          });
+    if (opened instanceof NextResponse) return opened;
+    const record = opened;
 
     // Driven in this process rather than over a loopback hop back through this
     // same middleware. The run's durability does not depend on this call
@@ -621,27 +398,24 @@ export async function POST(req: Request) {
       logger.error("Agent run drive ended in failure", error, { route: "api/agent/runs", runId: record.runId });
     });
 
-    // The PERSISTED values are echoed, never the request's: a caller that omitted a
-    // workflow type learns which one its run actually opened as.
+    // The PERSISTED values are echoed, never the request's.
     return NextResponse.json(
       {
         runId: record.runId,
         status: record.status,
-        mode: record.mode,
-        workflowType: record.workflowType,
-        workflowSource: record.workflowSource,
-        workflowReading: record.workflowReading,
-        autoExecute: record.autoExecute,
-        // The conversation this run actually belongs to, which is how the rail learns
+        permission: record.permission,
+        // The conversation this run actually belongs to, which is how the panel learns
         // both what it may render and — through `declined` — that continuing one was
         // asked for and did not happen. Echoed from the RECORD, so a run that started
         // its own conversation reports the thread of one the fold gave it.
         thread: record.thread,
         ...(record.catalog === undefined ? {} : { catalog: record.catalog }),
+        // The chosen ones alone; the names of the others stay on the server (`readerRecord`).
+        ...(record.chosen === undefined ? {} : { containers: record.chosen.containers }),
       },
       { status: 202 },
     );
   } catch (error) {
-    return createErrorResponse(error, { route: "api/agent/runs", scrub });
+    return createErrorResponse(error, { route: "api/agent/runs", scrub, logged: answers?.logged(error) });
   }
 }

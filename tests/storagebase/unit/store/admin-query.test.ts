@@ -20,9 +20,8 @@ mock.module("@/storagebase/audit/sink", () => ({
   storagebaseBufferedAuditEvents: () => [...forkRing],
 }));
 
-const { readAuditExport, readAuditPage, readAuditRequest, bufferedAuditEvents, AUDIT_EXPORT_MAX_ROWS } = await import(
-  "@/storagebase/store/admin-query"
-);
+const { readAuditExport, readAuditPage, readAuditRequest, bufferedAuditEvents, AUDIT_EXPORT_MAX_ROWS } =
+  await import("@/storagebase/store/admin-query");
 
 const buffered: StoragebaseAuditEvent[] = [
   {

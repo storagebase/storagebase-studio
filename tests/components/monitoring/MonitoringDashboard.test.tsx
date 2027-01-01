@@ -205,6 +205,8 @@ const providerMetadataCalls: Array<{ id?: string } | null> = [];
 // The capabilities the metadata mock answers with; a test swaps in its own declaration and
 // beforeEach puts the shared one back.
 let currentCapabilities: Record<string, unknown> = mockCapabilities;
+// The labels it answers with, swapped and put back the same way.
+let currentLabels: Record<string, unknown> = mockLabels;
 // While true the declaration is still being read, so the dashboard knows nothing of the connection yet.
 let metadataPending = false;
 // While set, the declaration read failed with this message.
@@ -218,7 +220,7 @@ mock.module("@/hooks/use-provider-metadata", () => ({
     return {
       metadata: {
         capabilities: currentCapabilities,
-        labels: mockLabels,
+        labels: currentLabels,
       },
       isLoading: false,
     };
@@ -260,9 +262,8 @@ import type { ClientCatalog } from "@/lib/catalog/client-catalog";
 // records for files this test never exercises.
 const { MonitoringDashboard } = await import("@/components/monitoring/MonitoringDashboard");
 const { packageEngineCapabilities } = await import("../../helpers/package-engine-capabilities");
-const { plantedClientCatalog, publishedClientCatalog, publishedEngine, publishedPlantedClientCatalog } = await import(
-  "../../helpers/planted-client-catalog"
-);
+const { plantedClientCatalog, publishedClientCatalog, publishedEngine, publishedPlantedClientCatalog } =
+  await import("../../helpers/planted-client-catalog");
 const { maintenanceControl, offersSessionTermination } = await import("@/lib/db/types");
 
 // =============================================================================
@@ -282,6 +283,7 @@ describe("MonitoringDashboard", () => {
     mockUseMonitoringData.mockImplementation(monitoringDataDefaults);
     selectCallbacks.clear();
     currentCapabilities = mockCapabilities;
+    currentLabels = mockLabels;
     currentRole = "admin";
   });
 
@@ -471,22 +473,20 @@ describe("MonitoringDashboard", () => {
 
   test("shows connection error state when error and no data", async () => {
     const user = userEvent.setup();
-    mockUseMonitoringData.mockImplementation(
-      (): MonitoringHookState => ({
-        data: null,
-        loading: false,
-        error: "Connection refused",
-        lastUpdated: null,
-        autoRefresh: false,
-        refreshInterval: 10000,
-        history: [],
-        setAutoRefresh: mockSetAutoRefresh,
-        setRefreshInterval: mockSetRefreshInterval,
-        refresh: mockRefresh,
-        killSession: mockKillSession,
-        runMaintenance: mockRunMaintenance,
-      }),
-    );
+    mockUseMonitoringData.mockImplementation((): MonitoringHookState => ({
+      data: null,
+      loading: false,
+      error: "Connection refused",
+      lastUpdated: null,
+      autoRefresh: false,
+      refreshInterval: 10000,
+      history: [],
+      setAutoRefresh: mockSetAutoRefresh,
+      setRefreshInterval: mockSetRefreshInterval,
+      refresh: mockRefresh,
+      killSession: mockKillSession,
+      runMaintenance: mockRunMaintenance,
+    }));
 
     let renderResult: ReturnType<typeof render>;
     await act(async () => {
@@ -597,6 +597,28 @@ describe("MonitoringDashboard", () => {
 
     expect(tablesTabProps.length).toBeGreaterThan(0);
     expect(tablesTabProps[tablesTabProps.length - 1].labels).toEqual(mockLabels);
+  });
+
+  test("hands the selected connection's own labels to the storage tab", async () => {
+    const user = userEvent.setup();
+    storageTabProps.length = 0;
+
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<MonitoringDashboard />);
+    });
+    const { queryByTestId, container } = renderResult!;
+
+    const allTriggers = container.querySelectorAll('[role="tab"]');
+    const storageTrigger = Array.from(allTriggers).find((t) => t.textContent?.includes("Storage")) as HTMLElement;
+    await user.click(storageTrigger);
+
+    await waitFor(() => {
+      expect(queryByTestId("monitoring-storagetab")).not.toBeNull();
+    });
+
+    expect(storageTabProps.length).toBeGreaterThan(0);
+    expect(storageTabProps[storageTabProps.length - 1].labels).toEqual(mockLabels);
   });
 
   test("hands the selected connection's declared capabilities to the tables tab", async () => {
@@ -808,6 +830,7 @@ describe("MonitoringDashboard draws only the panels an engine offers", () => {
     mockUseMonitoringData.mockImplementation(monitoringDataDefaults);
     selectCallbacks.clear();
     currentCapabilities = mockCapabilities;
+    currentLabels = mockLabels;
     storageRecord = (await import("@/lib/storage")).storage as unknown as Record<string, unknown>;
     originals = {
       getConnections: storageRecord.getConnections,
@@ -877,6 +900,31 @@ describe("MonitoringDashboard draws only the panels an engine offers", () => {
 
     expect(tabTitles(view)).toEqual(["Overview", "Performance", "Queries", "Sessions", "Tables", "Storage", "Pool"]);
     expect(view.queryByTestId("monitoring-not-offered")).toBeNull();
+  });
+
+  test("the tables tab is titled with the engine's word for its objects, and the not-offered line with the panel's", async () => {
+    currentLabels = { ...mockLabels, entityName: "Collection", entityNamePlural: "Collections" };
+    const offering = await openOn([ofType("p1", "postgres")], "p1");
+    // The word a wide screen reads, beside the title a narrow one hovers.
+    expect(offering.getByRole("tab", { name: "Collections" }).textContent).toBe("Collections");
+    expect(tabTitles(offering)).toEqual([
+      "Overview",
+      "Performance",
+      "Queries",
+      "Sessions",
+      "Collections",
+      "Storage",
+      "Pool",
+    ]);
+    cleanup();
+
+    // A panel the engine offers nothing for is Studio's own, so it keeps its name.
+    const withholding = publishedClientCatalog().engines.find(
+      ({ client }) => client.monitoring.tables === "not-offered" && client.monitoring.overview === "offered",
+    );
+    const view = await openOn([ofType("w1", withholding!.id)], "w1");
+    expect(view.getByTestId("monitoring-not-offered").textContent).toContain("Tables");
+    expect(view.getByTestId("monitoring-not-offered").textContent).not.toContain("Collections");
   });
 
   test("a connection whose engine does not offer the open tab opens on the first tab it offers", async () => {

@@ -135,6 +135,10 @@ data-e2e-launch/
 data-e2e-firestore/
 # e2e/unknown-provider-seed.spec.ts's server (playwright.config.ts), whose seed file holds an entry no provider opens.
 data-e2e-unknown-seed/
+# e2e/agent-window.spec.ts's server (playwright.config.ts) keeps its agent runs here.
+data-e2e-agent/
+# e2e/admin-settings.spec.ts's server (playwright.config.ts) keeps the settings the spec saves here.
+data-e2e-settings/
 # Local Docker test volumes and any stray embedded-db files
 .docker-data*/
 # The agent runtime's durable ledger: with WORKFLOW_LOCAL_DATA_DIR unset it resolves
@@ -189,8 +193,8 @@ deploy/digitalocean/droplet/scripts/90-cleanup.sh
 deploy/digitalocean/droplet/scripts/99-img-check.sh
 
 # Local output if you add report/output flags to the security scanner commands
-# yourself - the copy-paste commands in CONTRIBUTING.md print to stdout and
-# write nothing by default. CI writes its reports to RUNNER_TEMP.
+# yourself - the gitleaks command in CONTRIBUTING.md prints to the terminal and
+# writes nothing by default. CI writes its reports to RUNNER_TEMP.
 /gitleaks-report.json
 /trivy-report.json
 /trivy-report.sarif

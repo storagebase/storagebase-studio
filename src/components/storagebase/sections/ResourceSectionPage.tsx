@@ -257,7 +257,7 @@ export function ResourceSectionPage({
             </div>
           </div>
           <div className="px-6 pb-6 flex gap-2">
-            <AlertDialogCancel className="flex-1 h-9 bg-fill border-0 text-fg-tertiary text-xs font-medium hover:bg-fill-strong hover:text-fg">
+            <AlertDialogCancel className="flex-1 h-9 bg-fill dark:bg-fill border-0 text-fg-tertiary text-xs font-medium hover:bg-fill-strong dark:hover:bg-fill-strong hover:text-fg">
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction

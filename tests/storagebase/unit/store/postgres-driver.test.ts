@@ -6,7 +6,7 @@ import { logger } from "@/lib/logger";
  * The fork store's PostgreSQL driver, with `pg` mocked the way the upstream storage provider's
  * suite mocks it: no PostgreSQL runs in `bun run test`. The SQL itself is exercised against a real
  * SQLite engine in sql-store.test.ts; what is pinned here is what differs for PostgreSQL — the
- * placeholder rewrite, the pool config (TLS decided by upstream's own `pgSslConfig`, the one
+ * placeholder rewrite, the pool config (TLS decided by upstream's own `pgConnection`, the one
  * function the storage and governance pools both use) and the pool error guard.
  */
 
@@ -42,9 +42,11 @@ describe("the fork store's PostgreSQL driver", () => {
     try {
       await openPostgresDriver();
       expect(mockPoolConstructor.mock.calls[0]?.[0]).toMatchObject({
-        connectionString: "postgresql://app@db.internal:5432/app?sslmode=require",
+        // `pgConnection` strips the TLS keys it reads out of the string it hands pg.
+        connectionString: "postgresql://app@db.internal:5432/app",
         max: 2,
-        ssl: { rejectUnauthorized: false },
+        ssl: { rejectUnauthorized: true },
+        sslnegotiation: "postgres",
       });
     } finally {
       if (saved === undefined) delete process.env.STORAGE_POSTGRES_URL;

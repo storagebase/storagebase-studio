@@ -9,13 +9,15 @@
  * Homebrew row missing its mandatory `brew trust`, a Snap row missing `sudo`,
  * and a Helm row that added a repo without installing anything. The engine
  * list is not restated by hand: it is a generated block, the same in every
- * README, which `bun run providers:docs:check` holds (scripts/providers-doc.ts).
+ * README but for its relative link to the provider list, which
+ * `bun run providers:docs:check` holds (scripts/providers-doc.ts).
  *
  * Three invariants, chosen so that abridgement stays legal and errors do not:
  *
  *   1. Every command in a localized install table appears verbatim in
  *      README.md's. Localized files may list fewer channels - they deliberately
- *      drop Chocolatey and the portable zip - but may not paraphrase a command.
+ *      drop Chocolatey and the portable zip - but may not paraphrase a command,
+ *      nor put one in the first column, where none is compared.
  *   2. Every README carries the plain-HTTP login warning as a blockquote. This
  *      one drifted the other way: all five translations warned that a browser
  *      reaching Studio over plain http on a non-loopback host needs
@@ -25,7 +27,10 @@
  *      health check passes - the same failure four deployment channels have
  *      now shipped (#232, Unraid, #307, #901).
  *   3. Every localized README carries a translation-lag banner: a blockquote
- *      above its first heading that links back to README.md. This one is about
+ *      above its first heading holding a relative markdown link that reaches
+ *      README.md from the translation's own directory (two directories up from
+ *      docs/i18n/), read as GitHub resolves a relative link; a root-absolute link
+ *      is refused, since not every renderer resolves one. This one is about
  *      what the guard cannot check. Invariants 1 and 2 cover the install
  *      commands and one warning; feature lists, counts, dates and
  *      measured numbers are outside its universe, so a localized file can be
@@ -36,24 +41,29 @@
  * The install table is located structurally (the table holding `docker run`)
  * rather than by heading text, because the headings are translated.
  *
+ * The localized READMEs live in docs/i18n/ under BCP 47 names. A file LOCALIZED
+ * lists that does not exist is a violation naming it, not a skip: a move or a
+ * deletion that leaves the list behind would otherwise check nothing and pass.
+ *
  * Pure functions below are unit tested in tests/unit/readme-check.test.ts.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pageLines, parseTables } from "./markdown-tables.mjs";
 
 export const CANONICAL = "README.md";
 export const LOCALIZED = [
-  "README_zh.md",
-  "README_ja.md",
-  "README_es.md",
-  "README_ur.md",
-  "README_hi.md",
-  "README_pt.md",
-  "README_ru.md",
-  "README_ko.md",
-  "README_id.md",
+  "docs/i18n/README.zh-CN.md",
+  "docs/i18n/README.ja.md",
+  "docs/i18n/README.es.md",
+  "docs/i18n/README.ur.md",
+  "docs/i18n/README.hi.md",
+  "docs/i18n/README.pt-BR.md",
+  "docs/i18n/README.ru.md",
+  "docs/i18n/README.ko.md",
+  "docs/i18n/README.id.md",
 ];
 
 /** The variable the quickstart warning must name. */
@@ -62,50 +72,18 @@ const WARNING_VARIABLE = "AUTH_COOKIE_SECURE";
 /** Shared wording so the canonical and localized violations read identically. */
 const MISSING_WARNING = `no plain-HTTP login warning (expected a blockquote naming ${WARNING_VARIABLE} under the quickstart)`;
 
-/** The file a translation-lag banner has to point at. */
-const BANNER_TARGET = "(README.md)";
+/** The target of every markdown link on a line, plain or in angle brackets. */
+const LINK_TARGET = /\]\(\s*(?:<([^>]*)>|([^)\s]+))/g;
 
-const MISSING_BANNER = `no translation-lag banner (expected a blockquote above the first heading linking to ${CANONICAL})`;
-
-/** Splits a markdown row into trimmed cells, dropping the leading/trailing empties. */
-function cells(line) {
-  return line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((c) => c.trim());
-}
+const MISSING_BANNER = `no translation-lag banner (expected a blockquote above the first heading with a relative link that reaches ${CANONICAL}, ../../${CANONICAL} from docs/i18n/)`;
 
 /**
- * Returns every markdown table as { header, rows }. A table is a run of
- * consecutive pipe lines whose second line is the delimiter row; anything else
- * that happens to start with a pipe is skipped.
+ * The tables with the Docker run command in any cell, in document order, the install table among them. A line of text
+ * right under a table is a row of it, so another table can hold the command too: a translation is held to all of them,
+ * so none stands in for its install table.
  */
-export function parseTables(markdown) {
-  const tables = [];
-  const lines = markdown.split("\n");
-  let block = [];
-  const flush = () => {
-    if (block.length >= 3 && /^[\s|:-]+$/.test(block[1]) && block[1].includes("-")) {
-      tables.push({ header: cells(block[0]), rows: block.slice(2).map(cells) });
-    }
-    block = [];
-  };
-  for (const line of lines) {
-    if (line.trim().startsWith("|")) {
-      block.push(line);
-    } else {
-      flush();
-    }
-  }
-  flush();
-  return tables;
-}
-
-/** The install table is the one carrying the Docker run command. */
-export function findInstallTable(tables) {
-  return tables.find((t) => t.rows.some((r) => r.some((c) => c.includes("docker run")))) ?? null;
+export function findInstallTables(tables) {
+  return tables.filter((t) => t.rows.some((r) => r.some((c) => c.includes("docker run"))));
 }
 
 /**
@@ -143,31 +121,42 @@ export function commandSpans(table, columnIndex = 1) {
  * where a reader following the quickstart will actually meet it.
  */
 export function hasPlainHttpWarning(text) {
-  return text.split("\n").some((line) => line.trimStart().startsWith(">") && line.includes(WARNING_VARIABLE));
+  return pageLines(text).some((line) => line.trimStart().startsWith(">") && line.includes(WARNING_VARIABLE));
 }
 
 /**
  * Whether a localized README carries a translation-lag banner.
  *
  * Keyed on the same two things that survive translation as its sibling above: the
- * blockquote marker, and here a markdown link to README.md. The banner text itself is in
- * Chinese, Japanese, Spanish, Urdu and Hindi, and the Urdu one wraps its text in a `<span
- * dir="rtl">`, so nothing else is shared.
+ * blockquote marker, and here a markdown link to README.md. The banner text itself is
+ * translated, and the Urdu one wraps its text in a `<span dir="rtl">`, so nothing else is
+ * shared. The link counts when its target, without an anchor or query, resolves to
+ * README.md from the directory of `name`, the translation's repository path.
  */
-export function hasTranslationBanner(text) {
-  const lines = text.split("\n");
+export function hasTranslationBanner(text, name) {
+  const lines = pageLines(text);
   const firstHeading = lines.findIndex((line) => line.startsWith("## "));
   const head = firstHeading === -1 ? lines : lines.slice(0, firstHeading);
-  return head.some((line) => line.trimStart().startsWith(">") && line.includes(BANNER_TARGET));
+  return head.some((line) => line.trimStart().startsWith(">") && linksToCanonical(line, name));
+}
+
+/** Whether a markdown link on `line` reaches README.md from the directory of `name`. */
+function linksToCanonical(line, name) {
+  for (const match of line.matchAll(LINK_TARGET)) {
+    const target = (match[1] ?? match[2]).split(/[#?]/, 1)[0];
+    if (path.posix.join(path.posix.dirname(name), target) === CANONICAL) return true;
+  }
+  return false;
 }
 
 /**
  * Returns violation messages (empty = in sync). `localized` is a list of
- * { name, text }; a file that could not be read is simply not passed in.
+ * { name, text }, `name` being the file's repository path; the CLI reports a
+ * listed file that does not exist itself and passes only the files it read.
  */
 export function checkReadmes({ canonical, localized }) {
   const violations = [];
-  const canonicalInstallTable = findInstallTable(parseTables(canonical));
+  const [canonicalInstallTable] = findInstallTables(parseTables(canonical));
   if (!canonicalInstallTable) {
     return [`${CANONICAL}: no install table found (expected a table containing 'docker run')`];
   }
@@ -177,18 +166,23 @@ export function checkReadmes({ canonical, localized }) {
   }
 
   for (const { name, text } of localized) {
-    const installTable = findInstallTable(parseTables(text));
-    if (!installTable) {
+    const installTables = findInstallTables(parseTables(text));
+    if (installTables.length === 0) {
       violations.push(`${name}: no install table found (expected a table containing 'docker run')`);
       continue;
     }
     if (!hasPlainHttpWarning(text)) {
       violations.push(`${name}: ${MISSING_WARNING}`);
     }
-    if (!hasTranslationBanner(text)) {
+    if (!hasTranslationBanner(text, name)) {
       violations.push(`${name}: ${MISSING_BANNER}`);
     }
-    for (const command of commandSpans(installTable)) {
+    for (const span of installTables.flatMap((table) => commandSpans(table, 0))) {
+      violations.push(
+        `${name}: \`${span}\` stands in the first column of the install table, where no command is compared with ${CANONICAL}`,
+      );
+    }
+    for (const command of installTables.flatMap((table) => commandSpans(table))) {
       if (!canonicalCommands.has(command)) {
         violations.push(`${name}: install command \`${command}\` does not appear verbatim in ${CANONICAL}`);
       }
@@ -205,11 +199,12 @@ function main(argv) {
     console.error(`ERROR: ${CANONICAL} not found in ${root}`);
     process.exit(1);
   }
-  const localized = LOCALIZED.filter((name) => fs.existsSync(path.join(root, name))).map((name) => ({
-    name,
-    text: fs.readFileSync(path.join(root, name), "utf8"),
-  }));
-  const violations = checkReadmes({ canonical: fs.readFileSync(canonicalPath, "utf8"), localized });
+  const present = LOCALIZED.filter((name) => fs.existsSync(path.join(root, name)));
+  const missing = LOCALIZED.filter((name) => !present.includes(name)).map(
+    (name) => `${name}: the file is missing (LOCALIZED in scripts/readme-check.mjs lists it)`,
+  );
+  const localized = present.map((name) => ({ name, text: fs.readFileSync(path.join(root, name), "utf8") }));
+  const violations = [...missing, ...checkReadmes({ canonical: fs.readFileSync(canonicalPath, "utf8"), localized })];
   if (violations.length > 0) {
     for (const violation of violations) console.error(`ERROR: ${violation}`);
     console.error(`\nFix: bring the localized READMEs back in line with ${CANONICAL} in this PR.`);

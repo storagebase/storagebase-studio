@@ -6,6 +6,8 @@ if (typeof globalThis.window === "undefined") {
 }
 
 import {
+  addUnsavedCollections,
+  removeUnsavedCollections,
   readJSON,
   writeJSON,
   readString,
@@ -22,10 +24,15 @@ import {
   WORKSPACE_OWNER_KEY,
   SERVER_MIGRATED_KEY,
   SOURCE_DRAFTS_KEY,
+  AGENT_ASKED_KEY,
   AGENT_THREAD_KEY,
   UNSAVED_COLLECTIONS_KEY,
   keepUnsavedCollections,
   takeUnsavedCollections,
+  unsentCollections,
+  recordServerRowsHeld,
+  holdsServerRows,
+  writeCollection,
 } from "@/lib/storage/local-storage";
 import { STORAGE_COLLECTIONS } from "@/lib/storage/types";
 import { heldWorkspaceOwner, holdWorkspaceOwner } from "@/lib/config/base-path";
@@ -195,6 +202,8 @@ describe("local-storage: writes while another tab changed whose copy this is", (
 });
 
 describe("local-storage: the collections a sign-out could not push", () => {
+  const unsentRecord = () => JSON.parse(localStorage.getItem(UNSAVED_COLLECTIONS_KEY) ?? "null") as unknown;
+
   beforeEach(() => {
     localStorage.clear();
   });
@@ -229,16 +238,127 @@ describe("local-storage: the collections a sign-out could not push", () => {
     }
   });
 
+  test("are added to and taken out by name, so what another tab recorded stays", () => {
+    keepUnsavedCollections(["history"]);
+
+    addUnsavedCollections(["connections", "history"]);
+    expect(unsentRecord()).toEqual(["history", "connections"]);
+    removeUnsavedCollections(["history", "saved_charts"]);
+    expect(unsentRecord()).toEqual(["connections"]);
+    removeUnsavedCollections(["connections"]);
+    expect(unsentRecord()).toBeNull();
+  });
+
   test("are neither kept nor taken once the copy belongs to a different account", () => {
     holdWorkspaceOwner("ana@libredb.org");
     localStorage.setItem(WORKSPACE_OWNER_KEY, "bob@libredb.org");
 
     keepUnsavedCollections(["history"]);
+    addUnsavedCollections(["history"]);
     expect(localStorage.getItem(UNSAVED_COLLECTIONS_KEY)).toBeNull();
 
     localStorage.setItem(UNSAVED_COLLECTIONS_KEY, '["connections"]');
     expect(takeUnsavedCollections()).toEqual([]);
+    removeUnsavedCollections(["connections"]);
     expect(localStorage.getItem(UNSAVED_COLLECTIONS_KEY)).toBe('["connections"]');
+  });
+});
+
+describe("local-storage: whether the copy has held its account's server rows", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => holdWorkspaceOwner(null));
+
+  test("it holds them once they were recorded for its owner", () => {
+    localStorage.setItem(getKey("connections"), "[]");
+    claimAccountWorkspace("ada@example.com");
+    expect(holdsServerRows()).toBe(false);
+
+    recordServerRowsHeld();
+
+    expect(holdsServerRows()).toBe(true);
+    expect(localStorage.getItem(SERVER_MIGRATED_KEY)).not.toBeNull();
+  });
+
+  test("the record of one account does not count for another", () => {
+    claimAccountWorkspace("ada@example.com");
+    recordServerRowsHeld();
+
+    claimAccountWorkspace("grace@example.com");
+
+    expect(holdsServerRows()).toBe(false);
+    const stored = Array.from({ length: localStorage.length }, (_, index) =>
+      localStorage.getItem(localStorage.key(index) as string),
+    );
+    expect(stored).toContain("grace@example.com");
+    expect(stored).not.toContain("ada@example.com");
+  });
+
+  test("a copy with no owner, or that another account took since, records nothing", () => {
+    recordServerRowsHeld();
+    expect(localStorage).toHaveLength(0);
+
+    claimAccountWorkspace("ada@example.com");
+    localStorage.setItem(WORKSPACE_OWNER_KEY, "grace@example.com");
+    recordServerRowsHeld();
+
+    expect(holdsServerRows()).toBe(false);
+  });
+
+  test("a browser that cannot write the record leaves the copy one that never held them", () => {
+    claimAccountWorkspace("ada@example.com");
+    const originalSetItem = localStorage.setItem;
+    let writes = 0;
+    localStorage.setItem = (key: string, value: string) => {
+      if (writes++ > 0) throw new DOMException("quota exceeded", "QuotaExceededError");
+      originalSetItem.call(localStorage, key, value);
+    };
+    try {
+      expect(() => recordServerRowsHeld()).toThrow("quota exceeded");
+    } finally {
+      localStorage.setItem = originalSetItem;
+    }
+
+    expect(holdsServerRows()).toBe(false);
+  });
+});
+
+describe("local-storage: unsentCollections", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => holdWorkspaceOwner(null));
+
+  test("every collection of local-mode data is unsent, and of any other copy the recorded ones", () => {
+    localStorage.setItem(getKey("connections"), "[]");
+    localStorage.setItem(getKey("active_connection_id"), "c1");
+    expect(unsentCollections()).toEqual(["connections", "active_connection_id"]);
+
+    localStorage.setItem(SERVER_MIGRATED_KEY, "2026-10-07");
+    expect(unsentCollections()).toEqual([]);
+
+    keepUnsavedCollections(["connections"]);
+    expect(unsentCollections()).toEqual(["connections"]);
+    // Reading the record does not take it.
+    expect(unsentCollections()).toEqual(["connections"]);
+  });
+
+  test("keeping no collection removes the record", () => {
+    keepUnsavedCollections(["connections"]);
+    keepUnsavedCollections([]);
+    expect(localStorage.getItem(UNSAVED_COLLECTIONS_KEY)).toBeNull();
+  });
+});
+
+describe("local-storage: writeCollection", () => {
+  beforeEach(() => localStorage.clear());
+
+  test("writes a string as it is, any other value as JSON, and no value as no key", () => {
+    writeCollection("active_connection_id", "c1");
+    writeCollection("connections", [{ id: "c1" }]);
+    expect(localStorage.getItem(getKey("active_connection_id"))).toBe("c1");
+    expect(localStorage.getItem(getKey("connections"))).toBe('[{"id":"c1"}]');
+
+    writeCollection("active_connection_id", null);
+    writeCollection("connections", undefined);
+    expect(localStorage).toHaveLength(0);
   });
 });
 
@@ -252,6 +372,7 @@ describe("local-storage: clearAccountWorkspace", () => {
     expect(SERVER_MIGRATED_KEY).toBe("libredb_server_migrated");
     expect(SOURCE_DRAFTS_KEY).toBe("libredb_source_drafts_v1");
     expect(AGENT_THREAD_KEY).toBe("libredb_agent_thread");
+    expect(AGENT_ASKED_KEY).toBe("libredb_agent_asked");
     expect(UNSAVED_COLLECTIONS_KEY).toBe("libredb_unsaved_collections");
   });
 
@@ -259,6 +380,7 @@ describe("local-storage: clearAccountWorkspace", () => {
     for (const collection of STORAGE_COLLECTIONS) localStorage.setItem(getKey(collection), "x");
     localStorage.setItem(workspaceTabsKey("c1"), "[]");
     localStorage.setItem(workspaceTabsKey("seed:sample"), "[]");
+    localStorage.setItem(workspaceTabsKey(null), "[]");
     // The database last picked on a server-level connection names one of this account's (#1530).
     localStorage.setItem(getKey(activeCatalogKey("c1")), "payroll");
     localStorage.setItem(SOURCE_DRAFTS_KEY, "{}");
@@ -320,7 +442,7 @@ describe("local-storage: claimAccountWorkspace", () => {
   beforeEach(() => {
     localStorage.clear();
     localStorage.setItem(getKey("connections"), '[{"id":"c1"}]');
-    localStorage.setItem(workspaceTabsKey("default"), "[]");
+    localStorage.setItem(workspaceTabsKey(null), "[]");
   });
 
   afterEach(() => {
@@ -343,7 +465,7 @@ describe("local-storage: claimAccountWorkspace", () => {
     claimAccountWorkspace("user@libredb.org");
 
     expect(localStorage.getItem(getKey("connections"))).not.toBeNull();
-    expect(localStorage.getItem(workspaceTabsKey("default"))).toBe("[]");
+    expect(localStorage.getItem(workspaceTabsKey(null))).toBe("[]");
   });
 
   test("a copy with no owner that was never handed to a server account is kept for the signed-in account", () => {
@@ -372,7 +494,7 @@ describe("local-storage: claimAccountWorkspace", () => {
     claimAccountWorkspace("user@libredb.org");
 
     expect(localStorage.getItem(getKey("connections"))).toBeNull();
-    expect(localStorage.getItem(workspaceTabsKey("default"))).toBeNull();
+    expect(localStorage.getItem(workspaceTabsKey(null))).toBeNull();
     expect(localStorage.getItem(WORKSPACE_OWNER_KEY)).toBe("user@libredb.org");
     expect(localStorage.getItem(SERVER_MIGRATED_KEY)).not.toBeNull();
   });

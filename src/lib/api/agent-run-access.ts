@@ -1,8 +1,8 @@
 import { NextResponse } from "next/server";
-import { isAgentRuntimeEnabled } from "@/lib/agent/config";
 import type { AgentRunService, AgentRunStatusReport } from "@/lib/agent/run-service";
 import { AgentRunStoreError, AgentRunUnavailableError } from "@/lib/agent/run-store";
 import { getAgentRunService } from "@/lib/agent/runtime";
+import { agentOff } from "@/lib/api/agent-off";
 import type { ApiErrorResponse } from "@/lib/api/error-body";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import { guardRoute } from "@/lib/api/require-session";
@@ -40,7 +40,7 @@ export type AgentRunAccess =
       readonly report: AgentRunStatusReport;
     };
 
-/** Deliberately identical for "no such run", "not yours" and "runtime is off". */
+/** Deliberately identical for "no such run" and "not yours". */
 function notFound(): NextResponse {
   return NextResponse.json({ error: "No such agent run" }, { status: 404 });
 }
@@ -66,14 +66,24 @@ function agentRunUnavailableResponse(error: AgentRunUnavailableError, route: str
 export async function accessAgentRun(opts: {
   /** "GET /api/agent/runs/[runId]" - recorded verbatim in the audit trail. */
   route: string;
+  /** `ai` for what starts model work or can, `query` for a read, Stop and a statement that is run again. */
+  bucket: "ai" | "query";
   request: Request;
   runId: string;
+  /** For Stop, which works as long as a question can be under way, so also while the agent is switched off. */
+  toEndQuestions?: true;
 }): Promise<AgentRunAccess> {
-  const guard = await guardRoute({ route: opts.route, bucket: "ai", request: opts.request });
+  const guard = await guardRoute({
+    route: opts.route,
+    bucket: opts.bucket,
+    aiAssistance: true,
+    request: opts.request,
+  });
   if ("response" in guard) return guard;
-  if (!isAgentRuntimeEnabled()) return { response: notFound() };
+  const off = agentOff(opts.toEndQuestions);
+  if (off !== null) return { response: off };
 
-  const service = await getAgentRunService();
+  const service = await getAgentRunService(opts.toEndQuestions);
 
   /*
     A run id the LEDGER cannot name joins the same bucket. The store refuses one before

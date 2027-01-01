@@ -38,16 +38,20 @@
  * `@/lib/agent/provider-registry`.
  */
 
+import type { AgentAttachment } from "@/lib/agent/attachments";
+import type { AgentColumnValuesRequest } from "@/lib/agent/column-values-request";
 import { AgentRunDeadline } from "@/lib/agent/deadline";
 import { AGENT_WORKFLOW_BUDGETS } from "@/lib/agent/execution-policy";
-import { type AgentGoalVerdict, verifyRunGoal } from "@/lib/agent/goal-verifier";
+import { type AgentGoalVerdict, type AgentGoalVerifierId, verifyRunGoal } from "@/lib/agent/goal-verifier";
 import { type AgentToolResources, runInvestigation } from "@/lib/agent/investigation";
 import type { AgentModel } from "@/lib/agent/model-adapter";
 import { AgentRepairLedger } from "@/lib/agent/repair-ledger";
 import { AgentRunService } from "@/lib/agent/run-service";
-import { AgentRunStore } from "@/lib/agent/run-store";
+import { AgentRunStore, ledgerStreamName } from "@/lib/agent/run-store";
+import { deriveThreadContext } from "@/lib/agent/thread-context";
 import type {
-  AgentThreadContext,
+  AgentPermission,
+  AgentChosenContainers,
   AgentRunActor,
   AgentRunEvent,
   AgentRunMode,
@@ -349,7 +353,7 @@ export function forgetEvalPostgres(): void {
 }
 
 /** The preset an eval's run on `engine` opens with; a package preset only once this process serves its engine. */
-export function evalEnginePreset(engine: EvalEngine): EvalEnginePreset {
+function evalEnginePreset(engine: EvalEngine): EvalEnginePreset {
   if (engine === "package") return packagePreset();
   return engine === "postgres" ? postgresPreset() : libredbPreset();
 }
@@ -510,21 +514,27 @@ export interface EvalDrive {
 }
 
 export interface EvalRunOptions {
+  /** What the person limited the question to. The preset's engine then has the one level these are of, a schema. */
+  readonly chosen?: AgentChosenContainers;
+  /** What the person attached to the question. */
+  readonly attachments?: readonly AgentAttachment[];
+  /** What the question says about the columns whose values may not go to the model. */
+  readonly columnValues?: AgentColumnValuesRequest;
   readonly engine?: EvalEngine;
   readonly mode?: AgentRunMode;
+  /** The permission the question was asked with, beside the mode and the workflow it opens. */
+  readonly permission?: AgentPermission;
   /** What the run is FOR. Defaults to an investigation, as the store does. */
   readonly workflowType?: AgentRunWorkflowType;
-  readonly objective?: string;
-  readonly actor?: AgentRunActor;
   /**
-   * Whether the run may also hand its answer to the editor. Defaults to off, as the
-   * store does — which is the setting §4.4's third case is about: a run with this
-   * unticked must still score `answered`, because the verdict asks what the run
-   * PRODUCED and the hand-over is only where that answer was delivered.
+   * The goal rule on the run's header, which the route writes on every agent run (#3889). Left out, the header names
+   * none, as every ledger written before that does, and the run ends as it did then.
    */
-  readonly autoExecute?: boolean;
-  /** The conversation this run continues, for the multi-run follow-up scenarios. */
-  readonly thread?: AgentThreadContext;
+  readonly verifier?: AgentGoalVerifierId;
+  readonly objective?: string;
+  /** The run this one is the next question of: its ledger is read from the same folder, by a process of its own. */
+  readonly continues?: EvalRun;
+  readonly actor?: AgentRunActor;
   /** What the scripted engine answers a MODEL statement with. Catalog reads are served by the preset. */
   readonly answer?: (sql: string) => Promise<QueryResult>;
   /**
@@ -548,6 +558,8 @@ export interface EvalRunOptions {
    * verifier's second arm exists for.
    */
   readonly curated?: Partial<Record<keyof EvalCuratedReadings, unknown>>;
+  /** A recorded ledger, as raw lines, that the run continues instead of being opened here: the first line is its header. */
+  readonly ledger?: string;
   /** Fields the run's connection carries beyond the preset's, such as a password a provider's text may echo. */
   readonly connectionFields?: Partial<DatabaseConnection>;
 }
@@ -570,6 +582,7 @@ const DEFAULT_ACTOR: AgentRunActor = { sessionId: "sess_eval", role: "admin" };
  */
 export interface EvalRun {
   readonly runId: string;
+  readonly dataDir: string;
   readonly engine: EvalEnginePreset;
   drive(script: readonly ScriptedTurn[], options?: EvalDriveOptions): Promise<EvalDrive>;
   /**
@@ -584,16 +597,39 @@ export interface EvalRun {
   events(): Promise<readonly AgentRunEvent[]>;
   /** The whole folded record, so a follow-up can be derived from it the way the route does. */
   record(): Promise<AgentRunRecord>;
-  /** Closes the run's worlds and removes its data directory, throwing if a file there is still open. */
+  /**
+   * Closes the run's worlds and removes its data directory, throwing if a file there is still open. A run that continues
+   * another leaves the folder to the first.
+   */
   dispose(): Promise<void>;
 }
 
+/** Writes a recorded ledger into a fresh folder, line by line as its writer did, and names its run. */
+async function replayLedger(dataDir: string, ledger: string): Promise<{ readonly runId: string }> {
+  const lines = ledger.split("\n").filter((line) => line.trim().length > 0);
+  const { runId } = JSON.parse(lines[0] ?? "{}") as { runId: string };
+  const world = localWorldAt(dataDir);
+  for (const line of lines) await world.streams.write(runId, ledgerStreamName(runId), `${line}\n`);
+  return { runId };
+}
+
 export async function openEvalRun(options: EvalRunOptions = {}): Promise<EvalRun> {
-  const engine = evalEnginePreset(options.engine ?? "postgres");
+  const preset = evalEnginePreset(options.engine ?? "postgres");
+  const engine: EvalEnginePreset =
+    options.chosen === undefined
+      ? preset
+      : {
+          ...preset,
+          capabilities: {
+            ...preset.capabilities,
+            containerLevels: [{ id: "schema", label: "Schema", labelPlural: "Schemas" }],
+          },
+        };
   const mode = options.mode ?? "agent";
   const actor = options.actor ?? DEFAULT_ACTOR;
   const objective = options.objective ?? "Which department has the most employees?";
-  const dataDir = ledgerFolder("agent-eval-");
+  const dataDir = options.continues?.dataDir ?? ledgerFolder("agent-eval-");
+  const thread = options.continues === undefined ? undefined : deriveThreadContext(await options.continues.record());
 
   const answer =
     options.answer ?? (async () => result([{ department: "engineering", headcount: 41 }], ["department", "headcount"]));
@@ -607,15 +643,23 @@ export async function openEvalRun(options: EvalRunOptions = {}): Promise<EvalRun
   };
 
   const opened = boot();
-  const record = await opened.service.start({
-    mode,
-    ...(options.workflowType === undefined ? {} : { workflowType: options.workflowType }),
-    ...(options.autoExecute === undefined ? {} : { autoExecute: options.autoExecute }),
-    ...(options.thread === undefined ? {} : { thread: options.thread }),
-    actor,
-    connectionId: engine.connection.id,
-    objective,
-  });
+  const openRun = async (): Promise<{ readonly runId: string }> => {
+    if (options.ledger !== undefined) return await replayLedger(dataDir, options.ledger);
+    return await opened.service.start({
+      mode,
+      ...(options.permission === undefined ? {} : { permission: options.permission }),
+      ...(options.workflowType === undefined ? {} : { workflowType: options.workflowType }),
+      ...(options.verifier === undefined ? {} : { verifier: options.verifier }),
+      ...(thread === undefined ? {} : { thread }),
+      ...(options.attachments === undefined ? {} : { attachments: options.attachments }),
+      ...(options.chosen === undefined ? {} : { chosen: options.chosen }),
+      ...(options.columnValues === undefined ? {} : { columnValues: options.columnValues }),
+      actor,
+      connectionId: engine.connection.id,
+      objective,
+    });
+  };
+  const record = await openRun();
 
   /** One drive, whatever model is driving it. */
   const driveWith = async (
@@ -737,10 +781,10 @@ export async function openEvalRun(options: EvalRunOptions = {}): Promise<EvalRun
       ...(driveOptions.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: driveOptions.turnTimeoutMs }),
     });
 
-    if (outcome.status === "paused") {
-      // A paused drive is not an eval outcome: the harness never asks to pause, so a
-      // paused return can only mean the run was stopped from outside the script.
-      throw new Error(`run ${record.runId} paused mid-eval`);
+    if (outcome.stopReason === null) {
+      // A drive without a stop reason is not an eval outcome: the harness never asks to pause, so
+      // it can only mean the run was paused or ended from outside the script.
+      throw new Error(`run ${record.runId} was ${outcome.status} from outside its loop mid-eval`);
     }
 
     const view = await store.read(record.runId);
@@ -765,6 +809,7 @@ export async function openEvalRun(options: EvalRunOptions = {}): Promise<EvalRun
 
   return {
     runId: record.runId,
+    dataDir,
     engine,
     async drive(script, driveOptions = {}) {
       const scripted = scriptedModel(...script);
@@ -790,8 +835,8 @@ export async function openEvalRun(options: EvalRunOptions = {}): Promise<EvalRun
       if (!view) throw new Error(`run ${record.runId} has no ledger`);
       return view.record;
     },
-    dispose() {
-      return releaseLedgerFolder(dataDir);
+    async dispose() {
+      if (options.continues === undefined) await releaseLedgerFolder(dataDir);
     },
   };
 }

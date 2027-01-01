@@ -58,7 +58,7 @@ function summary(type: string, name: string, extra: Record<string, unknown> = {}
   };
 }
 
-export const LISTINGS: Record<string, unknown[]> = {
+const LISTINGS: Record<string, unknown[]> = {
   secret: [
     summary("secret", "db-password", {
       contentType: "text/plain",
@@ -77,7 +77,7 @@ export const LISTINGS: Record<string, unknown[]> = {
   ],
 };
 
-export const defaultHandlers: Record<string, Handler> = {
+const defaultHandlers: Record<string, Handler> = {
   meta: () => ({ json: { category: "vault", capabilities: { operations: ALL_FLAGS }, labels: {} } }),
   objects: (body) => ({ json: { objects: LISTINGS[body.type as string], truncated: false } }),
   object: (body) => ({

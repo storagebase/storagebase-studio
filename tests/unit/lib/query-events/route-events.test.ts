@@ -15,9 +15,9 @@ mock.module("@/lib/query-events/sink", () => ({
   },
 }));
 
-const { queryEventRequest, recordExecutedUnit, recordRefusedRequest, requestedConnectionId } = await import(
-  "@/lib/query-events/route-events"
-);
+const { queryEventRequest, recordExecutedUnit, recordGateRefusal, recordRefusedRequest, requestedConnectionId } =
+  await import("@/lib/query-events/route-events");
+const { ApiErrorCode } = await import("@/lib/api/error-codes");
 const { QueryCancelledError, QueryError } = await import("@/lib/db/errors");
 const { withheldErrorMessage } = await import("@/lib/db/operations/provider-text");
 const { queryEventStart } = await import("@/lib/query-events/build");
@@ -112,7 +112,7 @@ describe("recordExecutedUnit", () => {
   });
 });
 
-describe("recordExecutedUnit with a failure that holds the connection's credential", () => {
+describe("control 3.43: recordExecutedUnit with a failure that holds the connection's credential", () => {
   const password = crypto.randomUUID();
   const held = { ...connection, password };
 
@@ -152,7 +152,7 @@ describe("recordExecutedUnit with a failure that holds the connection's credenti
   });
 });
 
-describe("recordExecutedUnit on a connection of any engine the server serves", () => {
+describe("control 3.43: recordExecutedUnit on a connection of any engine the server serves", () => {
   test("an executed unit on a package engine's connection names its engine by its id, and a failure whose text holds that connection's credential records the withheld sentence", () => {
     const password = crypto.randomUUID();
     const keys: EngineConnection = {
@@ -213,6 +213,48 @@ describe("recordRefusedRequest", () => {
         started: queryEventStart(),
         error: refusal,
       });
+    }
+    expect(recorded).toEqual([]);
+  });
+});
+
+describe("recordGateRefusal", () => {
+  const answered = { connection: { ...connection, grantLevel: "read" as const }, statement: "aws s3 rm s3://b/k" };
+
+  test("a statement the run gate refuses is recorded with its connection's engine and level and the gate's code, not its sentence", () => {
+    const started = queryEventStart();
+    recordGateRefusal(request, {
+      ...answered,
+      started,
+      body: { error: "Writes are not allowed.", code: ApiErrorCode.STATEMENT_REFUSED },
+    });
+    expect(recorded).toEqual([
+      {
+        ...request,
+        connection: { id: "seed:orders", name: "Orders", engine: "postgres", accessLevel: "read" },
+        statement: "aws s3 rm s3://b/k",
+        started,
+        status: "refused",
+        errorCode: "STATEMENT_REFUSED",
+      },
+    ]);
+  });
+
+  test("an answer that asks for a confirmation, or names why the one sent does not hold, records nothing", () => {
+    const offer = {
+      token: "t",
+      expiresAt: "2026-01-01T00:00:00.000Z",
+      unreadable: false,
+      typedConfirmation: null,
+      classificationFailed: false,
+    };
+    for (const body of [
+      { error: "Confirm it.", code: ApiErrorCode.CONFIRMATION_REQUIRED, confirmation: offer },
+      { outcome: "confirmation-required" as const, message: "Confirm it.", confirmation: offer },
+      { error: "The token expired.", code: ApiErrorCode.CONFIRMATION_INVALID },
+      { error: "confirmation must be a token" },
+    ]) {
+      recordGateRefusal(request, { ...answered, started: queryEventStart(), body });
     }
     expect(recorded).toEqual([]);
   });

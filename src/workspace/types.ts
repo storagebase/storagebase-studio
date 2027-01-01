@@ -14,6 +14,7 @@ import type {
   ObjectEditOutcome,
   ObjectEditPlan,
   ObjectEditRequest,
+  ObjectProfileInput,
   ObjectRequestInput,
   ObjectSourceDocument,
   ProviderCapabilities,
@@ -22,6 +23,8 @@ import type {
   SqlWritingInput,
 } from "@/lib/db/types";
 import type { StatementVerdict } from "@/lib/editor/statement-analysis";
+import type { ProfileData } from "@/lib/export/data-profile";
+import type { SchemaDescriptionInput } from "@/lib/ai/describe-schema";
 
 // === Connection (platform → studio) ===
 
@@ -74,6 +77,10 @@ export interface WorkspaceConnection {
    * tens of thousands of objects. The workspace then shows a load action in place of the
    * object tree and reads nothing until the user presses it; the editor and query
    * execution are unaffected.
+   *
+   * Schema Diff reads the connection through `onSchemaFetch` while the Diff tab is open on it (opening the tab, or
+   * selecting the connection with the tab open) or when the user picks it as the target, as standalone Studio's diff
+   * does: each is the user's own request for its objects.
    *
    * Additive and optional, like every field on this published interface. Absent reads
    * exactly as it did before the field existed.
@@ -241,6 +248,28 @@ export interface WorkspaceObjectReader {
    */
   writeEngineSql?(connectionId: string, input: SqlWritingInput): Promise<SqlWritingAnswer>;
   /**
+   * The data profile of one object, if this host can ask its server for one: its row count, each column's null,
+   * distinct, min and max figures, and the first columns' sample values.
+   *
+   * The workspace's tree offers Profile on a row whose engine offers the column profile, and the profiler asks here,
+   * since its standalone route is Studio's. The host's server answers with `readObjectProfile` of
+   * `@libredb/studio/providers`, which reads the profile as Studio's own profile route does, on the connection's cached
+   * editor session. `input` is the object's path and the names of its columns as the workspace's schema holds them
+   * (`ObjectProfileInput`), frozen. Two lines are the whole of a host's part: in the browser, forward `connectionId` and
+   * `input` whole to the host's server; on the server, `readObjectProfile(connectionOf(connectionId), input, context,
+   * { signal: request.signal })`, whose answer goes back unchanged.
+   *
+   * OPTIONAL, by B76's rule, which `readObjectSource` above states: where it is missing, the tree offers no Profile item,
+   * so a host that declares nothing is offered nothing that cannot work.
+   *
+   * THE ADAPTER CALLS IT BOUND, for the reason `describeObject` above states. The declared type is not a runtime
+   * guarantee and the seam does not assume it is: the answer is copied and held to the profile's shape, and refused
+   * with the seam's own sentence otherwise. A rejection's `Error` message is drawn to the user, so a host relays the
+   * server export's sentence; any other rejection is drawn as the seam's own sentence. See `profileReader` in
+   * `src/workspace/hooks/use-connection-adapter.ts`.
+   */
+  readObjectProfile?(connectionId: string, input: ObjectProfileInput): Promise<ProfileData>;
+  /**
    * The host's own editor, if it has one (#789 Phase 3, from discussion #778).
    *
    * ONE optional property holding TWO REQUIRED methods, and not two optional methods, because
@@ -338,60 +367,37 @@ export interface WorkspaceQueryResult {
 // === Feature flags ===
 
 /**
+ * What a host turns on and off in the embedded workspace. `StudioWorkspace` reads every member, and
+ * tests/unit/workspace-features-deprecated.test.ts holds a member that stops being read to a deprecation note until the
+ * next major removes it.
+ *
  * There is deliberately no `agent` flag here (#329).
  *
- * The agent runtime is standalone-only in Phase 1: it is gated by a server-side
- * setting the standalone shell discovers at runtime, and no embedded code path
- * reaches it. A capability declared here would therefore be set by a host and
- * never read — which is precisely the state the deprecated `inlineEditing` note
- * below records this repository as avoiding (#288). It is also not a gap a host
- * can close by asking: nothing in `StudioWorkspace` renders an agent surface,
- * and `tests/unit/agent-package-boundary.test.ts` pins that no agent module is
- * even reachable from the published entry points.
+ * The agent runtime is standalone-only in Phase 1: it is gated by a server-side setting the standalone shell discovers
+ * at runtime, and no embedded code path reaches it. A capability declared here would therefore be set by a host and
+ * never read, which is the state this interface was in until #3702. It is also not a gap a host can close by asking:
+ * nothing in `StudioWorkspace` renders an agent surface, and `tests/unit/agent-package-boundary.test.ts` pins that no
+ * agent module is even reachable from the published entry points.
  *
- * When the embedded shell does grow one, the flag arrives in the same change as
- * the code that reads it — additive and optional, like every field here, because
- * this interface is implemented outside this repository.
+ * When the embedded shell does grow one, the flag arrives in the same change as the code that reads it, additive and
+ * optional, like every field here, because this interface is implemented outside this repository.
  *
- * There is also no `ai` flag any more (#331 T2). It gated exactly one thing — the
- * NL2SQL panel's open state at the two `StudioWorkspace` call sites — and that
- * panel is gone, so the field would have been read nowhere at all. That is a
- * different case from the `inlineEditing` note below, which is kept: inlineEditing
- * describes a capability that still exists in the standalone shell and is expected
- * to become real in the embedded one (#279), so a host that sets it is describing
- * something coherent. `ai` would have described a surface this package no longer
- * contains — a published flag that gates nothing, which is worse than absent
- * because a host cannot tell by reading it. Removing it is a breaking change for
- * any consumer of the published `@libredb/studio` package that sets the flag, and
- * this docblock is where that change is recorded; libredb-platform was checked on
- * 2026-08-13 and never set it.
+ * There is no `ai` flag either (#331 T2): it gated the NL2SQL panel's open state and nothing else, and that panel is
+ * gone. `inlineEditing`, `transactions`, `connectionManagement` and `dataMasking` were removed in 2.6.0
+ * (#3702), each declared and never read: the embedded workspace edits no row, runs no transaction, manages no
+ * connection and masks no column. A flag that gates nothing is worse than an absent one, because a host cannot tell by
+ * reading it.
  */
 export interface WorkspaceFeatures {
+  /**
+   * The Charts tab of the results panel and the Dashboard tab, which draws the charts saved from it. Set to `false`,
+   * the panel draws neither, and one that was open on either shows the results view.
+   */
   charts?: boolean;
   codeGenerator?: boolean;
   testDataGenerator?: boolean;
   schemaDiagram?: boolean;
   dataImport?: boolean;
-  /**
-   * @deprecated Declared but not read: setting it has no effect (#288).
-   *
-   * The embedded workspace has no editing path to switch on. `StudioWorkspace`
-   * hard-codes `editingEnabled={false}` at both grid call sites, and the embedded
-   * query adapter's `executeQuery` takes no execution options, so it could not
-   * carry the `skipSafety` flag the standalone inline-edit path relies on (#269)
-   * even if a caller reached it.
-   *
-   * Kept rather than removed because this interface is published and implemented
-   * outside this repo, so deleting the field would stop a host that sets it from
-   * compiling. Saying so here is the honest half: a declared capability that is
-   * neither implemented nor rejected is the state to avoid, and this rejects it
-   * where a host reads the contract. It becomes real, or goes away in a major,
-   * with per-dialect row editing (#279).
-   */
-  inlineEditing?: boolean;
-  transactions?: boolean;
-  connectionManagement?: boolean;
-  dataMasking?: boolean;
 }
 
 export const DEFAULT_WORKSPACE_FEATURES: Required<WorkspaceFeatures> = {
@@ -400,13 +406,6 @@ export const DEFAULT_WORKSPACE_FEATURES: Required<WorkspaceFeatures> = {
   testDataGenerator: true,
   schemaDiagram: true,
   dataImport: true,
-  // Deprecated and unread — see the field's note above (#288). It stays in the
-  // defaults because the type is `Required<WorkspaceFeatures>`, and `false` is
-  // the only value that matches what the embedded workspace actually does.
-  inlineEditing: false,
-  transactions: false,
-  connectionManagement: false,
-  dataMasking: false,
 };
 
 // === Saved query input ===
@@ -539,6 +538,31 @@ export interface StudioWorkspaceProps {
    */
   onStatementVerdict?: (connectionId: string, statement: string) => Promise<StatementVerdict>;
   /**
+   * An AI model's description of the open connection's schema, in markdown, if this host can ask its server for one.
+   *
+   * Asked by AI Describe on the Docs tab, with `mode: "full"` and the schema's tables and columns as text, and by the
+   * data profiler after each profile, with `mode: "table"` and that object's columns and figures; the profiler is offered
+   * only where `onObjectsFetch` declares `readObjectProfile`. `databaseType` is the open connection's `type`, and the
+   * input is frozen. The host's server answers with `describeSchema` of `@libredb/studio/providers`, which writes it as
+   * Studio's own description route does. A host's part is to send `input` whole to its server, answer
+   * `new Response(await describeSchema(input, { signal: request.signal }))` there, and resolve to that response's text.
+   *
+   * The profiler's context holds each column's lowest and highest value, REAL VALUES of the user's data, which this
+   * workspace masks nowhere, and the object's schema as `onSchemaFetch` answered it, each column's name, type, default
+   * and comment included: a host that must hide a column from its model leaves it out of both answers, since leaving it
+   * out of `readObjectProfile`'s answer withholds only its figures.
+   *
+   * OPTIONAL: where it is missing the workspace draws no AI Describe and no AI Analysis, and asks nothing.
+   *
+   * The text is drawn once it has arrived whole. A rejection's `Error` message is drawn to the user; any other rejection,
+   * and an answer that is not text, are drawn as the workspace's own sentence. See `schemaDescriberOf` in
+   * src/workspace/schema-description.ts.
+   *
+   * The host's endpoint for it spends the model's quota on text the browser sent, so it belongs behind the host's own
+   * session and rate limit.
+   */
+  onDescribeSchema?: (input: SchemaDescriptionInput) => Promise<string>;
+  /**
    * The host's reading of one connection's objects (#789).
    *
    * `DetailedObject`, which carries the `kind` its engine declared and the `path` its segments
@@ -556,6 +580,20 @@ export interface StudioWorkspaceProps {
    * This shell has no object routes of its own, so nothing here can fill the fields in on
    * the host's behalf: the standalone app reads `/api/db/objects/inventory` and this one
    * reads whatever the host returns.
+   *
+   * Schema Diff asks it for any listed connection the user compares, on opening the Diff tab, selecting another
+   * connection with the tab open, picking a target, Refresh and Snapshot, and compares the whole answer: it offers no
+   * container to narrow a read to and sends nothing the read could be narrowed by. A migration writes a column's
+   * default from its `defaultExpression` where the reading carries one and from `defaultValue` otherwise, so a host
+   * reads columns with `describeObjects`' `{ defaultSql: true }`, as the standalone diff does, or a default its
+   * engine's catalog reports as a value reaches the migration unquoted.
+   * `readSchemaObjects` from `@libredb/studio/providers` answers this read on the host's server, default SQL included.
+   *
+   * A rejection of the read the workspace issues for the open connection empties the schema, and its `Error` message is
+   * drawn to the user, so a host relays the server's sentence: on a line in the workspace body, at every width, and in
+   * the ER diagram, whose Try again calls `onSchemaFetch` again. Any other rejection is drawn as "Unknown error". The
+   * line goes when the next read of that connection starts or another connection is opened. A rejected read of the Diff
+   * tab is stated in that tab.
    */
   onSchemaFetch: (connectionId: string) => Promise<readonly DetailedObject[]>;
   /**
@@ -564,21 +602,32 @@ export interface StudioWorkspaceProps {
    * `onSchemaFetch`.
    *
    * `onSchemaFetch` is NOT superseded by it and both are required: this one feeds the tree, and
-   * the flat reading still feeds the ER diagram, the profiler, the code and test-data generators,
-   * and the schema context the editor completes against.
+   * the flat reading still feeds the ER diagram, the code and test-data generators,
+   * the schema diff, and the schema context the editor completes against.
    */
   onObjectsFetch: WorkspaceObjectReader;
 
-  onTestConnection?: (config: {
-    type: string;
-    host: string;
-    port: number;
-    database: string;
-    username: string;
-    password: string;
-    sslEnabled?: boolean;
-  }) => Promise<{ success: boolean; message: string }>;
+  /**
+   * Saves a query the user named in the Save Query dialog. Where it is missing the query toolbar draws no Save button.
+   *
+   * With this prop or `onLoadSavedQueries` the Saved tab lists the host's saved queries and never the browser's store,
+   * which a save through this prop does not reach.
+   */
   onSaveQuery?: (query: SavedQueryInput) => Promise<void>;
+  /**
+   * The host's saved queries, which the Saved tab lists: read when the tab opens and again after each save through
+   * `onSaveQuery`. The tab lists those of the open connection's type, and offers no import and no delete over them.
+   *
+   * Each entry holds text `id`, `name` and `query`, a `connectionType` equal to a `WorkspaceConnection`'s `type`, which
+   * is what the tab filters by, and `createdAt` and `updatedAt` as a `Date` or as ISO text, as a host answering from JSON
+   * sends them. It may hold a text `description` and `tags` as a list of text, either of which may be absent or null.
+   * An entry of another `connectionType`, or of none, is not listed.
+   *
+   * A rejection is drawn in the tab with its `Error` message, and so is a throw. An answer that is no promise (anything
+   * with a callable `then` is read as one), or no list of such entries, is drawn as a failed read with a sentence saying
+   * what is wrong with it. Where this prop is missing and `onSaveQuery` is given, the tab lists nothing and says the
+   * host lists none; where both are missing, the tab lists the browser's own store.
+   */
   onLoadSavedQueries?: () => Promise<SavedQuery[]>;
 
   features?: WorkspaceFeatures;

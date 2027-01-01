@@ -104,7 +104,7 @@ import { securityHeaders, type SecurityHeaderOptions } from "./src/lib/security/
  *   that branch returns allowed while the embedding document's COEP is `unsafe-none`, which nothing
  *   here sets. What stays open is the same-SITE, cross-ORIGIN case - a sibling subdomain under the
  *   operator's own registrable domain does get the cookie and can time an authenticated endpoint.
- *   That residual is stated under "Known limits" in docs/SECURITY.md rather than closed with a
+ *   That residual is stated under "Known limits" in docs/SECURITY_CONTROLS.md rather than closed with a
  *   baked constant.
  */
 
@@ -213,6 +213,9 @@ const nextConfig: NextConfig = {
   env: {
     NEXT_PUBLIC_APP_VERSION: packageJson.version,
     NEXT_PUBLIC_BASE_PATH: basePath,
+    // What NEXT_PUBLIC_MONACO_VS_PATH was at build time, for Admin, Settings: where the build had none, server code that
+    // reads the variable itself gets the environment of the running server, which the browser's code does not follow.
+    NEXT_PUBLIC_BUILT_MONACO_VS_PATH: process.env.NEXT_PUBLIC_MONACO_VS_PATH ?? "",
   },
   // Use standalone output for Docker/Kubernetes deployments
   // For Vercel, this is automatically handled
@@ -222,6 +225,8 @@ const nextConfig: NextConfig = {
   // These packages will be loaded from node_modules at runtime
   serverExternalPackages: [
     "pg",
+    // External beside pg, so the parser src/lib/pg-ssl.ts reads a URL with is the one module instance pg runs.
+    "pg-connection-string",
     "better-sqlite3",
     "ssh2",
     // The provider loader stays external so that instrumentation and every route share one module and one registry,

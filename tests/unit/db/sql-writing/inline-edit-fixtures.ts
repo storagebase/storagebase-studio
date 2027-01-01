@@ -24,7 +24,7 @@ import type { ClientCatalog } from "@/lib/catalog/client-catalog";
 import type { DatabaseConnection, QueryTab } from "@/lib/types";
 
 /** Reaches every arm of the Oracle bound edit and the SQL Server datetime binding. */
-export const INLINE_EDITS: ReadonlyArray<readonly [declared: string | undefined, text: string]> = [
+const INLINE_EDITS: ReadonlyArray<readonly [declared: string | undefined, text: string]> = [
   ["DATE", "2026-10-04 12:34:56"],
   ["DATE", "2026-10-04 12:34:56.5"],
   ["DATE", "-0044-03-15 12:00:00"],
@@ -51,7 +51,7 @@ export const INLINE_EDITS: ReadonlyArray<readonly [declared: string | undefined,
 ];
 
 /** Reaches every key column kind on both sides of the sqlite and libsql sets, and every key refusal. */
-export const KEY_CASES: ReadonlyArray<readonly [declared: string | undefined, key: unknown]> = [
+const KEY_CASES: ReadonlyArray<readonly [declared: string | undefined, key: unknown]> = [
   ["timestamp", "2026-01-01 10:00:00.123"],
   ["DATE", "2024-01-15"],
   ["datetime2", "2026-01-01 10:00:00"],
@@ -75,7 +75,7 @@ export const KEY_CASES: ReadonlyArray<readonly [declared: string | undefined, ke
   ["text", "abc"],
 ];
 
-const { useInlineEditing } = await import("@/hooks/use-inline-editing");
+const { useInlineEditingOfRowsReadHere } = await import("../../../helpers/inline-editing-harness");
 
 const QUERY = "SELECT id, v FROM t";
 
@@ -152,9 +152,12 @@ async function applyOne(
   const realFetch = globalThis.fetch;
   globalThis.fetch = answerKeyCheck(requests);
   try {
-    const { result, unmount } = renderHook(() => useInlineEditing({ activeConnection, currentTab, executeQuery }), {
-      catalog,
-    });
+    const { result, unmount } = renderHook(
+      () => useInlineEditingOfRowsReadHere({ activeConnection, currentTab, executeQuery }),
+      {
+        catalog,
+      },
+    );
     act(() => {
       result.current.handleCellChange({ rowIndex: 0, columnId: "v", originalValue: ORIGINAL, newValue: text });
     });

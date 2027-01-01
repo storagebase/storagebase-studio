@@ -45,17 +45,14 @@ mock.module("@/lib/query-events/sink", () => ({
 const { loadGovernanceSnapshot } = await import("@/lib/governance/snapshot");
 const { closeGovernancePool } = await import("@/lib/governance/db");
 const { governanceFreshness, governanceServable } = await import("@/lib/governance/freshness");
-const { effectiveGrant, governanceState, resetGovernanceState, sessionRevoked } = await import(
-  "@/lib/governance/state"
-);
+const { effectiveGrant, governanceState, resetGovernanceState, sessionRevoked } =
+  await import("@/lib/governance/state");
 const { resetGovernanceKeyring } = await import("@/lib/governance/keyring");
-const { pgSslConfig } = await import("@/lib/pg-ssl");
 const { logger } = await import("@/lib/logger");
 const { forgetServerCatalog, installServerCatalog } = await import("@/lib/db/server-catalog");
 const { registerOwnerRemoval } = await import("@/lib/db/owner-removal");
-const { claimTransaction, releaseTransaction, transactionKey, transactionOwner } = await import(
-  "@/lib/api/transaction-ownership"
-);
+const { claimTransaction, releaseTransaction, transactionKey, transactionOwner } =
+  await import("@/lib/api/transaction-ownership");
 
 const ROOT = path.resolve(import.meta.dir, "../../../..");
 
@@ -302,9 +299,11 @@ describe("the governance pool", () => {
   test("the pool reads GOVERNANCE_POSTGRES_URL with the storage pool's TLS handling and the published limits", async () => {
     await loadGovernanceSnapshot();
 
+    // Studio reads sslmode=verify-full itself and hands pg the URL without it (src/lib/pg-ssl.ts).
     expect(onlyPool().config).toEqual({
-      connectionString: URL,
-      ssl: pgSslConfig(URL),
+      connectionString: "postgresql://libredb_studio:example-only-url-password@db.internal:5432/libredb",
+      ssl: { rejectUnauthorized: true },
+      sslnegotiation: "postgres",
       max: 4,
       connectionTimeoutMillis: 5000,
       query_timeout: 15000,
@@ -671,7 +670,7 @@ describe("effective grants", () => {
   });
 });
 
-describe("what the snapshot keeps", () => {
+describe("control 1.10: what the snapshot keeps", () => {
   test("revocations keep the latest revoked_before per subject, and settings rows go through the settings store", async () => {
     const updatedAt = new Date("2026-10-14T12:00:00.000Z");
     const settings = [

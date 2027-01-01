@@ -93,7 +93,6 @@ PRUNE_LIST=(
   # The VS Code extension: its node_modules, its bundles and its .vscode-test/ downloads.
   vscode-extension
   artifacthub-repo.yml
-  biome.json
   bun.lock
   bunfig.toml
   CLAUDE.md
@@ -127,6 +126,7 @@ PRUNE_LIST=(
   testdb-wal
   seed-connections.yaml
   tsconfig.tsbuildinfo
+  tsconfig.bun-check.tsbuildinfo
 )
 
 for entry in "${PRUNE_LIST[@]}"; do

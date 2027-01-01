@@ -177,6 +177,12 @@ describe("SeedConnectionSchema", () => {
     expect(parsedEntry(validConn).data?.mcp).toBeUndefined();
   });
 
+  it("carries a connection's column values setting through validation, and refuses one that is not a boolean", () => {
+    expect(parsedEntry({ ...validConn, agentColumnValues: true }).data?.agentColumnValues).toBe(true);
+    expect(parsedEntry(validConn).data?.agentColumnValues).toBeUndefined();
+    expect(parsedEntry({ ...validConn, agentColumnValues: "yes" }).success).toBe(false);
+  });
+
   it("refuses an MCP opt-in that is not a boolean", () => {
     expect(parsedEntry({ ...validConn, mcp: "yes" }).success).toBe(false);
   });
@@ -454,6 +460,13 @@ describe("SeedConnectionSchema: an engine's API key pair", () => {
 
 describe("SeedDefaultsSchema and the MCP opt-in", () => {
   servingLibreDB();
+  it("refuses agentColumnValues in defaults, naming the per-connection rule", () => {
+    const result = SeedDefaultsSchema.safeParse({ managed: true, agentColumnValues: true });
+    expect(result.error?.issues.map((issue) => issue.message)).toEqual([
+      "agentColumnValues is set per connection and never in defaults: add agentColumnValues: true to each seed connection whose column values the agent's model may be sent",
+    ]);
+  });
+
   it("refuses mcp in defaults, naming the per-connection rule, because a default would opt in every later connection", () => {
     const result = SeedDefaultsSchema.safeParse({ managed: true, mcp: true });
     expect(result.success).toBe(false);
@@ -736,7 +749,7 @@ describe("SeedConfigSchema: a select field's value and its engine's declared cho
  * with a root generated at run time, so no engine's root grammar is implied: PostgreSQL, which held them, is a provider
  * package's engine (#3177), whose seeds the seed file's schema reads.
  */
-describe("SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
+describe("control 3.39: SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
   servingLibreDB();
   it("refuses read roots on a seed of an engine whose grant reads none, in Studio's sentence, and takes them where a crafted row states the grant", () => {
     const root = `root-${randomUUID()}`;
@@ -793,7 +806,7 @@ describe("SeedConnectionSchema and SeedDefaultsSchema: read roots", () => {
  * only on an engine whose write reach is not open, never a reference, never a default, and only on a
  * managed seed.
  */
-describe("SeedConnectionSchema: the read-only mode (#1089)", () => {
+describe("control 3.8: SeedConnectionSchema: the read-only mode (#1089)", () => {
   beforeEach(plantKeeping);
   afterEach(forgetServerCatalog);
 
@@ -1197,7 +1210,7 @@ const installedWhile = <T>(catalog: ServerCatalog, read: () => T): T => {
  * refusal names the connection and the field, never the value. A reference is unknown at load, so only what the file
  * shows is refused.
  */
-describe("SeedConnectionSchema: an agent credential", () => {
+describe("control 3.38: SeedConnectionSchema: an agent credential", () => {
   /** Where each engine's seed points: LibreDB's package takes a file path and refuses a host. */
   const LOCATION: Readonly<Record<string, Record<string, unknown>>> = { libredb: { database: "/data/app.libredb" } };
   const base = (type: string, fields: Record<string, unknown> = {}) => ({
@@ -1456,7 +1469,7 @@ describe("SeedConfigSchema: an MCP opt-in without an agent credential", () => {
   });
 });
 
-describe("SeedDefaultsSchema and SeedConfigSchema: an agent credential", () => {
+describe("control 3.38: SeedDefaultsSchema and SeedConfigSchema: an agent credential", () => {
   const conn = {
     id: "store",
     name: "Store",
@@ -1718,7 +1731,7 @@ describe("SeedConfigSchema: the file-wide checks run once every entry's own fiel
  * save a required user or password its complete agent credential meets, its credential warnings and its grants,
  * so a package's engine is configured in a seed file as a bundled one is. Each case installs a catalog composed in memory (tests/helpers/package-catalog.ts) and forgets it after.
  */
-describe("SeedConfigSchema: a seed of a provider package's engine", () => {
+describe("control 3.8, 3.38, 3.39: SeedConfigSchema: a seed of a provider package's engine", () => {
   afterEach(() => {
     forgetServerCatalog();
   });

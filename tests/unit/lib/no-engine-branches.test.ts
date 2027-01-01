@@ -9,7 +9,7 @@
  * lists, and each entry names how many findings its declaration holds, so a branch added inside a listed declaration
  * fails as one added anywhere else does:
  *
- * The provider layer is `src/lib/db/providers/**` and the statement-language packs under `src/lib/agent/languages/**`.
+ * The provider layer is the statement-language packs under `src/lib/agent/languages/**`.
  * The rest of `src/lib/db/` is a shared core like any other and is scanned, the engine contract directories with it:
  * their index tables, which collect one row per engine declared beside its provider, are listed as registries, as are
  * the other tables keyed by type id, and `factory.ts` as the composition root.
@@ -31,7 +31,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { publishedEngineIds } from "../../helpers/served-subjects";
 import { shippedEngines } from "../../helpers/shipped-engines";
-import { type BranchFinding, findEngineBranches } from "./no-engine-branches/scan";
+import { type BranchFinding, findEngineBranches, findEngineBranchesIn } from "./no-engine-branches/scan";
 
 const ROOT = join(import.meta.dir, "..", "..", "..");
 const SOURCE_FILE = /\.(c|m)?(t|j)sx?$/;
@@ -44,7 +44,7 @@ const CONTRACT_DIRECTORIES = [
   "src/lib/db/sql-grammar/",
   "src/lib/db/sql-writing/",
 ];
-const PROVIDER_LAYER = ["src/lib/db/providers/", "src/lib/agent/languages/"];
+const PROVIDER_LAYER = ["src/lib/agent/languages/"];
 const THIS_FILE = "tests/unit/lib/no-engine-branches.test.ts";
 const CREATE_TABLE_MODAL = "src/components/CreateTableModal.tsx";
 /**
@@ -87,7 +87,7 @@ export const FALSE_POSITIVES: readonly Listed[] = [
   {
     path: "src/lib/storage/factory.ts",
     declaration: "getStorageProvider",
-    count: 2,
+    count: 3,
     reason: "Studio's own storage backends (`STORAGE_PROVIDER`), not a database engine",
   },
   {
@@ -103,8 +103,14 @@ export const FALSE_POSITIVES: readonly Listed[] = [
     reason: "Studio's own storage backends (`STORAGE_PROVIDER`): which one every replica shares",
   },
   {
+    path: "src/lib/storage/store-file.ts",
+    declaration: "storeFile",
+    count: 2,
+    reason: "Studio's own storage backends (`STORAGE_PROVIDER`) that are a file of the server, not database engines",
+  },
+  {
     path: "src/lib/config/auth-preflight.ts",
-    declaration: "verifyStorageSchemaAtBoot",
+    declaration: "verifyStorageDatabaseAtBoot",
     count: 1,
     reason: "Studio's own PostgreSQL storage backend (`STORAGE_PROVIDER=postgres`), not a database engine",
   },
@@ -243,9 +249,11 @@ function scannedFiles(): string[] {
 }
 
 /** Every branch on a type id in the source files outside the provider layer. */
-function branches(): BranchFinding[] {
-  return scannedFiles().flatMap((path) =>
-    findEngineBranches(path, readFileSync(join(ROOT, path), "utf8"), TYPE_IDS, readModule),
+function branches(): Promise<BranchFinding[]> {
+  return findEngineBranchesIn(
+    scannedFiles().map((path) => ({ path, source: readFileSync(join(ROOT, path), "utf8") })),
+    TYPE_IDS,
+    readModule,
   );
 }
 
@@ -259,7 +267,7 @@ describe("the guard's subject", () => {
     expect([...TYPE_IDS]).toEqual([...published]);
   });
 
-  test("finds a planted core file that compares each published engine id, and no list holds it", () => {
+  test("finds a planted core file that compares each published engine id, and no list holds it", async () => {
     const path = "src/lib/planted-engine-branch.ts";
     const published = publishedEngineIds();
     const source = [
@@ -268,7 +276,7 @@ describe("the guard's subject", () => {
       "  return -1;",
       "}",
     ].join("\n");
-    const planted = findEngineBranches(path, source, TYPE_IDS);
+    const planted = await findEngineBranches(path, source, TYPE_IDS);
     expect(planted.map((finding) => [finding.declaration, finding.shape])).toEqual(
       published.map(() => ["plantedEngineBranch", "comparison"]),
     );
@@ -279,9 +287,9 @@ describe("the guard's subject", () => {
   });
 });
 
-describe("type-id branches outside the provider layer", () => {
-  const found = branches();
+const found = await branches();
 
+describe("type-id branches outside the provider layer", () => {
   test("scan the VS Code extension's sources as well as src/", () => {
     expect(scannedFiles().filter((path) => path.startsWith("vscode-extension/src/")).length).toBeGreaterThan(0);
   });
@@ -302,7 +310,6 @@ describe("type-id branches outside the provider layer", () => {
     for (const shared of ["src/lib/mcp/", "src/components/"]) {
       expect(scanned.filter((path) => path.startsWith(shared)).length, shared).toBeGreaterThan(0);
     }
-    expect(scanned.filter((path) => path.startsWith("src/lib/db/providers/"))).toEqual([]);
   });
 
   test("are each held by exactly one list", () => {
@@ -354,8 +361,7 @@ function codeOf(path: string): string {
 function shippedExplainFormats(): string[] {
   const formats = shippedEngines().flatMap(({ declaration }) => {
     const editor = declaration.editor as
-      | { explainFormat?: string | null; explainFormatAlternatives?: readonly string[] }
-      | undefined;
+      { explainFormat?: string | null; explainFormatAlternatives?: readonly string[] } | undefined;
     return [editor?.explainFormat ?? [], editor?.explainFormatAlternatives ?? []].flat();
   });
   return [...new Set(formats)].sort();

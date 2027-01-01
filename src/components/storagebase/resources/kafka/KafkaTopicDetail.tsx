@@ -7,8 +7,10 @@ import type { ResourceConnection } from "@/storagebase/resources/types";
 import type { KafkaTopicDetail as TopicDetail } from "@/storagebase/resources/operations";
 import { errorText, postKafka } from "./kafka-api";
 import { useKafkaRead } from "./use-kafka-read";
-import { ConfirmByName, ErrorLine, fieldClass, Loading, Notice, SectionTabs, textareaClass } from "./parts";
+import { ConfirmByName, ErrorLine, Loading, Notice, SectionTabs, textareaClass } from "./parts";
 import { KafkaMessagesPanel } from "./KafkaMessagesPanel";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 type Tab = "overview" | "messages" | "config";
 const TABS = [

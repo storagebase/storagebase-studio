@@ -15,13 +15,7 @@ export const MCP_TOKEN_PLACEHOLDER = "<your-mcp-token>";
 export const MCP_VSCODE_INPUT_ID = "libredb-mcp-token";
 
 export type McpClientConfigId =
-  | "claude-code-json"
-  | "claude-code-cli"
-  | "codex"
-  | "cursor"
-  | "vscode"
-  | "gemini-cli"
-  | "opencode";
+  "claude-code-json" | "claude-code-cli" | "codex" | "cursor" | "vscode" | "gemini-cli" | "opencode";
 
 export interface McpClientConfig {
   readonly id: McpClientConfigId;
@@ -30,6 +24,9 @@ export interface McpClientConfig {
   readonly language: "json" | "toml" | "bash";
   readonly snippet: string;
 }
+
+/** `url` as one word of a shell line: within single quotes a shell reads nothing but the quote that ends them. */
+const shellWord = (url: string): string => `'${url.replaceAll("'", "%27")}'`;
 
 const json = (value: unknown): string => JSON.stringify(value, null, 2);
 
@@ -49,7 +46,7 @@ export function mcpClientConfigs(url: string): readonly McpClientConfig[] {
       client: "Claude Code",
       file: "a shell",
       language: "bash",
-      snippet: `claude mcp add --transport http libredb ${url} --header "Authorization: Bearer \${${MCP_TOKEN_ENV_NAME}}"`,
+      snippet: `claude mcp add --transport http libredb ${shellWord(url)} --header "Authorization: Bearer \${${MCP_TOKEN_ENV_NAME}}"`,
     },
     {
       id: "codex",

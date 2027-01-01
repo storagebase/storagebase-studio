@@ -21,9 +21,12 @@ export type QueryEventSource =
   | "multi-query"
   | "transaction"
   | "object-edit"
+  | "object-content"
+  | "object-upload"
   | "maintenance"
   | "profile"
-  | "key-scan";
+  | "key-scan"
+  | "schema-migration";
 
 /** How the unit ended. `refused` is a request Studio turned away before the unit ran. */
 export type QueryEventStatus = "success" | "error" | "cancelled" | "refused";

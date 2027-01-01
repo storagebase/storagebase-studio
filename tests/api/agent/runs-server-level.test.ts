@@ -67,7 +67,6 @@ mock.module("@/lib/agent/runtime", () => ({
         workflowType: "investigation",
         workflowSource: "chosen",
         workflowReading: "unrecorded",
-        autoExecute: false,
         thread: { threadId: "arun_server", steps: [], text: "" },
       };
     },
@@ -117,7 +116,7 @@ async function start(connection: Record<string, unknown>, body: Record<string, u
   const response = await POST(
     createMockRequest("/api/agent/runs", {
       method: "POST",
-      body: { mode: "planning", objective: "which orders are late", connectionId: connection.id, ...body },
+      body: { permission: "suggest-only", objective: "which orders are late", connectionId: connection.id, ...body },
     }),
   );
   return { status: response.status, body: await parseResponseJSON<Record<string, unknown>>(response) };
@@ -130,7 +129,7 @@ describe("POST /api/agent/runs on a server-level connection", () => {
     expect(refused).toEqual({
       status: 400,
       body: {
-        error: "This connection reaches every database on its server: name the database the run reads in catalog",
+        error: "This connection reaches every database on its server: name the database the question reads in catalog",
       },
     });
     expect(started).toEqual([]);

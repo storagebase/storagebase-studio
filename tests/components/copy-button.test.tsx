@@ -51,6 +51,23 @@ describe("CopyButton", () => {
     expect(writeText).toHaveBeenCalledWith("SELECT 1");
   });
 
+  test("the legacy command gives the focus back, which selecting its text takes", async () => {
+    setClipboard(undefined);
+    // A browser focuses a text field whose text is selected; this DOM does not, so the command does it here.
+    setExecCommand(() => {
+      document.querySelector("textarea")?.focus();
+      return document.activeElement?.tagName === "TEXTAREA";
+    });
+
+    const { getByTestId } = render(<CopyButton text="SELECT 1" testId="copy" />);
+    const button = getByTestId("copy");
+    button.focus();
+    fireEvent.click(button);
+
+    await waitFor(() => expect(button.textContent).toContain("Copied"));
+    expect(document.activeElement).toBe(button);
+  });
+
   test("falls back to the legacy command when there is no clipboard object at all", async () => {
     setClipboard(undefined);
     const execCommand = mock(() => true);
@@ -114,7 +131,7 @@ describe("CopyButton", () => {
     fireEvent.click(getByTestId("copy"));
 
     await waitFor(() => expect(getByTestId("copy").textContent).toContain("Copy failed"));
-    expect(getByTestId("copy").getAttribute("aria-label")).toContain("select");
+    expect(getByTestId("copy").getAttribute("aria-label")).toBe("Copy failed: select the text and copy it yourself");
   });
 
   test("tells a screen reader the copy happened, in a name that contains the visible label", async () => {

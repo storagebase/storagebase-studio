@@ -4,7 +4,7 @@ import {
   type Turn,
   answersProse,
   callsTool,
-  correlationIdsIn,
+  resultsIn,
   promptText,
   reportCitingWhatWasOffered,
   reportOn,
@@ -85,10 +85,10 @@ async function open(engine: "postgres" | "package"): Promise<EvalRun> {
 const comparesPlans =
   () =>
   (turn: Turn): Response => {
-    const [before, after] = correlationIdsIn(turn.transcript);
+    const [before, after] = resultsIn(turn.transcript);
     if (before === undefined || after === undefined) {
       throw new Error(
-        `expected two plan artifacts in the transcript, got ${JSON.stringify(correlationIdsIn(turn.transcript))}`,
+        `expected two plan artifacts in the transcript, got ${JSON.stringify(resultsIn(turn.transcript))}`,
       );
     }
     return chatToolCallStream("compare_plans", JSON.stringify({ before, after }), "call_compare");
@@ -103,7 +103,7 @@ const recommends =
         change: "index",
         statement: "CREATE INDEX employee_last_name_idx ON employee (last_name)",
         rationale: "The filtered column has no index, so the engine reads the table whole.",
-        evidence: [{ source: "artifact", correlationId: correlationIdsIn(turn.transcript)[0] }],
+        evidence: [{ source: "artifact", correlationId: resultsIn(turn.transcript)[0] }],
       }),
       "call_recommend",
     );
@@ -381,7 +381,7 @@ describe("a run holding two plans and reporting without comparing them is asked 
     ]);
 
     // The notice carries BOTH ids, because the measured failure is a model that has them.
-    const ids = correlationIdsIn(drive.transcripts[3] ?? "");
+    const ids = resultsIn(drive.transcripts[3] ?? "");
     expect(ids.length).toBeGreaterThanOrEqual(2);
     expect(drive.transcripts[3]).toContain("no comparison is recorded");
     // And the run went on to compare and report, so the notice cost it nothing.
@@ -645,7 +645,7 @@ describe("the bar a plan is judged against arrives with the plan, not with the r
     const run = await open("package");
 
     const drive = await run.drive([
-      callsTool("inspect_schema", { schema: "public" }, "call_schema"),
+      callsTool("search_schema", { words: ["employee"] }, "call_schema"),
       callsTool("inspect_plan", { sql: SLOW }, "call_plan_before"),
       callsTool("inspect_plan", { sql: FAST }, "call_plan_after"),
       comparesPlans(),
@@ -678,7 +678,7 @@ describe("the bar a plan is judged against arrives with the plan, not with the r
       () =>
         chatTwoToolCallStream(
           { name: "inspect_plan", args: JSON.stringify({ sql: SLOW }), id: "call_plan_a" },
-          { name: "inspect_schema", args: JSON.stringify({ schema: "public" }), id: "call_schema_a" },
+          { name: "describe_tables", args: JSON.stringify({ tables: ["employee"] }), id: "call_schema_a" },
         ),
       callsTool("inspect_plan", { sql: FAST }, "call_plan_after"),
       comparesPlans(),
@@ -714,8 +714,8 @@ describe("the bar a plan is judged against arrives with the plan, not with the r
     const run = await open("package");
 
     const drive = await run.drive([
-      callsTool("inspect_schema", { schema: "public" }, "call_s1"),
-      callsTool("inspect_schema", { kind: "indexes" }, "call_s2"),
+      callsTool("search_schema", { words: ["employee"] }, "call_s1"),
+      callsTool("describe_tables", { tables: ["employee"] }, "call_s2"),
       callsTool("inspect_plan", { sql: SLOW }, "call_plan_before"),
       callsTool("inspect_plan", { sql: FAST }, "call_plan_after"),
       comparesPlans(),

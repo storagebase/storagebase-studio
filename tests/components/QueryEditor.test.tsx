@@ -10,9 +10,13 @@ import React from "react";
 let capturedBlurCb: (() => void) | null = null;
 let capturedSelectionCb: (() => void) | null = null;
 let capturedCommands: Array<{ keybinding: number; handler: () => void }> = [];
-let capturedActions: Array<{ id: string; precondition?: string; run: () => void }> = [];
+let capturedActions: Array<{ id: string; label: string; precondition?: string; run: () => void }> = [];
 let capturedContextKeys: Record<string, boolean> = {};
+// Every query the editor handed its `onExecute`, in order; `createDefaultProps` wires it.
+let executedQueries: string[] = [];
 let mockSelectionReturn: { isEmpty: () => boolean } | null = null;
+/** Every cursor's selection, where a test has more than the main one. */
+let mockSelections: unknown[] | null = null;
 let mockSelectedText = "";
 let mockUseMonacoReturn: unknown = null;
 let mockCursorOffset = 0;
@@ -26,6 +30,15 @@ let capturedEditorProps: { value?: string; defaultValue?: string } | null = null
 // already holds is not free in real Monaco: it replaces the model's content, which drops
 // the undo stack and moves the caret, so "did not write" is worth asserting.
 let capturedSetValues: string[] = [];
+// Every edit of the model that keeps the undo stack, in order: the texts `executeEdits` wrote, the line endings
+// `pushEOL` set and the undo stops around them, so a test can assert that a write is one step of its own.
+let capturedUndoSteps: string[] = [];
+// The caret the last `executeEdits` asked for.
+let capturedEndCursor: unknown = null;
+// Every position the editor was told to bring into view; an edit alone leaves the view in place.
+let capturedReveals: unknown[] = [];
+// When set, the next `pushEOL` throws it, as a failure in the middle of a write.
+let failingLineEndings: Error | null = null;
 // Every language id the mock Monaco was asked to register before the editor mounted, in order
 // (#1085). The mock's `getLanguages` answers none, so each idempotent register call records.
 let capturedLanguageRegistrations: string[] = [];
@@ -59,6 +72,9 @@ mock.module("@monaco-editor/react", () => ({
     const valueRef = React.useRef(value ?? defaultValue ?? "");
     const [textValue, setTextValue] = React.useState(value ?? defaultValue ?? "");
     const mountedRef = React.useRef(false);
+    // Whether the model holds an undo step: any edit adds one, and `setValue` drops them all.
+    const hasHistoryRef = React.useRef(false);
+    const eolRef = React.useRef("\n");
     // 4.7.0 keeps the first render's `beforeMount` and `onMount` in refs and calls each once, so
     // a mount that `deferEditorMount` holds back still runs the handlers of the first render.
     const firstMountHandlersRef = React.useRef({ beforeMount, onMount });
@@ -94,8 +110,17 @@ mock.module("@monaco-editor/react", () => ({
             public endColumn: number,
           ) {}
         },
+        Selection: {
+          fromPositions: (start: { lineNumber: number; column: number }) => ({
+            selectionStartLineNumber: start.lineNumber,
+            selectionStartColumn: start.column,
+            positionLineNumber: start.lineNumber,
+            positionColumn: start.column,
+          }),
+        },
         editor: {
           defineTheme: mock(() => {}),
+          EndOfLineSequence: { LF: 0, CRLF: 1 },
         },
         languages: {
           getLanguages: () => [] as { id: string }[],
@@ -111,10 +136,19 @@ mock.module("@monaco-editor/react", () => ({
         },
       };
 
+      const fullRange = () => ({
+        startLineNumber: 1,
+        startColumn: 1,
+        endLineNumber: 1,
+        endColumn: valueRef.current.length + 1,
+        getStartPosition: () => ({ lineNumber: 1, column: 1 }),
+      });
       const editorMock = {
+        getId: () => "vs.editor.ICodeEditor:1",
         getValue: () => valueRef.current,
         setValue: (next: string) => {
           capturedSetValues.push(next);
+          hasHistoryRef.current = false;
           valueRef.current = next;
           setTextValue(next);
           // Real Monaco reports a programmatic write through the same model-change event
@@ -123,15 +157,57 @@ mock.module("@monaco-editor/react", () => ({
           // it is how the parent's mirror learns about a write it did not make.
           onChange?.(next);
         },
+        revealPosition: (position: unknown) => {
+          capturedReveals.push(position);
+        },
+        pushUndoStop: () => {
+          capturedUndoSteps.push("stop");
+          return true;
+        },
+        executeEdits: (_source: string, edits: { range: unknown; text: string }[], endCursor?: unknown) => {
+          const [edit] = edits;
+          const { startLineNumber, startColumn, endLineNumber, endColumn } = edit.range as Record<string, number>;
+          // The stand-in counts columns over its whole text, so an edit of any other line would be applied wrongly.
+          expect([startLineNumber, endLineNumber]).toEqual([1, 1]);
+          capturedUndoSteps.push(edit.text);
+          capturedEndCursor = endCursor;
+          hasHistoryRef.current = true;
+          const text = valueRef.current.slice(0, startColumn - 1) + edit.text + valueRef.current.slice(endColumn - 1);
+          valueRef.current = text;
+          setTextValue(text);
+          onChange?.(text);
+          return true;
+        },
         getSelection: () => mockSelectionReturn,
+        getSelections: () => mockSelections ?? (mockSelectionReturn === null ? null : [mockSelectionReturn]),
         getModel: () =>
           mockGetModelReturn !== null
             ? mockGetModelReturn()
             : {
-                getValueInRange: () => mockSelectedText,
+                getValueInRange: (range: { startColumn?: number; endColumn?: number } | null) =>
+                  // A test's selection carries its text beside it; a range of the caller's own is read.
+                  range === null || range.startColumn === undefined || range === mockSelectionReturn
+                    ? mockSelectedText
+                    : valueRef.current.slice(range.startColumn - 1, range.endColumn! - 1),
+                validateRange: (range: { endLineNumber: number; endColumn: number }) => ({
+                  ...range,
+                  endLineNumber: 1,
+                  endColumn: Math.min(range.endColumn, valueRef.current.length + 1),
+                }),
                 getValue: () => valueRef.current,
                 getOffsetAt: () => mockCursorOffset,
                 getPositionAt: (offset: number) => ({ lineNumber: 1, column: offset + 1 }),
+                getFullModelRange: fullRange,
+                canUndo: () => hasHistoryRef.current,
+                canRedo: () => false,
+                getEOL: () => eolRef.current,
+                pushEOL: (eol: number) => {
+                  if (failingLineEndings !== null) throw failingLineEndings;
+                  eolRef.current = eol === 1 ? "\r\n" : "\n";
+                  capturedUndoSteps.push(eol === 1 ? "CRLF" : "LF");
+                  // A change of line endings is a change of the text, and Monaco reports it as one.
+                  onChange?.(valueRef.current);
+                },
               },
         getPosition: () => ({ lineNumber: 1, column: mockCursorOffset + 1 }),
         deltaDecorations: (...args: unknown[]) => mockDeltaDecorations(...args),
@@ -144,7 +220,7 @@ mock.module("@monaco-editor/react", () => ({
         addCommand: (_keybinding: number, handler: () => void) => {
           capturedCommands.push({ keybinding: _keybinding, handler });
         },
-        addAction: (action: { id: string; precondition?: string; run: () => void }) => {
+        addAction: (action: { id: string; label: string; precondition?: string; run: () => void }) => {
           capturedActions.push(action);
         },
         // Real Monaco resolves an action's `precondition` against context keys at
@@ -174,6 +250,7 @@ mock.module("@monaco-editor/react", () => ({
       "data-testid": "mock-monaco-editor",
       value: textValue,
       onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+        hasHistoryRef.current = true;
         valueRef.current = e.target.value;
         setTextValue(e.target.value);
         onChange?.(e.target.value);
@@ -306,6 +383,9 @@ function createDefaultProps(overrides: Partial<Parameters<typeof QueryEditor>[0]
   return {
     value: "SELECT * FROM users",
     onChange: mock(() => {}),
+    onExecute: (query: string) => {
+      executedQueries.push(query);
+    },
     language: "sql" as const,
     schemaContext: JSON.stringify([
       {
@@ -329,6 +409,10 @@ function createDefaultProps(overrides: Partial<Parameters<typeof QueryEditor>[0]
   };
 }
 
+beforeEach(() => {
+  executedQueries = [];
+});
+
 describe("QueryEditor", () => {
   afterEach(() => {
     cleanup();
@@ -341,6 +425,7 @@ describe("QueryEditor", () => {
     capturedActions = [];
     capturedContextKeys = {};
     mockSelectionReturn = null;
+    mockSelections = null;
     mockSelectedText = "";
     mockUseMonacoReturn = null;
     mockCursorOffset = 0;
@@ -349,6 +434,10 @@ describe("QueryEditor", () => {
     mockUpdateOptions = mock((..._a: unknown[]) => {});
     capturedEditorProps = null;
     capturedSetValues = [];
+    capturedUndoSteps = [];
+    capturedEndCursor = null;
+    capturedReveals = [];
+    failingLineEndings = null;
     capturedLanguageRegistrations = [];
     deferEditorMount = false;
     mountDeferredEditor = null;
@@ -796,7 +885,7 @@ describe("QueryEditor", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Execute / custom event dispatch
+  // Execute / onExecute
   // -----------------------------------------------------------------------
 
   test("RUN SELECTION button not shown when no selection", () => {
@@ -914,37 +1003,27 @@ describe("QueryEditor", () => {
     expect(capturedCommands.length).toBeGreaterThanOrEqual(1);
   });
 
-  test("execute command dispatches execute-query custom event", () => {
+  test("execute command syncs the text and calls onExecute once", () => {
     const onChange = mock(() => {});
-    const listener = mock((() => {}) as EventListener);
-    window.addEventListener("execute-query", listener);
+    const onExecute = mock((_query: string) => {});
 
-    render(React.createElement(QueryEditor, createDefaultProps({ onChange, value: "SELECT 1" })));
+    render(React.createElement(QueryEditor, createDefaultProps({ onChange, onExecute, value: "SELECT 1" })));
 
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(listener).toHaveBeenCalled();
+    expect(onExecute).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith("SELECT 1");
-    window.removeEventListener("execute-query", listener);
   });
 
-  test("execute-query event detail contains the query", () => {
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
+  test("execute command hands onExecute the query", () => {
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT 99" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail).not.toBeNull();
-    expect(eventDetail!.query).toBe("SELECT 99");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT 99"]);
   });
 
   // -----------------------------------------------------------------------
@@ -963,21 +1042,13 @@ describe("QueryEditor", () => {
       },
     };
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT 1; SELECT 2" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
     // With cursor at position 0, the first statement 'SELECT 1' should be extracted
-    expect(eventDetail).not.toBeNull();
-    expect(eventDetail!.query).toBe("SELECT 1");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT 1"]);
   });
 
   test("getEffectiveQuery highlights the resolved statement's range, not the whole buffer", () => {
@@ -1047,21 +1118,13 @@ describe("QueryEditor", () => {
       },
     };
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     const buffer = "/* a /* b */ ; DROP TABLE users; -- */ SELECT 1";
     render(React.createElement(QueryEditor, createDefaultProps({ value: buffer, databaseType: "postgres" as const })));
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail).not.toBeNull();
-    expect(eventDetail!.query).toBe(buffer);
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual([buffer]);
   });
 
   test("getEffectiveQuery returns selected text when selection exists", () => {
@@ -1078,19 +1141,12 @@ describe("QueryEditor", () => {
     mockSelectionReturn = { isEmpty: () => false };
     mockSelectedText = "SELECT selected";
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT full" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail!.query).toBe("SELECT selected");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT selected"]);
   });
 
   // #1414: a selection was sent exactly as selected, so a selected line ending in `;` reached an
@@ -1112,11 +1168,6 @@ describe("QueryEditor", () => {
       };
       mockSelectionReturn = { isEmpty: () => false };
       mockSelectedText = selected;
-      let eventDetail: { query: string } | null = null;
-      const handler = ((e: CustomEvent) => {
-        eventDetail = e.detail;
-      }) as EventListener;
-      window.addEventListener("execute-query", handler);
       render(
         React.createElement(
           QueryEditor,
@@ -1126,8 +1177,7 @@ describe("QueryEditor", () => {
       act(() => {
         capturedCommands[0].handler();
       });
-      window.removeEventListener("execute-query", handler);
-      return eventDetail!.query;
+      return executedQueries.at(-1);
     };
 
     test("a single selected statement is sent without its trailing ;", () => {
@@ -1377,6 +1427,7 @@ describe("QueryEditor", () => {
       rerender(React.createElement(QueryEditor, { ...props, value: "SELECT 1 FROM t" }));
     });
     expect(capturedSetValues).toEqual([]);
+    expect(capturedUndoSteps).toEqual([]);
     expect(editor.value).toBe("SELECT 1 FROM t");
   });
 
@@ -1398,6 +1449,7 @@ describe("QueryEditor", () => {
       rerender(React.createElement(QueryEditor, { ...props, value: "SELECT 2" }));
     });
     expect(capturedSetValues).toEqual([]);
+    expect(capturedUndoSteps).toEqual([]);
     expect(editor.value).toBe("SELECT 2");
   });
 
@@ -1649,6 +1701,311 @@ describe("QueryEditor", () => {
   });
 
   // -----------------------------------------------------------------------
+  // Asking the agent about the editor's text, and an answer in its place (#3892). The real editor, with its undo and
+  // both line endings, is in e2e/.
+  // -----------------------------------------------------------------------
+
+  describe("asking the agent (#3892)", () => {
+    const select = (text: string, range: Record<string, number> = {}) => {
+      mockSelectionReturn = { isEmpty: () => text === "", ...range };
+      mockSelectedText = text;
+      act(() => capturedSelectionCb?.());
+    };
+    const mounted = (overrides: Partial<Parameters<typeof QueryEditor>[0]> = {}) => {
+      const props = createDefaultProps({ value: "SELECT id, nme FROM users", ...overrides });
+      const ref = React.createRef<import("@/components/QueryEditor").QueryEditorRef>();
+      const view = render(React.createElement(QueryEditor, { ...props, ref }));
+      return { ref, view, props };
+    };
+    /** The entries of the context menu that Monaco would show now. */
+    const askEntries = () =>
+      capturedActions
+        .filter(({ id }) => id.startsWith("ask-agent"))
+        .filter(({ precondition }) =>
+          precondition!
+            .split(" && ")
+            .every((key) => (key.startsWith("!") ? !capturedContextKeys[key.slice(1)] : capturedContextKeys[key])),
+        );
+
+    test("without a handler neither the toolbar nor the context menu offers it", () => {
+      const { view } = mounted();
+      expect(view.queryByText(/^Ask about/)).toBeNull();
+      expect(askEntries()).toEqual([]);
+    });
+
+    test("the toolbar and the context menu name the selection, or the query where none has text", () => {
+      const onAskAgent = mock(() => {});
+      const { view } = mounted({ onAskAgent });
+      for (const [text, label] of [
+        ["", "Ask about this query"],
+        ["id, nme", "Ask about selection"],
+        ["  \n", "Ask about this query"],
+      ]) {
+        select(text);
+        expect(view.getAllByText(/^Ask about/).map((entry) => entry.textContent!.trim())).toEqual([label]);
+        expect(askEntries().map((entry) => entry.label)).toEqual([label]);
+      }
+      fireEvent.click(view.getByText("Ask about this query"));
+      expect(onAskAgent).toHaveBeenCalledTimes(1);
+    });
+
+    test("the context menu follows the shell: it calls the handler of now, and goes when the agent does", () => {
+      const first = mock(() => {});
+      const second = mock(() => {});
+      const { view, props } = mounted({ onAskAgent: first });
+      act(() => view.rerender(React.createElement(QueryEditor, { ...props, onAskAgent: second })));
+      askEntries()[0].run();
+      expect([first.mock.calls.length, second.mock.calls.length]).toEqual([0, 1]);
+      act(() => view.rerender(React.createElement(QueryEditor, { ...props, onAskAgent: undefined })));
+      expect(askEntries()).toEqual([]);
+    });
+
+    test("the ref gives the selected text with its place, and null while there is no editor", () => {
+      const { ref } = mounted();
+      select("id, nme", { startLineNumber: 1, startColumn: 8, endLineNumber: 1, endColumn: 15 });
+      expect(ref.current?.getSelectedRange()).toEqual({
+        text: "id, nme",
+        range: { startLine: 1, startColumn: 8, endLine: 1, endColumn: 15 },
+      });
+      mockSelectionReturn = null;
+      expect(ref.current?.getSelectedRange()).toBeNull();
+    });
+
+    test("several cursors with text are no one selection, so the whole query is asked about", () => {
+      const { ref } = mounted({ onAskAgent: () => {} });
+      const range = { startLineNumber: 1, startColumn: 8, endLineNumber: 1, endColumn: 10 };
+      const second = { ...range, startColumn: 12, endColumn: 15, isEmpty: () => false };
+      mockSelections = [{ ...range, isEmpty: () => false }, second];
+      select("id", range);
+      expect(askEntries().map((entry) => entry.label)).toEqual(["Ask about this query"]);
+      expect(ref.current?.getSelectedRange()).toBeNull();
+      // What runs and what is copied stays the main selection.
+      expect(ref.current?.getSelectedText()).toBe("id");
+      // A second selection that holds a blank alone takes nothing away.
+      mockSelections = [
+        { ...range, isEmpty: () => false },
+        { ...second, startColumn: 15, endColumn: 16 },
+      ];
+      select("id", range);
+      expect(askEntries().map((entry) => entry.label)).toEqual(["Ask about selection"]);
+    });
+
+    test("the ref gives the query that runs with its place, without what the selection holds beside it", () => {
+      mockUseMonacoReturn = { Range: class {} };
+      const { ref } = mounted();
+      const all = { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 26 };
+      select("id, nme", { ...all, startColumn: 8, endColumn: 15 });
+      expect(ref.current?.getEffectiveTarget()).toEqual({ query: "id, nme", range: NAMES });
+      // What runs of a selection can be less than the selection.
+      select("id, nme", { ...all, startColumn: 6, endColumn: 20 });
+      expect(ref.current?.getEffectiveTarget()).toEqual({ query: "id, nme", range: NAMES });
+      select("id, nme", { ...all, startColumn: 9 });
+      expect(ref.current?.getEffectiveTarget()).toEqual({ query: "id, nme", range: null });
+    });
+
+    test("the host hears when the editor is there and when the selection moves", () => {
+      const onSelectionChange = mock(() => {});
+      mounted({ onSelectionChange });
+      expect(onSelectionChange).toHaveBeenCalledTimes(1);
+      select("id");
+      expect(onSelectionChange).toHaveBeenCalledTimes(2);
+    });
+
+    const NAMES = { startLine: 1, startColumn: 8, endLine: 1, endColumn: 15 };
+
+    test("a range is replaced as one undo step, with the caret at its start", () => {
+      const sentUp: string[] = [];
+      const { ref } = mounted({ onContentChange: (text) => sentUp.push(text) });
+      act(() => ref.current?.replaceRange(NAMES, "id, name"));
+      expect(sentUp).toEqual(["SELECT id, name FROM users"]);
+      expect(capturedUndoSteps).toEqual(["stop", "id, name", "stop"]);
+      expect(capturedEndCursor).toEqual([
+        { selectionStartLineNumber: 1, selectionStartColumn: 8, positionLineNumber: 1, positionColumn: 8 },
+      ]);
+      expect(capturedReveals).toEqual([{ lineNumber: 1, column: 8 }]);
+    });
+
+    test("a text for a range takes the document's line endings and never changes them", () => {
+      const { ref } = mounted();
+      act(() => ref.current?.replaceRange(NAMES, "id,\r\nname"));
+      expect(capturedUndoSteps).toEqual(["stop", "id,\nname", "stop"]);
+    });
+
+    test("a range that already holds the text is not written", () => {
+      const { ref } = mounted();
+      act(() => ref.current?.replaceRange(NAMES, "id, nme"));
+      expect(capturedUndoSteps).toEqual([]);
+    });
+
+    test("a place the document does not have is an error, and nothing is written", () => {
+      const { ref } = mounted();
+      expect(() => ref.current?.replaceRange({ ...NAMES, endLine: 4 }, "x")).toThrow(RangeError);
+      expect(capturedUndoSteps).toEqual([]);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // Text from outside is one undoable step (#3880). The undo itself is asserted in the real
+  // editor, by e2e/editor-undo.spec.ts; these pin which write the component chooses.
+  // -----------------------------------------------------------------------
+
+  describe("a text set from outside (#3880)", () => {
+    const mounted = (overrides: Partial<Parameters<typeof QueryEditor>[0]> = {}) => {
+      const props = createDefaultProps({
+        value: "SELECT 1",
+        documentId: "tab-1",
+        onContentChange: mock(() => {}),
+        ...overrides,
+      });
+      const ref = React.createRef<import("@/components/QueryEditor").QueryEditorRef>();
+      const view = render(React.createElement(QueryEditor, { ...props, ref }));
+      return {
+        ref,
+        editor: view.queryByTestId("mock-monaco-editor") as HTMLTextAreaElement,
+        getByText: view.getByText,
+        show: (next: Partial<typeof props>) =>
+          act(() => view.rerender(React.createElement(QueryEditor, { ...props, ...next, ref }))),
+      };
+    };
+
+    test("a new value of the same document is one undo step, with the caret at its start", () => {
+      const { editor, show } = mounted();
+      show({ value: "SELECT saved" });
+      expect(editor.value).toBe("SELECT saved");
+      expect(capturedUndoSteps).toEqual(["stop", "SELECT saved", "stop"]);
+      expect(capturedSetValues).toEqual([]);
+      expect(capturedEndCursor).toEqual([
+        { selectionStartLineNumber: 1, selectionStartColumn: 1, positionLineNumber: 1, positionColumn: 1 },
+      ]);
+    });
+
+    test("the line endings of the new text belong to the same step", () => {
+      const { show } = mounted();
+      show({ value: "SELECT 1,\r\n2" });
+      expect(capturedUndoSteps).toEqual(["stop", "", "CRLF", "SELECT 1,\r\n2", "stop"]);
+      capturedUndoSteps = [];
+      show({ value: "SELECT 1,\n2" });
+      expect(capturedUndoSteps).toEqual(["stop", "", "LF", "SELECT 1,\n2", "stop"]);
+    });
+
+    test("a change of line endings is sent up once, as the new text, and gates no later outside text", () => {
+      const sentUp: string[] = [];
+      const { editor, show } = mounted({ onContentChange: (text) => sentUp.push(text) });
+      show({ value: "SELECT 1,\r\n2" });
+      expect(sentUp).toEqual(["SELECT 1,\r\n2"]);
+      // The parent empties the text next, as the mobile header's Clear does.
+      show({ value: "" });
+      expect(editor.value).toBe("");
+      expect(sentUp).toEqual(["SELECT 1,\r\n2", ""]);
+    });
+
+    test("an error in the middle of a write does not silence the editor", () => {
+      const sentUp: string[] = [];
+      const { ref, editor } = mounted({ onContentChange: (text) => sentUp.push(text) });
+      failingLineEndings = new Error("no line endings");
+      expect(() => act(() => ref.current?.setValue("SELECT 1,\r\n2"))).toThrow("no line endings");
+      act(() => {
+        fireEvent.change(editor, { target: { value: "SELECT typed" } });
+      });
+      expect(sentUp).toEqual(["SELECT typed"]);
+    });
+
+    test("a text with both kinds of line breaks takes the more frequent one", () => {
+      const { ref } = mounted();
+      act(() => ref.current?.setValue("a\r\nb\nc\nd"));
+      expect(capturedUndoSteps).toEqual(["stop", "a\nb\nc\nd", "stop"]);
+      act(() => ref.current?.setValue("a\r\nb\r\nc\nd"));
+      expect(capturedUndoSteps.slice(3)).toEqual(["stop", "", "CRLF", "a\r\nb\r\nc\r\nd", "stop"]);
+    });
+
+    test("a leading byte order mark is dropped", () => {
+      const { ref } = mounted();
+      act(() => ref.current?.setValue("\uFEFFSELECT 2"));
+      expect(ref.current?.getValue()).toBe("SELECT 2");
+    });
+
+    test("a loaded text is shown from its start, and Format keeps the view where it was", () => {
+      const { ref, editor, show } = mounted({ value: "{}", language: "json" });
+      show({ value: '{"a":1,\r\n"b":2}' });
+      expect(capturedReveals).toEqual([{ lineNumber: 1, column: 1 }]);
+
+      act(() => ref.current?.format());
+      expect(editor.value).toBe('{\n  "a": 1,\n  "b": 2\n}');
+      expect(capturedReveals).toHaveLength(1);
+    });
+
+    test("the ref's setValue, Format and Clear are one undo step each, and equal text is none", () => {
+      const { ref, getByText } = mounted({ value: '{"a":1}', language: "json" });
+      act(() => ref.current?.format());
+      act(() => ref.current?.format());
+      act(() => ref.current?.setValue("{}"));
+      act(() => ref.current?.setValue("{}"));
+      fireEvent.click(getByText("Clear"));
+      fireEvent.click(getByText("Clear"));
+      expect(capturedUndoSteps).toEqual(["stop", '{\n  "a": 1\n}', "stop", "stop", "{}", "stop", "stop", "", "stop"]);
+      expect(capturedSetValues).toEqual([]);
+    });
+
+    test("another document's text drops the history, and so does an equal text over an edited buffer", () => {
+      const { editor, show } = mounted();
+      show({ value: "SELECT 2", documentId: "tab-2" });
+      expect(capturedSetValues).toEqual(["SELECT 2"]);
+
+      // Tab 2 is edited and ends with the text tab 3 holds. Leaving the model alone would keep tab 2's steps, so an
+      // undo in tab 3 would show tab 2's text.
+      act(() => {
+        fireEvent.change(editor, { target: { value: "SELECT secret" } });
+        fireEvent.change(editor, { target: { value: "" } });
+      });
+      show({ value: "", documentId: "tab-3" });
+      expect(capturedSetValues).toEqual(["SELECT 2", ""]);
+      expect(capturedUndoSteps).toEqual([]);
+    });
+
+    test("a document that changed before the editor mounted is not a change of document afterwards", () => {
+      // Both hosts restore their tabs while Monaco is still loading, so the tab the editor mounts on is not the one
+      // of the first render.
+      deferEditorMount = true;
+      const { editor, show } = mounted({ value: "", documentId: "tab-default" });
+      show({ value: "", documentId: "tab-restored" });
+      act(() => mountDeferredEditor?.());
+      act(() => {
+        fireEvent.change(editor, { target: { value: "SELECT typed" } });
+      });
+      show({ value: "SELECT typed", documentId: "tab-restored" });
+      show({ value: "SELECT saved", documentId: "tab-restored" });
+      expect(capturedSetValues).toEqual([]);
+      expect(capturedUndoSteps).toEqual(["stop", "SELECT saved", "stop"]);
+    });
+
+    test("an outside text lands while a keystroke is on its way up, and its echo undoes no newer keystroke", () => {
+      const sentUp: string[] = [];
+      const { editor, show } = mounted({ onContentChange: (text) => sentUp.push(text) });
+      act(() => {
+        fireEvent.change(editor, { target: { value: "SELECT 12" } });
+      });
+      // The parent has not rendered with the keystroke yet when the saved query replaces the text.
+      show({ value: "SELECT saved" });
+      expect(editor.value).toBe("SELECT saved");
+      // The outside text goes up after the keystroke, so a parent that applies what it is told in order ends on it.
+      expect(sentUp).toEqual(["SELECT 12", "SELECT saved"]);
+
+      act(() => {
+        fireEvent.change(editor, { target: { value: "SELECT saved a" } });
+        fireEvent.change(editor, { target: { value: "SELECT saved ab" } });
+      });
+      // The echoes come back late: first the outside text's own, on a render that carries it again, then a keystroke's.
+      show({ value: "SELECT saved", schemaContext: "[]" });
+      expect(editor.value).toBe("SELECT saved ab");
+      show({ value: "SELECT saved a" });
+      expect(editor.value).toBe("SELECT saved ab");
+      show({ value: "SELECT saved ab" });
+      expect(editor.value).toBe("SELECT saved ab");
+      expect(capturedUndoSteps).toEqual(["stop", "SELECT saved", "stop"]);
+    });
+  });
+
+  // -----------------------------------------------------------------------
   // Completion provider registration
   // -----------------------------------------------------------------------
 
@@ -1775,18 +2132,14 @@ describe("QueryEditor", () => {
     expect(onExplain).not.toHaveBeenCalled();
   });
 
-  test("run-query context action dispatches execute event", () => {
-    const listener = mock((() => {}) as EventListener);
-    window.addEventListener("execute-query", listener);
-
-    render(React.createElement(QueryEditor, createDefaultProps()));
+  test("run-query context action calls onExecute once with the query", () => {
+    render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT 5" })));
     const runAction = capturedActions.find((a) => a.id === "run-query");
     act(() => {
       runAction!.run();
     });
 
-    expect(listener).toHaveBeenCalled();
-    window.removeEventListener("execute-query", listener);
+    expect(executedQueries).toEqual(["SELECT 5"]);
   });
 
   test("format-sql context action formats the query", () => {
@@ -1937,12 +2290,6 @@ describe("QueryEditor", () => {
       },
     };
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(
       React.createElement(
         QueryEditor,
@@ -1956,8 +2303,7 @@ describe("QueryEditor", () => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail!.query).toBe('{"collection":"users","operation":"find"}');
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(['{"collection":"users","operation":"find"}']);
   });
 
   // -----------------------------------------------------------------------
@@ -2037,11 +2383,6 @@ describe("QueryEditor", () => {
       },
     };
     mockRegisterSQLCompletionProvider.mockClear();
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
     const buffer = "# first note; second note\nlist everything";
 
     const { queryByText } = render(
@@ -2053,9 +2394,8 @@ describe("QueryEditor", () => {
     act(() => {
       capturedCommands[0].handler();
     });
-    window.removeEventListener("execute-query", handler);
 
-    expect(eventDetail!.query).toBe(buffer);
+    expect(executedQueries).toEqual([buffer]);
     expect(queryByText("Format")).toBeNull();
     expect(mockRegisterSQLCompletionProvider).not.toHaveBeenCalled();
   });
@@ -2072,11 +2412,6 @@ describe("QueryEditor", () => {
       },
     };
     mockRegisterSQLCompletionProvider.mockClear();
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
     const buffer = "# first note; second note\nlist everything";
 
     const { queryByText } = render(
@@ -2088,11 +2423,10 @@ describe("QueryEditor", () => {
     act(() => {
       capturedCommands[0].handler();
     });
-    window.removeEventListener("execute-query", handler);
 
     // Measured with the shared splitter under the postgres grammar: the first statement is the
     // comment's first half, and the caret at offset 0 is inside it.
-    expect(eventDetail!.query).toBe("# first note");
+    expect(executedQueries).toEqual(["# first note"]);
     expect(queryByText("Format")).not.toBeNull();
     expect(mockRegisterSQLCompletionProvider).toHaveBeenCalled();
   });
@@ -2117,19 +2451,11 @@ describe("QueryEditor", () => {
     ) {}
   }
 
-  /** Every query the editor dispatched while `run` ran, in order. */
-  function dispatchedQueries(run: () => void): string[] {
-    const queries: string[] = [];
-    const listener = ((e: CustomEvent<{ query: string }>) => {
-      queries.push(e.detail.query);
-    }) as EventListener;
-    window.addEventListener("execute-query", listener);
-    try {
-      run();
-    } finally {
-      window.removeEventListener("execute-query", listener);
-    }
-    return queries;
+  /** Every query the editor handed `onExecute` while `run` ran, in order. */
+  function executedDuring(run: () => void): string[] {
+    const before = executedQueries.length;
+    run();
+    return executedQueries.slice(before);
   }
 
   /**
@@ -2151,8 +2477,8 @@ describe("QueryEditor", () => {
   }
 
   test("the format shortcut and Format SQL leave a tab retyped from SQL to another language as written", () => {
-    // The SQL formatter rewrites `up == 0` as `up = = 0`, and Monaco's setValue clears the undo history, so on a tab in
-    // a language other than SQL the rewrite would damage the text and could not be taken back.
+    // The SQL formatter rewrites `up == 0` as `up = = 0`, so on a tab in a language other than SQL the rewrite would
+    // damage the text.
     mockSqlFormat.mockClear();
     const other = plantedOtherLanguageEngine();
     const props = createDefaultProps({ value: "up == 0", language: "sql", databaseType: "postgres" });
@@ -2168,7 +2494,7 @@ describe("QueryEditor", () => {
     });
 
     expect(mockSqlFormat).not.toHaveBeenCalled();
-    expect(capturedSetValues).toEqual([]);
+    expect(capturedUndoSteps).toEqual([]);
     expect((queryByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe("up == 0");
   });
 
@@ -2177,7 +2503,7 @@ describe("QueryEditor", () => {
     const props = createDefaultProps({ value: "up == 0", language: "sql", databaseType: "postgres" });
     const { rerender } = render(React.createElement(QueryEditor, props));
     rerender(React.createElement(QueryEditor, { ...props }));
-    capturedSetValues = [];
+    mockSqlFormat.mockImplementationOnce(() => "up = = 0").mockImplementationOnce(() => "up = = = 0");
 
     act(() => {
       capturedCommands[1].handler();
@@ -2187,7 +2513,7 @@ describe("QueryEditor", () => {
     });
 
     expect(mockSqlFormat).toHaveBeenCalledTimes(2);
-    expect(capturedSetValues).toEqual(["up == 0", "up == 0"]);
+    expect(capturedUndoSteps).toEqual(["stop", "up = = 0", "stop", "stop", "up = = = 0", "stop"]);
   });
 
   test("Format SQL is offered on an SQL tab only, and follows the tab's language after mount (#1085)", () => {
@@ -2259,7 +2585,7 @@ describe("QueryEditor", () => {
       capturedActions.find((a) => a.id === "format-sql")!.run();
     });
     expect(mockSqlFormat).not.toHaveBeenCalled();
-    expect(capturedSetValues).toEqual([]);
+    expect(capturedUndoSteps).toEqual([]);
     expect((queryByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe("SELECT r'C:\\' AS a");
   });
 
@@ -2293,7 +2619,7 @@ describe("QueryEditor", () => {
     const props = createDefaultProps({ value: buffer, language: "sql", databaseType: "postgres" });
     const { rerender } = render(React.createElement(QueryEditor, props), { catalog: other.catalog });
 
-    const sent = dispatchedQueries(() => {
+    const sent = executedDuring(() => {
       act(() => {
         capturedCommands[0].handler();
       });
@@ -2318,7 +2644,7 @@ describe("QueryEditor", () => {
     mockUseMonacoReturn = { Range: MonacoRange };
     rerender(React.createElement(QueryEditor, { ...props }));
 
-    const sent = dispatchedQueries(() => {
+    const sent = executedDuring(() => {
       act(() => {
         capturedCommands[0].handler();
       });
@@ -2361,21 +2687,13 @@ describe("QueryEditor", () => {
     mockSelectionReturn = { isEmpty: () => false };
     mockSelectedText = "   \n  ";
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT whitespace_test" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
     // Should NOT be the whitespace selection — falls through to statement finder
-    expect(eventDetail!.query).not.toBe("   \n  ");
-    expect(eventDetail!.query).toBe("SELECT whitespace_test");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT whitespace_test"]);
   });
 
   /**
@@ -2407,12 +2725,6 @@ describe("QueryEditor", () => {
     };
     mockCursorOffset = offset;
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     const { engine, catalog } = batchScriptEngine();
     render(React.createElement(QueryEditor, createDefaultProps({ value, databaseType: engine.id })), {
       catalog,
@@ -2421,8 +2733,7 @@ describe("QueryEditor", () => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail!.query).toBe(expected);
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual([expected]);
   });
 
   test("getEffectiveQuery: under a batch script grammar a caret runs its own statement, not the DECLARE before it (#1312)", () => {
@@ -2437,12 +2748,6 @@ describe("QueryEditor", () => {
       },
     };
     mockCursorOffset = 22; // Inside `SELECT @x`, after the DECLARE that gives it a value
-
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
 
     const { engine, catalog } = batchScriptEngine();
     render(
@@ -2460,8 +2765,7 @@ describe("QueryEditor", () => {
     });
 
     // The two statements share @x only when sent together, which a selection does.
-    expect(eventDetail!.query).toBe("SELECT @x");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT @x"]);
   });
 
   test("getEffectiveQuery: cursor after last semicolon extracts trailing statement", () => {
@@ -2477,20 +2781,13 @@ describe("QueryEditor", () => {
     };
     mockCursorOffset = 12; // Inside 'SELECT 2' portion
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT 1; SELECT 2" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
     // Cursor at offset 12, no semicolon after → endOffset = fullText.length
-    expect(eventDetail!.query).toBe("SELECT 2");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT 2"]);
   });
 
   test("getEffectiveQuery: a caret between two semicolons runs the statement before it", () => {
@@ -2505,12 +2802,6 @@ describe("QueryEditor", () => {
       },
     };
     mockCursorOffset = 9; // Between the two semicolons
-
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
 
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT 1;;SELECT 2" })));
     act(() => {
@@ -2528,8 +2819,7 @@ describe("QueryEditor", () => {
       multi-statement route exists to make explicit. The nearest preceding statement is
       what the caret is actually pointing at.
     */
-    expect(eventDetail!.query).toBe("SELECT 1");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT 1"]);
   });
 
   test("getEffectiveQuery: null model returns full editor value", () => {
@@ -2545,37 +2835,23 @@ describe("QueryEditor", () => {
     };
     mockGetModelReturn = () => null;
 
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
-
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT null_model" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail!.query).toBe("SELECT null_model");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT null_model"]);
   });
 
   test("getEffectiveQuery: null monaco returns full editor value", () => {
     mockUseMonacoReturn = null;
-
-    let eventDetail: { query: string } | null = null;
-    const handler = ((e: CustomEvent) => {
-      eventDetail = e.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
 
     render(React.createElement(QueryEditor, createDefaultProps({ value: "SELECT no_monaco" })));
     act(() => {
       capturedCommands[0].handler();
     });
 
-    expect(eventDetail!.query).toBe("SELECT no_monaco");
-    window.removeEventListener("execute-query", handler);
+    expect(executedQueries).toEqual(["SELECT no_monaco"]);
   });
 
   // -----------------------------------------------------------------------
@@ -2871,16 +3147,12 @@ describe("QueryEditor", () => {
   });
 
   test("execute without onChange prop does not crash", () => {
-    const listener = mock((() => {}) as EventListener);
-    window.addEventListener("execute-query", listener);
-
     render(React.createElement(QueryEditor, createDefaultProps({ onChange: undefined })));
     // Should not throw — onChange?.() handles undefined
     act(() => {
       capturedCommands[0].handler();
     });
-    expect(listener).toHaveBeenCalled();
-    window.removeEventListener("execute-query", listener);
+    expect(executedQueries).toHaveLength(1);
   });
 
   test("CLEAR without onChange prop does not crash", () => {
@@ -2936,7 +3208,7 @@ describe("QueryEditor", () => {
   // Branch coverage: handleExecute syncs before execute
   // -----------------------------------------------------------------------
 
-  test("execute syncs current editor value via onChange before dispatching event", () => {
+  test("execute syncs current editor value via onChange before calling onExecute", () => {
     const onChange = mock(() => {});
     const { queryByTestId } = render(
       React.createElement(QueryEditor, createDefaultProps({ onChange, value: "SELECT original" })),
@@ -3006,6 +3278,7 @@ describe("QueryEditor completion dialect", () => {
         expect.anything(),
         expect.anything(),
         rowOf("postgres"),
+        undefined,
       );
       const postgresRegistration = mockRegisterSQLCompletionProvider.mock.results[0].value as ReturnType<
         typeof mockRegisterSQLCompletionProvider
@@ -3016,6 +3289,7 @@ describe("QueryEditor completion dialect", () => {
         expect.anything(),
         expect.anything(),
         rowOf(dialect),
+        undefined,
       );
       const otherRegistration = mockRegisterSQLCompletionProvider.mock.results[1].value as ReturnType<
         typeof mockRegisterSQLCompletionProvider
@@ -3026,6 +3300,7 @@ describe("QueryEditor completion dialect", () => {
         expect.anything(),
         expect.anything(),
         rowOf("postgres"),
+        undefined,
       );
       expect(mockRegisterSQLCompletionProvider).toHaveBeenCalledTimes(3);
       const finalRegistration = mockRegisterSQLCompletionProvider.mock.results[2].value as ReturnType<
@@ -3078,16 +3353,11 @@ describe("QueryEditor on a package SQL engine", () => {
 
   /** The query the editor's Run command sends. */
   function runSends(): string | undefined {
-    let sent: { query: string } | undefined;
-    const handler = ((event: CustomEvent) => {
-      sent = event.detail;
-    }) as EventListener;
-    window.addEventListener("execute-query", handler);
+    const before = executedQueries.length;
     act(() => {
       capturedCommands[0]?.handler();
     });
-    window.removeEventListener("execute-query", handler);
-    return sent?.query;
+    return executedQueries.slice(before).at(-1);
   }
 
   test("a package SQL engine's tab reads its declared grammar: completion, Format and the statement at the cursor", () => {
@@ -3454,6 +3724,37 @@ describe("QueryEditor and a databaseType no served engine has (FND-1)", () => {
       expect.anything(),
       expect.anything(),
       sqlTextOf(servedEngine(catalog, "postgres")),
+      undefined,
+    );
+  });
+
+  test("forwards provider labels to SQL completion registration when provided (#3866)", () => {
+    const catalog = defaultClientCatalog();
+    const labels = {
+      entityName: "Collection",
+      entityNamePlural: "Collections",
+      rowName: "document",
+      rowNamePlural: "documents",
+      selectAction: "Find Documents",
+      generateAction: "Generate Find",
+      analyzeAction: "Validate",
+      vacuumAction: "Compact",
+      searchPlaceholder: "Search...",
+      analyzeGlobalLabel: "Validate",
+      analyzeGlobalTitle: "Validate",
+      analyzeGlobalDesc: "Validate",
+      vacuumGlobalLabel: "Compact",
+      vacuumGlobalTitle: "Compact",
+      vacuumGlobalDesc: "Compact",
+    };
+    const { queryByTestId } = render(editorUnder({ databaseType: "postgres", labels }), { catalog });
+    expect(caught).toHaveLength(0);
+    expect(queryByTestId("mock-monaco-editor")).not.toBeNull();
+    expect(mockRegisterSQLCompletionProvider).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      sqlTextOf(servedEngine(catalog, "postgres")),
+      labels,
     );
   });
 
@@ -3481,37 +3782,28 @@ describe("QueryEditor and a databaseType no served engine has (FND-1)", () => {
     const capabilities = { ...defaultCapabilities, queryLanguage: "json" as const, queryDialect: tabType as never };
     const typed = '{"from":"latest","limit":5}';
     const onChange = mock(() => {});
-    const runs: string[] = [];
-    const listener = ((event: CustomEvent<{ query: string }>) => {
-      runs.push(event.detail.query);
-    }) as unknown as EventListener;
-    window.addEventListener("execute-query", listener);
-    try {
-      const { queryByTestId, queryByText } = render(
-        editorUnder({
-          databaseType: planted.engine.id,
-          capabilities,
-          language: "json",
-          value: typed,
-          onChange,
-        }),
-        { catalog: planted.catalog },
-      );
-      expect(caught).toHaveLength(0);
-      expect(queryByTestId("mock-monaco-editor")).not.toBeNull();
+    const { queryByTestId, queryByText } = render(
+      editorUnder({
+        databaseType: planted.engine.id,
+        capabilities,
+        language: "json",
+        value: typed,
+        onChange,
+      }),
+      { catalog: planted.catalog },
+    );
+    expect(caught).toHaveLength(0);
+    expect(queryByTestId("mock-monaco-editor")).not.toBeNull();
 
-      fireEvent.click(queryByText("Format")!);
-      const formatted = JSON.stringify(JSON.parse(typed), null, 2);
-      expect((queryByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe(formatted);
+    fireEvent.click(queryByText("Format")!);
+    const formatted = JSON.stringify(JSON.parse(typed), null, 2);
+    expect((queryByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe(formatted);
 
-      act(() => {
-        capturedCommands[0]?.handler();
-      });
-      expect(runs).toEqual([formatted]);
-      expect(caught).toHaveLength(0);
-    } finally {
-      window.removeEventListener("execute-query", listener);
-    }
+    act(() => {
+      capturedCommands[0]?.handler();
+    });
+    expect(executedQueries).toEqual([formatted]);
+    expect(caught).toHaveLength(0);
   });
 
   test("the published editor renders inside the catalog the library serves", () => {

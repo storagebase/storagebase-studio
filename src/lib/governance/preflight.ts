@@ -32,10 +32,10 @@ import {
   governanceEnabled,
   governanceMaxStalenessMs,
   governancePostgresSchema,
-  governancePostgresUrl,
   governanceRefreshMs,
   governanceSource,
 } from "@/lib/governance/config";
+import { governanceListenerConfig, governancePoolConfig } from "@/lib/governance/connection-config";
 import { governanceInstanceId } from "@/lib/governance/instance";
 import { governanceKeyring } from "@/lib/governance/keyring";
 import { SAMPLE_SWITCH_VARIABLE_FORM } from "@/lib/seed/sample-names";
@@ -150,7 +150,13 @@ function governanceEnvProblems(): string[] {
   }
 
   // The governance settings: required ones present, and every one valid.
-  problems.push(refusalOf(governancePostgresUrl), refusalOf(governanceInstanceId));
+  problems.push(
+    // The URL, its TLS setting and the options Studio sets beside it, as the pool and the listener build them; the set
+    // below keeps a sentence both give once.
+    refusalOf(governancePoolConfig),
+    refusalOf(governanceListenerConfig),
+    refusalOf(governanceInstanceId),
+  );
   if (!isSet(process.env.STORAGE_POSTGRES_SCHEMA)) {
     problems.push(
       "STORAGE_POSTGRES_SCHEMA is not set: governance mode keeps Studio's storage tables in a schema of their own, such as studio",

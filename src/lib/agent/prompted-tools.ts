@@ -60,6 +60,10 @@ const PROTOCOL = [
 export const PROMPTED_PROTOCOL_REMINDER =
   'Remember: to call a tool here, reply with NOTHING but {"action": "<tool name>", "arguments": { ... }}.';
 
+/** A call as this protocol has a model write it. */
+export const promptedCall = (name: string, input: unknown): string =>
+  JSON.stringify({ action: name, arguments: input });
+
 /**
  * The tools, in prose, for a model that cannot be handed them as tools.
  *
@@ -393,6 +397,42 @@ function readEnvelope(parsed: unknown, tools: readonly AgentToolDefinition[]): P
   return named.length === 1 ? (named[0] ?? null) : null;
 }
 
+/** The tools whose input schema takes these arguments. */
+const toolsTaking = (input: unknown, tools: readonly AgentToolDefinition[]): readonly AgentToolDefinition[] =>
+  tools.filter((definition) => (definition.inputSchema as z.ZodType).safeParse(input).success);
+
+/**
+ * The object a reply consists of, bare or fenced, or null where the reply holds anything else. As tolerant as the
+ * readers here are: closers left out or written twice change nothing.
+ */
+export function onlyObjectIn(reply: string): string | null {
+  const body = reply
+    .trim()
+    .replace(/^```[^\n{]*/, "")
+    .trimStart()
+    .replace(/\s*```$/, "");
+  const object = objectsIn(body)[0];
+  if (object === undefined || !body.startsWith("{")) return null;
+  return /^[\]}\s]*$/.test(body.slice(object.length)) ? object : null;
+}
+
+/** Whether a reply is nothing but arguments that at least one of `tools` takes. */
+export function isOnlyArguments(reply: string, tools: readonly AgentToolDefinition[]): boolean {
+  const object = onlyObjectIn(reply);
+  return object !== null && toolsTaking(parseTolerantly(object), tools).length > 0;
+}
+
+/**
+ * Whether the last thing in a reply is a fenced block that holds nothing but such arguments. Behind a question they
+ * are not meant as a call: the person is asked first.
+ */
+export function endsInArguments(reply: string, tools: readonly AgentToolDefinition[]): boolean {
+  const text = reply.trimEnd();
+  const opened = text.endsWith("```") ? text.slice(0, -3).lastIndexOf("```") : -1;
+  if (opened < 0 || text.slice(0, opened).trimEnd().endsWith("?")) return false;
+  return isOnlyArguments(text.slice(opened), tools);
+}
+
 /**
  * A tool call the model wrote as its PAYLOAD, with no envelope naming the tool.
  *
@@ -430,7 +470,7 @@ export function readPromptedPayload(text: string, tools: readonly AgentToolDefin
   for (const candidate of objectsIn(text).reverse()) {
     const parsed = parseTolerantly(candidate);
     if (parsed === undefined) continue;
-    const fits = tools.filter((definition) => (definition.inputSchema as z.ZodType).safeParse(parsed).success);
+    const fits = toolsTaking(parsed, tools);
     // Exactly one, or nothing. A schema loose enough to accept two tools' payloads is a
     // fact about the tools, and the reader's job is to notice it rather than pick.
     const only = fits.length === 1 ? fits[0] : undefined;

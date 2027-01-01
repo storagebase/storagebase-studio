@@ -67,21 +67,21 @@ export function AuditTab() {
         <TabsList className="bg-transparent border-b border-hairline rounded-none p-0 h-10 w-full justify-start">
           <TabsTrigger
             value="operations"
-            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand data-[state=active]:bg-transparent data-[state=active]:text-brand text-fg-muted text-xs px-4"
+            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand dark:data-[state=active]:border-brand data-[state=active]:bg-transparent dark:data-[state=active]:bg-transparent data-[state=active]:text-brand dark:data-[state=active]:text-brand text-fg-muted dark:text-fg-muted text-xs px-4"
           >
             <Wrench className="h-3.5 w-3.5" />
             Operations
           </TabsTrigger>
           <TabsTrigger
             value="queries"
-            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand data-[state=active]:bg-transparent data-[state=active]:text-brand text-fg-muted text-xs px-4"
+            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand dark:data-[state=active]:border-brand data-[state=active]:bg-transparent dark:data-[state=active]:bg-transparent data-[state=active]:text-brand dark:data-[state=active]:text-brand text-fg-muted dark:text-fg-muted text-xs px-4"
           >
             <SearchIcon className="h-3.5 w-3.5" />
             Queries
           </TabsTrigger>
           <TabsTrigger
             value="stats"
-            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand data-[state=active]:bg-transparent data-[state=active]:text-brand text-fg-muted text-xs px-4"
+            className="gap-2 rounded-none border-b-2 border-transparent data-[state=active]:border-brand dark:data-[state=active]:border-brand data-[state=active]:bg-transparent dark:data-[state=active]:bg-transparent data-[state=active]:text-brand dark:data-[state=active]:text-brand text-fg-muted dark:text-fg-muted text-xs px-4"
           >
             <ChartColumn className="h-3.5 w-3.5" />
             Stats
@@ -208,7 +208,7 @@ function OperationsAudit() {
           event.user,
           event.result,
           event.duration,
-          event.details,
+          [event.settings, event.details].filter(Boolean).join("; "),
           event.ip,
           event.reason,
           event.passkey,
@@ -236,7 +236,7 @@ function OperationsAudit() {
       {/* Filter Bar */}
       <div className="flex items-center gap-2 flex-wrap">
         <Select value={typeFilter} onValueChange={handleTypeChange}>
-          <SelectTrigger className="w-[140px] h-8 text-xs bg-panel border-hairline-strong">
+          <SelectTrigger className="w-[140px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong">
             <SelectValue placeholder="Type" />
           </SelectTrigger>
           <SelectContent>
@@ -251,6 +251,7 @@ function OperationsAudit() {
             <SelectItem value="permission_denied">Permission Denied</SelectItem>
             <SelectItem value="rate_limit_exceeded">Rate Limited</SelectItem>
             <SelectItem value="account">Account</SelectItem>
+            <SelectItem value="schema_migration">Schema Migrations</SelectItem>
             <SelectItem value="storage_owner_claim">Storage Owners</SelectItem>
           </SelectContent>
         </Select>
@@ -258,7 +259,7 @@ function OperationsAudit() {
           placeholder="Search..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          className="w-[180px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[180px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Button
           variant="ghost"
@@ -410,7 +411,7 @@ function QueryAudit() {
       {/* Filter Bar */}
       <div className="flex items-center gap-2 flex-wrap">
         <Select value={statusFilter} onValueChange={setStatusFilter}>
-          <SelectTrigger className="w-[120px] h-8 text-xs bg-panel border-hairline-strong">
+          <SelectTrigger className="w-[120px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong">
             <SelectValue placeholder="Status" />
           </SelectTrigger>
           <SelectContent>
@@ -423,7 +424,7 @@ function QueryAudit() {
           placeholder="Search query..."
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          className="w-[200px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[200px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <div className="text-xs text-fg-muted ml-auto">
           <span className="font-bold text-fg-secondary">{history.length}</span> queries

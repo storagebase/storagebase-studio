@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import {
   editorLanguageOfTabType,
   executionUiOf,
-  languageAccent,
+  lineCommentMarks,
   planOfferOf,
   tabTypeOf,
 } from "@/lib/catalog/editor-facts";
@@ -21,8 +21,6 @@ import { valueImportClosure, valueImportsOf } from "../../../helpers/value-impor
 
 /** The editor's per-engine fact readers this change moves onto the catalog entry. */
 const FACT_READERS: readonly string[] = [
-  "src/components/agent/AnswerCard.tsx",
-  "src/components/agent/ConsentCard.tsx",
   "src/hooks/use-tab-manager.ts",
   "src/hooks/use-query-execution.ts",
   "src/components/Studio.tsx",
@@ -49,8 +47,6 @@ describe("the editor's entry readers", () => {
       const imported = valueImportsOf(reader);
       expect([reader, imported.filter((path) => path.endsWith(".generated.ts"))]).toEqual([reader, []]);
     }
-    // The answer card reads its accent from the entry, not from the editor language registry.
-    expect(valueImportsOf("src/components/agent/AnswerCard.tsx")).not.toContain("src/lib/db/editor-language/index.ts");
   });
 
   test("a restored tab of a type no served engine states, or of a value that is not a string, renders in sql and never throws", () => {
@@ -64,14 +60,7 @@ describe("the editor's entry readers", () => {
     }
   });
 
-  test("a language no served engine states is drawn untinted", () => {
-    const catalog = publishedClientCatalog();
-    for (const language of [`acme-${randomUUID()}`, "", "constructor", "__proto__", "toString"]) {
-      expect([language, languageAccent(catalog, language)]).toEqual([language, undefined]);
-    }
-  });
-
-  test("a catalog stating two Monaco ids for one tab type, or two accents for one Monaco id, is refused by name", () => {
+  test("a catalog stating two Monaco ids for one tab type is refused by name", () => {
     // The published catalog, every package the distribution lists.
     const published = publishedClientCatalog();
     const first = published.engines.find((engine) =>
@@ -94,13 +83,6 @@ describe("the editor's entry readers", () => {
     expect(() => editorLanguageOfTabType(twoLanguages, first.client.editor.tabType)).toThrow(
       new RegExp(`tab type ${JSON.stringify(first.client.editor.tabType)}`),
     );
-
-    const twoAccents = craftedCatalog(published, (catalog) => {
-      engineIn(catalog, second.id).client.editor.language.accent = otherLanguage.client.editor.language.accent;
-    });
-    expect(() => languageAccent(twoAccents, first.client.editor.tabEditor.monacoId)).toThrow(
-      new RegExp(`Monaco id ${JSON.stringify(first.client.editor.tabEditor.monacoId)}`),
-    );
   });
 
   test("no connection opens an sql tab with the no-connection execution UI", () => {
@@ -121,5 +103,29 @@ describe("the editor's entry readers", () => {
     // Vacuity: the published catalog serves an engine whose entry states how its plan is asked, and one that states none.
     expect(engines.some((engine) => engine.client.editor.plan !== null)).toBe(true);
     expect(engines.some((engine) => engine.client.editor.plan === null)).toBe(true);
+  });
+});
+
+describe("the marks a line comment can start with", () => {
+  const marksOf = (language: Record<string, unknown>) => {
+    const catalog = publishedClientCatalog();
+    const [engine] = catalog.engines;
+    const editor = { ...engine.client.editor, language: { accent: engine.client.editor.language.accent, ...language } };
+    return lineCommentMarks({ ...engine, client: { ...engine.client, editor } } as typeof engine);
+  };
+
+  test("a language stated as data gives its own", () => {
+    expect(marksOf({ tokenizerData: { lineComment: "%" } })).toEqual(["%"]);
+    expect(marksOf({ consoleData: { dialect: { commentMarkers: ["#"], bodyComments: true } } })).toEqual(["#", "//"]);
+  });
+
+  test("a language that states none gives every mark that a dialect of SQL knows", () => {
+    for (const language of [{}, { tokenizerData: {} }, { consoleData: { dialect: { commentMarkers: [] } } }]) {
+      expect(marksOf(language)).toEqual(["--", "#", "//"]);
+    }
+  });
+
+  test("every engine of the published catalog has at least one", () => {
+    for (const engine of publishedClientCatalog().engines) expect(lineCommentMarks(engine).length).toBeGreaterThan(0);
   });
 });

@@ -1,5 +1,5 @@
 import { logger } from "@/lib/logger";
-import { pgSslConfig } from "@/lib/pg-ssl";
+import { pgConnection } from "@/lib/pg-ssl";
 import type { SqlDriver } from "./sql-store";
 
 /**
@@ -7,8 +7,8 @@ import type { SqlDriver } from "./sql-store";
  * already uses (STORAGE_POSTGRES_URL), through its own small `pg` pool so the fork's tables never
  * contend with the upstream provider's connections.
  *
- * TLS is decided by upstream's own reading of the URL (`pgSslConfig` in src/lib/pg-ssl.ts) — the
- * one function the storage pool and the governance pool both build their `ssl` option from — not a
+ * TLS is decided by upstream's own reading of the URL (`pgConnection` in src/lib/pg-ssl.ts) — the
+ * one function the storage pool and the governance pool both build their connection from — not a
  * copy of it: the fork store must connect exactly when and how the storage layer does, and a second
  * implementation of that decision would drift.
  */
@@ -25,10 +25,9 @@ export async function openPostgresDriver(
   if (!connectionString) throw new Error("STORAGE_POSTGRES_URL is required when STORAGE_PROVIDER=postgres");
   const { Pool } = await import("pg");
   const pool = new Pool({
-    connectionString,
+    ...pgConnection("STORAGE_POSTGRES_URL", connectionString, {}),
     max: 2,
     idleTimeoutMillis: 30000,
-    ssl: pgSslConfig(connectionString),
   });
   // An idle client the server drops emits on the pool; unhandled, that is an uncaught exception
   // (the upstream provider's same guard).

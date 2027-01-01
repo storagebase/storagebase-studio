@@ -23,10 +23,12 @@ import { configureMonacoLoader } from "@/lib/editor/monaco-loader";
 import { defineStudioThemes, STUDIO_THEME_DARK, STUDIO_THEME_LIGHT } from "@/lib/editor/monaco-theme";
 import { useEffectiveTheme } from "@/hooks/use-effective-theme";
 import { useMonacoInstance } from "@/hooks/use-monaco-instance";
+import { offsetsOf, rangeBetween, type TextRange } from "@/lib/editor/text-range";
 import { logger } from "@/lib/logger";
 import { connectionEngineRefusal, engineRefusalError, servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { setLineNumbersPreference, useLineNumbersPreference } from "@/hooks/use-line-numbers-preference";
+import { AskAgentButton } from "@/components/ask-agent-button";
 import { writeToClipboard } from "@/components/copy-button";
 import { toast } from "sonner";
 import { cursorTarget, selectionTarget } from "@/lib/sql/run-target";
@@ -47,11 +49,40 @@ const CAN_EXPLAIN_CONTEXT_KEY = "libredbCanExplain";
 // entry is offered, which is an SQL tab only (see the format gate below).
 const CAN_FORMAT_SQL_CONTEXT_KEY = "libredbCanFormatSql";
 
+// Context keys of the two entries that ask the agent (#3892): whether there is an agent to ask, and whether the
+// selection holds text. An action's label is fixed at registration, so each label is an entry of its own.
+const CAN_ASK_AGENT_CONTEXT_KEY = "libredbCanAskAgent";
+const SELECTS_TEXT_CONTEXT_KEY = "libredbSelectsText";
+
+const ASK_ABOUT_SELECTION = "Ask about selection";
+const ASK_ABOUT_QUERY = "Ask about this query";
+
+const textRangeOf = (range: Monaco.IRange): TextRange => ({
+  startLine: range.startLineNumber,
+  startColumn: range.startColumn,
+  endLine: range.endLineNumber,
+  endColumn: range.endColumn,
+});
+
 export interface QueryEditorRef {
   getSelectedText: () => string;
+  /**
+   * The selected text with its place in the document, which is empty at a bare caret. Null before the editor is there, and
+   * where several cursors select text: those are no one part of the document.
+   */
+  getSelectedRange: () => { readonly text: string; readonly range: TextRange } | null;
   getEffectiveQuery: () => string;
+  /** The same query with its place in the document, null where that is not known. */
+  getEffectiveTarget: () => { readonly query: string; readonly range: TextRange | null };
   getValue: () => string;
   setValue: (value: string) => void;
+  /**
+   * Writes `text` over a part of the document as one undoable edit, in the document's own line endings. The caret goes to
+   * its start.
+   *
+   * @throws {RangeError} The document has no such place.
+   */
+  replaceRange: (range: TextRange, text: string) => void;
   focus: () => void;
   format: () => void;
 }
@@ -61,7 +92,7 @@ export interface QueryEditorProps {
   value: string;
   /**
    * Which document `value` belongs to, so that switching documents is an event and not a
-   * string comparison. The tab id in both hosts.
+   * string comparison. Both hosts pass the open tab's id, which no tab of another connection has.
    *
    * Without it the editor cannot see a switch to a tab whose text happens to equal the
    * string it was already holding, and a new tab therefore opens showing the previous
@@ -69,8 +100,12 @@ export interface QueryEditorProps {
    * new empty tab arrives `value` can still be the empty string it started as, and a
    * prop that never changed cannot announce anything.
    *
-   * Optional: a host that renders a single document never switches, and omitting it
-   * leaves the text-only reconciliation below in charge.
+   * It also bounds undo: a new `value` under the same id is one undoable edit, and a new id
+   * drops the history, so one document's text is never reachable from another (#3880).
+   *
+   * Optional, for a host that renders a single document and so never switches: omitting it
+   * leaves the text-only reconciliation below in charge. A host that shows more than one
+   * document must pass it, or an undo in one brings back the text of another.
    */
   documentId?: string;
   /** Optional callback for value changes. Only called on blur, execute, or explicit sync - NOT on every keystroke. */
@@ -78,6 +113,20 @@ export interface QueryEditorProps {
   /** Called when content changes in real-time. Use sparingly as it triggers on every keystroke. */
   onContentChange?: (val: string) => void;
   onExplain?: () => void;
+  /**
+   * Runs the statement this editor resolves to: the selection, else the statement at the caret, else the whole text.
+   * Called by Cmd/Ctrl+Enter, the "Run Query" context-menu entry and the Run Selected button, after `onChange` has
+   * been handed the current text. Each shell passes its own run, and the key is bound to this editor alone, so with two
+   * editors on one page the key runs only in the one that has focus.
+   */
+  onExecute?: (query: string) => void;
+  /**
+   * Asks the agent about the selection, or about the whole text where the selection holds none. The host reads both from
+   * the ref. Without it neither the toolbar nor the context menu offers it.
+   */
+  onAskAgent?: () => void;
+  /** Called when the selection or the caret has moved, and once when the editor is there: then the ref reads it. */
+  onSelectionChange?: () => void;
   language?: EditorLanguage;
   /**
    * The connected engine, whose catalog entry's SQL text decides how an SQL tab completes, formats and where its
@@ -99,6 +148,8 @@ export interface QueryEditorProps {
   schemaContext?: string;
   /** The connection's declaration, handed with its `databaseType`. */
   capabilities?: import("@/lib/db/types").ProviderCapabilities;
+  /** The connected provider's own labels, read for object and row nouns in SQL completion details (`entityWords`). */
+  labels?: import("@/lib/db/types").ProviderLabels;
   /**
    * The container the session resolves a bare name in, as the object inventory reported it.
    * A table outside it completes to its qualified address (#1397); absent, every table keeps
@@ -162,6 +213,98 @@ const getEditorOptions = (showLineNumbers: boolean) => ({
   },
 });
 
+/**
+ * `text` as Monaco's `setValue` reads one: without a leading byte order mark, and with one kind of line break, the more
+ * frequent one where it holds both. `eol` is that kind, or null for a text with no line break.
+ */
+function modelText(text: string): { text: string; eol: "\n" | "\r\n" | null } {
+  const unmarked = text.replace(/^\uFEFF/, "");
+  const breaks = unmarked.match(/\r\n|\r|\n/g);
+  if (breaks === null) return { text: unmarked, eol: null };
+  const eol = breaks.filter((lineBreak) => lineBreak !== "\n").length > breaks.length / 2 ? "\r\n" : "\n";
+  return { text: unmarked.replace(/\r\n|\r|\n/g, eol), eol };
+}
+
+/**
+ * Writes `newText` over the document in `editor` as one step of its undo history: an undo brings back the text that was
+ * there and a redo writes the new one again, where Monaco's `setValue` drops the history (#3880). A text the buffer
+ * already holds writes nothing.
+ *
+ * The caret goes to the start of the new text, where `setValue` puts it, so a run with no selection still means the
+ * first statement of a text that was just loaded. An edit leaves the view in place, so it is moved there
+ * too, unless `keepView` is set.
+ *
+ * `silently` runs the steps in the middle of the write, whose texts are nobody's: no change may be reported for them.
+ */
+function replaceText(
+  editor: Monaco.editor.IStandaloneCodeEditor,
+  monaco: typeof Monaco,
+  newText: string,
+  { keepView, silently }: { keepView: boolean; silently: (steps: () => void) => void },
+): void {
+  const model = editor.getModel();
+  const { text, eol } = modelText(newText);
+  if (model === null || model.getValue() === text) return;
+
+  const start = model.getFullModelRange().getStartPosition();
+  const write = (next: string) =>
+    editor.executeEdits(
+      "query-editor",
+      [{ range: model.getFullModelRange(), text: next }],
+      [monaco.Selection.fromPositions(start)],
+    );
+  editor.pushUndoStop();
+  // An edit writes its line breaks with the model's own endings, so a text with other ones changes those first, or the
+  // buffer would hold another text than the caller's: LF turned into CRLF on Windows, and CRLF into LF elsewhere.
+  // An undo step holds offsets, and a change of endings moves every offset after a line break, so an undo or a redo
+  // of an edit beside such a change cuts the text at the wrong place. An empty buffer has no line break to move.
+  if (eol !== null && model.getEOL() !== eol) {
+    silently(() => {
+      write("");
+      model.pushEOL(monaco.editor.EndOfLineSequence[eol === "\n" ? "LF" : "CRLF"]);
+    });
+  }
+  write(text);
+  editor.pushUndoStop();
+  if (!keepView) editor.revealPosition(start);
+}
+
+/**
+ * Writes `newText` over `range` alone, as one step of the undo history.
+ *
+ * It never changes the document's line endings, as `replaceText` does for a whole text: that empties the buffer on the
+ * way and would rewrite every line around the range. The new text takes the document's endings instead.
+ */
+function replacePart(
+  editor: Monaco.editor.IStandaloneCodeEditor,
+  monaco: typeof Monaco,
+  { startLine, startColumn, endLine, endColumn }: TextRange,
+  newText: string,
+): void {
+  const model = editor.getModel();
+  if (model === null) return;
+  const range = new monaco.Range(startLine, startColumn, endLine, endColumn);
+  // Monaco moves a place outside the document to the nearest one inside it and writes there.
+  const held = model.validateRange(range);
+  if (
+    held.startLineNumber !== startLine ||
+    held.startColumn !== startColumn ||
+    held.endLineNumber !== endLine ||
+    held.endColumn !== endColumn
+  ) {
+    throw new RangeError(
+      `The document has no place from line ${startLine}, column ${startColumn} to line ${endLine}, column ${endColumn}.`,
+    );
+  }
+  const text = newText.replace(/\r\n|\r|\n/g, model.getEOL());
+  if (model.getValueInRange(range) === text) return;
+  const start = { lineNumber: startLine, column: startColumn };
+  editor.pushUndoStop();
+  editor.executeEdits("query-editor", [{ range, text }], [monaco.Selection.fromPositions(start)]);
+  editor.pushUndoStop();
+  editor.revealPosition(start);
+}
+
 export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
   (
     {
@@ -170,10 +313,14 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       onChange,
       onContentChange,
       onExplain,
+      onExecute,
+      onAskAgent,
+      onSelectionChange,
       language = "sql",
       databaseType,
       schemaContext,
       capabilities,
+      labels,
       defaultContainer,
     },
     ref,
@@ -206,7 +353,15 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
     const engineCompletions = useMemo(() => declaredEngineCompletions(engineCatalog), [engineCatalog]);
     const monaco = useMonacoInstance();
     const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+    // The mounted editor's text, replaced as one undoable step. Set with `editorRef`, at mount.
+    const replaceTextRef = useRef<((text: string, options?: { keepView: boolean }) => void) | null>(null);
+    // The same for a part of the text.
+    const replacePartRef = useRef<((range: TextRange, text: string) => void) | null>(null);
+    // True while `replaceText` is between two texts, when a change is nobody's text and is not reported.
+    const midWriteRef = useRef(false);
     const [hasSelection, setHasSelection] = useState(false);
+    // Whether the selection holds more than blanks: a blank one is no text to ask about.
+    const [selectsText, setSelectsText] = useState(false);
 
     // Both themes are defined in `beforeMount`, from `@/lib/editor/monaco-theme`; this only picks
     // which is applied.
@@ -248,6 +403,20 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       canFormatSqlKeyRef.current?.set(canFormatSql);
     }, [canFormatSql]);
 
+    // The agent's entries in the context menu, read at invocation time for the same reason (#3892).
+    const askAgentRef = useRef(onAskAgent);
+    const selectionChangeRef = useRef(onSelectionChange);
+    useEffect(() => {
+      selectionChangeRef.current = onSelectionChange;
+    }, [onSelectionChange]);
+    const canAskAgentKeyRef = useRef<Monaco.editor.IContextKey<boolean> | null>(null);
+
+    useEffect(() => {
+      askAgentRef.current = onAskAgent;
+      // Null until the editor mounts; onMount seeds the key from the ref instead.
+      canAskAgentKeyRef.current?.set(onAskAgent !== undefined);
+    }, [onAskAgent]);
+
     // Line numbers toggle. The store keeps the default SSR-stable and applies the stored
     // value at hydration, so there is no local default left that could overwrite it.
     const showLineNumbers = useLineNumbersPreference();
@@ -282,7 +451,12 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
     // effect stays at its early return.
     useEffect(() => {
       const editor = editorRef.current;
-      if (!editor) return;
+      if (!editor) {
+        // Monaco is still loading, and it will mount on the document of the latest render. Remembering an earlier one
+        // would make the first outside text after the mount look like a change of document, which drops the history.
+        echoesRef.current = { documentId, values: [] };
+        return;
+      }
 
       const echoes = echoesRef.current;
 
@@ -290,7 +464,10 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       // whatever the buffer holds, and nothing the editor sent up belongs to it.
       if (documentId !== echoes.documentId) {
         echoesRef.current = { documentId, values: [] };
-        if (value !== editor.getValue()) editor.setValue(value);
+        // `setValue` on purpose: it drops the undo history, which holds the other document's text. So a text the
+        // buffer already holds is written too when there is a history to drop, and only then.
+        const model = editor.getModel();
+        if (value !== editor.getValue() || model?.canUndo() || model?.canRedo()) editor.setValue(value);
         return;
       }
 
@@ -306,11 +483,11 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       // the saved list, a generated statement. It replaces the buffer, which makes every
       // outstanding echo a description of text that no longer exists.
       //
-      // Equal text is still a no-op: re-applying an incoming `value` the buffer already
-      // holds would replace the model's content, dropping the undo stack and moving the
-      // caret for nothing. The document-change arm above makes the same distinction.
+      // The write is one undoable step (#3880), and equal text is a no-op. The change event it
+      // raises sends the text up like any other, AFTER a keystroke that was still on its way:
+      // a parent that applies what it is told in order therefore ends on the outside text.
       echoes.values = [];
-      if (value !== editor.getValue()) editor.setValue(value);
+      replaceTextRef.current?.(value);
     }, [value, documentId]);
 
     // Update editor options when line numbers toggle changes
@@ -430,7 +607,8 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
         // The connection's grammar names the SQL formatter's language (one engine's keeps QUALIFY a
         // clause, SF-041); only the SQL formatter reads it.
         const formatted = formatter(currentValue, sqlText?.grammar);
-        editorRef.current.setValue(formatted);
+        // The person is reading the place they format, so the view stays there.
+        replaceTextRef.current?.(formatted, { keepView: true });
         onChange?.(formatted);
       } catch (e) {
         logger.warn("Statement formatting failed; the editor text is left as written", {
@@ -446,6 +624,19 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       const model = editorRef.current.getModel();
       if (!selection || !model) return "";
       return model.getValueInRange(selection);
+    };
+
+    const getSelectedRange = () => {
+      const editor = editorRef.current;
+      const selection = editor?.getSelection();
+      const model = editor?.getModel();
+      if (!editor || !selection || !model) return null;
+      const withText = (editor.getSelections() ?? []).filter((each) => model.getValueInRange(each).trim() !== "");
+      if (withText.length > 1) return null;
+      return {
+        text: model.getValueInRange(selection),
+        range: textRangeOf(selection),
+      };
     };
 
     const getEffectiveQuery = () => {
@@ -485,6 +676,17 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       }
 
       return { query: editorValue, range: null };
+    };
+
+    const getEffectiveTarget = () => {
+      const { query, range } = getEffectiveQuery();
+      const text = editorRef.current?.getModel()?.getValue();
+      const place = range === null || text === undefined ? null : offsetsOf(text, textRangeOf(range));
+      if (place === null || text === undefined) return { query, range: null };
+      // A selection can hold more than the query that is sent of it, such as its terminator.
+      const start = text.indexOf(query, place.start);
+      const end = start + query.length;
+      return { query, range: start === -1 || end > place.end ? null : rangeBetween(text, start, end) };
     };
 
     // Track active highlight timeout to prevent race conditions
@@ -541,13 +743,12 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
 
     useImperativeHandle(ref, () => ({
       getSelectedText,
+      getSelectedRange,
       getEffectiveQuery: () => getEffectiveQuery().query,
+      getEffectiveTarget,
       getValue: () => editorRef.current?.getValue() || "",
-      setValue: (newValue: string) => {
-        if (editorRef.current) {
-          editorRef.current.setValue(newValue);
-        }
-      },
+      setValue: (newValue: string) => replaceTextRef.current?.(newValue),
+      replaceRange: (range: TextRange, text: string) => replacePartRef.current?.(range, text),
       focus: () => editorRef.current?.focus(),
       format: handleFormat,
     }));
@@ -566,7 +767,7 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
 
     const handleClear = () => {
       if (editorRef.current) {
-        editorRef.current.setValue("");
+        replaceTextRef.current?.("");
         onChange?.("");
       }
     };
@@ -626,6 +827,7 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
           databaseType,
           sqlText,
           capabilities,
+          labels,
         },
         declaredTokenizers,
         engineCompletions,
@@ -639,6 +841,7 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       databaseType,
       sqlText,
       capabilities,
+      labels,
       declaredTokenizers,
       engineCompletions,
     ]);
@@ -646,8 +849,11 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
     // Every model change reaches here: a keystroke, and equally the writes Format, Clear
     // and the imperative setValue make, since Monaco reports those through the same
     // change event. All of them are this editor's own text, so all of them are recorded
-    // before they go up, and none of them may come back down into the buffer.
+    // before they go up, and none of them may come back down into the buffer. The one
+    // exception is a step in the middle of such a write: recorded, its empty text would be
+    // taken for a late echo when a parent really empties the document (#3880).
     const handleEditorChange = (val: string | undefined) => {
+      if (midWriteRef.current) return;
       const newValue = val || "";
       if (onContentChange) {
         echoesRef.current.values.push(newValue);
@@ -672,8 +878,7 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
 
       const { query, range } = getEffectiveQuery();
       flashHighlight(range);
-      const event = new CustomEvent("execute-query", { detail: { query } });
-      window.dispatchEvent(event);
+      onExecute?.(query);
     };
 
     /*
@@ -684,13 +889,12 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
       found for Explain. Both shells mount the editor on an SQL tab and retype it in an effect
       once the connection's capabilities are known, so for a tab whose language is not SQL the mounting render was
       the wrong one on every page load: in both, Shift+Alt+F and "Format SQL" ran the SQL
-      formatter over a metrics query (`up == 0` became `up = = 0`, and setValue clears Monaco's undo
-      history). The Cmd+Enter half is the standalone shell's alone, because only
-      `use-query-execution.ts` listens for the `execute-query` event handleExecute dispatches and
-      the embedded `StudioWorkspace` registers no listener (backlog U47). There, after a
-      remount under an SQL dialect, Cmd+Enter cut an expression at a `;` inside its `#` comment, and
-      on an SQL tab the same closure held the `monaco === null` of a fresh load, so Cmd+Enter
-      sent the whole buffer rather than the statement at the caret.
+      formatter over a metrics query (`up == 0` became `up = = 0`, and the write dropped the undo
+      history then). For Cmd+Enter, after a remount under an SQL dialect, it cut an expression at a `;`
+      inside its `#` comment, and on an SQL tab the same closure held the `monaco === null` of a
+      fresh load, so Cmd+Enter sent the whole buffer rather than the statement at the caret. The
+      execute handler reads `onExecute` the same way, so a shell that hands a new run on every
+      render is the one Cmd+Enter calls.
 
       Refreshed after every commit and not during render, like the latest-value refs in
       `use-query-execution.ts`: every reader is a callback that runs after a commit, and the
@@ -738,6 +942,10 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
           >
             <Copy strokeWidth={1.5} className="w-3 h-3" /> {hasSelection ? "Copy Sel" : "Copy"}
           </Button>
+
+          {onAskAgent && (
+            <AskAgentButton label={selectsText ? ASK_ABOUT_SELECTION : ASK_ABOUT_QUERY} onPress={onAskAgent} />
+          )}
 
           <Button
             variant="ghost"
@@ -811,27 +1019,60 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
             }
             onMount={(editor, monaco) => {
               editorRef.current = editor;
+              const silently = (steps: () => void) => {
+                midWriteRef.current = true;
+                try {
+                  steps();
+                } finally {
+                  midWriteRef.current = false;
+                }
+              };
+              replaceTextRef.current = (text, { keepView } = { keepView: false }) =>
+                replaceText(editor, monaco, text, { keepView, silently });
+              replacePartRef.current = (range, text) => replacePart(editor, monaco, range, text);
 
               // Sync to parent when editor loses focus
               editor.onDidBlurEditorText(() => {
                 latestHandlersRef.current.blur();
               });
 
+              const selectsTextKey = editor.createContextKey<boolean>(SELECTS_TEXT_CONTEXT_KEY, false);
               editor.onDidChangeCursorSelection(() => {
                 const selection = editor.getSelection();
-                setHasSelection(selection ? !selection.isEmpty() : false);
+                const isSelected = selection ? !selection.isEmpty() : false;
+                const holdsText = (getSelectedRange()?.text ?? "").trim() !== "";
+                setHasSelection(isSelected);
+                setSelectsText(holdsText);
+                selectsTextKey.set(holdsText);
+                selectionChangeRef.current?.();
               });
+
+              // Monaco's `addCommand` binds its key for every editor on the page unless a context names one
+              // editor, and a key press runs the last binding that holds in the focused editor, so without a
+              // context the key in any editor would run the command of the editor mounted last. This context
+              // holds only while this editor has focus, as an action's keybinding does.
+              const thisEditorOnly = `editorId == '${editor.getId()}'`;
 
               // Add custom keyboard shortcut
-              editor.addCommand(monacoKeybinding(SHORTCUTS.executeQuery, monaco), () => {
-                latestHandlersRef.current.execute();
-              });
+              editor.addCommand(
+                monacoKeybinding(SHORTCUTS.executeQuery, monaco),
+                () => {
+                  latestHandlersRef.current.execute();
+                },
+                thisEditorOnly,
+              );
 
               // Add format shortcut. Not gated by the format key: a JSON tab formats through it,
-              // and on a tab with no formatter the current handleFormat returns.
-              editor.addCommand(monacoKeybinding(SHORTCUTS.formatQuery, monaco), () => {
-                latestHandlersRef.current.format();
-              });
+              // and on a tab with no formatter the current handleFormat returns. A command and not
+              // the format action's keybinding alone for that reason: the action's precondition
+              // excludes the tabs this command still formats.
+              editor.addCommand(
+                monacoKeybinding(SHORTCUTS.formatQuery, monaco),
+                () => {
+                  latestHandlersRef.current.format();
+                },
+                thisEditorOnly,
+              );
 
               // Context Menu Actions
               editor.addAction({
@@ -856,6 +1097,24 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
                 run: () => explainHandlerRef.current?.(),
               });
 
+              canAskAgentKeyRef.current = editor.createContextKey<boolean>(
+                CAN_ASK_AGENT_CONTEXT_KEY,
+                askAgentRef.current !== undefined,
+              );
+              for (const [id, label, selects] of [
+                ["ask-agent-selection", ASK_ABOUT_SELECTION, SELECTS_TEXT_CONTEXT_KEY],
+                ["ask-agent-query", ASK_ABOUT_QUERY, `!${SELECTS_TEXT_CONTEXT_KEY}`],
+              ]) {
+                editor.addAction({
+                  id,
+                  label,
+                  precondition: `${CAN_ASK_AGENT_CONTEXT_KEY} && ${selects}`,
+                  contextMenuGroupId: "navigation",
+                  contextMenuOrder: 3,
+                  run: () => askAgentRef.current?.(),
+                });
+              }
+
               canFormatSqlKeyRef.current = editor.createContextKey<boolean>(
                 CAN_FORMAT_SQL_CONTEXT_KEY,
                 canFormatSqlRef.current,
@@ -869,6 +1128,7 @@ export const QueryEditor = forwardRef<QueryEditorRef, QueryEditorProps>(
                 contextMenuOrder: 1,
                 run: () => latestHandlersRef.current.format(),
               });
+              selectionChangeRef.current?.();
             }}
             options={getEditorOptions(showLineNumbers)}
           />

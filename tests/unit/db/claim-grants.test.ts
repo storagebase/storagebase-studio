@@ -273,7 +273,7 @@ function grantOf(
   );
 }
 
-describe("Studio's grant of each policy and MCP claim", () => {
+describe("control 3.49: Studio's grant of each policy and MCP claim", () => {
   test("for every published engine, each granted policy and MCP claim is its register row's, and no engine is refused at open", () => {
     const members = [
       "writeReach",
@@ -453,6 +453,18 @@ describe("Studio's grant of each policy and MCP claim", () => {
     expect(refusalOf(rowWith(UNRECORDED, { deniedFileAccessRefusal: recorded }))).toBe(recorded);
     expect(refusalOf(rowWith(UNRECORDED, { deniedFileAccessRefusal: null }))).toBeNull();
     expect(refusalOf(null)).toBe(UNGRANTED_DENIED_FILE_ACCESS_SENTENCE);
+  });
+
+  test("an engine confines a denied handle exactly where its declaration requests no refusal of one, reviewed or not", () => {
+    const leavesOut = leftOutRequests("acmeconfines", "policy", "deniedFileAccessRefusal");
+    const refuses = request({ deniedFileAccessRefusal: "This engine cannot confine a handle." });
+    const row = rowWith(UNRECORDED, { deniedFileAccessRefusal: "Connections of this engine require an administrator" });
+    const confines = (requested: typeof refuses, reviewed: RegisterRow | null) =>
+      grantOf(UNRECORDED, requested, reviewed).confinesDeniedFileAccess;
+
+    expect(confines(leavesOut, row)).toBe(true);
+    expect(confines(leavesOut, null)).toBe(true);
+    expect(confines(refuses, row)).toBe(false);
   });
 
   test("a denied file access refusal requested keeps its own sentence, one offered against a record's refusal takes the record's, and one offered where no record exists takes core's own", () => {
@@ -683,7 +695,7 @@ function expectSomeNotAll(holds: readonly boolean[]): void {
   expect(holds.filter(Boolean).length).toBeLessThan(holds.length);
 }
 
-describe("Studio's grant of each connection claim", () => {
+describe("control 3.49: Studio's grant of each connection claim", () => {
   test("for every published engine, each granted connection claim is its register row's, at each gate that reads it", () => {
     expect([
       ...differingFromRow("opensLocalFile"),
@@ -847,6 +859,7 @@ describe("Studio's grant of each connection claim", () => {
     label: "Pluggable database",
     labelPlural: "Pluggable databases",
   });
+  const ALSO_LEVEL = Object.freeze({ ...SERVICE_LEVEL, alsoNamedBy: Object.freeze(["database"] as const) });
   /** The server level a declaration that leaves the member out requests, as the projection reads it (#3252). */
   const leftOutLevel = () => {
     const [leftOut] = admittedManifest("acmenolevel", (engine) => {
@@ -866,10 +879,13 @@ describe("Studio's grant of each connection claim", () => {
     [SERVICE_LEVEL, false, { field: "serviceName" }, null],
     [SERVICE_LEVEL, true, { field: "serviceName" }, SERVICE_LEVEL],
     [SERVICE_LEVEL, undefined, { field: "serviceName" }, null],
+    [ALSO_LEVEL, false, { field: "serviceName", alsoNamedBy: ["database"] }, null],
+    [ALSO_LEVEL, true, { field: "serviceName", alsoNamedBy: ["database"] }, ALSO_LEVEL],
+    [ALSO_LEVEL, undefined, { field: "serviceName", alsoNamedBy: ["database"] }, null],
   ] as const;
 
   test.each(SERVER_LEVEL_CASES)(
-    "a server level request is read per gate: at governance admission the field its request names, or no field where it requests none and its row grants the level or no row exists; at the choice of database the requested record only where its row grants it: request %p, record %p",
+    "a server level request is read per gate: at governance admission the field its request names and the others it says name a database too, or no field where it requests none and its row grants the level or no row exists; at the choice of database the requested record only where its row grants it: request %p, record %p",
     (requested, row, atAdmission, atCatalogChoice) => {
       const engine = row === undefined ? UNRECORDED : "libredb";
       const against = row === undefined ? null : rowWith(engine, { serverLevelWithoutDatabase: row });
@@ -884,10 +900,19 @@ describe("Studio's grant of each connection claim", () => {
       expect(Object.isFrozen(granted.serverLevelAtAdmission ?? Object.freeze({}))).toBe(true);
       expect(Object.isFrozen(granted.serverLevelAtCatalogChoice ?? Object.freeze({}))).toBe(true);
       if (granted.serverLevelAtCatalogChoice !== null) expect(granted.serverLevelAtCatalogChoice).not.toBe(asked);
+      for (const level of [granted.serverLevelAtAdmission, granted.serverLevelAtCatalogChoice]) {
+        expect(Object.isFrozen(level?.alsoNamedBy ?? Object.freeze([]))).toBe(true);
+        // A request that names no other field is granted without the member, never with an empty or undefined one.
+        const asksAnother = asked !== null && Object.hasOwn(asked, "alsoNamedBy");
+        expect(level !== null && Object.hasOwn(level, "alsoNamedBy")).toBe(level !== null && asksAnother);
+      }
+      if (granted.serverLevelAtCatalogChoice?.alsoNamedBy !== undefined) {
+        expect(granted.serverLevelAtCatalogChoice.alsoNamedBy).not.toBe(asked?.alsoNamedBy);
+      }
     },
   );
 
-  test("a server level request that is neither null nor a record of three texts is refused by name", () => {
+  test("a server level request that is neither null nor a record of three texts and a list of texts is refused by name", () => {
     const refusedLevel = (value: unknown, written: string) =>
       expect(() => grantOf(UNRECORDED, request({}, {}, { serverLevel: value as never }))).toThrow(
         `${UNRECORDED} requests connection.serverLevel ${written}, which is not a value of the claim`,
@@ -902,6 +927,14 @@ describe("Studio's grant of each connection claim", () => {
       '{"field":1,"label":"Database","labelPlural":"Databases"}',
     );
     refusedLevel(["database"], '["database"]');
+    refusedLevel(
+      { field: "database", label: "Database", labelPlural: "Databases", alsoNamedBy: "serviceName" },
+      '{"field":"database","label":"Database","labelPlural":"Databases","alsoNamedBy":"serviceName"}',
+    );
+    refusedLevel(
+      { field: "database", label: "Database", labelPlural: "Databases", alsoNamedBy: ["serviceName", 1] },
+      '{"field":"database","label":"Database","labelPlural":"Databases","alsoNamedBy":["serviceName",1]}',
+    );
   });
 
   test("a declared connection field is granted its class only where the row grants that class, and secret otherwise", () => {
@@ -1152,7 +1185,7 @@ function schemaAgentModeVocabularies(): { readonly statementLanguageForm: string
   };
 }
 
-describe("Studio's grant of each agent mode claim", () => {
+describe("control 3.49: Studio's grant of each agent mode claim", () => {
   test("for every published engine, each granted agent mode claim is its register row's", () => {
     expect([...differingFromRow("statementLanguage"), ...differingFromRow("agentReadings")]).toEqual([]);
     // Vacuity over every published engine's grants: the rows hold languages and nulls, and empty and full readings.
@@ -1878,7 +1911,7 @@ describe("Studio's grant of an engine whose pinned segments leave a member out",
   });
 });
 
-describe("Studio's grant of an engine whose manifest grant leaves a member out", () => {
+describe("control 3.49: Studio's grant of an engine whose manifest grant leaves a member out", () => {
   /** The members a manifest's grant may leave out where it grants nothing for them (#3253). */
   const LEFT_OUT = [
     "singleWriterFile",
@@ -2163,7 +2196,7 @@ describe("Studio's grant of an engine whose manifest grant leaves a member out",
   });
 });
 
-describe("Studio's grant of the agent overlay's command-shaped catalog read", () => {
+describe("control 3.49: Studio's grant of the agent overlay's command-shaped catalog read", () => {
   /** The claim's dotted member, as a refusal names it. */
   const CLAIM = "agent.overlay.dialect.catalogRead.commandShaped";
 
@@ -2266,7 +2299,7 @@ describe("the statement language an engine requests", () => {
   });
 });
 
-describe("the claims of an admitted provider package's engine", () => {
+describe("control 3.49: the claims of an admitted provider package's engine", () => {
   test("an admitted package with no grant record reads every claim at its restrictive value", () => {
     const manifest = admittedManifest("acmeloose", withLoosestClaims);
     installServerCatalog(composeServerCatalog([admittedFor("acme-loose", manifest)], [], STUDIO_GRANT_REGISTER));
@@ -2278,6 +2311,7 @@ describe("the claims of an admitted provider package's engine", () => {
       writeReach: "open",
       readsFileAccessPosture: true,
       deniedFileAccessRefusal: UNGRANTED_DENIED_FILE_ACCESS_SENTENCE,
+      confinesDeniedFileAccess: true,
       singleWriterFile: false,
       readRootsRequired: true,
       agentCredentialForm: "none",
@@ -2338,29 +2372,29 @@ describe("the grant reader's inputs", () => {
 
   const readerText = () => readFileSync(path.join(import.meta.dir, "../../..", GRANT_READER), "utf8");
 
-  test("the grant reader's only inputs are the request and the register: it imports no module that exports an engine-keyed record", () => {
-    const inputs = valueInputs(GRANT_READER, readerText());
+  test("the grant reader's only inputs are the request and the register: it imports no module that exports an engine-keyed record", async () => {
+    const inputs = await valueInputs(GRANT_READER, readerText());
 
     expect(unlisted(inputs)).toEqual([]);
     expect(inputs.map(({ input }) => input).sort()).toEqual(Object.keys(GRANT_READER_INPUTS).sort());
   });
 
-  test("the inputs scan finds a value import, a re-export and a dynamic import by name, and passes over a type-only import", () => {
+  test("the inputs scan finds a value import, a re-export and a dynamic import by name, and passes over a type-only import", async () => {
     const planted = (line: string) => valueInputs(GRANT_READER, `${line}\n${readerText()}`);
     const input = "PLANTED_REDACTION from ./planted-claims";
 
-    const imported = planted('import { PLANTED_REDACTION } from "./planted-claims";');
+    const imported = await planted('import { PLANTED_REDACTION } from "./planted-claims";');
     expect(unlisted(imported)).toEqual([input]);
 
-    const reexported = planted('export { PLANTED_REDACTION } from "./planted-claims";');
+    const reexported = await planted('export { PLANTED_REDACTION } from "./planted-claims";');
     expect(unlisted(reexported)).toEqual([input]);
 
-    expect(unlisted(planted('import type { PlantedRedaction } from "./planted-claims";'))).toEqual([]);
-    expect(unlisted(planted('const r = await import("./confirmation-claim-review");'))).toEqual([
+    expect(unlisted(await planted('import type { PlantedRedaction } from "./planted-claims";'))).toEqual([]);
+    expect(unlisted(await planted('const r = await import("./confirmation-claim-review");'))).toEqual([
       'import("./confirmation-claim-review")',
     ]);
     // Vacuity: the real module's parse holds the register's reader.
-    expect(valueInputs(GRANT_READER, readerText()).map(({ input }) => input)).toContain(
+    expect((await valueInputs(GRANT_READER, readerText())).map(({ input }) => input)).toContain(
       "readGrantRegister from @/lib/grant-register",
     );
   });

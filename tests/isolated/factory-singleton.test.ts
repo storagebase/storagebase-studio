@@ -16,24 +16,22 @@ function makeMockProvider() {
   const writtenConnections: unknown[] = [];
   return {
     writtenConnections,
-    mergeOverStoredConnections: mock(
-      async (_userId: string, _data: unknown, connections: (stored: string | null) => unknown) => {
-        writtenConnections.push(connections(null));
-      },
-    ),
+    mergeOverStoredConnections: mock(async (_userId: string, connections: (stored: string | null) => unknown) => {
+      writtenConnections.push(connections(null));
+    }),
     initialize: mockInitialize,
     close: mockClose,
     getAllData: mockGetAllData,
     readEnvelopeState: mock(async () => "v1-retired"),
     getCollection: mock(async () => null),
     setCollection: mock(async () => {}),
-    mergeData: mock(async () => {}),
     isHealthy: mock(async () => true),
   };
 }
 
 const mockSQLiteInstance = makeMockProvider();
 const mockPostgresInstance = makeMockProvider();
+const mockLibreDBInstance = makeMockProvider();
 
 mock.module("@/lib/storage/providers/sqlite", () => ({
   SQLiteStorageProvider: mock(() => mockSQLiteInstance),
@@ -43,13 +41,17 @@ mock.module("@/lib/storage/providers/postgres", () => ({
   PostgresStorageProvider: mock(() => mockPostgresInstance),
 }));
 
+mock.module("@/lib/storage/providers/libredb", () => ({
+  LibreDBStorageProvider: mock(() => mockLibreDBInstance),
+}));
+
 // Import factory AFTER mocking providers
 import { getStorageProvider, closeStorageProvider } from "@/lib/storage/factory";
 import { getStorageProviderType } from "@/lib/storage/provider-type";
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
-describe("factory: getStorageProvider", () => {
+describe("control 3.1: factory: getStorageProvider", () => {
   beforeEach(async () => {
     // Reset singleton state between tests
     await closeStorageProvider();
@@ -83,6 +85,20 @@ describe("factory: getStorageProvider", () => {
 
     expect(provider).not.toBeNull();
     expect(mockInitialize).toHaveBeenCalledTimes(1);
+  });
+
+  test("creates LibreDB provider when STORAGE_PROVIDER=libredb, which encrypts credentials too", async () => {
+    process.env.STORAGE_PROVIDER = "libredb";
+    process.env.JWT_SECRET = "factory-singleton-test-jwt-secret-32ch";
+    const provider = await getStorageProvider();
+    expect(mockInitialize).toHaveBeenCalledTimes(1);
+
+    await provider?.setCollection("u@example.org", "connections", [
+      { id: "c1", name: "Prod", type: "postgres", password: "FACTORY-CANARY", createdAt: new Date(0) },
+    ] as never);
+    const written = JSON.stringify(mockLibreDBInstance.writtenConnections);
+    expect(written).not.toContain("FACTORY-CANARY");
+    expect(written).toContain("v2:");
   });
 
   test("returns same instance on second call (singleton)", async () => {

@@ -22,7 +22,7 @@ mock.module("next/link", () => ({
 }));
 
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { render, fireEvent, waitFor, act, cleanup } from "@testing-library/react";
+import { render, fireEvent, waitFor, act, cleanup, within } from "@testing-library/react";
 
 import { mockGlobalFetch, restoreGlobalFetch, type MockFetchResponse } from "../../helpers/mock-fetch";
 import { mockRouterPush, mockRouterRefresh, setMockPathname, resetMockPathname } from "../../helpers/mock-navigation";
@@ -77,7 +77,27 @@ describe("AdminDashboard", () => {
     expect(getByText("Accounts").closest("a")?.getAttribute("href")).toBe("/admin/accounts");
     expect(getByText("Audit").closest("a")?.getAttribute("href")).toBe("/admin/audit");
     expect(getByText("Provider packages").closest("a")?.getAttribute("href")).toBe("/admin/providers");
+    expect(getByText("Settings").closest("a")?.getAttribute("href")).toBe("/admin/settings");
     expect(getByRole("navigation", { name: "Admin sections" })).not.toBeNull();
+  });
+
+  test("names each section's link, also where a narrow window hides its label", async () => {
+    let view!: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<AdminDashboard>content</AdminDashboard>);
+    });
+    const links = within(view.getByRole("navigation", { name: "Admin sections" })).getAllByRole("link");
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) expect(link.getAttribute("aria-label")).toBe(link.textContent);
+  });
+
+  test("names the buttons of the header, also where a narrow window hides their words", async () => {
+    let view!: ReturnType<typeof render>;
+    await act(async () => {
+      view = render(<AdminDashboard>content</AdminDashboard>);
+    });
+    const buttons = within(view.getByRole("banner")).getAllByRole("button");
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual(["Editor", "Logout"]);
   });
 
   test("links to Storage owners only where the server decides earlier keys", async () => {
@@ -220,6 +240,7 @@ describe("AdminDashboard", () => {
     }
 
     test("server mode: the session ends, then the copy is cleared", async () => {
+      localStorage.setItem("libredb_server_migrated", "2026-12-01");
       let atLogout: string | null = "not called";
       mockGlobalFetch({
         "/api/auth/logout": () => {
@@ -234,6 +255,27 @@ describe("AdminDashboard", () => {
       expect(atLogout).toBe(JSON.stringify([{ id: "c1" }]));
       expect(localStorage.getItem("libredb_connections")).toBeNull();
       expect(localStorage.getItem("libredb_workspace_owner")).toBeNull();
+    });
+
+    test("server mode: a sign-out that keeps local-mode data in this browser says so", async () => {
+      mockToastSuccess.mockClear();
+      mockGlobalFetch({
+        "/api/auth/logout": { json: { success: true } },
+        "/api/storage/config": { json: { provider: "postgres", serverMode: true } },
+      });
+
+      await clickLogout();
+
+      expect(localStorage.getItem("libredb_connections")).toBe(JSON.stringify([{ id: "c1" }]));
+      expect(mockToastSuccess.mock.calls as unknown[][]).toEqual([
+        [
+          "Logged out successfully",
+          {
+            description:
+              "Some changes could not be saved to server storage. This browser keeps them for the next sign-in of this account here; a different account signing in here first discards them.",
+          },
+        ],
+      ]);
     });
 
     test("a sign-out that cannot complete says so and keeps the copy", async () => {
@@ -282,6 +324,7 @@ describe("AdminDashboard", () => {
     });
 
     test("server mode: a refused sign-out after which no session is left clears the copy and goes to sign in", async () => {
+      localStorage.setItem("libredb_server_migrated", "2026-12-01");
       mockGlobalFetch({
         "/api/auth/logout": { ok: false, status: 500, json: { error: "Server error" } },
         "/api/auth/me": { ok: false, status: 401, json: { authenticated: false } },

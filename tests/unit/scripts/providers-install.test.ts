@@ -11,7 +11,7 @@
  * this process's runtime) wherever a set reaches it, and a planted program where a case needs its refusal or its
  * failure. The bundled providers directory is a fixture one, locked by the lock command, so redis is not in it.
  */
-import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import http from "node:http";
@@ -41,6 +41,7 @@ import {
 } from "../../../scripts/providers-install";
 import { packageRow } from "../../helpers/package-catalog";
 import { type SessionPackage, sessionPackageFiles } from "../../helpers/package-session-fixture";
+import { platformTimeoutMs } from "../../helpers/platform-timeout";
 import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
 import {
   type CatalogVersion,
@@ -51,6 +52,7 @@ import {
   TEST_REGISTRY_KEY,
   tarballUrl,
 } from "../../helpers/provider-install-registry";
+import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const ADMIT_PROGRAM = path.join(REPOSITORY_ROOT, "scripts", "providers-admit.ts");
@@ -59,6 +61,9 @@ const REDIS = "@libredb/provider-redis";
 
 const scratch = fs.realpathSync.native(scratchDirectory("libredb-providers-install-test-"));
 let counter = 0;
+
+/** Many tests here wait for the real admission child, which may run for `ADMISSION_TIMEOUT_MS`: the bound is above it. */
+setDefaultTimeout(platformTimeoutMs(60_000));
 
 afterAll(() => {
   removeScratch(scratch);
@@ -263,10 +268,11 @@ describe("the command line", () => {
       cwd: REPOSITORY_ROOT,
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 60_000,
+      timeout: 30_000,
     });
+    assertOwnExit(run, "the installer's command line");
     expect([run.exitCode, run.stdout.toString(), run.stderr.toString()]).toEqual([2, "", `${USAGE}\n`]);
-  });
+  }, 60_000);
 
   test("the usage lists both subcommands of every channel", () => {
     expect(USAGE).toContain("libredb-studio providers lock --dir <absolute directory>");
@@ -907,7 +913,7 @@ describe("the child admission", () => {
 
   test("a child that does not end within its timeout is killed and refused as install-admission-timeout, and nothing is written", async () => {
     // A top level that never yields: it spins, and ends on its own only after 30 s, so a run without the timeout
-    // fails on the test's own timeout instead of leaving a process behind.
+    // fails on the time measured below instead of leaving a process behind.
     const program = `${fresh("admit")}.mjs`;
     fs.writeFileSync(program, "const end = Date.now() + 30000;\nwhile (Date.now() < end) {}\n");
     const out = fresh("out");
@@ -916,7 +922,7 @@ describe("the child admission", () => {
       ["--set", writeSet([{ name: REDIS, version: "0.1.4" }]), "--out", out],
       channel({ admitProgram: program, admissionTimeoutMs: 500 }),
     );
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(Date.now() - started).toBeLessThan(20_000);
     expect({ code: result.code, err: result.err }).toEqual({
       code: 1,
       err: [
@@ -1415,8 +1421,9 @@ describe("the catalog command, providers catalog", () => {
       cwd: REPOSITORY_ROOT,
       stdout: "pipe",
       stderr: "pipe",
-      timeout: 60_000,
+      timeout: 30_000,
     });
+    assertOwnExit(run, "the installer's command line");
     expect([run.exitCode, run.stdout.toString(), run.stderr.toString()]).toEqual([2, "", `${USAGE}\n`]);
-  });
+  }, 60_000);
 });

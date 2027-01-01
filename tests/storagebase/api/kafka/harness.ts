@@ -10,14 +10,12 @@ import { resetStoragebaseFeatureFlagMemoryForTests, writeStoragebaseFeatureFlags
  * — while the provider is doubled so no SDK or socket is involved.
  */
 
-export const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({
-    role: "admin",
-    username: "admin",
-  }),
-);
+export const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
-export const mockReadSession = mock(async () => {
+const mockReadSession = mock(async () => {
   const session = await mockGetSession();
   return session === null ? { kind: "anonymous" as const } : { kind: "authenticated" as const, session };
 });

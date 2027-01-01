@@ -40,12 +40,7 @@ export const STORAGEBASE_AUDIT_SCHEMA = "storagebase.audit.v1";
  * flag is ON) and the admin change to those feature flags themselves.
  */
 export type StoragebaseAuditEventType =
-  | AuditEventType
-  | "resource_operation"
-  | "export_operation"
-  | "copy_operation"
-  | "feature_flag"
-  | "siem_config";
+  AuditEventType | "resource_operation" | "export_operation" | "copy_operation" | "feature_flag" | "siem_config";
 
 /** What kind of statement a `query_execution` event recorded. The query limiter's own vocabulary. */
 export type StoragebaseStatementKind = "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "DDL" | "OTHER";

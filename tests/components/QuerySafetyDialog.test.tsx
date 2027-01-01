@@ -16,6 +16,7 @@ import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
 import { render as renderOutsideCatalog } from "@testing-library/react";
 import { ProviderUnavailableError } from "@/lib/db/errors";
 import { forgetServerCatalog, installServerCatalog, servedEngineRecord } from "@/lib/db/server-catalog";
+import { unknownSettingSentence } from "@/lib/settings/unknown";
 import { plantedClientCatalog, publishedLibraryPackageEngines } from "../helpers/planted-client-catalog";
 import { PLANTED_GATE_IDS, plantedGateCatalog } from "../helpers/planted-gate-catalog";
 import { OUTSIDE_THE_UNION, refusalOf } from "../helpers/outside-the-union";
@@ -93,6 +94,8 @@ function onProcedural(sql: string): boolean {
   return entryIsDangerousQuery(sql, proceduralEngine().engine);
 }
 import type { ClientEngine } from "@/lib/catalog/client-catalog";
+import type { MigrationPlan } from "@/lib/schema-diff/apply-migration";
+import { migrationPlan } from "../fixtures/migrations";
 
 // The library's build carries the packages the distribution lists, PostgreSQL's among them, so `LIBRARY_CATALOG` serves
 // their engines; the published component is imported after the mock and dynamically, for the reason
@@ -322,6 +325,55 @@ describe("QuerySafetyDialog", () => {
     });
   });
 
+  test("preserves multi-byte characters split inside a streamed JSON safety response", async () => {
+    const payload = JSON.stringify({
+      riskLevel: "high",
+      summary: "müşteri 日本",
+      warnings: [{ type: "drop", severity: "critical", message: "Drops müşteri data", detail: "日本 rows are lost." }],
+      affectedRows: "all",
+      cascadeEffects: "none",
+      recommendation: "Cancel",
+    });
+    const bytes = new TextEncoder().encode(payload);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mock(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              for (let i = 0; i < bytes.length; i += 1) {
+                controller.enqueue(bytes.slice(i, i + 1));
+              }
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+    ) as unknown as typeof fetch;
+
+    try {
+      render(
+        <QuerySafetyDialog
+          isOpen={true}
+          query="DROP TABLE users;"
+          schemaContext=""
+          databaseType={STAND_IN_TYPE}
+          connectionName="prod"
+          onClose={() => {}}
+          onProceed={() => {}}
+        />,
+        { catalog: standInClientCatalog({ safetyAnalysis: true }) },
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByText("müşteri 日本")).not.toBeNull();
+        expect(screen.queryByText("Drops müşteri data")).not.toBeNull();
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test("shows raw response when analysis payload cannot be parsed", async () => {
     globalThis.fetch = mock(async () =>
       createStreamResponse({ chunks: ["Plain text analysis output"] }),
@@ -411,6 +463,22 @@ describe("QuerySafetyDialog", () => {
     await waitFor(() => expect(view.queryByText("Analyzing query safety...") === null).toBe(true));
     expect(view.queryByText(message) !== null).toBe(true);
     expect(onProceed).not.toHaveBeenCalled();
+  });
+
+  test.each(["Cancel", "Execute Query"])("an unknown setting is named beside the confirmation: %s", async (action) => {
+    const sentence = unknownSettingSentence("LLM_PROVIDER", "refused");
+    globalThis.fetch = mock(async () =>
+      createStreamResponse({ chunks: [], ok: false, status: 503, jsonBody: { error: sentence, code: "LLM_CONFIG" } }),
+    ) as unknown as typeof fetch;
+    const view = render(
+      <QuerySafetyDialog isOpen query="DROP TABLE users" schemaContext="" onClose={onClose} onProceed={onProceed} />,
+    );
+    await waitFor(() => expect(view.queryByText(sentence)).not.toBeNull());
+    expect(view.getByText("DROP TABLE users")).toBeTruthy();
+    expect(onProceed).not.toHaveBeenCalled();
+    fireEvent.click(view.getByRole("button", { name: action }));
+    expect(onProceed).toHaveBeenCalledTimes(action === "Execute Query" ? 1 : 0);
+    expect(onClose).toHaveBeenCalledTimes(action === "Cancel" ? 1 : 0);
   });
 
   test("an invalid configured AI key still reports its authentication error", async () => {
@@ -715,6 +783,42 @@ describe("QuerySafetyDialog", () => {
     expect(params.schemaContext).toContain("id (integer)");
     // The built-in fetch path must be bypassed entirely
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  test("a new callback or schema text while the dialog is open asks no second analysis", async () => {
+    const analysis = {
+      riskLevel: "medium" as const,
+      summary: "First analysis.",
+      warnings: [],
+      affectedRows: "1",
+      cascadeEffects: "none",
+      recommendation: "Review before running.",
+    };
+    const first = mock(async () => analysis);
+    const second = mock(async () => ({ ...analysis, summary: "Second analysis." }));
+    const view = (onAnalyzeSafety: typeof first, schemaContext: string, query: string) => (
+      <QuerySafetyDialog
+        isOpen
+        query={query}
+        schemaContext={schemaContext}
+        onClose={onClose}
+        onProceed={onProceed}
+        onAnalyzeSafety={onAnalyzeSafety}
+      />
+    );
+    const { findByText, queryByText, rerender } = render(view(first, "[]", "DELETE FROM users"));
+    await findByText("First analysis.");
+
+    rerender(view(second, '[{"name":"users"}]', "DELETE FROM users"));
+    expect(queryByText("First analysis.")).not.toBeNull();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+
+    // The control: a new statement is analysed, through the callback handed last.
+    rerender(view(second, '[{"name":"users"}]', "DELETE FROM orders"));
+    await findByText("Second analysis.");
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).toHaveBeenCalledTimes(1);
   });
 
   test("shows error when onAnalyzeSafety adapter rejects", async () => {
@@ -2259,6 +2363,49 @@ describe("QuerySafetyDialog and a column the engine only inferred from sampled d
   });
 });
 
+describe("QuerySafetyDialog and the row counts it hands a model (#3833)", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  test("a row count is written only where it is known, a real 0 is one, and a read range is not sent", async () => {
+    const onAnalyzeSafety = mock(async (_input: { query: string; schemaContext: string }) => ({
+      riskLevel: "high" as const,
+      summary: "Deletes every row.",
+      warnings: [],
+      affectedRows: "unknown",
+      cascadeEffects: "none",
+      recommendation: "Check first.",
+    }));
+    const table = (name: string, rowCount?: number) => ({
+      name,
+      kind: "table",
+      path: [name],
+      columns: [{ name: "id", type: "int", nullable: false, isPrimary: true }],
+      indexes: [],
+      readRanges: [{ prefix: "a-read-range-the-model-never-sees" }],
+      ...(rowCount === undefined ? {} : { rowCount }),
+    });
+    render(
+      <QuerySafetyDialog
+        isOpen
+        query="DELETE FROM orders"
+        schemaContext={schemaContextOf([table("orders"), table("drafts", 0), table("users", 100)])}
+        databaseType="postgres"
+        onClose={() => {}}
+        onProceed={() => {}}
+        onAnalyzeSafety={onAnalyzeSafety}
+      />,
+    );
+    await waitFor(() => {
+      expect(onAnalyzeSafety).toHaveBeenCalled();
+    });
+    expect(onAnalyzeSafety.mock.calls[0][0].schemaContext).toBe(
+      "orders: id (int)\ndrafts (0 rows): id (int)\nusers (100 rows): id (int)",
+    );
+  });
+});
+
 // The dialog reads the connection's engine from the page's engine catalog: a planted package engine's entry is read as
 // the browser's gate reads it, an engine only refused packages name draws the server's sentence, and the published
 // export renders inside the library's catalog with no provider of the host's.
@@ -3203,5 +3350,81 @@ describe("a typed field reopened during the dialog's exit animation", () => {
     const again = screen.getByLabelText(`Type ${name} to confirm`) as HTMLInputElement;
     expect(again.value).toBe("");
     expect((screen.getByRole("button", { name: "Execute Query" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe("QuerySafetyDialog: a schema migration (#3595)", () => {
+  const summary = {
+    statementCount: 4,
+    confirmationCount: 1,
+    createdTables: ["widgets"],
+    alteredTables: [],
+    droppedTables: ["legacy"],
+    warnings: [{ kind: "dropped-table" as const, table: "legacy" }],
+  };
+
+  function confirm(plan: Partial<MigrationPlan>, props: Partial<React.ComponentProps<typeof QuerySafetyDialog>> = {}) {
+    const onProceed = mock((_typed?: string) => {});
+    render(
+      <QuerySafetyDialog
+        isOpen
+        query={'CREATE TABLE "widgets" ("id" INT);\nDROP TABLE "legacy";'}
+        schemaContext=""
+        databaseType="postgres"
+        connectionName="Main"
+        migrationConfirmation={{ plan: migrationPlan(plan), summary }}
+        onClose={() => {}}
+        onProceed={onProceed}
+        {...props}
+      />,
+    );
+    return { details: screen.getByTestId("migration-confirmation-details").textContent, onProceed };
+  }
+
+  test("says what changes and where, counts what is sent, and sends nothing to an AI", () => {
+    const origFetch = globalThis.fetch;
+    const fetchMock = mock(async () => new Response("{}", { status: 200 }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    try {
+      const { details } = confirm({ places: [{ label: "Databases", names: ["shop", "archive"] }] });
+      expect(screen.getByText("Confirm Schema Migration")).toBeTruthy();
+      expect(details).toContain("ConnectionMainDatabasesshop, archive");
+      // The plan's count: the summary's holds the BEGIN and the COMMIT too.
+      expect(details).toContain("2 statements");
+      expect(details).toContain("Creates: widgetsAlters: noneDrops: legacy");
+      expect(details).toContain("Dropped table legacy");
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("says before it runs whether a failure undoes the earlier statements", () => {
+    const oneByOne = "Runs one statement at a time. If one fails, the ones before it stay applied.";
+    const cases: [Partial<MigrationPlan>, string][] = [
+      [{}, "Runs in one transaction. If a statement fails, the transaction is rolled back."],
+      [{ transactional: false }, oneByOne],
+      [
+        { transactional: false, wrapperNotSent: true },
+        `${oneByOne} The BEGIN and COMMIT shown in the SQL are not sent.`,
+      ],
+      [{ transactional: false, unit: "batch", statementCount: 1 }, "Runs one batch at a time."],
+    ];
+    for (const [plan, sentence] of cases) {
+      const { details } = confirm(plan);
+      expect(details).toContain(sentence);
+      expect(details?.includes("are not sent")).toBe(plan.wrapperNotSent === true);
+      cleanup();
+    }
+  });
+
+  test("a production connection's name is typed before Apply Migration can be pressed", () => {
+    const typedConfirmation = { type: "connection-name" as const, expected: "Prod", targets: [] };
+    const { onProceed } = confirm({}, { connectionName: "Prod", typedConfirmation });
+    const apply = screen.getByRole("button", { name: "Apply Migration" }) as HTMLButtonElement;
+    expect(apply.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Type Prod to confirm"), { target: { value: "Prod" } });
+    fireEvent.click(apply);
+    expect(onProceed.mock.calls).toEqual([["Prod"]]);
   });
 });

@@ -158,7 +158,7 @@ export const StudioMobileHeader = React.memo(function StudioMobileHeader({
               <Button
                 variant="outline"
                 size="sm"
-                className="h-8 px-2 gap-1 bg-overlay border-hairline-strong hover:bg-fill text-fg-secondary max-w-[160px]"
+                className="h-8 px-2 gap-1 bg-overlay dark:bg-overlay border-hairline-strong dark:border-hairline-strong hover:bg-fill dark:hover:bg-fill text-fg-secondary max-w-[160px]"
               >
                 <Database strokeWidth={1.5} className="w-3 h-3 text-brand shrink-0" />
                 <span className="truncate text-xs font-medium">
@@ -302,7 +302,7 @@ export const StudioMobileHeader = React.memo(function StudioMobileHeader({
             {/*
               Says what it DOES, not what it opens (review of #331 T3). Labelling it
               "Agent" put a second control with that name and that icon on the editor
-              tab, beside `MobileNav`'s — which opens the rail and asks nothing — and
+              tab, beside `MobileNav`'s, which opens the panel and asks nothing, and
               the two were told apart by nothing a user can see. This one carries the
               editor's statement in with it, so it names the statement.
 

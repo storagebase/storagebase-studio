@@ -27,7 +27,7 @@
  * such level: its tree starts at the keys' first segments, and a key that begins with the separator
  * hangs under the separator's own root row (spec 4.6).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
   Database,
@@ -37,9 +37,15 @@ import {
   PackageOpen,
   RefreshCw,
   TriangleAlert,
+  Upload,
 } from "lucide-react";
+import { toast } from "sonner";
+import { writeToClipboard } from "@/components/copy-button";
+import { RowMenu, type RowMenuAnchor } from "@/components/object-tree/RowMenu";
+import { RowMenuTrigger } from "@/components/object-tree/RowMenuTrigger";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useStableCallback } from "@/hooks/use-stable-callback";
 import { cn } from "@/lib/utils";
 import type { DatabaseConnection } from "@/lib/types";
 import { keyScanShape, type ContainerLevelSpec, type KeyScanCapability } from "@/lib/db/types";
@@ -47,17 +53,20 @@ import {
   buildKeyTree,
   filterKeyTree,
   flattenKeyTree,
+  isFolder,
   keyName,
   keyRowNames,
-  keyTreeWindow,
+  mountedKeyRows,
   KEY_ROW_HEIGHT,
   levelScope,
   pathKey,
+  pathPattern,
   sentPattern,
   splitKey,
   type KeyTreeNode,
   type KeyTreeRow,
 } from "./tree";
+import { keyRowActions, type KeyRowAction } from "./key-actions";
 import { parentIndices, revealOffset, stickyCap, stickyEntries } from "@/components/sticky-rows";
 import { StickyStrip, type StickyStripSlot } from "@/components/StickyStrip";
 import { useKeyDatabases } from "./use-key-databases";
@@ -105,6 +114,20 @@ export interface KeyBrowserProps {
    * actionable and does nothing is worse than one that plainly is not.
    */
   readonly onOpenKey?: (key: string, type: string | null, database: number | null) => void;
+  /** The row actions the engine declares for its keys, in declaration order: the menu of a key's row draws them. */
+  readonly rowActions?: readonly KeyRowAction[];
+  /** Run one of `rowActions` on a key, by its full name. Absent where the shell runs none, and none is then drawn. */
+  readonly onRowAction?: (key: string, actionId: string) => void;
+  /** Save a key's bytes as a file, by its full name. Absent where the engine hands none over or the shell saves none. */
+  readonly onDownload?: (key: string) => void;
+  /**
+   * Upload a file into the folder of the row the reader is on, or of the walk where they are on none: its full name as
+   * keys spell it, separator included, and empty at the top. `written` is told the name of the key a file was put under,
+   * and the panel then lists that key's folder. Absent where the engine's keys take no file or the shell sends none.
+   */
+  readonly onUpload?: (folder: string, written: (key: string) => void) => void;
+  /** The key whose value was last replaced outside this panel, a new value each time. Its row then says what it is now. */
+  readonly rewritten?: { readonly connectionId: string; readonly key: string };
 }
 
 /**
@@ -194,7 +217,56 @@ interface StickyRowItem {
   readonly depth: number;
 }
 
-export function KeyBrowser({ connection, capability, databaseLevel, request, onOpenKey }: KeyBrowserProps) {
+/** What tells one row of the panel from every other, whatever arrives above it: its kind and what it stands for. */
+function panelRowId(row: PanelRow): string {
+  return row.kind === "database" ? row.kind : `${row.kind} ${pathKey(row.kind === "node" ? row.node.path : row.path)}`;
+}
+
+/** The open row menu: whose it is, by `pathKey`, where it was asked for, and the row that gets its focus back. */
+interface KeyMenu {
+  readonly key: string;
+  readonly anchor: RowMenuAnchor;
+  readonly row: HTMLElement;
+}
+
+/** An element's box as a menu's anchor, for a gesture that has no pointer to place the menu at. */
+function anchorOf(element: HTMLElement): RowMenuAnchor {
+  const { left, top, bottom } = element.getBoundingClientRect();
+  return { x: left, top, bottom };
+}
+
+/**
+ * The parts of a row that name it, by the suffix of each one's id. The row is named by reference through these rather
+ * than from its contents, because those hold the menu's button, whose own name would be read after the row's on every
+ * move: `TreeRow` records the same of the object tree's rows. A part that is not drawn leaves an id the name
+ * computation skips, so what draws each stays in the JSX alone.
+ */
+const ROW_NAME_PARTS = ["label", "type", "refused", "count"] as const;
+
+/** The outcome is said only once the write has one: a page served over plain HTTP may have no clipboard at all. */
+function copyKeyName(name: string): void {
+  void writeToClipboard(name).then((copied) => {
+    if (copied) toast.success("Key name copied to clipboard");
+    else toast.error("Could not copy the key name: this page has no access to the clipboard");
+  });
+}
+
+/** `Scan more` and `Scan all`, which are off by `aria-disabled` alone (see `walkOver`). */
+const WALK_CONTROL =
+  "rounded px-2 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground aria-disabled:pointer-events-none aria-disabled:opacity-50";
+
+export function KeyBrowser({
+  connection,
+  capability,
+  databaseLevel,
+  request,
+  onOpenKey,
+  rowActions = [],
+  onRowAction,
+  onDownload,
+  onUpload,
+  rewritten,
+}: KeyBrowserProps) {
   const [pattern, setPattern] = useState(request?.pattern ?? "");
   const [term, setTerm] = useState("");
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
@@ -205,14 +277,28 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
   const [databaseOpen, setDatabaseOpen] = useState(true);
   const [answered, setAnswered] = useState<KeyPatternRequest | undefined>(request);
 
+  /**
+   * The walk's shape, read once through the one helper (spec 3.4). Every text below that names a
+   * separator or a pattern is derived from it, so a `glob` declaration draws today's panel byte for
+   * byte and a `prefix` one draws a prefix walk's.
+   */
+  const shape = useMemo(() => keyScanShape(capability), [capability]);
+  /**
+   * Whether this engine lists its key space one level at a time (Keys panel levels, spec 3.6). Every
+   * behaviour and every sentence below that differs from today's is gated on it, so an engine without
+   * `levels` draws and asks exactly what it did.
+   */
+  const levels = capability.levels !== undefined;
+
   /*
    * A REQUEST IS APPLIED ON THE RENDER IT ARRIVES, which is React's own escape hatch for state derived
    * from a prop and the shape `useProviderMetadata` uses for its reset. An effect would commit one
    * render showing the OLD pattern — and that render already walks, because the walk follows the
    * pattern — so the panel would take a page of the previous question and then throw it away.
    *
-   * IDENTITY IS THE QUESTION AND NOT THE TEXT: a request for the pattern already on screen changes
-   * nothing, because the sample in the tree IS the answer to it.
+   * IDENTITY IS THE QUESTION AND NOT THE TEXT: a request for the pattern already on screen is still an
+   * ask to see it, so what it names is opened again if the reader had closed it. It lists nothing again,
+   * because the sample in the tree IS the answer to it, unless that listing failed (see `retryFailed`).
    */
   if (answered !== request) {
     setAnswered(request);
@@ -224,25 +310,20 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
       // The filter belongs to the keys that were on screen, and those are about to be replaced: left
       // on, it would hide the answer to the request that was just made.
       setTerm("");
+      setDatabaseOpen(true);
+      // From the request's own pattern, because `scope` below is still the last one's on this render.
+      // Added to what is open: where the question is a new one, the block below replaces the set.
+      if (levels) {
+        const asks = scopeChain(levelScope(sentPattern(request.pattern, shape), shape));
+        setOpen((previous) => new Set([...previous, ...asks]));
+      }
     }
   }
 
-  /**
-   * The walk's shape, read once through the one helper (spec 3.4). Every text below that names a
-   * separator or a pattern is derived from it, so a `glob` declaration draws today's panel byte for
-   * byte and a `prefix` one draws a prefix walk's.
-   */
-  const shape = useMemo(() => keyScanShape(capability), [capability]);
   const separator = shape.separator;
   const prefixed = shape.pattern === "prefix";
   /** What the box sends for the text in it: the text under `glob`, the text as a prefix under `prefix`. */
   const sent = sentPattern(pattern, shape);
-  /**
-   * Whether this engine lists its key space one level at a time (Keys panel levels, spec 3.6). Every
-   * behaviour and every sentence below that differs from today's is gated on it, so an engine without
-   * `levels` draws and asks exactly what it did.
-   */
-  const levels = capability.levels !== undefined;
   /** The path whose level the panel's own walk lists, and its identity as a map key. */
   const scope = useMemo(() => levelScope(sent, shape), [sent, shape]);
   const scopeKey = pathKey(scope);
@@ -337,6 +418,8 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
     scanMore,
     scanAll,
     loadMoreUnder,
+    retryFailed,
+    rereadKey,
     stop,
     reset,
   } = useKeyScan({ connection, capability, pattern: sent, database });
@@ -393,6 +476,18 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
     if (waitingForChosenDatabase) return;
     restart();
   }, [restart, waitingForChosenDatabase]);
+
+  /*
+   * A request handed over again asks again where the walk's last page failed.
+   *
+   * AFTER THE EFFECT ABOVE, and the order matters: a request that changed the question has restarted the
+   * walk by now, which cleared the failure, so it is not asked twice. It waits for the database list as
+   * that effect does, because until then the walk still points at the database the request left.
+   */
+  useEffect(() => {
+    if (request === undefined || waitingForChosenDatabase) return;
+    retryFailed();
+  }, [request, retryFailed, waitingForChosenDatabase]);
 
   /**
    * Hand a leaf to the shell, with the type this panel already has for it.
@@ -554,14 +649,19 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
    * because writing state synchronously inside an effect is an error in this repository and a ref
    * callback runs after the same layout - which is also what `ObjectTree` does for its own tree.
    *
-   * `pinned` is what keeps a focused row in the window: the reader tabs to a row, focus is on it, and
-   * without the pin a scroll would unmount it from under them, which is the one way a virtualised
-   * tree is worse for a keyboard reader than none. Scrolling unpins, so the window follows the
-   * scrollbar again the moment focus is not what is being kept.
+   * `pinned` is what keeps a focused row mounted beside the window: the reader tabs to a row, focus is on it,
+   * and without the pin a page that lands above it would unmount it from under them, which is the one way a
+   * virtualised tree is worse for a keyboard reader than none. Scrolling unpins. The window itself follows the
+   * scrollbar alone (`mountedKeyRows`).
    */
+  const panelId = useId();
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
-  const [focusedRow, setFocusedRow] = useState(-1);
+  /**
+   * The row the reader is on, by what it stands for: a page that arrives above it moves it down, and an index would
+   * then name another row. The index it was last seen at is only where the search starts.
+   */
+  const [focused, setFocused] = useState<{ readonly id: string; readonly index: number } | null>(null);
   const [pinned, setPinned] = useState(false);
   // The box, for the one gesture that moves it: a press on the strip. Its height is measured by the
   // same callback rather than in an effect, for the reason the windowing comment below states.
@@ -585,7 +685,30 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
     if (databaseRow === null) return keyRows;
     return [{ kind: "database", name: databaseRow.name, label: databaseRow.label }, ...keyRows];
   }, [databaseRow, databaseOpen, rows]);
-  const [windowStart, windowEnd] = keyTreeWindow(panelRows.length, scrollTop, viewportHeight, pinned ? focusedRow : -1);
+  const focusedRow = useMemo(() => {
+    if (focused === null) return -1;
+    const last = panelRows[focused.index];
+    if (last !== undefined && panelRowId(last) === focused.id) return focused.index;
+    return panelRows.findIndex((row) => panelRowId(row) === focused.id);
+  }, [panelRows, focused]);
+  /*
+   * A LOAD-MORE ROW THAT GOES WITH THE FOCUS ON IT HANDS IT TO THE ROW THAT TOOK ITS PLACE (#3868), or the browser
+   * drops it on the document and the next Tab starts at the top of the page. The row's own ref cleanup is what knows,
+   * because React runs it while the element is still in the document: a reader who has gone on to the editor or to the
+   * filter, whose first letter takes every such row away, keeps the focus where they put it. The effect is the same
+   * commit's, so nothing that lands later is taken for the row leaving. The place is the one the row was last drawn at:
+   * each page pushes it down with the focus still on it, and `focused` keeps the place of the focus event. That may be
+   * far below the window, where no row is mounted: the scroll brings its row in, and the effect of that commit ends it.
+   * A row the window unmounted is still listed, and keeps no focus to hand over, as any row scrolled out of sight.
+   */
+  const loadMoreLeftAt = useRef<number | null>(null);
+  const watchLoadMore = useCallback(
+    (element: HTMLButtonElement | null) => () => {
+      if (element !== null && document.activeElement === element) loadMoreLeftAt.current = Number(element.dataset.row);
+    },
+    [],
+  );
+  const mountedRows = mountedKeyRows(panelRows.length, scrollTop, viewportHeight, pinned ? focusedRow : -1);
 
   /*
    * THE STRIP ABOVE THE ROWS: the ancestors of the first visible row, so a reader who has scrolled
@@ -629,6 +752,20 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
       }),
     [stripDepths, panelRows, scrollTop, viewportHeight, shape, levels],
   );
+  useEffect(() => {
+    const leftAt = loadMoreLeftAt.current;
+    const tree = treeRef.current;
+    if (leftAt === null || tree === null) return;
+    const place = Math.min(leftAt, panelRows.length - 1);
+    const heir = tree.querySelector<HTMLElement>(`[data-row="${place}"]`);
+    const lost = focusedRow === -1 && place >= 0 && document.activeElement === document.body;
+    if (lost && heir === null) {
+      tree.scrollTop = revealOffset(stripDepths, place, KEY_ROW_HEIGHT);
+      return;
+    }
+    loadMoreLeftAt.current = null;
+    if (lost) heir?.focus();
+  });
   // The strip overlays the top of the scroll box, so the box reserves the strip's height as scroll
   // PADDING: a row brought in by keyboard focus - the browser's own scrolling on Tab - stops BELOW
   // the strip instead of under it.
@@ -642,21 +779,23 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
   }, [flashKey]);
 
   /**
-   * A press on a strip row: reveal it below the strip, mark it, and keep the window pinned to it.
+   * A press on a strip row: reveal it below the strip, mark it, and keep it mounted.
    * The strip is a map back into the list, so the press ends on the row rather than opening a second
    * surface beside it. The offset walks the VISUAL depths the strip itself is built from, which is
    * what guarantees the row lands clear of the slots the press came from.
    */
   const revealKeyRow = useCallback(
     (index: number, id: string) => {
+      const row = panelRows[index];
+      if (row === undefined) return;
       const top = revealOffset(stripDepths, index, KEY_ROW_HEIGHT);
       if (treeRef.current !== null) treeRef.current.scrollTop = top;
       setScrollTop(top);
-      setFocusedRow(index);
+      setFocused({ id: panelRowId(row), index });
       setPinned(true);
       setFlashKey(id);
     },
-    [stripDepths],
+    [panelRows, stripDepths],
   );
 
   /*
@@ -754,6 +893,82 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
     return `${listed.toLocaleString("en-US")} entr${listed === 1 ? "y" : "ies"} listed in this folder${more}`;
   };
 
+  /*
+   * WHEN THE TWO WALK CONTROLS ARE OFF. Neither is ever `disabled`: a browser takes the focus off a button that turns
+   * `disabled` under a press, and the next Tab starts at the top of the page (#3868). `aria-disabled` says the same to
+   * a reader, and the handler is what refuses the press.
+   *
+   * A REFUSED LEVEL TAKES BOTH CONTROLS WITH IT. A level that answered an error has no cursor to continue from, so
+   * pressing either of these fires nothing: measured in a browser with the prefix `nosuch/`, where the panel showed its
+   * refusal and `List all of this level` still took the press and did nothing at all. `error` is the level's own
+   * refusal; the walk's end is `exhausted` beside it.
+   *
+   * `exhausted` ends both. Without it `Scan all` stays on for an engine whose walk is over and does nothing when
+   * pressed: measured on a message broker connection, a press fired zero requests while the panel's own sentence advised
+   * reading again, so the screen recommended an action its only working button could not perform. For every other engine
+   * `exhausted` is true exactly when the cursor says the walk ended, which is when `Scan all` has nothing left to ask
+   * for either.
+   */
+  const walkOver = exhausted || heldFull || error !== null;
+  const scanMoreOff = busy || scanningAll || walkOver;
+  const scanAllOff = (busy && !scanningAll) || walkOver;
+
+  /** The folder an upload goes to, by its path: the focused row's, being it or holding it, or the walk's own. */
+  const focusedNode = panelRows[focusedRow];
+  const uploadPath =
+    focusedNode?.kind !== "node"
+      ? scope
+      : isFolder(focusedNode.node)
+        ? focusedNode.node.path
+        : focusedNode.node.path.slice(0, -1);
+  const uploadFolder = uploadPath.length === 0 ? "" : keyName([...uploadPath, ""], shape);
+  /** Lists the folder of a key that was just written, in place of whatever the panel showed: that key may be in none of it. */
+  const written = useStableCallback((on: string, key: string) => {
+    // The reader may have gone to another connection while the file was on its way.
+    if (on !== connection.id) return;
+    const folder = levelScope(key, shape);
+    const text = folder.length === 0 ? "" : pathPattern(folder, shape);
+    setTerm("");
+    if (text === pattern) refresh();
+    else setPattern(text);
+  });
+
+  const reread = useStableCallback(({ connectionId, key }: NonNullable<typeof rewritten>) => {
+    if (connectionId === connection.id) void rereadKey(key);
+  });
+  useEffect(() => {
+    if (rewritten !== undefined) reread(rewritten);
+  }, [reread, rewritten]);
+
+  const [menu, setMenu] = useState<KeyMenu | null>(null);
+  /** The key the open menu is about, read from the rows drawn now: a key the walk no longer holds has no menu. */
+  const menuIndex =
+    menu === null ? -1 : panelRows.findIndex((row) => row.kind === "node" && pathKey(row.node.path) === menu.key);
+  const menuRow = panelRows[menuIndex];
+  const menuNode = menuRow?.kind === "node" ? menuRow.node : undefined;
+  // Forgotten and not only undrawn, or a later walk that holds the same key would open the menu by itself.
+  if (menu !== null && menuNode === undefined) setMenu(null);
+  /**
+   * The key's row, once it is mounted again: a page that arrived above it, or a wheel, may have unmounted the element
+   * the menu was opened from, and focus would then fall to the document.
+   */
+  const [focusKey, setFocusKey] = useState<string | null>(null);
+  const focusReturned = useCallback((element: HTMLDivElement | null) => {
+    if (element === null) return;
+    element.focus();
+    setFocusKey(null);
+  }, []);
+  const closeMenu = (restoreFocus: boolean): void => {
+    setMenu(null);
+    if (!restoreFocus || menu === null) return;
+    if (menu.row.isConnected) {
+      menu.row.focus();
+      return;
+    }
+    revealKeyRow(menuIndex, menu.key);
+    setFocusKey(menu.key);
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="key-browser">
       <div className="flex items-center gap-1 pb-2">
@@ -835,6 +1050,18 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
         >
           <RefreshCw strokeWidth={1.5} className="h-3.5 w-3.5" />
         </button>
+        {onUpload !== undefined && (
+          <button
+            type="button"
+            data-testid="key-browser-upload"
+            onClick={() => onUpload(uploadFolder, (key) => written(connection.id, key))}
+            aria-label="Upload a file"
+            title={uploadFolder === "" ? "Upload a file" : `Upload a file into ${uploadFolder}`}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-1 focus-visible:ring-brand"
+          >
+            <Upload strokeWidth={1.5} className="h-3.5 w-3.5" />
+          </button>
+        )}
       </div>
 
       <div className="flex items-center justify-between gap-2 px-1 pb-2">
@@ -849,32 +1076,23 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => void scanMore()}
-            /*
-             * A REFUSED LEVEL TAKES BOTH CONTROLS WITH IT. A level that answered an error has no
-             * cursor to continue from, so pressing either of these fires nothing: measured in a
-             * browser with the prefix `nosuch/`, where the panel showed its refusal and `List all of
-             * this level` still took the press and did nothing at all. `error` is the level's own
-             * refusal; the walk's end is `exhausted` beside it.
-             */
-            disabled={busy || scanningAll || exhausted || heldFull || error !== null}
-            className="rounded px-2 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+            onClick={() => {
+              if (!scanMoreOff) void scanMore();
+            }}
+            aria-disabled={scanMoreOff}
+            className={WALK_CONTROL}
           >
             {levels ? "List more" : "Scan more"}
           </button>
           <button
             type="button"
-            onClick={() => (scanningAll ? stop() : void scanAll())}
-            /*
-             * `exhausted` joins the guard, as it already does on `Scan more` above. Without it the control
-             * stays enabled on an engine whose walk is over and does nothing when pressed: measured on a
-             * message broker connection, a press fired zero requests while the panel's own sentence advised reading
-             * again, so the screen recommended an action its only enabled button could not perform. For every
-             * other engine `exhausted` is true exactly when the cursor says the walk ended, which is when
-             * `Scan all` has nothing left to ask for either.
-             */
-            disabled={(busy && !scanningAll) || exhausted || heldFull || error !== null}
-            className="rounded px-2 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:pointer-events-none disabled:opacity-50"
+            onClick={() => {
+              if (scanAllOff) return;
+              if (scanningAll) stop();
+              else void scanAll();
+            }}
+            aria-disabled={scanAllOff}
+            className={WALK_CONTROL}
           >
             {scanningAll ? "Stop" : levels ? "List all of this level" : "Scan all"}
           </button>
@@ -1080,14 +1298,14 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
           )}
         />
         <div role="presentation" className="relative" style={{ height: panelRows.length * KEY_ROW_HEIGHT }}>
-          {panelRows.slice(windowStart, windowEnd).map((row, offset) => {
-            const index = windowStart + offset;
+          {mountedRows.map((index) => {
+            const row = panelRows[index];
             const top = index * KEY_ROW_HEIGHT;
             // Focus is what the window stays aware of: a row the reader tabbed to must not be
             // unmounted by the scroll that follows, which would leave focus on a container with
             // nothing under it.
             const focus = (): void => {
-              setFocusedRow(index);
+              setFocused({ id: panelRowId(row), index });
               setPinned(true);
             };
             {
@@ -1105,6 +1323,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
               return (
                 <div
                   key="database"
+                  data-row={index}
                   role="treeitem"
                   aria-level={1}
                   aria-setsize={1}
@@ -1164,9 +1383,13 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 <button
                   key={`more:${key}`}
                   type="button"
+                  data-row={index}
+                  ref={watchLoadMore}
                   data-testid="key-browser-load-more"
-                  disabled={loading}
-                  onClick={() => void (ownLevel ? scanMore() : loadMoreUnder(row.path))}
+                  aria-disabled={loading}
+                  onClick={() => {
+                    if (!loading) void (ownLevel ? scanMore() : loadMoreUnder(row.path));
+                  }}
                   /*
                    * THE ROW SAYS WHAT A PRESS IS WORTH BEFORE IT IS PRESSED, in the declared shape.
                    * Under `glob`, `MATCH` is applied per batch and is not indexed; under `prefix`, a
@@ -1188,7 +1411,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                   // `pr-7` and not a token gutter: the object tree reserves the same 28px on every
                   // row so that a right-hand number is never under the scrollbar, which is a
                   // measured defect this project has already fixed once (`TreeRow`).
-                  className="absolute inset-x-0 flex h-6 items-center gap-1 rounded pr-7 text-left outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-brand disabled:pointer-events-none disabled:opacity-50"
+                  className="absolute inset-x-0 flex h-6 items-center gap-1 rounded pr-7 text-left outline-none hover:bg-accent focus-visible:ring-1 focus-visible:ring-brand aria-disabled:pointer-events-none aria-disabled:opacity-50"
                 >
                   <span className="h-3.5 w-3.5 shrink-0" />
                   {loading ? (
@@ -1242,6 +1465,9 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
             // all in the declared separator (spec 4.6).
             const name = keyName(node.path, shape);
             const names = keyRowNames(node, folder, shape, levels);
+            // By its place, which no other row has while this one is drawn: a name may hold a space, and ids in
+            // `aria-labelledby` are split at spaces.
+            const rowId = `${panelId}-${index}`;
             /*
              * A NODE CAN BE TWO THINGS AT ONCE, and this is the row where that shows: `user:42` is
              * a key AND a prefix of `user:42:profile`, so it has a value to read and children to
@@ -1257,10 +1483,22 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
               if (readable) openKey(node);
               else if (folder) toggleFolder(node);
             };
+            // A key's row has a menu, and a folder that is no key has none: it is a name this panel drew, not a thing
+            // on the server that could be opened or copied. The row is pinned as a focused one is, so that a page
+            // arriving under the open menu does not unmount the row its focus returns to; a wheel unpins it, and
+            // `closeMenu` then brings it back.
+            const openMenu = (element: HTMLElement, anchor: RowMenuAnchor): void => {
+              focus();
+              setMenu({ key, anchor, row: element });
+            };
             return (
               <div
                 key={key}
+                data-row={index}
+                ref={focusKey === key ? focusReturned : undefined}
                 role="treeitem"
+                aria-labelledby={ROW_NAME_PARTS.map((part) => `${rowId}-${part}`).join(" ")}
+                aria-haspopup={node.isKey ? "menu" : undefined}
                 aria-expanded={folder ? isOpen : undefined}
                 aria-level={ariaLevel(depth)}
                 aria-setsize={row.setSize}
@@ -1271,8 +1509,25 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 // when the row is a prefix too, because a reader needs to know both and the label can
                 // only say one: `keyRowNames` words both in the declared separator.
                 title={names.title}
-                onClick={activate}
+                // The second click of a double-click acts on nothing. Its first one may have landed on the object
+                // tree this panel replaced, and the row now under the pointer is one nobody chose.
+                onClick={(event) => {
+                  if (event.detail > 1) return;
+                  activate();
+                }}
+                onContextMenu={(event) => {
+                  // The browser's own menu stands where this panel has nothing to offer.
+                  if (!node.isKey) return;
+                  event.preventDefault();
+                  openMenu(event.currentTarget, { x: event.clientX, top: event.clientY, bottom: event.clientY });
+                }}
                 onKeyDown={(event) => {
+                  // The two ways a keyboard asks for a context menu; plain F10 is the browser's own.
+                  if (node.isKey && (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))) {
+                    event.preventDefault();
+                    openMenu(event.currentTarget, anchorOf(event.currentTarget));
+                    return;
+                  }
                   if (event.key !== "Enter" && event.key !== " ") return;
                   event.preventDefault();
                   // Every auto-repeat of a held key is another keydown, and without this one long
@@ -1284,7 +1539,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 // levels down lines up with a table two levels down in the object tree.
                 style={{ top, paddingLeft: indent(depth) }}
                 className={cn(
-                  "absolute inset-x-0 flex h-6 cursor-default select-none items-center gap-1 rounded pr-7 outline-none hover:bg-accent",
+                  "group absolute inset-x-0 flex h-6 cursor-default select-none items-center gap-1 rounded pr-7 outline-none hover:bg-accent",
                   "focus-visible:ring-1 focus-visible:ring-brand",
                   // A leaf is actionable only when somebody will act on it, so the pointer follows the
                   // wiring rather than the row's kind.
@@ -1311,6 +1566,8 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                     tabIndex={-1}
                     onClick={(event) => {
                       event.stopPropagation();
+                      // As on the row itself: the second click of a double-click acts on nothing.
+                      if (event.detail > 1) return;
                       toggleFolder(node);
                     }}
                     onKeyDown={(event) => event.stopPropagation()}
@@ -1342,7 +1599,9 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 )}
                 {/* A row that is a key says the KEY's name, because that is what activating it
                       addresses; a row that is only a prefix says the prefix it stands for. */}
-                <span className="min-w-0 flex-1 truncate font-mono text-xs">{names.label}</span>
+                <span id={`${rowId}-label`} className="min-w-0 flex-1 truncate font-mono text-xs">
+                  {names.label}
+                </span>
                 {/*
                     A FOLDER COUNTS THE KEYS THE WALK HOLDS UNDER IT, and a leaf carries no number.
 
@@ -1364,6 +1623,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                   */}
                 {folder && node.isKey && (
                   <span
+                    id={`${rowId}-type`}
                     data-testid="key-browser-type"
                     /*
                      * THE TYPE GIVES UP ITS WIDTH BEFORE THE NAME DOES. This cell was `shrink-0`, so
@@ -1388,6 +1648,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 */}
                 {folder && nodeFailed.has(key) && (
                   <span
+                    id={`${rowId}-refused`}
                     data-testid="key-browser-folder-failed"
                     title={nodeFailed.get(key)}
                     className="ml-auto shrink-0 pl-2 text-[10px] font-medium text-warning"
@@ -1397,6 +1658,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                 )}
                 {folder ? (
                   <span
+                    id={`${rowId}-count`}
                     data-testid="key-browser-folder-count"
                     className={cn(
                       "shrink-0 pl-2 text-[10px] tabular-nums text-muted-foreground",
@@ -1421,6 +1683,7 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                     the value that nobody made.
                   */
                   <span
+                    id={`${rowId}-type`}
                     data-testid="key-browser-type"
                     /*
                      * THE TYPE GIVES UP ITS WIDTH BEFORE THE NAME DOES. This cell was `shrink-0`, so
@@ -1441,11 +1704,38 @@ export function KeyBrowser({ connection, capability, databaseLevel, request, onO
                     {types.get(name) ?? ""}
                   </span>
                 )}
+                {node.isKey && (
+                  <RowMenuTrigger
+                    label={name}
+                    open={menu?.key === key}
+                    tabbable={index === focusedRow}
+                    onOpen={(button) => {
+                      const element = button.closest<HTMLElement>('[role="treeitem"]');
+                      if (element !== null) openMenu(element, anchorOf(button));
+                    }}
+                  />
+                )}
               </div>
             );
           })}
         </div>
       </div>
+      {/* Outside the tree element: a menu is not a valid child of one, and a sibling's keys never reach a row. */}
+      {menu !== null && menuNode !== undefined && (
+        <RowMenu
+          actions={keyRowActions(rowActions, {
+            ...(onOpenKey === undefined ? {} : { open: () => openKey(menuNode) }),
+            ...(onDownload === undefined ? {} : { download: () => onDownload(keyName(menuNode.path, shape)) }),
+            copyName: () => copyKeyName(keyName(menuNode.path, shape)),
+            ...(onRowAction === undefined
+              ? {}
+              : { run: (actionId: string) => onRowAction(keyName(menuNode.path, shape), actionId) }),
+          })}
+          anchor={menu.anchor}
+          label={`Actions for ${keyName(menuNode.path, shape)}`}
+          onClose={closeMenu}
+        />
+      )}
     </div>
   );
 }

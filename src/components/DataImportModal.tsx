@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState, useCallback, useRef, useMemo } from "react";
+import React, { useState, useCallback, useEffect, useRef, useMemo } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { SchemaReadFailure } from "@/components/SchemaReadFailure";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { CopyButton } from "@/components/copy-button";
@@ -35,7 +36,7 @@ import { servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import { type SqlWritingEngine, sqlWritingOf } from "@/lib/db/sql-writing";
 import type { SqlWritingSpec } from "@/lib/db/sql-writing/types";
-import type { CsvDelimiter } from "@/lib/export/csv";
+import { cellOf, type CsvDelimiter } from "@/lib/export/csv";
 
 interface DataImportModalProps {
   isOpen: boolean;
@@ -49,6 +50,8 @@ interface DataImportModalProps {
    */
   onImport: (sql: string, onFailure: (message: string) => void) => Promise<boolean | void> | void;
   tables: readonly DetailedObject[];
+  /** Why the read behind `tables` failed, or null: said under the table list it leaves empty. */
+  schemaError?: string | null;
   databaseType?: string;
   /**
    * The provider's own declaration, used for one question: which of `tables` an import may
@@ -116,7 +119,7 @@ export function parseJSON(text: string): ParsedData {
   const headers = [...new Set(arr.flatMap((obj) => Object.keys(obj)))];
   const rows = arr.map((obj) =>
     headers.map((h) => {
-      const val = obj[h];
+      const val = cellOf(obj, h);
       if (val === null || val === undefined) return "";
       if (typeof val === "object") return JSON.stringify(val);
       return String(val);
@@ -187,8 +190,7 @@ export const IMPORT_NO_SQL_WRITING =
  * by the flag at every call site.
  */
 export type ImportTarget =
-  | { readonly kind: "existing"; readonly path: readonly string[] }
-  | { readonly kind: "new"; readonly name: string };
+  { readonly kind: "existing"; readonly path: readonly string[] } | { readonly kind: "new"; readonly name: string };
 
 /**
  * The target as the statement spells it: fully qualified and quoted per segment for the
@@ -432,6 +434,7 @@ export function DataImportModal({
   onClose,
   onImport,
   tables,
+  schemaError = null,
   databaseType,
   capabilities,
 }: DataImportModalProps) {
@@ -482,6 +485,14 @@ export function DataImportModal({
     setIsImporting(false);
     setImportError(null);
   }, []);
+
+  // A shell that closes the dialog on its own (`isOpen` falls) drops the file, the mapping and the run in flight as well:
+  // standalone Studio does when the connection changes under it, and the next opening is for another connection.
+  useEffect(() => {
+    if (isOpen) return;
+    openingRef.current += 1;
+    resetState();
+  }, [isOpen, resetState]);
 
   const handleClose = () => {
     openingRef.current += 1;
@@ -574,7 +585,6 @@ export function DataImportModal({
    * the user picked and mapped everything again to retry.
    */
   const handleImport = async () => {
-    if (!generatedSQL) return;
     setIsImporting(true);
     setImportError(null);
     const opening = openingRef.current;
@@ -863,7 +873,7 @@ export function DataImportModal({
                     value={newTableName}
                     onChange={(e) => setNewTableName(e.target.value)}
                     placeholder="imported_data"
-                    className="mt-1 bg-overlay border-hairline-strong text-xs h-9"
+                    className="mt-1 bg-overlay dark:bg-overlay border-hairline-strong text-xs h-9"
                   />
                 </div>
               ) : (
@@ -887,6 +897,11 @@ export function DataImportModal({
                       </option>
                     ))}
                   </select>
+                  {schemaError !== null && (
+                    <div data-testid="import-schema-error" className="mt-2 flex items-start gap-2 text-warning">
+                      <SchemaReadFailure message={schemaError} />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -911,7 +926,7 @@ export function DataImportModal({
                           aria-label={`Target column for ${header}`}
                           value={columnMapping[header] || ""}
                           onChange={(e) => setColumnMapping((prev) => ({ ...prev, [header]: e.target.value }))}
-                          className="h-7 text-xs bg-overlay border-hairline-strong"
+                          className="h-7 text-xs bg-overlay dark:bg-overlay border-hairline-strong"
                           placeholder={header}
                         />
                       </div>
@@ -1007,7 +1022,8 @@ export function DataImportModal({
                     size="sm"
                     className="bg-success-solid hover:bg-success-solid-hover h-8 text-xs gap-1"
                     onClick={handleImport}
-                    disabled={isImporting || nameRefusal !== null}
+                    // No statement: a name it cannot spell, or a table list the shell is still reading.
+                    disabled={isImporting || generatedSQL === ""}
                   >
                     {isImporting ? (
                       <>

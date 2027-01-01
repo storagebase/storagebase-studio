@@ -301,7 +301,9 @@ export function BlobBrowser({ connection, node, onChanged, onClose, readOnly = f
                 disabled={busy}
                 onClick={handleDelete}
                 data-testid="blob-browser-delete"
-                className={deleteArmed ? "text-xs text-danger border-danger-tint/30" : "text-xs"}
+                className={
+                  deleteArmed ? "text-xs text-danger border-danger-tint/30 dark:border-danger-tint/30" : "text-xs"
+                }
               >
                 <Trash2 strokeWidth={1.5} className="w-3.5 h-3.5 mr-1.5" />
                 {deleteArmed ? "Click again to confirm" : "Delete"}

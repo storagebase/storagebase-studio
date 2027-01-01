@@ -6,7 +6,8 @@ import { Input } from "@/components/ui/input";
 import type { ResourceConnection } from "@/storagebase/resources/types";
 import type { KafkaMessagesPage } from "@/storagebase/resources/operations";
 import { errorText, formatPayload, formatTimestamp, postKafka } from "./kafka-api";
-import { fieldClass } from "./parts";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 type SeekMode = "earliest" | "latest" | "offset" | "timestamp";
 

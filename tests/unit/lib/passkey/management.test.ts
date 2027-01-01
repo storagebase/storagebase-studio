@@ -50,7 +50,7 @@ const ID_INVALID = "id must be a string.";
 const NOT_IN_STORE = "This session has no account in the registry.";
 const PASSKEYS_OIDC = "Passkeys for this sign-in are managed by your identity provider.";
 const PASSKEYS_LOCAL =
-  "Passkeys need STORAGE_PROVIDER=sqlite or postgres: with STORAGE_PROVIDER=local there is no account registry to keep them in.";
+  "Passkeys need STORAGE_PROVIDER=sqlite, libredb or postgres: with STORAGE_PROVIDER=local there is no account registry to keep them in.";
 const PASSKEYS_OFF =
   "Passkeys are off on this server. An administrator turns them on by setting PASSKEY_ORIGIN to the address people open Studio at, such as https://studio.example.com.";
 const ORIGIN_SCHEME =
@@ -577,9 +577,9 @@ describe("passkey management", () => {
     for (const name of ["x".repeat(65), "   ", "bad\u0007name", 42]) {
       // oxlint-disable-next-line no-await-in-loop -- each attempt takes the one registration cookie, so they run in turn.
       const error = await refusal(async () => {
-        const response = await (await SoftAuthenticator.create({ origin: PASSKEY_TEST_ORIGIN })).register(
-          await begin(ALICE),
-        );
+        const response = await (
+          await SoftAuthenticator.create({ origin: PASSKEY_TEST_ORIGIN })
+        ).register(await begin(ALICE));
         return completePasskeyRegistration(await sessionOf(ALICE), { response, name });
       });
       expect(error.status).toBe(400);

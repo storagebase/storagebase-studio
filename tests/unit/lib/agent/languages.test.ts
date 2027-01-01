@@ -9,7 +9,6 @@ import {
   AGENT_PACK_READING_REFUSAL_HEADLINES,
   AGENT_PACK_SHORTFALL_SENTENCES,
   agentLanguageOfGrant,
-  languageClientPack as moduleClientPack,
   MODULE_CLIENT_PACKS,
 } from "@/lib/agent/languages/client";
 import { languageToolArms, agentLanguagePack } from "@/lib/agent/languages/index";
@@ -74,9 +73,8 @@ const UNAVAILABLE_CODES: Readonly<Record<AgentToolUnavailableCode, true>> = {
   TABLE_NOT_INVENTORIED: true,
   TABLE_SPELLING_AMBIGUOUS: true,
   OBJECT_NOT_PROFILABLE: true,
-  CATALOG_MATCHED_NOTHING: true,
-  CATALOG_INVENTORY_EMPTY: true,
   PROFILE_UNREADABLE: true,
+  TABLE_COLUMNS_UNREAD: true,
   NO_COLUMNS_AT_OFFSET: true,
   IDENTICAL_PLANS: true,
   RECOMMENDATION_SHAPE_MISMATCH: true,
@@ -91,6 +89,7 @@ const UNAVAILABLE_CODES: Readonly<Record<AgentToolUnavailableCode, true>> = {
   CHART_TOO_FEW_ROWS: true,
   CHART_SHAPE_MISMATCH: true,
   STATEMENT_NOT_ADMITTED: true,
+  STATEMENT_OUTSIDE_CHOSEN: true,
   INVENTORY_CHECK_REFUSED: true,
   RUN_DEADLINE_EXCEEDED: true,
   INSUFFICIENT_TIME_REMAINING: true,
@@ -186,7 +185,7 @@ describe("the definitions the packs register", () => {
   test("only SQL advises on a foreign catalog, and only when the message names one", () => {
     const advice = languageServerPack("sql").catalogAdvice;
     expect(advice?.("no such table: information_schema.tables", "sqlite")).toBe(
-      "That catalog belongs to another engine \u2014 this connection is sqlite. Call inspect_schema for this database's tables and columns rather than querying a catalog directly.",
+      "That catalog belongs to another engine \u2014 this connection is sqlite. Use the names in this run's schema inventory, and where the run has none, this engine's own catalog.",
     );
     expect(advice?.("no such table: main.orders", "sqlite")).toStartWith("That catalog belongs to another engine");
     expect(advice?.('relation "orders" does not exist', "postgres")).toBeUndefined();
@@ -370,7 +369,7 @@ describe("the module languages' registries, against their own modules", () => {
       const own = (file: string) => path.join(LANGUAGES_DIRECTORY, language, file);
       const client = (await import(own("client.ts"))) as Record<string, unknown>;
       const server = (await import(own("server.ts"))) as Record<string, unknown>;
-      expect({ language, client: moduleClientPack(id) === client[`${upper}_CLIENT_PACK`] }).toEqual({
+      expect({ language, client: MODULE_CLIENT_PACKS[id] === client[`${upper}_CLIENT_PACK`] }).toEqual({
         language,
         client: true,
       });
@@ -410,7 +409,6 @@ describe("the module languages' registries, against their own modules", () => {
       "src/lib/agent/languages/pack.ts",
       "src/lib/agent/languages/server.ts",
       "src/lib/agent/agent-manifest.ts",
-      "src/components/agent/ConsentCard.tsx",
     ];
     // No module language but SQL is left since LibreDB's libredbkv became its provider package's data (#3182), so the
     // registries are read for a planted id as well.
@@ -441,5 +439,5 @@ const MERGED_TABLES_ON_THE_HAND_WRITTEN_REGISTRIES = {
   headlines: [],
   definitions: [],
   notices: [],
-  arms: ["inspect_schema,inspect_plan,profile_table"],
+  arms: ["inspect_plan,profile_table"],
 };

@@ -31,24 +31,22 @@
  * - Bundled manifests: the manifest of every package the bundled set lists (`bundledManifests`), each with its file
  *   relative to the root and its text. A manifest that is not JSON, not a JSON object, whose `engines` is not an array
  *   or whose engine has no string `id`, and an id two manifests state are refused by name, thrown.
- * - Bundled engine ids: every `engines[].id` of every bundled manifest, the one source of the engines a package
- *   serves, so one package may serve several and a package's name is no engine id of its own.
- * - Engine ids: the base name of every `.json` file under `src/lib/db/engine-declarations/`, plus every bundled engine
- *   id.
+ * - Engine ids: every `engines[].id` of every bundled manifest, the one source of the engines a package serves, so one
+ *   package may serve several and a package's name is no engine id of its own.
  * - A line names an engine when it holds an id as a whole quoted literal (`"id"`, `'id'` or a backtick pair, the same
  *   quote on both sides), or as an object key: the id at line start or after whitespace, `{`, `,` or `;`, then an
  *   optional `?`, optional whitespace and `:`. Comments and string contents count. Matching is case-sensitive: an id
  *   is an exact string, and a display label such as "Kafka" is not the id.
  * - Core source: files under `src/`, `bin/`, `scripts/` and `vscode-extension/src/` ending in `.ts`, `.tsx`, `.js`,
- *   `.jsx`, `.mjs`, `.cjs`, `.mts` or `.cts`, outside `src/lib/db/providers/` (counted as legacy provider files) and
- *   `src/lib/grant-register/` (counted as grant register files), except this script: its exception list quotes the
- *   excepted lines, so counting it would keep those ids named in core for as long as the list exists.
+ *   `.jsx`, `.mjs`, `.cjs`, `.mts` or `.cts`, outside `src/lib/grant-register/` (counted as grant register files),
+ *   except this script: its exception list quotes the excepted lines, so counting it would keep those ids named in core
+ *   for as long as the list exists.
  * - Generated: a core source file whose base name holds `.generated.`. It counts toward no hand-written counter, and
  *   toward generated lines unless it is a statement language module.
- * - Statement language modules: every file, of any extension, under `src/lib/languages/`; every file in a
- *   subdirectory of `src/lib/agent/languages/`, its `engines/` included; every `src/lib/db/operations/<name>-admission.ts`
- *   directly in that directory, matched by file name, so an engine-neutral module there must be named otherwise. A
- *   hand-written one stays hand-written core for the engine naming counters.
+ * - Statement language modules: every file, of any extension, in a subdirectory of `src/lib/agent/languages/`, its
+ *   `engines/` included; every `src/lib/db/operations/<name>-admission.ts` directly in that directory, matched by file
+ *   name, so an engine-neutral module there must be named otherwise. A hand-written one stays hand-written core for the
+ *   engine naming counters.
  * - Grant register files: every file, of any extension, under `src/lib/grant-register/` (`GRANT_REGISTER_DIRECTORY`).
  *   No exception applies to them.
  * - Grant register rows: when the tree holds any grant register file, the rows of `GRANT_REGISTER_FILE`, read as JSON.
@@ -65,9 +63,10 @@
  * - Lines of a file: the number of newlines, plus one when the text is non-empty and does not end with one.
  * - Exceptions: `EXCEPTIONS`, a closed list of reviewed lines that name an id but carry no engine knowledge, each with
  *   its file, its ids, the exact trimmed text of the line and the reason. The kinds are: a `STORAGE_PROVIDER` value
- *   (`postgres`, `sqlite`) in a file under `src/lib/storage/` or in the two that read the storage setting; the product
- *   name `libredb` where it is not the engine; the deployment platform `kubernetes`; the agent run ledger's backend; the
- *   governance source's store; the sample values of the published governance contract; the overview card's preview
+ *   (`postgres`, `sqlite`, `libredb`) in a file under `src/lib/storage/` or in the two that read the storage setting;
+ *   the product name `libredb` where it is not the engine; the deployment platform `kubernetes`; the agent run ledger's
+ *   backend; the governance source's store; the pg driver's TLS negotiation value in `src/lib/pg-ssl.ts`; the sample
+ *   values of the published governance contract; the overview card's preview
  *   list, the one registry the branch guard allows; the tab type Studio stores for the JSON query language; and the VS
  *   Code channel's packing policy. The exceptions test holds this closed table. An entry removes only its ids, only
  *   from lines of its file whose trimmed text equals its text, and only from the hand-written core naming counters;
@@ -88,12 +87,7 @@
  *   its language raises a gate. No exception applies.
  * - `coreGenerated.lines`: lines of generated core source outside the statement language modules.
  * - `statementLanguages.lines`: lines of the statement language modules.
- * - `legacyProviders.files`: every file under `src/lib/db/providers/`, none since the legacy providers' deletion in
- *   M18a (#3204); the counter stays as the guard against a return.
  * - `agentLanguages.filesInLanguageDirs`: every file in a subdirectory of `src/lib/agent/languages/`.
- * - `languages.files`: every file under `src/lib/languages/`.
- * - `engineDeclarations.files`: every `.json` file under `src/lib/db/engine-declarations/`, none since that directory's
- *   deletion in M18a (#3204); the counter stays as the guard against a return.
  * - `providerDocsInCore`: every `docs/providers/<id>.md` whose `<id>` is an engine id.
  * - `providerIntegrationTestsInCore`: every `tests/integration/db/<name>-provider.test.ts`.
  * - `inwardImportPairs`: the module count over `INWARD_IMPORTS`
@@ -119,14 +113,13 @@
  * language data counts with its language and not as generated lines. A hand-written core module outside the statement
  * language modules is counted by no line gate; its engine knowledge is counted by the naming gates.
  *
- * Report counters, printed and compared in no direction: the engine id count, generated core files, lines of the legacy
- * provider, agent language and languages files and of the declarations, and over test code (`tests/`, `e2e/`,
- * `vscode-extension/test/`) the files and lines naming an engine (no exceptions), plus the test code and fixture files
- * under `tests/` and `e2e/` with an engine id as a path segment. Over the grant register, which Studio's repository
- * keeps for every engine: the lines naming an engine in its files (`grantRegister.linesNamingAnEngine`), with the ids
- * they name printed as the report id list `grantRegister.engineIdsNamed`, and its files' lines, UTF-8 bytes and review
- * notes (`grantRegister.lines`, `.bytes`, `.reviewNotes`), so a relocation of engine knowledge into the register shows
- * by size.
+ * Report counters, printed and compared in no direction: the engine id count, generated core files, lines of the agent
+ * language files, and over test code (`tests/`, `e2e/`, `vscode-extension/test/`) the files and lines naming an engine
+ * (no exceptions), plus the test code and fixture files under `tests/` and `e2e/` with an engine id as a path segment.
+ * Over the grant register, which Studio's repository keeps for every engine: the lines naming an engine in its files
+ * (`grantRegister.linesNamingAnEngine`), with the ids they name printed as the report id list
+ * `grantRegister.engineIdsNamed`, and its files' lines, UTF-8 bytes and review notes (`grantRegister.lines`, `.bytes`,
+ * `.reviewNotes`), so a relocation of engine knowledge into the register shows by size.
  * The language machinery report, `statementLanguages.machineryLines`, shows whether serving statement languages declared
  * as data grows a second home for engine knowledge in Studio: the lines of Studio's engine-neutral modules that serve
  * them (`LANGUAGE_MACHINERY_MODULES`, none of them a statement language module). A tree holding none of them reports
@@ -172,10 +165,7 @@ export const GATE_COUNTERS = [
   "coreHandwritten.linesNamingASingleEngineLanguage",
   "coreGenerated.lines",
   "statementLanguages.lines",
-  "legacyProviders.files",
   "agentLanguages.filesInLanguageDirs",
-  "languages.files",
-  "engineDeclarations.files",
   "providerDocsInCore",
   "providerIntegrationTestsInCore",
   "inwardImportPairs",
@@ -192,11 +182,8 @@ export const GATE_COUNTERS = [
 export const REPORT_COUNTERS = [
   "engineIds",
   "coreGenerated.files",
-  "legacyProviders.lines",
   "agentLanguages.lines",
-  "languages.lines",
   "statementLanguages.machineryLines",
-  "engineDeclarations.lines",
   "coreTests.filesNamingAnEngine",
   "coreTests.linesNamingAnEngine",
   "coreTests.codeFilesWithEngineInPath",
@@ -350,18 +337,29 @@ const GOVERNANCE_SAMPLE =
   "a sample value of the engine column in the published governance contract, frozen by its pinned SHA-256 and lsb1 vectors, not engine knowledge";
 const PREVIEW_REGISTRY =
   "DB_TYPES_PREVIEW, the display order of the overview card's preview, the one registry the branch guard allows (no-engine-branches.test.ts)";
+const PG_NEGOTIATION =
+  "the pg driver's sslnegotiation value for the SSLRequest handshake, which Studio sets so pg reads no PGSSLNEGOTIATION, not the engine";
 const STORED_TAB_TYPE =
   "the tab type Studio stores for the JSON query language, a stored name only a migration renames (backlog PP465)";
 const VSCODE_PACKING =
   "HELD_BACK, the VS Code channel's packing policy for the packages a VSIX cannot carry (#3257, scope 3)";
 
 export const EXCEPTIONS: readonly Exception[] = [
+  {
+    file: "bin/lib/launcher-utils.mjs",
+    ids: ["sqlite"],
+    line: 'return { STORAGE_PROVIDER: "sqlite" };',
+    reason: STORAGE_VALUE,
+  },
   { file: "src/lib/storage/factory.ts", ids: ["sqlite"], line: 'case "sqlite": {', reason: STORAGE_VALUE },
   { file: "src/lib/storage/factory.ts", ids: ["postgres"], line: 'case "postgres": {', reason: STORAGE_VALUE },
+  { file: "src/lib/storage/factory.ts", ids: ["libredb"], line: 'case "libredb": {', reason: STORAGE_VALUE },
+  { file: "src/lib/storage/store-file.ts", ids: ["sqlite"], line: 'case "sqlite":', reason: STORAGE_VALUE },
+  { file: "src/lib/storage/store-file.ts", ids: ["libredb"], line: 'case "libredb":', reason: STORAGE_VALUE },
   {
     file: "src/lib/storage/provider-type.ts",
-    ids: ["sqlite", "postgres"],
-    line: 'export const SERVER_STORE_PROVIDERS = Object.freeze(["sqlite", "postgres"] as const);',
+    ids: ["sqlite", "libredb", "postgres"],
+    line: 'export const SERVER_STORE_PROVIDERS = Object.freeze(["sqlite", "libredb", "postgres"] as const);',
     reason: STORAGE_VALUE,
   },
   {
@@ -431,9 +429,9 @@ export const EXCEPTIONS: readonly Exception[] = [
     reason: STORAGE_VALUE,
   },
   {
-    file: "src/lib/storage/types.ts",
-    ids: ["sqlite", "postgres"],
-    line: 'provider: "local" | "sqlite" | "postgres";',
+    file: "src/lib/storage/providers/libredb.ts",
+    ids: ["libredb"],
+    line: 'const LOG = { provider: "libredb" } as const;',
     reason: STORAGE_VALUE,
   },
   {
@@ -507,12 +505,6 @@ export const EXCEPTIONS: readonly Exception[] = [
     file: "src/lib/config/auth-preflight.ts",
     ids: ["postgres"],
     line: 'if (getStorageProviderType() !== "postgres") return true;',
-    reason: STORAGE_VALUE,
-  },
-  {
-    file: "src/lib/passkey/config.ts",
-    ids: ["postgres"],
-    line: '"Passkeys need STORAGE_PROVIDER=sqlite or postgres: with STORAGE_PROVIDER=local there is no account registry to keep them in.";',
     reason: STORAGE_VALUE,
   },
   {
@@ -616,6 +608,12 @@ export const EXCEPTIONS: readonly Exception[] = [
     ids: ["postgres"],
     line: 'return value === "postgres" ? "postgres" : "invalid";',
     reason: GOVERNANCE_STORE,
+  },
+  {
+    file: "src/lib/pg-ssl.ts",
+    ids: ["postgres"],
+    line: 'const sslnegotiation = "postgres";',
+    reason: PG_NEGOTIATION,
   },
   {
     file: "src/lib/governance/config.ts",
@@ -740,6 +738,7 @@ const PLATFORM_PATH = "the deployment platform Kubernetes in a file path, not th
 export const PATH_EXCEPTIONS: readonly PathException[] = [
   { file: "src/lib/storage/providers/postgres.ts", reason: STORAGE_VALUE },
   { file: "src/lib/storage/providers/sqlite.ts", reason: STORAGE_VALUE },
+  { file: "src/lib/storage/providers/libredb.ts", reason: STORAGE_VALUE },
   { file: "src/lib/query-events/postgres-sink.ts", reason: GOVERNANCE_STORE },
   { file: "src/components/libredb-logo.tsx", reason: PRODUCT_NAME },
   { file: "src/lib/kubernetes-access/config.ts", reason: PLATFORM_PATH },
@@ -761,10 +760,7 @@ const TEST_CODE_FILE = /\.(ts|tsx|js|mjs|cjs)$/;
 const CORE_ROOTS = ["src/", "bin/", "scripts/", "vscode-extension/src/"];
 const TEST_ROOTS = ["tests/", "e2e/", "vscode-extension/test/"];
 const PATH_TEST_ROOTS = ["tests/", "e2e/"];
-const LEGACY_PROVIDERS = "src/lib/db/providers/";
-const DECLARATION = /^src\/lib\/db\/engine-declarations\/([^/]+)\.json$/;
 const AGENT_LANGUAGE_DIR_FILE = /^src\/lib\/agent\/languages\/[^/]+\/./;
-const LANGUAGES = "src/lib/languages/";
 const LANGUAGE_ADMISSION = /^src\/lib\/db\/operations\/[^/]+-admission\.ts$/;
 const PROVIDER_DOC = /^docs\/providers\/([^/]+)\.md$/;
 const PROVIDER_INTEGRATION_TEST = /^tests\/integration\/db\/[^/]+-provider\.test\.ts$/;
@@ -922,7 +918,7 @@ function singleEngineLanguages(rows: readonly CountedRow[]): string[] {
 
 /** Whether a file is a statement language module, counted by `statementLanguages.lines`. */
 function isStatementLanguageModule(file: string): boolean {
-  return file.startsWith(LANGUAGES) || AGENT_LANGUAGE_DIR_FILE.test(file) || LANGUAGE_ADMISSION.test(file);
+  return AGENT_LANGUAGE_DIR_FILE.test(file) || LANGUAGE_ADMISSION.test(file);
 }
 
 /**
@@ -974,16 +970,13 @@ export function measure(tree: Tree, lists: MeasureLists): Measurement {
   const files = [...new Set(tree.files)].sort();
   const stale: string[] = [];
 
-  const declarations = files.filter((file) => DECLARATION.test(file));
-  const packaged = new Set(bundledEngineIds(tree.bundled));
-  const engineIds = new Set([...declarations.map((file) => DECLARATION.exec(file)?.[1] as string), ...packaged]);
+  const engineIds = new Set(bundledEngineIds(tree.bundled));
   const pattern = engineIds.size === 0 ? null : namingPattern([...engineIds]);
 
   const core = files.filter(
     (file) =>
       under(CORE_ROOTS, file) &&
       CODE_FILE.test(file) &&
-      !file.startsWith(LEGACY_PROVIDERS) &&
       // StorageBase fork (SEAMS.md S38): the fork's own namespace is not upstream's core.
       !/storagebase|^src\/app\/api\/sb\//.test(file) &&
       !file.startsWith(GRANT_REGISTER_DIRECTORY) &&
@@ -1027,9 +1020,7 @@ export function measure(tree: Tree, lists: MeasureLists): Measurement {
   }
   const pathFiles = core.filter((file) => inPath(file) && !pathExcepted.has(file));
 
-  const legacy = files.filter((file) => file.startsWith(LEGACY_PROVIDERS));
   const agentLanguages = files.filter((file) => AGENT_LANGUAGE_DIR_FILE.test(file));
-  const languages = files.filter((file) => file.startsWith(LANGUAGES));
   const forks = scanForks(tree, handwritten);
   const forkCounts = Object.fromEntries(
     LEGACY_FORKS.map(({ name }) => [name, Object.values(forks[name]).reduce((sum, lines) => sum + lines, 0)]),
@@ -1047,10 +1038,7 @@ export function measure(tree: Tree, lists: MeasureLists): Measurement {
     "coreHandwritten.linesNamingASingleEngineLanguage": languageNaming.lines,
     "coreGenerated.lines": totalLines(tree, generated),
     "statementLanguages.lines": totalLines(tree, statementLanguageModules),
-    "legacyProviders.files": legacy.length,
     "agentLanguages.filesInLanguageDirs": agentLanguages.length,
-    "languages.files": languages.length,
-    "engineDeclarations.files": declarations.length,
     providerDocsInCore: files.filter((file) => engineIds.has(PROVIDER_DOC.exec(file)?.[1] ?? "")).length,
     providerIntegrationTestsInCore: files.filter((file) => PROVIDER_INTEGRATION_TEST.test(file)).length,
     inwardImportPairs: lists.inward.reduce((sum, entry) => sum + entry.modules.length, 0),
@@ -1070,11 +1058,8 @@ export function measure(tree: Tree, lists: MeasureLists): Measurement {
     report: {
       engineIds: engineIds.size,
       "coreGenerated.files": generated.length,
-      "legacyProviders.lines": totalLines(tree, legacy),
       "agentLanguages.lines": totalLines(tree, agentLanguages),
-      "languages.lines": totalLines(tree, languages),
       "statementLanguages.machineryLines": languageMachineryLines(tree, files),
-      "engineDeclarations.lines": totalLines(tree, declarations),
       "coreTests.filesNamingAnEngine": testNaming.files,
       "coreTests.linesNamingAnEngine": testNaming.lines,
       "coreTests.codeFilesWithEngineInPath": pathTestFiles.filter((file) => TEST_CODE_FILE.test(file)).length,

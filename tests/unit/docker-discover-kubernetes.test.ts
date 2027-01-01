@@ -20,7 +20,7 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { REFUSED_LOOPBACK_PORT } from "@libredb/provider-sdk/testing";
@@ -155,7 +155,7 @@ async function listing(options: { client: unknown; config: unknown; namespace: s
   return (await listNamespace(options as never)) as unknown as Listing;
 }
 
-/** What a promise rejected with, awaited rather than waited for in place (see "the harness"); a fulfilment fails. */
+/** What a promise rejected with; a fulfilment fails. */
 function rejection(promise: Promise<unknown>): Promise<unknown> {
   return promise.then(
     (value) => {
@@ -227,40 +227,6 @@ function logs() {
     all: () => [...out, ...err].join(""),
   };
 }
-
-/*
- * bun:test's expect(promise).rejects and .resolves wait for a pending promise by running the event loop inside the
- * caller. A case that starts right after an await settled in a socket's callback (every answer of the fake API) then
- * runs that nested loop inside the socket's dispatch, and Bun 1.4.2 on Windows frees the socket under it: a segfault
- * in us_internal_ssl_close or us_internal_dispatch_ready_poll (oven-sh/bun#39643, relanded in 1.4.4 by #42667). A
- * case here awaits the promise and asserts on what it settled to instead, so no case runs a loop inside another.
- */
-describe("the harness", () => {
-  test("expect().rejects runs the event loop inside the caller, which is why no case here uses it", async () => {
-    let inCaller = true;
-    let firedInCaller = false;
-    const late = new Promise((_, reject) =>
-      setTimeout(() => {
-        firedInCaller = inCaller;
-        reject(new Error("late"));
-      }, 1),
-    );
-    const asserted = expect(late).rejects.toThrow("late");
-    inCaller = false;
-    await asserted;
-    expect(firedInCaller).toBe(true);
-  });
-
-  test("no case waits on a promise with expect().rejects or expect().resolves", () => {
-    const lines = readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n");
-    // The case above is the one use, on purpose: it runs before any socket is opened.
-    const first = lines.findIndex((line) => line.startsWith('describe("the reviewed constants"'));
-    const waits = lines.flatMap((line, index) =>
-      index > first && /\.(rejects|resolves)\./.test(line) ? [index + 1] : [],
-    );
-    expect(waits).toEqual([]);
-  });
-});
 
 describe("the reviewed constants", () => {
   test("defaults and limits", () => {
@@ -957,7 +923,7 @@ describe("classifyApiError", () => {
   });
 });
 
-describe("scanOnce", () => {
+describe("control 3.32, 3.33: scanOnce", () => {
   test("lists every opted-in namespace page by page and keeps only the contract's Secret keys", async () => {
     seedLab();
     api.addCluster("team-a", "reports");
@@ -1383,7 +1349,7 @@ describe("scanOnce", () => {
  * cnpg.io/cluster label, and an initdb Secret the same way, or by the kubernetes.io/basic-auth type CloudNativePG
  * itself requires when it is tied to no resource at all.
  */
-describe("Secret ownership", () => {
+describe("control 3.33: Secret ownership", () => {
   const DATA = { username: "u", password: "not-a-real-password-unowned", dbname: "d", port: "5432" };
 
   test("exports a <name>-app Secret the Cluster owns by UID or labels with its name, and no other", async () => {
@@ -1499,7 +1465,7 @@ describe("Secret ownership", () => {
   });
 });
 
-describe("reserved names", () => {
+describe("control 3.32: reserved names", () => {
   const SUFFIXES = [
     "-ca",
     "-server",
@@ -1902,7 +1868,7 @@ describe("reserved names", () => {
   });
 });
 
-describe("the Service check", () => {
+describe("control 3.34: the Service check", () => {
   const DATA = { username: "orders", password: PASSWORD_A, dbname: "orders", port: "5432" };
   const SERVICE_PATH = "/api/v1/namespaces/team-a/services/orders-rw";
 
@@ -2060,7 +2026,7 @@ describe("the Service check", () => {
   });
 });
 
-describe("Secret checks per kind", () => {
+describe("control 3.32, 3.33: Secret checks per kind", () => {
   const caseOf = (slug: string, user?: string) =>
     GOLDEN_CASES.find((c) => goldenRow(c).slug === slug && (user === undefined || c.user === user)) as GoldenCase;
 

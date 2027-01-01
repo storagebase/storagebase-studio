@@ -35,6 +35,11 @@ interface StudioModalsProps {
   activeConnection: DatabaseConnection | null;
   schema: readonly DetailedObject[];
   schemaContext: string;
+  /**
+   * Why the read behind `schema` failed, or null: the import, the generators and the profiler say so in place of an
+   * empty schema.
+   */
+  schemaError?: string | null;
   capabilities?: ProviderCapabilities;
   databaseType?: DatabaseConnection["type"];
   connectionName?: string;
@@ -65,16 +70,24 @@ interface StudioModalsProps {
   onProceedSafety: (typed?: string) => void;
   onAnalyzeSafety?: SafetyAnalyzer;
 
-  // Data profiler and code generator share the embedded shell's codeGenerator gate.
-  showCodeGenerator: boolean;
-  profilerPath: readonly string[] | null;
-  onCloseProfiler: () => void;
   /**
-   * What the profiler masks (#1421). The standalone shell hands it the configuration, switch
-   * and role it hands its results grid, so the two mask the same columns; the embedded shell
-   * keeps the built-in patterns its profiler always had. Required, so each shell decides it.
+   * The data profiler, mounted only where given: the standalone shell passes it, and the embedded one only where its host
+   * declares a profile reader (#3750), since without `onProfile` the profiler reads through Studio's own
+   * `/api/db/profile`, which a host does not serve (#3739). `masking` is what the profiler masks (#1421): the
+   * configuration, switch and role the shell hands its results grid, so the two mask the same columns. `onProfile`,
+   * `offersAiSummary` and `onDescribeSchema` are handed to the profiler as given (`DataProfiler`).
    */
-  profilerMasking: { config: MaskingConfig; enabled: boolean; role: string | undefined };
+  profiler?: {
+    path: readonly string[] | null;
+    onClose: () => void;
+    masking: { config: MaskingConfig; enabled: boolean; role: string | undefined };
+    onProfile?: React.ComponentProps<typeof DataProfiler>["onProfile"];
+    offersAiSummary?: boolean;
+    onDescribeSchema?: React.ComponentProps<typeof DataProfiler>["onDescribeSchema"];
+  };
+
+  // Code generator.
+  showCodeGenerator: boolean;
   codeGenPath: readonly string[] | null;
   onCloseCodeGen: () => void;
 
@@ -95,6 +108,7 @@ export function StudioModals({
   activeConnection,
   schema,
   schemaContext,
+  schemaError,
   capabilities,
   databaseType,
   connectionName,
@@ -112,10 +126,8 @@ export function StudioModals({
   onCloseSafety,
   onProceedSafety,
   onAnalyzeSafety,
+  profiler,
   showCodeGenerator,
-  profilerPath,
-  onCloseProfiler,
-  profilerMasking,
   codeGenPath,
   onCloseCodeGen,
   showTestDataGenerator,
@@ -141,6 +153,7 @@ export function StudioModals({
           onClose={onCloseImport}
           onImport={onImport}
           tables={schema}
+          schemaError={schemaError}
           capabilities={capabilities}
           databaseType={databaseType}
         />
@@ -158,20 +171,26 @@ export function StudioModals({
         onAnalyzeSafety={onAnalyzeSafety}
       />
 
-      {showCodeGenerator && (
+      {profiler !== undefined && (
         <DataProfiler
-          isOpen={profilerPath !== null}
-          onClose={onCloseProfiler}
-          tablePath={profilerPath ?? []}
-          tableSchema={objectAtPath(schema, profilerPath)}
+          isOpen={profiler.path !== null}
+          onClose={profiler.onClose}
+          tablePath={profiler.path ?? []}
+          tableSchema={objectAtPath(schema, profiler.path)}
+          schemaError={schemaError}
           connection={activeConnection}
           catalog={
-            capabilities === undefined || profilerPath === null ? undefined : catalogOfPath(capabilities, profilerPath)
+            capabilities === undefined || profiler.path === null
+              ? undefined
+              : catalogOfPath(capabilities, profiler.path)
           }
           databaseType={databaseType}
-          maskingConfig={profilerMasking.config}
-          maskingEnabled={profilerMasking.enabled}
-          userRole={profilerMasking.role}
+          onProfile={profiler.onProfile}
+          offersAiSummary={profiler.offersAiSummary}
+          onDescribeSchema={profiler.onDescribeSchema}
+          maskingConfig={profiler.masking.config}
+          maskingEnabled={profiler.masking.enabled}
+          userRole={profiler.masking.role}
         />
       )}
 
@@ -181,6 +200,7 @@ export function StudioModals({
           onClose={onCloseCodeGen}
           tablePath={codeGenPath ?? []}
           tableSchema={objectAtPath(schema, codeGenPath)}
+          schemaError={schemaError}
           databaseType={databaseType}
         />
       )}
@@ -191,6 +211,7 @@ export function StudioModals({
           onClose={onCloseTestData}
           tablePath={testDataPath ?? []}
           tableSchema={objectAtPath(schema, testDataPath)}
+          schemaError={schemaError}
           databaseType={databaseType}
           capabilities={capabilities}
           writeTestDataRequest={writeTestDataRequest}

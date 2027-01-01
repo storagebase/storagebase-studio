@@ -33,7 +33,7 @@ const ENV_KEYS = [
   "JWT_SECRET",
 ] as const;
 
-describe("resealStoreAtBoot", () => {
+describe("control 3.1: resealStoreAtBoot", () => {
   const saved: Record<string, string | undefined> = {};
   let dir = "";
   let path = "";
@@ -402,8 +402,7 @@ describe("resealStoreAtBoot", () => {
     const db = new Database(path, { readonly: true });
     try {
       const row = db.prepare("SELECT value FROM storage_meta WHERE key = 'credential_envelope'").get() as
-        | { value: string }
-        | undefined;
+        { value: string } | undefined;
       return row?.value;
     } finally {
       db.close();

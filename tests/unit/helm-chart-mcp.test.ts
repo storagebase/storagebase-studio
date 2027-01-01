@@ -34,7 +34,7 @@ interface EnvVar {
   value?: string;
 }
 
-function helmTemplate(args: string[]): { exitCode: number; stdout: string; stderr: string } {
+function helmTemplate(args: string[]): { exitCode: number | null; stdout: string; stderr: string } {
   const run = Bun.spawnSync(["helm", "template", "release-under-test", CHART_DIR, ...JWT, ...args], {
     stdout: "pipe",
     stderr: "pipe",
@@ -48,8 +48,7 @@ function containerEnv(args: string[] = []): EnvVar[] {
   const deployment = parseAllDocuments(run.stdout)
     .map((doc) => doc.toJSON() as { kind?: string })
     .find((doc) => doc?.kind === "Deployment") as
-    | { spec: { template: { spec: { containers: Array<{ env?: EnvVar[] }> } } } }
-    | undefined;
+    { spec: { template: { spec: { containers: Array<{ env?: EnvVar[] }> } } } } | undefined;
   if (!deployment) throw new Error("no Deployment manifest found in rendered chart output");
   return deployment.spec.template.spec.containers[0].env ?? [];
 }

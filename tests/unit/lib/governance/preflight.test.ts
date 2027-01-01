@@ -8,9 +8,11 @@
  */
 import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { customConnectionsAllowed } from "@/lib/config/custom-connections";
 import { governanceEnabled, governanceSource } from "@/lib/governance/config";
+import * as connectionConfig from "@/lib/governance/connection-config";
 import { resetGovernanceKeyring } from "@/lib/governance/keyring";
 import { verifyGovernanceEnvAtBoot } from "@/lib/governance/preflight";
 import { readMcpSwitch } from "@/lib/mcp/config";
@@ -128,6 +130,16 @@ function runPreflight(): Run {
   }
 }
 
+/** The options Studio sets on the governance pool and listener, which docs/GOVERNANCE.md names. */
+const OWN_OPTION_KEYS = [
+  "max",
+  "connectionTimeoutMillis",
+  "query_timeout",
+  "statement_timeout",
+  "keepAlive",
+  "application_name",
+] as const;
+
 /** One refused value per condition of docs/GOVERNANCE.md#boot-checks, and per kind of invalid GOVERNANCE_* value. */
 const REFUSED: readonly { readonly variable: string; readonly value: string | undefined }[] = [
   { variable: "NEXT_PUBLIC_AUTH_PROVIDER", value: "local" },
@@ -158,6 +170,10 @@ const REFUSED: readonly { readonly variable: string; readonly value: string | un
   { variable: "LIBREDB_AGENT_ENABLED", value: "enabled" },
   { variable: "GOVERNANCE_POSTGRES_URL", value: undefined },
   { variable: "GOVERNANCE_POSTGRES_URL", value: `mysql://root:${URL_SECRET}@db.internal/libredb` },
+  {
+    variable: "GOVERNANCE_POSTGRES_URL",
+    value: `postgresql://libredb_studio:${URL_SECRET}@db.internal/libredb?ssl=false`,
+  },
   { variable: "STORAGE_POSTGRES_SCHEMA", value: undefined },
   { variable: "GOVERNANCE_INSTANCE_ID", value: undefined },
   { variable: "GOVERNANCE_INSTANCE_ID", value: "libredb studio" },
@@ -173,7 +189,7 @@ const REFUSED: readonly { readonly variable: string; readonly value: string | un
   { variable: "GOVERNANCE_PRIVATE_KEYS_FILE", value: path.join(path.dirname(KEYRING_FILE), "absent.json") },
 ];
 
-describe("governance/preflight verifyGovernanceEnvAtBoot", () => {
+describe("control 3.23: governance/preflight verifyGovernanceEnvAtBoot", () => {
   test("a governance install as docs/GOVERNANCE.md configures it passes, silently", () => {
     const run = runPreflight();
     expect(run.passed).toBe(true);
@@ -301,6 +317,66 @@ describe("governance/preflight verifyGovernanceEnvAtBoot", () => {
     expect(run.banner).not.toContain(LAUNCH_SECRET);
     expect(run.banner).not.toContain(URL_SECRET);
     expect(run.banner).not.toContain("db.internal");
+  });
+
+  test("a TLS setting Studio does not take in GOVERNANCE_POSTGRES_URL stops the boot naming the fix, never the URL", () => {
+    process.env.GOVERNANCE_POSTGRES_URL = `postgresql://libredb_studio:${URL_SECRET}@db.internal/libredb?sslmode=prefer`;
+
+    const run = runPreflight();
+    expect(run.exitCalls).toEqual([1]);
+    expect(run.problems).toEqual([
+      "GOVERNANCE_POSTGRES_URL sets sslmode=prefer, which Studio does not take: use disable, require, verify-ca, verify-full, verify-system or no-verify",
+    ]);
+    expect(run.banner).not.toContain(URL_SECRET);
+    expect(run.banner).not.toContain("db.internal");
+  });
+
+  test("a GOVERNANCE_POSTGRES_URL key that names an option Studio sets stops the boot naming the key, never the URL", () => {
+    for (const key of OWN_OPTION_KEYS) {
+      process.env.GOVERNANCE_POSTGRES_URL = `postgresql://libredb_studio:${URL_SECRET}@db.internal/libredb?sslmode=verify-full&${key}=1`;
+
+      const run = runPreflight();
+      expect({ key, exitCalls: run.exitCalls, problems: run.problems }).toEqual({
+        key,
+        exitCalls: [1],
+        problems: [`GOVERNANCE_POSTGRES_URL sets ${key}, which Studio sets itself: remove it from the URL`],
+      });
+      expect(run.banner).not.toContain(URL_SECRET);
+      expect(run.banner).not.toContain("db.internal");
+    }
+  });
+
+  test("the boot asks both the pool's config and the listener's, and names the refusal of either", () => {
+    // Every option of the listener is one of the pool too, so no URL is refused by the listener's config alone: each
+    // builder is made to refuse in turn, as one with an option of its own would.
+    for (const builder of ["governancePoolConfig", "governanceListenerConfig"] as const) {
+      const problem = `GOVERNANCE_POSTGRES_URL is refused by ${builder}`;
+      const refusing = spyOn(connectionConfig, builder).mockImplementation(() => {
+        throw new Error(problem);
+      });
+      try {
+        const run = runPreflight();
+        expect({ builder, exitCalls: run.exitCalls, problems: run.problems }).toEqual({
+          builder,
+          exitCalls: [1],
+          problems: [problem],
+        });
+      } finally {
+        refusing.mockRestore();
+      }
+    }
+  });
+
+  test("the refused keys are the options of the governance pool and listener, and docs/GOVERNANCE.md names each", () => {
+    const decided = new Set(["connectionString", "ssl", "sslnegotiation"]);
+    const keys = [
+      ...Object.keys(connectionConfig.governancePoolConfig()),
+      ...Object.keys(connectionConfig.governanceListenerConfig()),
+    ].filter((key) => !decided.has(key));
+    expect(new Set(keys)).toEqual(new Set(OWN_OPTION_KEYS));
+    const document = readFileSync(path.join(import.meta.dir, "..", "..", "..", "..", "docs", "GOVERNANCE.md"), "utf8");
+    for (const key of OWN_OPTION_KEYS)
+      expect({ key, named: document.includes(`\`${key}\``) }).toEqual({ key, named: true });
   });
 
   test("a keyring file that does not load stops the boot naming GOVERNANCE_PRIVATE_KEYS_FILE", () => {

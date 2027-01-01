@@ -35,13 +35,7 @@ export type ResourceType = "azure-blob" | "kafka" | "azure-key-vault" | "hashico
  * future provider introduces without another edit here.
  */
 export type ResourceAuthMode =
-  | "account-key"
-  | "connection-string"
-  | "sas-url"
-  | "client-secret"
-  | "managed-identity"
-  | "workload-identity"
-  | string;
+  "account-key" | "connection-string" | "sas-url" | "client-secret" | "managed-identity" | "workload-identity" | string;
 
 /** Which category a type-id belongs to. Exhaustive, so a new id fails typecheck here first. */
 export const RESOURCE_CATEGORY_OF: Record<ResourceType, ResourceCategory> = {

@@ -2,13 +2,13 @@
  * A throwaway root that mirrors the repository's configuration around planted files, so a test can run a tool or a
  * guard over a tree it controls.
  *
- * The root holds copies of the named repository files, a root package.json, the planted files, a `.gitignore` of
- * node_modules and a git repository, because Biome reads the ignore file through git. With `linkNodeModules`,
- * its node_modules is a link to the repository's (a junction on Windows, which needs no
- * privilege), so each tool runs from the repository's install; without it the root has no
- * node_modules, for a test that runs `bun install` there and must not write into the
- * repository's. Tools run by their JavaScript entry under node, so no `.bin` shim and no
- * shell is involved.
+ * The root holds copies of the named repository files, a root package.json, the planted files and a `.gitignore` of
+ * node_modules. It is not a git repository, because no tool run here needs one to read the ignore file;
+ * `trackPlantedFiles` makes it one for a guard that reads the tracked files. With `linkNodeModules`, its
+ * node_modules is a link to the repository's (a junction on Windows, which needs no privilege), so each tool runs from
+ * the repository's install; without it the root has no node_modules, for a test that runs `bun install` there and must
+ * not write into the repository's. Tools run by their JavaScript entry under node, and a command of Bun itself by the
+ * running Bun's executable, so no `.bin` shim and no shell is involved.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -47,13 +47,43 @@ export function plantedRoot(options: PlantedRootOptions): string {
   if (options.linkNodeModules) {
     symlinkSync(path.join(REPOSITORY_ROOT, "node_modules"), path.join(root, "node_modules"), "junction");
   }
-  execFileSync("git", ["init", "-q"], { cwd: root });
   return root;
 }
 
-/** Removes a root plantedRoot made, without following its node_modules link. */
+/** Removes a root plantedRoot made and its git configuration, without following its node_modules link. */
 export function removePlantedRoot(root: string): void {
   rmSync(root, { recursive: true, force: true });
+  rmSync(gitConfigurationDirectory(root), { recursive: true, force: true });
+}
+
+/** The directory of a planted root's git configuration, beside the root so that the root never tracks it. */
+function gitConfigurationDirectory(root: string): string {
+  return `${root}-git`;
+}
+
+/**
+ * The environment for a git command in a planted root: this process's without its `GIT_` variables, which can name
+ * another repository, with an empty global configuration and no global ignore file, and with no system configuration,
+ * so no developer's setting or hook reaches the root. The empty configuration is a real file, because Git for Windows
+ * refuses the null device by the name node:os gives it.
+ */
+export function plantedGitEnvironment(root: string): NodeJS.ProcessEnv {
+  const home = gitConfigurationDirectory(root);
+  mkdirSync(home, { recursive: true });
+  writeFileSync(path.join(home, "gitconfig"), "");
+  const env = { ...process.env };
+  for (const name of Object.keys(env)) if (name.toUpperCase().startsWith("GIT_")) delete env[name];
+  env.GIT_CONFIG_GLOBAL = path.join(home, "gitconfig");
+  env.XDG_CONFIG_HOME = home;
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  return env;
+}
+
+/** Makes the root a git repository that tracks every file it holds, one an ignore file names included. */
+export function trackPlantedFiles(root: string): void {
+  const options = { cwd: root, env: plantedGitEnvironment(root) };
+  execFileSync("git", ["init", "-q", "--template="], options);
+  execFileSync("git", ["add", "--all", "--force"], options);
 }
 
 export interface ToolRunOptions {
@@ -71,14 +101,34 @@ export interface ToolRunOptions {
  * spawn error as its cause; any other spawn error is thrown as it is.
  */
 export function runTool(root: string, entry: string, args: readonly string[], options: ToolRunOptions): ToolRun {
-  const result = spawnSync("node", [path.join(root, "node_modules", entry), ...args], {
+  return boundedRun(root, entry, "node", [path.join(root, "node_modules", entry), ...args], options);
+}
+
+/**
+ * Runs a command of Bun itself (`bun lint` and its kind) in the root with the Bun that runs
+ * the test, `process.execPath`, so the command under test is the pinned Bun's and not
+ * whichever `bun` a PATH lookup finds. Bounded and reported as runTool is, the failure
+ * naming `bun` and the command.
+ */
+export function runBun(root: string, args: readonly string[], options: ToolRunOptions): ToolRun {
+  return boundedRun(root, `bun ${args[0]}`, process.execPath, args, options);
+}
+
+function boundedRun(
+  root: string,
+  name: string,
+  executable: string,
+  args: readonly string[],
+  options: ToolRunOptions,
+): ToolRun {
+  const result = spawnSync(executable, args, {
     cwd: root,
     encoding: "utf8",
     timeout: options.timeoutMs,
   });
   if (result.error) {
     if ((result.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
-      throw new Error(`${entry} did not finish within ${options.timeoutMs} ms`, { cause: result.error });
+      throw new Error(`${name} did not finish within ${options.timeoutMs} ms`, { cause: result.error });
     }
     throw result.error;
   }

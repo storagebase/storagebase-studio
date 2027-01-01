@@ -27,6 +27,18 @@ afterAll(forgetServerCatalog);
  * here are LibreDB ones, its provider package's engine, standing in for any engine that opens a file.
  */
 
+// The audience rules below are read where the server lets an administrator reach every file; the last describe reads
+// the server's default.
+let savedAccess: string | undefined;
+beforeEach(() => {
+  savedAccess = process.env.LIBREDB_ADMIN_FILE_ACCESS;
+  process.env.LIBREDB_ADMIN_FILE_ACCESS = "full";
+});
+afterEach(() => {
+  if (savedAccess === undefined) delete process.env.LIBREDB_ADMIN_FILE_ACCESS;
+  else process.env.LIBREDB_ADMIN_FILE_ACCESS = savedAccess;
+});
+
 const ADMIN = { role: "admin" };
 const USER = { role: "user" };
 
@@ -51,7 +63,7 @@ const INLINE: DatabaseConnection = {
   createdAt: new Date(0),
 };
 
-describe("editorExecutionContext on a connection only its requester uses", () => {
+describe("control 3.17: editorExecutionContext on a connection only its requester uses", () => {
   test("an admin keeps the full editor reach on an inline connection", () => {
     expect(editorExecutionContext(ADMIN, INLINE)).toEqual({ allowExternalFileAccess: true });
   });
@@ -76,7 +88,7 @@ describe("editorExecutionContext on a connection only its requester uses", () =>
   });
 });
 
-describe("editorExecutionContext on a seed a non-admin role can use", () => {
+describe("control 3.17: editorExecutionContext on a seed a non-admin role can use", () => {
   test.each([[["*"]], [["user"]], [["admin", "user"]], [["user", "admin"]]])(
     "every requester, admin included, gets the deny posture on a seed for %p",
     (roles) => {
@@ -112,7 +124,7 @@ describe("editorExecutionContext on a seed a non-admin role can use", () => {
  * filterByRoles, which keeps only the roles that caller holds: an admin's copy of a seed offered to ["admin", "user"]
  * names ["admin"] alone. The posture must still be the one the operator's list decides, the same for every caller.
  */
-describe("editorExecutionContext on the copy each caller resolves of one seed", () => {
+describe("control 3.17: editorExecutionContext on the copy each caller resolves of one seed", () => {
   /** The operator's entry: a LibreDB seed offered to `roles`. */
   const entry = (roles: string[]): SeedConnection => ({
     id: "warehouse",
@@ -173,7 +185,7 @@ describe("editorExecutionContext on the copy each caller resolves of one seed", 
  * provider cache key and the transaction key frame, and `ownerPoolMax`, the pool size of that user's provider. Without
  * governance neither field is set, so the factory keys, pools and shares providers exactly as before.
  */
-describe("editorExecutionContext names the owner under governance", () => {
+describe("control 0.9: editorExecutionContext names the owner under governance", () => {
   const SUBJECT_MISSING = "Under governance every provider belongs to one user";
   /** An OIDC session: the username for display, the subject for identity. The subject of an LDAP-federated user. */
   const ALICE = { role: "user", username: "alice@example.com", idpSubject: "f:ldap-1:alice" };
@@ -268,5 +280,26 @@ describe("editorExecutionContext names the owner under governance", () => {
     expect(sessionOwner(ALICE)).toBe(editorExecutionContext(ALICE, INLINE).owner);
     expect(() => sessionOwner({})).toThrow(SUBJECT_MISSING);
     expect(() => sessionOwner({ idpSubject: "" })).toThrow(SUBJECT_MISSING);
+  });
+});
+
+describe("control 3.17: editorExecutionContext where the server keeps an administrator to the database", () => {
+  test.each([undefined, "", "database"])("an admin is confined on a connection no other role can use (%p)", (value) => {
+    if (value === undefined) delete process.env.LIBREDB_ADMIN_FILE_ACCESS;
+    else process.env.LIBREDB_ADMIN_FILE_ACCESS = value;
+    const confined = { allowExternalFileAccess: false, confinedAdministrator: true as const };
+    expect(editorExecutionContext(ADMIN, INLINE)).toStrictEqual(confined);
+    expect(editorExecutionContext(ADMIN, seed(["admin"]))).toStrictEqual(confined);
+  });
+
+  test("a shared seed and every other role are denied as before, never marked", () => {
+    delete process.env.LIBREDB_ADMIN_FILE_ACCESS;
+    expect(editorExecutionContext(ADMIN, seed(["*"]))).toStrictEqual({ allowExternalFileAccess: false });
+    expect(editorExecutionContext(USER, INLINE)).toStrictEqual({ allowExternalFileAccess: false });
+  });
+
+  test("a value it cannot read refuses an administrator's request", () => {
+    process.env.LIBREDB_ADMIN_FILE_ACCESS = "true";
+    expect(() => editorExecutionContext(ADMIN, INLINE)).toThrow("Invalid LIBREDB_ADMIN_FILE_ACCESS");
   });
 });

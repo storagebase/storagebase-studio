@@ -2,6 +2,7 @@ import type { DatabaseConnection, QueryHistoryItem, SavedQuery, SchemaSnapshot, 
 import type { AuditEvent } from "../audit";
 import type { MaskingConfig } from "../data-masking";
 import type { ThresholdConfig } from "../monitoring-thresholds";
+import type { StorageProviderType } from "./provider-type";
 
 /**
  * All persistable collections and their data types.
@@ -78,9 +79,9 @@ export const STORAGE_COLLECTIONS: StorageCollection[] = [
 
 /**
  * Server-side storage provider interface.
- * Implements the Strategy Pattern — SQLite and PostgreSQL both implement this.
+ * Implements the Strategy Pattern: every store under ./providers implements this.
  */
-export interface ServerStorageProvider extends PasskeyStore, ProviderSetStore, OwnerClaimStore {
+export interface ServerStorageProvider extends PasskeyStore, ProviderSetStore, OwnerClaimStore, SettingsStore {
   /** Create tables if they don't exist */
   initialize(): Promise<void>;
   /** Get all collections for a user */
@@ -89,8 +90,6 @@ export interface ServerStorageProvider extends PasskeyStore, ProviderSetStore, O
   getCollection<K extends StorageCollection>(userId: string, collection: K): Promise<StorageData[K] | null>;
   /** Set a single collection for a user */
   setCollection<K extends StorageCollection>(userId: string, collection: K, data: StorageData[K]): Promise<void>;
-  /** Merge multiple collections (used for migration) */
-  mergeData(userId: string, data: Partial<StorageData>): Promise<void>;
   /** Health check */
   isHealthy(): Promise<boolean>;
   /** Cleanup resources */
@@ -144,14 +143,12 @@ export interface ServerStorageProvider extends PasskeyStore, ProviderSetStore, O
  */
 export interface SealableStorageProvider extends ServerStorageProvider {
   /**
-   * Write `data`'s collections for `userId`, as mergeData does, together with the connection list `connections`
-   * returns, in one transaction holding the store's write lock on the user's `connections` row: `connections` is called
-   * inside it, before anything is written, with that row's `data` text as stored, or null when there is none. A throw
-   * from it writes nothing and is rethrown.
+   * Write the connection list `connections` returns for `userId`, in one transaction holding the store's write lock on
+   * the user's `connections` row: `connections` is called inside it, before anything is written, with that row's `data`
+   * text as stored, or null when there is none. A throw from it writes nothing and is rethrown.
    */
   mergeOverStoredConnections(
     userId: string,
-    data: Omit<Partial<StorageData>, "connections">,
     connections: (stored: string | null) => DatabaseConnection[],
   ): Promise<void>;
   /**
@@ -331,7 +328,12 @@ export class StoredConnectionsUnreadable extends Error {
 export const PASSKEY_TRANSPORTS = ["ble", "cable", "hybrid", "internal", "nfc", "smart-card", "usb"] as const;
 export type PasskeyTransport = (typeof PASSKEY_TRANSPORTS)[number];
 
-/** One WebAuthn credential of a stored account. `id` is internal; `credentialId` never leaves the server. */
+/**
+ * One WebAuthn credential of a stored account. `id` is internal; `credentialId` never leaves the server.
+ *
+ * No field is sealed at rest: none of them signs anything, so a dump or backup of the store yields nothing to sign in
+ * with, and write access to the store already owns every account through its password hashes.
+ */
 export interface StoredPasskey {
   id: string;
   credentialId: string;
@@ -403,10 +405,7 @@ export type PasskeyRegistrationConflictReason =
   | "user_handle_changed"
   | "credential_registered";
 export type PasskeySignInConflictReason =
-  | "account_changed"
-  | "challenge_spent"
-  | "counter_not_increased"
-  | "credential_missing";
+  "account_changed" | "challenge_spent" | "counter_not_increased" | "credential_missing";
 export type PasskeyRemovalConflictReason = "session_changed" | "credential_missing";
 
 /** A registration the store refused on its own invariants. Nothing was written. */
@@ -482,8 +481,9 @@ export interface StoredAccount {
   totpPending: string | null;
   disabled: boolean;
   /**
-   * Copied into each session token at login. Disabling, a role change and a password change
-   * increment it, which ends every session minted before the change at its next request.
+   * Copied into each session token at login. Disabling, a role change, a password change and a
+   * passkey removal increment it, which ends every session minted before the change at its next
+   * request.
    */
   sessionVersion: number;
   createdAt: string;
@@ -492,7 +492,7 @@ export interface StoredAccount {
 
 /** Storage config returned by /api/storage/config */
 export interface StorageConfigResponse {
-  provider: "local" | "sqlite" | "postgres";
+  provider: StorageProviderType;
   serverMode: boolean;
 }
 
@@ -646,6 +646,75 @@ export interface ProviderSetStore {
 }
 
 /**
+ * The highest version Studio writes: the last number of PostgreSQL's INTEGER, and the same on every store, so all follow
+ * one rule.
+ */
+export const HIGHEST_SETTINGS_VERSION = 2_147_483_647;
+
+/** One version of the deployment's settings: the document's text and Studio's signature over exactly that text. */
+export interface SettingsVersionRow {
+  readonly version: number;
+  readonly document: string;
+  readonly signature: string;
+}
+
+/** What the two settings tables hold. */
+export interface StoredSettings {
+  /** The highest version; null when there is none. */
+  readonly newest: SettingsVersionRow | null;
+  /** Every row of `settings_secrets`, by name, whether a version stands beside it or not. */
+  readonly sealed: Readonly<Record<string, string>>;
+}
+
+export interface SettingsWrite {
+  /** The version the change was made on, 0 for a store that holds none. The save writes the one after it. */
+  readonly base: number;
+  readonly document: string;
+  readonly signature: string;
+  /** The sealed values to insert or replace, by name. */
+  readonly seal: Readonly<Record<string, string>>;
+  /**
+   * The names whose sealed value goes, or `allBut` for every row but the ones it names, which reaches those too that
+   * `readNewestSettings` hands over none of. A sealed name that goes ends removed.
+   */
+  readonly remove: readonly string[] | { readonly allBut: readonly string[] };
+}
+
+/** A save on a base that is not the highest version, which is `version`. Nothing was written. */
+export class SettingsConflict extends Error {
+  constructor(readonly version: number) {
+    super(`settings save refused: the store is at version ${version}`);
+    this.name = "SettingsConflict";
+  }
+}
+
+/**
+ * The deployment's settings (docs/STORAGE.md, "The settings tables"). The store judges no document and no signature: it
+ * hands back the text it was given. Versions start at 1, and a row at 0 or below, which Studio never writes, is not
+ * read. A sealed value is sealed by the caller, so the credential decorator forwards every method unchanged. No sealed
+ * row goes by itself: `readNewestSettings` shows all of them, and a save says which ones go.
+ *
+ * On PostgreSQL each read rejects when its statement has no answer after 2 seconds. Getting a connection, a new one or a
+ * free one, comes before that and has no limit. A `limit` or a `version` that is no whole number from 1 to
+ * `HIGHEST_SETTINGS_VERSION` is a RangeError, and nothing is sent.
+ */
+export interface SettingsStore {
+  /** The highest version and every sealed value, in one statement that returns one row. */
+  readNewestSettings(): Promise<StoredSettings>;
+  /** The newest `limit` versions, newest first. */
+  listSettingsVersions(limit: number): Promise<SettingsVersionRow[]>;
+  /** Null when the store does not hold it. */
+  readSettingsVersion(version: number): Promise<SettingsVersionRow | null>;
+  /**
+   * In one transaction: `SettingsConflict` when the highest version is not `base`; otherwise the version after it, the
+   * sealed values and the removals. A base at `HIGHEST_SETTINGS_VERSION` is a RangeError, and nothing is sent.
+   */
+  saveSettings(write: SettingsWrite): Promise<void>;
+  /** Whether the role the store signs in with, or the one it acts as, is a superuser; null where a store has no roles. */
+  storeRoleIsSuperuser(): Promise<boolean | null>;
+}
+
+/**
  * What in a user's token names an earlier key: its subject, its email marked verified, its email with no marker, its
  * email marked unverified, or its username. A row holding any other value is refused by name when read.
  */
@@ -726,13 +795,7 @@ export type OwnerConnectionsReseal = (stored: string) => ResealedOwnerConnection
  * subject has rows of its own, which a move would have to merge.
  */
 export type OwnerClaimConflictReason =
-  | "claim-missing"
-  | "claim-settled"
-  | "claim-open"
-  | "subject-bound"
-  | "contested"
-  | "key-empty"
-  | "subject-has-rows";
+  "claim-missing" | "claim-settled" | "claim-open" | "subject-bound" | "contested" | "key-empty" | "subject-has-rows";
 
 /** An owner claim write the store refused on its own invariants. Nothing was written. */
 export class OwnerClaimConflict extends Error {

@@ -17,17 +17,23 @@
  * both formats and by a bundling host, is scripts/check-lib-load.mjs's admission step.
  */
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
-import { CONFIRMATION_TEXT_MAX_BYTES, DIALECT_REQUEST_MAX_BYTES } from "@libredb/provider-sdk/calls";
+import {
+  CONFIRMATION_TEXT_MAX_BYTES,
+  type ConfirmationConnection,
+  DIALECT_REQUEST_MAX_BYTES,
+  type OpenContext,
+  type TreeRequest,
+} from "@libredb/provider-sdk/calls";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import path from "node:path";
-import ts from "@typescript/typescript6";
+import * as ts from "typescript/ast";
 import { ApiErrorCode } from "@/lib/api/error-codes";
 import { gateRun, type RunGateDecision } from "@/lib/api/run-confirmation";
 import { forgetUsedRunConfirmations, runConfirmationIssuerForSession } from "@/lib/api/run-confirmation-token";
 import { DatabaseError, ProviderUnavailableError, UnknownProviderError } from "@/lib/db/errors";
 import { UNGRANTED_DENIED_FILE_ACCESS_SENTENCE } from "@/lib/db/claim-grants";
-import { clearProviderCache, getProviderCacheStats, removeProvider } from "@/lib/db/factory";
+import { clearProviderCache, evictIdleProviders, getProviderCacheStats, removeProvider } from "@/lib/db/factory";
 import {
   type EngineConnection,
   type EngineRecord,
@@ -37,8 +43,11 @@ import {
   serverCatalogInstalled,
   serverEngine,
 } from "@/lib/db/server-catalog";
+import { declaresCatalogSessions } from "@/lib/db/object-kinds";
 import { GeneratorRefusedError } from "@/lib/db/query-generators";
 import { consoleTextOverLimit } from "@/lib/db/statement-language-row";
+import { QUERY_TIMEOUT_REFUSAL } from "@/lib/db/statement-timeout";
+import { HELD_EDITOR_LANGUAGES } from "@/lib/db/held-editor-languages";
 import type { ObjectRequestInput } from "@/lib/db/types";
 import { logger } from "@/lib/logger";
 import type { ComposedPackage } from "@/lib/provider-host/composed-admission";
@@ -59,7 +68,9 @@ import {
   declaredLanguageSha256,
   type EditableEngine,
   manifestGrants,
+  opensLocalFile,
   packageRow,
+  withDeclaredFields,
   withSqlWritingFacts,
 } from "../../../helpers/package-catalog";
 import {
@@ -75,9 +86,23 @@ import {
   PLANTED_CONFIRMATION_LANGUAGE,
   type PlantedConfirmation,
 } from "../../../helpers/planted-confirmation-readers";
+import { parseSources } from "../../../../scripts/typescript-syntax.mjs";
 import { PLANTED_ROW_ACTION_MODEL } from "../../../helpers/planted-editor-engine";
 import { removeScratch, scratchDirectory } from "../../../helpers/provider-artifacts";
+import {
+  SCHEMA_MODEL,
+  SERVER_LEVEL_ROW,
+  serverConnection,
+  serverLevelPackage,
+} from "../../../helpers/server-level-package";
 import { valueImportClosure } from "../../../helpers/value-import-closure";
+import {
+  answerOf,
+  PARITY_COLUMNS,
+  PARITY_PATH,
+  PARITY_PROFILE,
+  parityExecute,
+} from "../../../helpers/profile-parity-fixture";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..", "..");
 const scratch = scratchDirectory("libredb-library-admission-test-");
@@ -116,6 +141,29 @@ function composedList(rows: readonly ComposedPackage[]): {
     },
     reads: () => reads,
   };
+}
+
+/**
+ * An engine edit giving the engine Studio's held JSON editor language and a dialect row of its own that offers Profile
+ * and names request functions, a count among them, so its package's entry exports the three, each calling the hook of
+ * its own name; it states no SQL text, SQL writing or migration DDL.
+ */
+function writesDocumentRequests(engine: EditableEngine): void {
+  const held = HELD_EDITOR_LANGUAGES.json;
+  engine.editor = {
+    ...engine.editor,
+    dialect: {
+      name: "acmeprofiledocs",
+      offersColumnProfiling: true,
+      offersCountQuery: true,
+      withholdsSqlExport: true,
+      requestFunctions: { table: "treeClickRequest", select: "generateQueryRequest", count: "countRequest" },
+    },
+    language: { queryLanguage: "json", monacoId: "json", accent: held.accent },
+  };
+  for (const member of ["sqlText", "sqlWriting", "migrationDdl"]) {
+    delete (engine as Record<string, unknown>)[member];
+  }
 }
 
 describe("the published library's admission", () => {
@@ -237,6 +285,113 @@ describe("the published library's admission", () => {
     expect(calls).toEqual(["open", "close"]);
   });
 
+  test("readSchemaObjects admits on its first call and reads a package engine's relations with their columns through the cached session, under the host's context", async () => {
+    forgetServerCatalog();
+    const pkg: SessionPackage = {
+      name: "@acme/provider-schema",
+      engine: "acmeschema",
+      offered: ["objects.tree"],
+      edit: (declared) => {
+        declared.objects = structuredClone(SCHEMA_MODEL) as never;
+      },
+    };
+    const list = composedList([composedSessionPackage(scratch, pkg).row]);
+    const library = libraryAdmission(list.read);
+    const opens: OpenContext[] = [];
+    const trees: TreeRequest[] = [];
+    const widget = { path: ["main", "widgets"], name: "widgets", kind: "item" };
+    const id = { name: "id", type: "integer", nullable: false, isPrimary: true };
+    setHooks("acmeschema", {
+      open: (ctx: unknown) => {
+        opens.push(ctx as OpenContext);
+        return Promise.resolve({ handle: {} });
+      },
+      close: () => Promise.resolve(),
+      tree: (_handle: unknown, request: unknown) => {
+        const asked = request as TreeRequest;
+        trees.push(asked);
+        if (asked.action === "containers") {
+          return Promise.resolve({ containers: [{ path: ["main"], name: "main", level: 0, isSessionDefault: true }] });
+        }
+        if (asked.action === "list") return Promise.resolve({ objects: [widget] });
+        return Promise.resolve({ details: [{ path: widget.path, columns: [id], indexes: [], foreignKeys: [] }] });
+      },
+    });
+    expect(list.reads()).toBe(0);
+
+    // The context is the host's, handed to the open as `getOrCreateProvider` hands it: with none, file access is
+    // denied, which the package's engine, granted no row, refuses before any open.
+    const refused = await rejection(() => library.readSchemaObjects(connection("acmeschema")));
+    expect((refused as Error).message).toBe(UNGRANTED_DENIED_FILE_ACCESS_SENTENCE);
+    expect(list.reads()).toBe(1);
+    expect(opens).toEqual([]);
+
+    const objects = await library.readSchemaObjects(connection("acmeschema"), { allowExternalFileAccess: true });
+    expect(objects).toEqual([
+      { name: "widgets", kind: "item", path: ["main", "widgets"], columns: [id], indexes: [], foreignKeys: [] },
+    ]);
+    expect(opens.map((ctx) => ctx.policy.allowExternalFileAccess)).toEqual([true]);
+    expect(trees.map((request) => request.action)).toEqual(["containers", "list", "describeMany"]);
+    expect(trees[2]).toMatchObject({ container: ["main"], kind: "item", limit: 1, defaultSql: true });
+    // Read through the factory's cached session of the connection, which the cache's removal closes.
+    expect(getProviderCacheStats().connections).toEqual(["library-acmeschema"]);
+    await removeProvider("library-acmeschema");
+    expect(list.reads()).toBe(1);
+  });
+
+  test("readSchemaObjects reads a granted server-level engine's connection that names no database in that connection's own database, never the server", async () => {
+    forgetServerCatalog();
+    const base = serverLevelPackage("@acme/provider-schemaserver", "acmeschemaserver");
+    const pkg: SessionPackage = {
+      ...base,
+      edit: (declared) => {
+        base.edit?.(declared);
+        const { grants } = packageRow(
+          { name: "@acme/provider-schemaserver", version: "1.0.0", digest: "" },
+          "acmeschemaserver",
+          SERVER_LEVEL_ROW,
+        );
+        (declared as Record<string, unknown>).grants = { grants: manifestGrants(grants) };
+      },
+    };
+    const library = libraryAdmission(composedList([composedSessionPackage(scratch, pkg).row]).read);
+    const opens: OpenContext[] = [];
+    const trees: TreeRequest[] = [];
+    const widget = { path: ["public", "widgets"], name: "widgets", kind: "item" };
+    setHooks("acmeschemaserver", {
+      open: (ctx: unknown) => {
+        opens.push(ctx as OpenContext);
+        return Promise.resolve({ handle: {} });
+      },
+      close: () => Promise.resolve(),
+      tree: (_handle: unknown, request: unknown) => {
+        const asked = request as TreeRequest;
+        trees.push(asked);
+        if (asked.action === "containers") {
+          return Promise.resolve({
+            containers: [{ path: ["public"], name: "public", level: 0, isSessionDefault: true }],
+          });
+        }
+        if (asked.action === "list") return Promise.resolve({ objects: [widget] });
+        return Promise.resolve({ details: [{ path: widget.path, columns: [], indexes: [], foreignKeys: [] }] });
+      },
+    });
+    const server = serverConnection("acmeschemaserver") as unknown as DatabaseConnection;
+    const context = { allowExternalFileAccess: true };
+
+    // The providers entry's provider states no catalog sessions, so the read has no server-level arm to take.
+    const provider = await library.getOrCreateProvider(server, undefined, context);
+    expect(declaresCatalogSessions(provider.getCapabilities())).toBe(false);
+    expect(provider.getCapabilities().catalogSessions).toBeUndefined();
+
+    const objects = await library.readSchemaObjects(server, context);
+    expect(objects.map((object) => object.path)).toEqual([["public", "widgets"]]);
+    // One open, in the connection's own database and not as a server session, read through the three tree requests.
+    expect(opens.map((ctx) => ctx.serverLevel)).toEqual([undefined]);
+    expect(trees.map((request) => request.action)).toEqual(["containers", "list", "describeMany"]);
+    await clearProviderCache();
+  });
+
   test("a composed package's manifest grant is its engine's grant, keyed by its composed digest", async () => {
     forgetServerCatalog();
     const pkg: SessionPackage = {
@@ -303,7 +458,7 @@ describe("the published library's admission", () => {
     expect((unavailable as DatabaseError).outcome).toBe("not-sent");
   });
 
-  test("getOrCreateProvider refuses a type that names no engine, and an engine whose package was refused at admission, by name and not-sent, before any open", async () => {
+  test("getOrCreateProvider and readSchemaObjects refuse a type that names no engine, and an engine whose package was refused at admission, by name and not-sent, before any open", async () => {
     forgetServerCatalog();
     const pkg: SessionPackage = { name: "@acme/provider-mismatched-cached", engine: "acmemismatchedcached" };
     // A composed manifest other than its entry's: the package is refused at admission, and its engine is unavailable.
@@ -315,10 +470,16 @@ describe("the published library's admission", () => {
     const unknown = await rejection(() => library.getOrCreateProvider(connection("acmenamesnone")));
     expect(unknown).toBeInstanceOf(UnknownProviderError);
     expect((unknown as DatabaseError).outcome).toBe("not-sent");
+    const unknownRead = await rejection(() => library.readSchemaObjects(connection("acmenamesnone")));
+    expect(unknownRead).toBeInstanceOf(UnknownProviderError);
+    expect((unknownRead as DatabaseError).outcome).toBe("not-sent");
     expect((await library.admitBundledProviders()).refused.map(({ name }) => name)).toEqual([pkg.name]);
     const unavailable = await rejection(() => library.getOrCreateProvider(connection(pkg.engine)));
     expect(unavailable).toBeInstanceOf(ProviderUnavailableError);
     expect((unavailable as DatabaseError).outcome).toBe("not-sent");
+    const unavailableRead = await rejection(() => library.readSchemaObjects(connection(pkg.engine)));
+    expect(unavailableRead).toBeInstanceOf(ProviderUnavailableError);
+    expect((unavailableRead as DatabaseError).outcome).toBe("not-sent");
     expect(getProviderCacheStats().size).toBe(0);
   });
 });
@@ -985,6 +1146,360 @@ function gated(record: EngineRecord, on: DatabaseConnection, sql: string): Promi
   );
 }
 
+describe("the library's object profile", () => {
+  /** A connection of `engine` with its own id, the host's file access and a password generated at run time. */
+  const profiled = (engine: string, extra: Partial<DatabaseConnection> = {}) =>
+    connection(engine, { id: `profile-${randomUUID()}`, password: randomUUID(), ...extra });
+  const context = { allowExternalFileAccess: true };
+
+  /** Hooks for `engine`'s package: each open, close and execute counted, its execute `execute`. */
+  const profileHooks = (engine: string, execute: (handle: unknown, request: unknown) => Promise<unknown>) => {
+    const seen = { opens: 0, closes: 0, statements: [] as string[] };
+    setHooks(engine, {
+      open: () => {
+        seen.opens += 1;
+        return Promise.resolve({ handle: {} });
+      },
+      close: () => {
+        seen.closes += 1;
+        return Promise.resolve();
+      },
+      health: () => Promise.resolve({}),
+      execute: (handle: unknown, request: unknown) => {
+        seen.statements.push((request as { statement: string }).statement);
+        return execute(handle, request);
+      },
+    });
+    return seen;
+  };
+
+  /** A library over one package of `engine`, its catalog forgotten first, and how many times it read its list. */
+  const profileLibrary = (engine: string, edit?: (declared: EditableEngine) => void) => {
+    forgetServerCatalog();
+    const list = composedList([
+      composedSessionPackage(scratch, {
+        name: `@acme/provider-${engine}`,
+        engine,
+        ...(edit === undefined ? {} : { edit }),
+      }).row,
+    ]);
+    return { library: libraryAdmission(list.read), reads: list.reads };
+  };
+
+  test.each([
+    ["an input that is no record", [["s1", "items"]], "must be a record holding a path and columns"],
+    ["a missing path", { columns: ["id"] }, '"path" must be a list of one or more texts naming an object'],
+    ["an empty path", { path: [], columns: ["id"] }, '"path" must be a list of one or more texts naming an object'],
+    ["a path holding no text", { path: ["s1", 2], columns: ["id"] }, '"path" must be a list'],
+    ["columns that are no list", { path: ["items"], columns: "id" }, '"columns" must be a list of texts'],
+    ["a column that is no text", { path: ["items"], columns: ["id", null] }, '"columns" must be a list of texts'],
+    ["an unknown member", { path: ["items"], columns: ["id"], catalog: "c" }, 'holds "catalog", a member Studio'],
+  ])("refuses %s before it admits anything, naming the member", async (_label, input, sentence) => {
+    const { library, reads } = profileLibrary("acmeprofileinput");
+    const seen = profileHooks("acmeprofileinput", parityExecute);
+    const refused = await rejection(() =>
+      library.readObjectProfile(profiled("acmeprofileinput"), input as never, context),
+    );
+    expect(refused).toBeInstanceOf(TypeError);
+    expect((refused as Error).message).toStartWith("readObjectProfile's input");
+    expect((refused as Error).message).toContain(sentence);
+    expect([reads(), seen.opens]).toEqual([0, 0]);
+  });
+
+  test("refuses a signal that is no AbortSignal before it admits anything", async () => {
+    const { library, reads } = profileLibrary("acmeprofilesignal");
+    const refused = await rejection(() =>
+      library.readObjectProfile(
+        profiled("acmeprofilesignal"),
+        { path: PARITY_PATH, columns: PARITY_COLUMNS },
+        context,
+        { signal: { aborted: false } as never },
+      ),
+    );
+    expect(refused).toBeInstanceOf(TypeError);
+    expect((refused as Error).message).toBe("readObjectProfile's options.signal must be an AbortSignal.");
+    expect(reads()).toBe(0);
+  });
+
+  test("refuses an engine whose record offers no column profile and a statement timeout the host cannot wait on, and opens nothing", async () => {
+    const { library } = profileLibrary("acmeprofilenone", (engine) => {
+      (engine.editor as Record<string, unknown>).withholdsColumnProfile = true;
+    });
+    const seen = profileHooks("acmeprofilenone", parityExecute);
+    const input = { path: PARITY_PATH, columns: PARITY_COLUMNS };
+    const none = await rejection(() => library.readObjectProfile(profiled("acmeprofilenone"), input, context));
+    expect([(none as DatabaseError).code, (none as DatabaseError).outcome, (none as Error).message]).toEqual([
+      ApiErrorCode.FACET_NOT_OFFERED,
+      "not-sent",
+      "This connection's engine offers no column profile in this LibreDB Studio, so Studio opened nothing.",
+    ]);
+
+    const offered = profileLibrary("acmeprofiletimeout").library;
+    const timed = profileHooks("acmeprofiletimeout", parityExecute);
+    const timeout = await rejection(() =>
+      offered.readObjectProfile(profiled("acmeprofiletimeout", { queryTimeout: -1 }), input, context),
+    );
+    expect((timeout as Error).message).toBe(QUERY_TIMEOUT_REFUSAL);
+    expect([seen.opens, timed.opens]).toEqual([0, 0]);
+  });
+
+  test("answers the profile of an object: its total, each column's figures and the first columns' samples, the parity fixture's", async () => {
+    const { library, reads } = profileLibrary("acmeprofileparity");
+    const seen = profileHooks("acmeprofileparity", parityExecute);
+    const input = Object.freeze({ path: PARITY_PATH, columns: PARITY_COLUMNS });
+    expect(await library.readObjectProfile(profiled("acmeprofileparity"), input, context)).toEqual(PARITY_PROFILE);
+    expect([reads(), seen.opens, seen.statements.length]).toEqual([1, 1, 4]);
+  });
+
+  test("answers the profile of an engine that names a count request function from the documents its select request reads", async () => {
+    const engine = "acmeprofiledocs";
+    const { library } = profileLibrary(engine, writesDocumentRequests);
+    const select = `read ${randomUUID()}`;
+    const count = `count ${randomUUID()}`;
+    const seen = profileHooks(engine, (_handle, request) => {
+      const { statement } = request as { statement: string };
+      if (statement === select) {
+        return answerOf(
+          ["name", "address"],
+          [
+            ["ada", { city: "Oslo" }],
+            [null, { city: "Rome" }],
+          ],
+        );
+      }
+      return answerOf(["n"], [[BigInt(40)]]);
+    });
+    const handed: unknown[][] = [];
+    setHooks(engine, {
+      ...((globalThis as Record<symbol, unknown>)[Symbol.for(`libredb-test.${engine}`)] as Record<string, never>),
+      treeClickRequest: () => null,
+      generateQueryRequest: (...args: unknown[]) => {
+        handed.push(["select", ...args]);
+        return select;
+      },
+      countRequest: (...args: unknown[]) => {
+        handed.push(["count", ...args]);
+        return count;
+      },
+    });
+    const answer = await library.readObjectProfile(
+      profiled(engine),
+      { path: ["shop", "people"], columns: ["name", "address.city"] },
+      context,
+    );
+    expect(answer).toEqual({
+      tableName: "people",
+      totalRows: 40,
+      columns: [
+        {
+          name: "name",
+          type: "string",
+          totalRows: 40,
+          nullCount: 1,
+          nullPercent: 50,
+          distinctCount: 1,
+          sampleValues: ["ada", "NULL"],
+        },
+        {
+          name: "address.city",
+          type: "string",
+          totalRows: 40,
+          nullCount: 0,
+          nullPercent: 0,
+          distinctCount: 2,
+          sampleValues: ["Oslo", "Rome"],
+        },
+      ],
+    });
+    // The read-only mode is the connection's, told to the package's functions.
+    const scope = { namesKey: false, readOnly: false };
+    expect(handed).toEqual([
+      [
+        "select",
+        ["shop", "people"],
+        [
+          { name: "name", type: "" },
+          { name: "address.city", type: "" },
+        ],
+        { ...scope, sampleSize: 1000 },
+      ],
+      ["count", ["shop", "people"], [], scope],
+    ]);
+    expect(seen.statements).toEqual([select, count]);
+  });
+
+  /** A library over one package whose engine opens a local file, granted `deniedFileAccessRefusal`. */
+  const fileLibrary = (engine: string, deniedFileAccessRefusal: string | null) =>
+    profileLibrary(engine, (declared) => {
+      opensLocalFile(declared);
+      // Left out, the posture claim reads true (#3252).
+      delete declared.policy.readsFileAccessPosture;
+      const { grants } = packageRow({ name: `@acme/provider-${engine}`, version: "1.0.0", digest: "" }, engine, {
+        opensLocalFile: true,
+        readsFileAccessPosture: true,
+        deniedFileAccessRefusal,
+      });
+      (declared as Record<string, unknown>).grants = { grants: manifestGrants(grants) };
+    }).library;
+
+  test("a connection that opens a file is refused under {} where its engine refuses denied file access, before any open, and is read where the host grants the access", async () => {
+    const refusal = `This engine opens no file with file access denied (${randomUUID()}).`;
+    const library = fileLibrary("acmeprofilefile", refusal);
+    const seen = profileHooks("acmeprofilefile", parityExecute);
+    const file = profiled("acmeprofilefile", { database: path.join(scratch, "profile-file.db") });
+    const input = { path: PARITY_PATH, columns: PARITY_COLUMNS };
+
+    for (const denied of [undefined, {}]) {
+      const refused = await rejection(() => library.readObjectProfile(file, input, denied));
+      expect([(refused as Error).message, (refused as DatabaseError).outcome]).toEqual([refusal, "not-sent"]);
+    }
+    expect(seen.opens).toBe(0);
+    expect(await library.readObjectProfile(file, input, context)).toEqual(PARITY_PROFILE);
+    expect(seen.opens).toBe(1);
+  });
+
+  test("a connection that opens a file is read under {} on a session of its own with file access denied where its engine refuses no denied access", async () => {
+    const library = fileLibrary("acmeprofileposture", null);
+    const postures: unknown[] = [];
+    setHooks("acmeprofileposture", {
+      open: (ctx: unknown) => {
+        postures.push((ctx as OpenContext).policy.allowExternalFileAccess);
+        return Promise.resolve({ handle: {} });
+      },
+      close: () => Promise.resolve(),
+      execute: parityExecute,
+    });
+    const file = profiled("acmeprofileposture", { database: path.join(scratch, "profile-posture.db") });
+    const input = { path: PARITY_PATH, columns: PARITY_COLUMNS };
+
+    // The host's other reads grant the access; the profile under {} does not read on their session.
+    await library.getOrCreateProvider(file, {}, context);
+    expect(await library.readObjectProfile(file, input, {})).toEqual(PARITY_PROFILE);
+    expect(await library.readObjectProfile(file, input, context)).toEqual(PARITY_PROFILE);
+    expect(postures).toEqual([true, false]);
+  });
+
+  test("names the columns past the limit and profiles none of them", async () => {
+    const { library } = profileLibrary("acmeprofilewide");
+    const seen = profileHooks("acmeprofilewide", (_handle, request) => {
+      const { statement } = request as { statement: string };
+      if (statement.startsWith("SELECT COUNT(*) AS total FROM")) return answerOf(["total"], [[1]]);
+      if (statement.startsWith("SELECT COUNT(*) AS total_count")) {
+        return answerOf(
+          ["total_count", "non_null_count", "distinct_count", "min_value", "max_value"],
+          [[1, 1, 1, 1, 1]],
+        );
+      }
+      return answerOf([], []);
+    });
+    const columns = Array.from({ length: 22 }, (_, at) => `c${at}`);
+    const answer = await library.readObjectProfile(profiled("acmeprofilewide"), { path: ["wide"], columns }, context);
+    expect(answer.columns.map(({ name }) => name)).toEqual(columns.slice(0, 20));
+    expect(answer.omittedColumns).toEqual(["c20", "c21"]);
+    // The count, one statement per profiled column, and one sample.
+    expect(seen.statements).toHaveLength(22);
+    expect(seen.statements.some((statement) => statement.includes('"c20"'))).toBe(false);
+  });
+
+  test("refuses a profile with no column after the open, in the route's sentence, and sends nothing", async () => {
+    const { library } = profileLibrary("acmeprofileempty");
+    const seen = profileHooks("acmeprofileempty", parityExecute);
+    const refused = await rejection(() =>
+      library.readObjectProfile(profiled("acmeprofileempty"), { path: ["items"], columns: [] }, context),
+    );
+    expect((refused as Error).message).toBe("No columns to profile");
+    expect([seen.opens, seen.statements]).toEqual([1, []]);
+  });
+
+  test("reads on the connection's cached session, opened once across two calls, and leaves no read marked on it", async () => {
+    await clearProviderCache();
+    const { library } = profileLibrary("acmeprofilecached");
+    const seen = profileHooks("acmeprofilecached", parityExecute);
+    const held = profiled("acmeprofilecached");
+    const input = { path: PARITY_PATH, columns: PARITY_COLUMNS };
+    await library.readObjectProfile(held, input, context);
+    await library.readObjectProfile(held, input, context);
+    expect([seen.opens, seen.statements.length]).toEqual([1, 8]);
+    expect(getProviderCacheStats().connections).toEqual([held.id]);
+    // No read is left marked running on the entry: the idle sweep closes it.
+    expect(await evictIdleProviders(0)).toBe(1);
+    expect(seen.closes).toBe(1);
+  });
+
+  test("withholds the connection's credentials from a read's failure and from a measure's refusal, and leaves no read marked on the session", async () => {
+    await clearProviderCache();
+    const { library } = profileLibrary("acmeprofileleak");
+    const held = profiled("acmeprofileleak");
+    const password = held.password as string;
+    const error = spyOn(logger, "error").mockImplementation(() => undefined);
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      const failing = profileHooks("acmeprofileleak", (handle, request) =>
+        (request as { statement: string }).statement.startsWith('SELECT COUNT(*) AS total_count, COUNT("id")')
+          ? Promise.reject(new Error(`authentication failed for ${password}`))
+          : parityExecute(handle, request),
+      );
+      const answer = await library.readObjectProfile(held, { path: PARITY_PATH, columns: PARITY_COLUMNS }, context);
+      expect(JSON.stringify(answer)).not.toContain(password);
+      expect(answer.columns[0]?.error ?? answer.columns[0]?.warnings).toBeDefined();
+
+      profileHooks("acmeprofileleak", () => Promise.reject(new Error(`authentication failed for ${password}`)));
+      const failed = await rejection(() =>
+        library.readObjectProfile(held, { path: PARITY_PATH, columns: PARITY_COLUMNS }, context),
+      );
+      // A package granted no words: Studio's sentence naming the call, never the package's.
+      expect((failed as Error).message).toBe(
+        "The provider package's execute failed (INTERNAL_ERROR); the server's log holds its words.",
+      );
+      expect(`${(failed as Error).message} ${(failed as Error).stack}`).not.toContain(password);
+      expect(failing.opens).toBe(1);
+      expect(await evictIdleProviders(0)).toBe(1);
+    } finally {
+      error.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  test("stops when the caller's signal aborts, sends no further read, and leaves no read marked on the session", async () => {
+    await clearProviderCache();
+    const { library } = profileLibrary("acmeprofileabort");
+    const started = Promise.withResolvers<void>();
+    const answered = Promise.withResolvers<unknown>();
+    const seen = profileHooks("acmeprofileabort", () => {
+      started.resolve();
+      return answered.promise;
+    });
+    const controller = new AbortController();
+    const warn = spyOn(logger, "warn").mockImplementation(() => undefined);
+    try {
+      const read = rejection(() =>
+        library.readObjectProfile(
+          profiled("acmeprofileabort"),
+          { path: PARITY_PATH, columns: PARITY_COLUMNS },
+          context,
+          { signal: controller.signal },
+        ),
+      );
+      await started.promise;
+      controller.abort();
+      const stopped = await read;
+      expect([(stopped as DatabaseError).code, (stopped as Error).message]).toEqual([
+        ApiErrorCode.QUERY_CANCELLED,
+        "The query was cancelled.",
+      ]);
+      expect(seen.statements).toHaveLength(1);
+      // The read the stop answered settles; then nothing is marked on the session.
+      answered.resolve(await answerOf(["total"], [[1]]));
+      await answered.promise;
+      await Bun.sleep(0);
+      expect(seen.statements).toHaveLength(1);
+      expect(await evictIdleProviders(0)).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("the library's statement verdict", () => {
   test("readStatementVerdict answers a planted package's reader's verdict as Studio's run gate answers it, admitting its packages first", async () => {
     forgetServerCatalog();
@@ -1184,6 +1699,108 @@ describe("the library's statement verdict", () => {
       warn.mockRestore();
     }
   });
+
+  test("readStatementVerdict hands the reader the sanitized connection context, agrees with gateRun, and opens no session", async () => {
+    forgetServerCatalog();
+    forgetUsedRunConfirmations();
+    const naming = (declared: EditableEngine) => {
+      namingConfirmationReader(declared, DROP_CONFIRMATION);
+      withDeclaredFields([
+        { name: "writes", class: "public", cacheKey: true },
+        { name: "apiToken", class: "secret", cacheKey: true },
+      ])(declared);
+    };
+    const { grants } = packageRow(
+      { name: "@acme/provider-verdict-conn", version: "1.0.0", digest: "" },
+      "acmeverdictconn",
+      {
+        grammarSha256: declaredGrammarSha256({
+          name: "@acme/provider-verdict-conn",
+          engine: "acmeverdictconn",
+          edit: naming,
+        }),
+        statementLanguage: PLANTED_CONFIRMATION_LANGUAGE,
+        languageSha256: declaredLanguageSha256(admittedManifest("acmeverdictconn", naming)),
+        decidesAlone: true,
+        readsSqlText: false,
+        connectionFieldClasses: [{ field: "writes", class: "public" }],
+      },
+    );
+    const pkg: SessionPackage = {
+      name: "@acme/provider-verdict-conn",
+      engine: "acmeverdictconn",
+      edit: (declared) => {
+        naming(declared);
+        (declared as Record<string, unknown>).grants = { grants: manifestGrants(grants) };
+      },
+    };
+    const library = libraryAdmission(composedList([composedSessionPackage(scratch, pkg).row]).read);
+    const seen: unknown[][] = [];
+    const called: string[] = [];
+    const record = (name: string) => () => {
+      called.push(name);
+      return Promise.reject(new Error(`the verdict called ${name}`));
+    };
+    setHooks(pkg.engine, {
+      open: record("open"),
+      close: record("close"),
+      execute: record("execute"),
+      [PLANTED_CONFIRMATION_FUNCTION]: (...args: unknown[]) => {
+        called.push("reader");
+        seen.push(args);
+        const [text, conn] = args as [string, ConfirmationConnection | undefined];
+        if (!text.startsWith("drop")) return { kind: "operations", operations: [] };
+        if (conn?.readOnly === true) {
+          return {
+            kind: "refusal",
+            sentence: conn.seedId === undefined ? "Read-only connection." : "Read-only seed.",
+          };
+        }
+        if (conn !== undefined && !conn.withheld.includes("writes") && conn.fields.writes !== "allow") {
+          return { kind: "refusal", sentence: "Writes are not allowed." };
+        }
+        return { kind: "operations", operations: ["drop"] };
+      },
+    });
+
+    const secret = randomUUID();
+    const base = connection(pkg.engine, { password: secret, apiToken: secret } as Partial<DatabaseConnection>);
+    const restricted = { ...base, writes: "refuse" } as DatabaseConnection;
+    const writable = { ...base, writes: "allow" } as DatabaseConnection;
+    const readOnlySeed = {
+      ...base,
+      id: "seed:s1",
+      seedId: "s1",
+      readOnly: true,
+      writes: "allow",
+    } as DatabaseConnection;
+
+    expect(await library.readStatementVerdict(restricted, "drop items")).toEqual({
+      decision: "refuse",
+      refusal: "Writes are not allowed.",
+    });
+    expect(await library.readStatementVerdict(writable, "drop items")).toEqual({
+      decision: "confirm",
+      unreadable: false,
+      typedConfirmation: null,
+    });
+    expect(await library.readStatementVerdict(restricted, "drop items")).toEqual({
+      decision: "refuse",
+      refusal: "Writes are not allowed.",
+    });
+    expect(await library.readStatementVerdict(readOnlySeed, "drop items")).toEqual({
+      decision: "refuse",
+      refusal: "Read-only seed.",
+    });
+    expect(await gated(servedRecord(pkg.engine), readOnlySeed, "drop items")).toEqual({
+      kind: "answer",
+      status: 400,
+      body: { error: "Read-only seed.", code: ApiErrorCode.STATEMENT_REFUSED },
+    });
+    expect(JSON.stringify(seen)).not.toContain(secret);
+    expect(seen[0]?.[1]).toStrictEqual({ readOnly: false, fields: { writes: "refuse" }, withheld: ["apiToken"] });
+    expect(called.filter((name) => name !== "reader")).toEqual([]);
+  });
 });
 
 describe("the providers entry's reach", () => {
@@ -1211,9 +1828,28 @@ describe("the providers entry's reach", () => {
     expect(boot.packages).toContain("@libredb/provider-loader");
   });
 
-  test("the providers entry exports exactly its published names", () => {
+  test("the providers entry reaches the profile's shared core and none of the route's session, query event, error response or masking modules", () => {
+    const { modules } = valueImportClosure("src/exports/providers.ts");
+    expect(modules).toContain("src/lib/api/object-profile.ts");
+    expect(modules).toContain("src/lib/api/profile-reads.ts");
+    expect(
+      modules.filter(
+        (module) =>
+          module.startsWith("src/lib/query-events/") ||
+          [
+            "src/lib/api/errors.ts",
+            "src/lib/api/editor-provider.ts",
+            "src/lib/api/require-session.ts",
+            "src/lib/data-masking.ts",
+            "src/lib/export/data-profile.ts",
+          ].includes(module),
+      ),
+    ).toEqual([]);
+  });
+
+  test("the providers entry exports exactly its published names", async () => {
     const file = path.join(REPOSITORY_ROOT, "src", "exports", "providers.ts");
-    const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    const [source] = await parseSources([{ path: file, text: fs.readFileSync(file, "utf8") }]);
     const names = source.statements
       .filter(ts.isExportDeclaration)
       .flatMap((declaration) => {
@@ -1230,6 +1866,11 @@ describe("the providers entry's reach", () => {
         "getOrCreateProvider",
         "isProviderPackageOpenFailure",
         "LibraryAdmissionSummary",
+        "describeSchema",
+        "ObjectProfileOptions",
+        "SchemaDescriptionOptions",
+        "readObjectProfile",
+        "readSchemaObjects",
         "readStatementVerdict",
         "withOneShotTunnel",
         "writeEngineSql",

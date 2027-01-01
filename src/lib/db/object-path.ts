@@ -8,11 +8,10 @@
  * (vscode-extension/scripts/bundle-checks.mjs, `hostViolations`), so it states no order and
  * re-exports none.
  *
- * One home, beside `object-kinds.ts` and `object-address.ts`, because this was written
- * sixteen times in `src/lib/db/providers` and three more times outside it, and sixteen copies
- * of a spelling are sixteen chances for two readers to disagree about where a row goes. Every
- * caller joins a listing to a bulk detail read on the path, so the two answers have to be
- * ordered and keyed by the same rule or the join is by accident.
+ * One home, beside `object-kinds.ts` and `object-address.ts`, because every copy of a spelling is
+ * one more chance for two readers to disagree about where a row goes. Every caller joins a listing
+ * to a bulk detail read on the path, so the two answers have to be ordered and keyed by the same
+ * rule or the join is by accident.
  *
  * It lives here rather than in `object-kinds.ts`, which standing ruling 5h named while there
  * were still four copies: that file's own docblock scopes it to "pure derivations over an
@@ -44,6 +43,10 @@ const SEGMENT_SEPARATOR = String.fromCharCode(31);
 export function pathKey(path: readonly string[]): string {
   return path.join(SEGMENT_SEPARATOR);
 }
+
+/** Whether `path` is `above` or lies in it, part by part. A part that is not known, undefined, equals no name. */
+export const isWithin = (path: readonly (string | undefined)[], above: readonly string[]): boolean =>
+  above.every((part, at) => part === path[at]);
 
 /**
  * The query parameter an object ADDRESS travels under, repeated once per segment.

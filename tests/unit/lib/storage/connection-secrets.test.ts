@@ -98,7 +98,7 @@ const CANARIES = [
   "CANARY-SNOWFLAKE-PASSPHRASE",
 ];
 
-describe("the classification is exhaustive by construction", () => {
+describe("control 3.1: the classification is exhaustive by construction", () => {
   // These three assertions are a tripwire, not the mechanism. The MECHANISM is that each map is
   // typed Record<keyof T, FieldClass>, so a new interface field breaks `bun run typecheck` before
   // any test runs. What these pin is the opposite direction: a field DELETED from the map (or a
@@ -108,6 +108,7 @@ describe("the classification is exhaustive by construction", () => {
 
     expect(classified).toEqual(
       [
+        "agentColumnValues",
         "agentPassword",
         "agentReadRoots",
         "agentUser",
@@ -188,7 +189,8 @@ describe("the classification is exhaustive by construction", () => {
   test("exactly the seventeen identity fields are classified identity", () => {
     // The identity set is part of the stored envelope format: moving an existing field into or out of it changes the
     // digest every sealed value of a record carrying that field was bound to, and those values then read as
-    // undecryptable. A change to this list is a new envelope version with its own re-seal (docs/STORAGE.md).
+    // undecryptable. A change to this list is a new envelope version with its own re-seal
+    // (src/lib/storage/secret-fields.ts).
     const identity = [
       ...Object.keys(CONNECTION_FIELDS).filter((k) => CONNECTION_FIELDS[k as never] === "identity"),
       ...Object.keys(SSL_FIELDS)
@@ -236,7 +238,7 @@ describe("the classification is exhaustive by construction", () => {
   });
 });
 
-describe("encryptConnections", () => {
+describe("control 3.1: encryptConnections", () => {
   test("no canary survives anywhere in the serialized result", () => {
     const serialized = JSON.stringify(
       encryptConnections(OWNER, [fullConnection()], "v1-accepted", storedFieldClasses, null),
@@ -326,7 +328,7 @@ describe("encryptConnections", () => {
   });
 });
 
-describe("decryptConnections", () => {
+describe("control 3.1: decryptConnections", () => {
   test("round-trips every secret field", () => {
     const original = fullConnection();
     const result = decryptConnections(
@@ -541,7 +543,7 @@ function withAt(connection: DatabaseConnection, path: string, value: unknown): D
   return copy as unknown as DatabaseConnection;
 }
 
-describe("the binding", () => {
+describe("control 3.1: the binding", () => {
   test("a value written and read back for the same owner, connection and identity opens, for every secret path", () => {
     const { connection, values } = generatedConnection();
     expect(Object.keys(values).sort()).toEqual([...SECRET_PATHS].sort());
@@ -778,7 +780,7 @@ describe("the binding", () => {
 });
 
 // No catalog is installed here, so every type is one the server does not serve.
-describe("resealConnections over a record whose engine is not served", () => {
+describe("control 3.1: resealConnections over a record whose engine is not served", () => {
   const base = {
     name: "Planted",
     type: "acmeunserved",
@@ -967,7 +969,7 @@ describe("withoutSecretFields", () => {
   });
 });
 
-describe("declared connection fields", () => {
+describe("control 3.1: declared connection fields", () => {
   /** A planted package engine's id, never a shipped one. */
   const ENGINE = "acmestore";
   /** The fields it declares: two granted a looser class, one asking identity with no grant, one secret. */

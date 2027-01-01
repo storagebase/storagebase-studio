@@ -68,12 +68,11 @@ describe("query history sites", () => {
     historyCalls(readFileSync(join(ROOT, path), "utf8")).map((call) => ({ path, call })),
   );
 
-  test("the four standalone sites are the ones found, so the check below cannot pass on nothing", () => {
+  test("the two standalone sites and the embedded one are the ones found, so the check below cannot pass on nothing", () => {
     expect(sites.map((site) => site.path)).toEqual([
       "src/hooks/use-query-execution.ts",
       "src/hooks/use-query-execution.ts",
-      "src/hooks/use-query-execution.ts",
-      "src/hooks/use-query-execution.ts",
+      "src/workspace/hooks/use-query-adapter.ts",
     ]);
   });
 
@@ -83,7 +82,7 @@ describe("query history sites", () => {
     }
   });
 
-  test("each one stores its error text through the same mask, and three of them store one", () => {
+  test("each one stores its error text through the same mask, and all three store one", () => {
     const properties = sites.flatMap((site) => errorProperties(site.call).map((property) => ({ ...site, property })));
     expect(properties).toHaveLength(3);
     for (const site of properties) {

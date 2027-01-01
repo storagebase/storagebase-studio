@@ -17,9 +17,13 @@ import {
   Lock,
   WrapText,
 } from "lucide-react";
+import { AskAgentButton } from "@/components/ask-agent-button";
 import { Button } from "@/components/ui/button";
 import type { CellChange } from "@/components/results-grid/ResultsGridView";
 import { describeWarning } from "@/components/results-grid/utils";
+
+/** The entry to the agent, drawn here and where a result has no rows and so no strip. */
+export const ASK_ABOUT_RESULT = "Ask about this result";
 
 const MASKED_LABEL = "masked";
 const LOADING_LABEL = "Loading...";
@@ -76,7 +80,7 @@ const ORDER_NOTICE = "Without an ORDER BY the engine may return rows that repeat
  * depending on a tooltip.
  *
  * "10 of 50" and not "10 of 50 loaded", MEASURED in the running app rather than chosen:
- * with the agent rail open, the longer wording wrapped this strip from 55px to 71px while
+ * with the agent panel open, the longer wording wrapped this strip from 55px to 71px while
  * every shorter candidate held 55px, and a strip whose height changes with the query is
  * what the footer was deleted to stop. The count it is "of" is the loaded row count, which
  * the strip already names as "50 rows" at its left edge, and the sentence below says which
@@ -169,6 +173,8 @@ export interface StatsBarProps {
    */
   hiddenColumns?: ReadonlySet<string>;
   onToggleColumn?: (field: string) => void;
+  /** Asks the agent about this result (#3892). Absent, nothing is drawn. */
+  onAskAgent?: () => void;
 }
 
 export function StatsBar({
@@ -193,6 +199,7 @@ export function StatsBar({
   isLoadingMore,
   hiddenColumns,
   onToggleColumn,
+  onAskAgent,
 }: StatsBarProps) {
   const [columnMenuOpen, setColumnMenuOpen] = useState(false);
   /*
@@ -226,8 +233,8 @@ export function StatsBar({
 
   return (
     <div className="border-b border-hairline bg-surface text-xs text-fg-muted font-mono">
-      <div className="flex items-center justify-between px-4 py-2">
-        <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2">
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
           <span className="flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-success-tint/50" />
             {result.rows.length} rows
@@ -395,7 +402,8 @@ export function StatsBar({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          {onAskAgent && <AskAgentButton label={ASK_ABOUT_RESULT} onPress={onAskAgent} className="h-6 px-2 gap-1" />}
           {hasSensitive &&
             (userCanToggle && onToggleMasking ? (
               <Button
@@ -439,7 +447,7 @@ export function StatsBar({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-6 px-1.5 text-xs text-success hover:bg-success-tint/10"
+                className="h-6 px-1.5 text-xs text-success hover:bg-success-tint/10 dark:hover:bg-success-tint/10"
                 aria-label="Apply changes"
                 onClick={onApplyChanges}
               >
@@ -448,7 +456,7 @@ export function StatsBar({
               <Button
                 variant="ghost"
                 size="sm"
-                className="h-6 px-1.5 text-xs text-danger hover:bg-danger-tint/10"
+                className="h-6 px-1.5 text-xs text-danger hover:bg-danger-tint/10 dark:hover:bg-danger-tint/10"
                 aria-label="Discard changes"
                 onClick={onDiscardChanges}
               >

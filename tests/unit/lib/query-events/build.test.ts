@@ -275,7 +275,7 @@ afterEach(() => {
   else process.env.GOVERNANCE_SOURCE = savedSource;
 });
 
-describe("buildQueryEvent", () => {
+describe("control 3.24: buildQueryEvent", () => {
   test("capture none gives null statement, fingerprint and error_message with statement_type from analyzeQuery", () => {
     const statements = [
       ["SELECT id FROM orders WHERE total > 100", "SELECT"],
@@ -285,6 +285,7 @@ describe("buildQueryEvent", () => {
       ["WITH gone AS (DELETE FROM orders WHERE id = 7 RETURNING *) SELECT * FROM gone", "DELETE"],
       ["WITH seen AS (UPDATE orders SET total = 0 RETURNING id) SELECT * FROM seen", "UPDATE"],
       ["WITH kept AS (UPSERT INTO orders (id) VALUES (7) RETURNING *) SELECT * FROM kept", "OTHER"],
+      ["SELECT * INTO orders_copy FROM orders", "OTHER"],
       ["UPDATE orders SET total = 0 WHERE id = 7", "UPDATE"],
       ["DELETE FROM orders WHERE id = 7", "DELETE"],
       ["CREATE TABLE audit_probe (id int)", "DDL"],
@@ -952,7 +953,7 @@ describe("buildQueryEvent", () => {
   });
 });
 
-describe("queryEventPolicy", () => {
+describe("control 3.24: queryEventPolicy", () => {
   const registryDefault = (key: string) => SETTINGS_REGISTRY.find((definition) => definition.key === key)?.default;
 
   test("without governance, and with no runtime value, capture is none with the registry's byte cap", () => {

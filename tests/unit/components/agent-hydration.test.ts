@@ -113,6 +113,23 @@ describe("hydrateAgentArtifact", () => {
     expect(hydrated?.chartSpec).toBeNull();
   });
 
+  test("an artifact carries the masking exemption of the run's engine onto either surface that draws its rows", () => {
+    const maskingExemptColumns = { column: "^total$", reason: "A register's total." };
+    const chart = { type: "bar", x: "id", y: ["total"], caption: "totals" } as const;
+    for (const spec of [undefined, chart]) {
+      expect(hydrateAgentArtifact(payload({ maskingExemptColumns }), spec)?.maskingExemptColumns).toEqual(
+        maskingExemptColumns,
+      );
+      expect(hydrateAgentArtifact(payload(), spec)?.maskingExemptColumns).toBeUndefined();
+    }
+  });
+
+  test("a masking exemption this build cannot read is refused with its artifact", () => {
+    for (const maskingExemptColumns of [null, "^total$", { column: "^total$" }, { column: 1, reason: "r" }]) {
+      expect(hydrateAgentArtifact(payload({ maskingExemptColumns }))).toBeNull();
+    }
+  });
+
   /** The plan the server drew for a plan artifact, its one step labelled `label`. */
   const drawn = (label: string) => ({ root: { label, children: [] }, raw: [{ step: label }] });
 
@@ -195,50 +212,86 @@ describe("hydrateAgentArtifact", () => {
 });
 
 /**
- * The rail renders no result surface of its own (#329 T11).
+ * The panel renders no result surface of its own (#329 T11).
  *
  * Asserted on the source rather than on one render, because a rendered assertion only
  * proves that the paths a test exercised built no grid. The claim is about the
  * modules: nothing under `src/components/agent/` may reach for the components that
  * render results or hold statements, so a later change that puts a grid inside the
- * rail fails here rather than shipping a second one to keep correct.
+ * panel fails here rather than shipping a second one to keep correct.
  */
-describe("the agent rail's module boundary", () => {
+describe("the agent panel's module boundary", () => {
   // Anchored to this file rather than to process.cwd(), so the scan is correct whoever launches it.
   const AGENT_DIR = path.resolve(import.meta.dir, "../../..", "src/components/agent");
-  const RAIL_MODULES = [
-    "AgentHistory.tsx",
-    "AgentRail.tsx",
-    // The three the 2026-08-21 redesign split out of `AgentRail.tsx`, plus the module
-    // holding what it and the answer card both render. They are listed for the same
-    // reason the rail is: what may not reach a rail module may not reach a module the
-    // rail renders, and a card that pulled in the grid would be a grid in the rail.
-    "AnswerCard.tsx",
-    // The connection dialog's AI access panel (#3632): no rail module, but in this tree, so scanned with it.
+  const PANEL_MODULES = [
+    // The connection dialog's AI access panel (#3632): no part of the conversation, but in this tree, so scanned with it.
     "ConnectionAiAccess.tsx",
-    "ConsentCard.tsx",
-    "SafetyStrip.tsx",
+    "AgentPanel.tsx",
+    "Composer.tsx",
+    "Conversation.tsx",
+    "ConversationList.tsx",
+    "FirstOpen.tsx",
+    "PanelFrame.tsx",
+    "PermissionMenu.tsx",
+    "Turn.tsx",
+    "WindowNotice.tsx",
+    "WorkingLine.tsx",
+    "agent-target.ts",
+    "chosen-containers.ts",
+    "container-lists.ts",
+    "container-rows.ts",
+    "ContainerChooser.tsx",
+    "composing-key.ts",
+    "touch-keyboard.ts",
+    "conversation-memory.ts",
+    "conversation-store.ts",
+    "conversation-turns.ts",
+    "conversation-wire.ts",
+    "editor-desk.ts",
+    "permission-labels.ts",
+    "permissions.ts",
+    "result-rows.ts",
+    "use-agent-entries.ts",
+    "use-agent-shell.ts",
+    "use-conversation.ts",
+    "use-follow-end.ts",
+    "use-now.ts",
+    "use-spoken-status.ts",
+    "copy.ts",
+    "failure-copy.ts",
+    "fold-turn.ts",
+    "AnswerText.tsx",
+    "Fold.tsx",
+    "Notice.tsx",
+    "QueryCard.tsx",
+    "ReplaceButton.tsx",
+    "ResultCard.tsx",
+    "StepsLine.tsx",
+    "result-columns.ts",
     "hydration.ts",
-    "rail-parts.tsx",
     "timeline.ts",
+    "turn-attachments.ts",
+    "turn-notes.ts",
+    "turn-queries.ts",
+    "turn-steps.ts",
+    "turn-types.ts",
     "use-agent-artifact.ts",
-    "use-agent-prefill.ts",
-    "use-agent-run.ts",
+    "use-model-window.ts",
   ];
   const FORBIDDEN = [
     "@/components/ResultsGrid",
-    // The grid's body, which the published grid renders: a rail module may not reach the grid by it either.
+    // The grid's body, which the published grid renders: a panel module may not reach the grid by it either.
     "@/components/results-grid/ResultsGridView",
     "@/components/QueryEditor",
     "@/components/DataCharts",
     // The barrel too: it re-exports BottomPanel, which is where the grid lives, so a
-    // rail module reaching it would pull one in without naming it.
+    // panel module reaching it would pull one in without naming it.
     "@/components/studio",
     "monaco",
   ];
 
   // Static AND dynamic: a lazy `import("@/components/ResultsGrid")` would put a grid in
-  // the rail just as surely as a top-level one, so both forms are read.
+  // the panel just as surely as a top-level one, so both forms are read.
   const specifiersOf = (source: string): string[] =>
     [...source.matchAll(/(?:from|import|require)\s*\(?\s*"([^"]+)"/g)].map((match) => match[1]);
 
@@ -261,7 +314,7 @@ describe("the agent rail's module boundary", () => {
   });
 
   test("no module under src/components/agent imports a grid, an editor or a chart", () => {
-    for (const moduleName of RAIL_MODULES) {
+    for (const moduleName of PANEL_MODULES) {
       const specifiers = specifiersOf(fs.readFileSync(path.join(AGENT_DIR, moduleName), "utf8"));
       for (const forbidden of FORBIDDEN) {
         expect(specifiers.filter((specifier) => specifier.includes(forbidden))).toEqual([]);
@@ -276,6 +329,6 @@ describe("the agent rail's module boundary", () => {
       .readdirSync(AGENT_DIR, { recursive: true, encoding: "utf8" })
       .filter((entry) => entry.endsWith(".ts") || entry.endsWith(".tsx"));
 
-    expect([...present].sort()).toEqual([...RAIL_MODULES].sort());
+    expect([...present].sort()).toEqual([...PANEL_MODULES].sort());
   });
 });

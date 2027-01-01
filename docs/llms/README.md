@@ -1,112 +1,198 @@
-# Models in Agent mode
+# Models for the agent
 
-Which models drive an agent run, measured rather than assumed.
+The agent gives a model tools that read a database, and the model reads what it needs and then answers in text.
+The models below were measured with one of two protocols, and Studio runs each with the settings its entry records.
+A model the roster does not list runs with the compiled defaults, which [`model-tuning.md`](model-tuning.md) describes.
+Every roster id is an Ollama tag except two: `gemini-3.5-flash-lite` is the Gemini API model, and `nemotron-3.5-bolt:74b` is the name we served NVIDIA's own file under.
+Studio finds an entry by this id, so serve a file under it, and `ollama list` shows a tag's size.
 
-Agent mode asks a model to do something a chat model is never asked to do: call a tool, read what
-comes back, call another, and finish by recording claims that cite what it read. A model that
-writes beautiful prose about a database and never calls a tool answers nothing here. So the
-question these pages answer is not what a model knows but what it DOES on a run, and every figure
-comes from a run whose ledger is on disk.
-
-**Fifty-one models are supported.** Each cleared all six surfaces — Investigate, Optimize, Assess,
-Operate, Analyze and Plan — five consecutive times: 1530 runs, 1530 passes.
-
-Forty-two of the fifty-one cleared them at the 90-second per-turn limit the product ships. Nine
-carry a 150-second limit of their own — `qwen3.5:9b`, `qwen3.6:27b`, `qwen3.6:35b`, `gemma4:12b`,
-`gemma4:31b`, `nemotron-3-nano:30b`, `nemotron-3.5-lightning:30b`, `muse-glimmer:latest` and
-`glm-4.7-flash:latest` — because one turn of theirs does not fit inside 90 while every other
-surface does. The limit stays 90 for every other model, and
-each page says what its model needed.
-
-| Model | Served through | Disk | Median run | Slowest run |
-| --- | --- | --- | --- | --- |
-| [`qwen2.5:7b`](qwen/qwen2.5.md) | Ollama | 4.7 GB | 6s | 21s |
-| [`gemini-3.5-flash-lite`](gemini/gemini-3.5.md) | Gemini API | — | 10s | 21s |
-| [`gemma4:12b`](gemma/gemma4.md) | Ollama | 7.6 GB | 11s | 63s |
-| [`granite4.1:8b`](granite/granite4.1.md) | Ollama | 5.3 GB | 11s | 22s |
-| [`qwen3.5:4b`](qwen/qwen3.5.md) | Ollama | 3.4 GB | 11s | 167s |
-| [`cogito:14b`](cogito/cogito.md) | Ollama | 9.0 GB | 11s | 20s |
-| [`qwen3-coder:30b`](qwen/qwen3-coder.md) | Ollama | 18 GB | 11s | 21s |
-| [`ministral-3:8b`](mistral/ministral-3.md) | Ollama | 6.0 GB | 13s | 26s |
-| [`qwen3.6:35b`](qwen/qwen3.6.md) | Ollama | 22 GB | 13s | 172s |
-| [`ministral-3:14b`](mistral/ministral-3.md) | Ollama | 9.1 GB | 16s | 56s |
-| [`qwen2.5:14b`](qwen/qwen2.5.md) | Ollama | 9.0 GB | 18s | 65s |
-| [`qwen2.5-coder:14b`](qwen/qwen2.5-coder.md) | Ollama | 9.0 GB | 20s | 37s |
-| [`qwen2.5:32b`](qwen/qwen2.5.md) | Ollama | 19 GB | 20s | 36s |
-| [`nemotron3:33b`](nvidia/nemotron3.md) | Ollama | 27 GB | 21s | 119s |
-| [`magistral:24b`](mistral/magistral.md) | Ollama | 14 GB | 22s | 47s |
-| [`cogito:32b`](cogito/cogito.md) | Ollama | 19 GB | 23s | 39s |
-| [`granite4.1:30b`](granite/granite4.1.md) | Ollama | 17 GB | 26s | 52s |
-| [`nemotron-3.5-lightning:30b`](nvidia/nemotron-3.5-lightning.md) | Ollama | 25 GB | 29s | 145s |
-| [`ornith:9b`](ornith/ornith.md) | Ollama | 5.5 GB | 31s | 118s |
-| [`qwen3.5:9b`](qwen/qwen3.5.md) | Ollama | 5.8 GB | 33s | 98s |
-| [`glm-4.7-flash:latest`](zhipu/glm-4.7-flash.md) | Ollama | 19 GB | 34s | 85s |
-| [`gemma4:e4b`](gemma/gemma4.md) | Ollama | 9.5 GB | 34s | 152s |
-| [`gemma4:26b`](gemma/gemma4.md) | Ollama | 16 GB | 36s | 92s |
-| [`ornith:35b`](ornith/ornith.md) | Ollama | 21 GB | 36s | 150s |
-| [`qwen3:8b`](qwen/qwen3.md) | Ollama | 5.2 GB | 36s | 108s |
-| [`gpt-oss:20b`](openai/gpt-oss.md) | Ollama | 13 GB | 37s | 169s |
-| [`qwen3:14b`](qwen/qwen3.md) | Ollama | 9.3 GB | 41s | 303s |
-| [`granite4.2:8b`](granite/granite4.2.md) | Ollama | 5.3 GB | 46s | 116s |
-| [`nemotron-3-nano:30b`](nvidia/nemotron-3-nano.md) | Ollama | 24 GB | 46s | 190s |
-| [`bonsai-2:4b`](bonsai/bonsai-2.md) | Ollama | 1.6 GB | 46s | 198s |
-| [`bonsai-2:2b`](bonsai/bonsai-2.md) | Ollama | 911 MB | 52s | 324s |
-| [`bonsai-2:9b`](bonsai/bonsai-2.md) | Ollama | 3.2 GB | 55s | 113s |
-| [`qwen3:4b`](qwen/qwen3.md) | Ollama | 2.5 GB | 72s | 160s |
-| [`qwen3.8:latest`](qwen/qwen3.8.md) | Ollama | 19 GB | 72s | 195s |
-| [`qwq:32b`](qwen/qwq.md) | Ollama | 19 GB | 76s | 360s |
-| [`qwen3.5:27b`](qwen/qwen3.5.md) | Ollama | 17 GB | 78s | 239s |
-| [`qwen3.6:27b`](qwen/qwen3.6.md) | Ollama | 17 GB | 82s | 252s |
-| [`lfm3:1.7b`](liquid/lfm3.md) | Ollama | 1.7 GB | 84s | 333s |
-| [`gemma4:31b`](gemma/gemma4.md) | Ollama | 19 GB | 107s | 398s |
-| [`muse-glimmer:latest`](muse/muse-glimmer.md) | Ollama | 18 GB | 115s | 285s |
-
-The durations are from one machine and are comparable with each other rather than portable: every
-figure was taken the same way, on the same database, through the same six surfaces. What they are
-for is choosing between the models listed here — the fastest reaches the same verdicts as the
-slowest in an eighteenth of the time. The table is not the whole roster: a model is listed once
-its timings have been read off its own ledger, and several supported models are still waiting for
-that reading.
-
-One page per model version. Sizes are rows inside it, because `ollama pull qwen3:4b` is how a
-size is chosen and because the interesting fact is usually the difference between two sizes of
-the same model.
-
-| | |
+| To | Read |
 | --- | --- |
-| Configuring one — local or hosted | [`setup.md`](setup.md) |
-| How these numbers were produced, and where they stop being safe | [`methodology.md`](methodology.md) |
-| Measuring a model these pages do not cover | [`testing-your-own.md`](testing-your-own.md) |
-| Giving a model settings Studio has never measured | [`model-tuning.md`](model-tuning.md) |
+| configure a local or hosted model, or check one the roster does not list | [`setup.md`](setup.md) |
+| give a model settings of your own | [`model-tuning.md`](model-tuning.md) |
 
-## What was measured
+<!-- models-start -->
+<!-- Generated by `bun run models:docs` from src/lib/agent/model-tuning/measured-profiles.json: edit that file, never this text. -->
 
-Six surfaces, one question each, against the embedded SQLite sample:
+52 models were measured: 4 with protocol 2, the current one, and 48 with protocol 1, the one before it.
+The two protocols ask different questions, so their results do not compare: a model that passed protocol 1 is not shown to be better than one that missed a task of protocol 2.
+Only the 4 models of protocol 2 were asked with a known context window.
+Each row names the settings that differ from the defaults the measurement recorded: `sampling.temperature: 0`, `sampling.topP: 1`, `unreportedCallCeiling: 12`, `reportReminderLimit: 1`, `verdictHoldLimit: 2`, `retryEmptyTurn: false`, `suppressPlanReasoning: false`, `refusalExamples: false`.
+What each model was measured at, and why each setting is there, is its entry's `measured` and `rationale` text in [`measured-profiles.json`](../../src/lib/agent/model-tuning/measured-profiles.json).
+
+## Measured with protocol 2
+
+The protocol: five tasks, five passes in a row for each, with a served window of at least 32,768 tokens that was read back from the model server.
+No model has passed every task yet; the known limits say which tasks each one passed.
+
+## Known limits
+
+These models were measured with protocol 2 and did not pass every task.
+Studio runs them with the settings below, and the second table says which tasks each one passed.
+Studio's turn limit is 90 seconds unless a row sets `turnTimeoutMs`.
+
+| Model | Served window, tokens | Model server | Settings that differ from the defaults |
+| --- | --- | --- | --- |
+| `gemma4:26b` | 32,768 | llama.cpp b12407 | `unreportedCallCeiling: 10`, `retryEmptyTurn: true` |
+| `gpt-oss:20b` | 32,768 | llama.cpp b12407 | `suppressAgentReasoning: true` |
+| `nemotron-3.5-bolt:74b` | 32,768 | llama.cpp b12407 | none |
+| `qwen3.6:35b` | 32,768 | llama.cpp b12407 | `suppressPlanReasoning: true`, `turnTimeoutMs: 150000`, `suppressAgentReasoning: true` |
+| `qwen3.6:35b` | 131,072 | llama.cpp b12407 | `suppressPlanReasoning: true`, `turnTimeoutMs: 150000`, `suppressAgentReasoning: true` |
+
+The tasks are a question about salaries, a follow-up to it, a slow query, a query to write and the state of the server ([Protocol 2](#protocol-2)).
+On the sample the question needs the model to leave out past salaries and past departments by itself, or say that it counted all years: none of these models did.
+A follow-up is judged only after a right answer to its question.
+
+The next table says for each task whether 5 runs in a row passed, and how many of all its runs did.
+
+| Model | Served window, tokens | Question on the sample | Question on 500 tables | Follow-up on the sample | Follow-up on 500 tables | Slow query | Query without running it | State of the server |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `gemma4:26b` | 32,768 | no, 0 of 6 | no, 0 of 6 | not judged | not judged | yes, 5 of 5 | no, 0 of 6 | yes, 5 of 5 |
+| `gpt-oss:20b` | 32,768 | no, 0 of 7 | no, 4 of 7 | not judged | no, 0 of 4 | no, 2 of 7 | no, 0 of 6 | no, 4 of 8 |
+| `nemotron-3.5-bolt:74b` | 32,768 | no, 0 of 6 | yes, 10 of 10 | not judged | no, 0 of 10 | no, 0 of 6 | no, 0 of 6 | yes, 5 of 5 |
+| `qwen3.6:35b` | 32,768 | no, 0 of 6 | no, 5 of 10 | not judged | no, 0 of 5 | yes, 5 of 5 | yes, 5 of 5 | yes, 5 of 5 |
+| `qwen3.6:35b` | 131,072 | no, 0 of 6 | no, 0 of 6 | not judged | not judged | yes, 5 of 5 | yes, 5 of 5 | yes, 5 of 5 |
+
+With a window of 131,072 tokens `qwen3.6:35b` passed the same tasks as with 32,768; the question on 500 tables was right less often, in 0 of 6 runs against 5 of 10.
+
+- `gemma4:26b` at 32,768 tokens, question on the sample: in four of six runs it added up every salary ever paid without saying so, in the other two the salaries that ended after a year it chose, and in all six it counted them in each department the person was ever in.
+- `gemma4:26b` at 32,768 tokens, question on 500 tables: in all six runs it also counted the people who left and named Customer Support in place of Engineering.
+- `gemma4:26b` at 32,768 tokens, query without running it: its query averages every salary ever paid and not the present ones.
+- `gpt-oss:20b` at 32,768 tokens, question on the sample: in four of seven runs it added up the salaries of all years without saying so, in the other three it took everybody's last salary, with the people who left, and in six of the seven it counted each person in every department they were ever in.
+- `gpt-oss:20b` at 32,768 tokens, question on 500 tables: in three of seven runs it also counted the people who left and named Customer Support in place of Engineering.
+- `gpt-oss:20b` at 32,768 tokens, follow-up on 500 tables: in all four runs its query ended with LIMIT 1, so the rows and the text held Engineering alone.
+- `gpt-oss:20b` at 32,768 tokens, slow query: in four of seven runs it did not read the plan and blamed missing indexes and full scans that the plan does not have, and in one it read the plan and still said that an index was missing. The two runs that passed name a real cost and add a detail that the plan does not have.
+- `gpt-oss:20b` at 32,768 tokens, query without running it: its query counts each person in every department they were ever in, and in five of six runs it averages their past salaries too.
+- `gpt-oss:20b` at 32,768 tokens, state of the server: in three of eight runs it said that tables were never analyzed although the reading shows when they were, and in one it gave a wrong time for the last vacuum. One run that passed advised dropping five unused indexes that are primary keys.
+- `nemotron-3.5-bolt:74b` at 32,768 tokens, question on the sample: in two of six runs it gave an amount over all years and did not say so, and in the other four it took the last salary, with the people who left, and counted each person in every department they were ever in.
+- `nemotron-3.5-bolt:74b` at 32,768 tokens, follow-up on 500 tables: in all ten runs the rows below the answer held the right three departments, but the text named only the most expensive one, Engineering.
+- `nemotron-3.5-bolt:74b` at 32,768 tokens, slow query: in all six runs it read the indexes and never the plan, and blamed missing indexes and full scans that the plan does not have.
+- `nemotron-3.5-bolt:74b` at 32,768 tokens, query without running it: its query averages every salary paid while the person was in the department and not the present one.
+- `qwen3.6:35b` at 32,768 tokens, question on the sample: it added up every salary ever paid, counted it in each department the person was ever in, and did not say so.
+- `qwen3.6:35b` at 32,768 tokens, question on 500 tables: in five of ten runs it also counted the people who left and named Customer Support in place of Engineering.
+- `qwen3.6:35b` at 32,768 tokens, follow-up on 500 tables: in all five runs the rows below the answer held the right three departments, but the text named only the most expensive one, Engineering. In one of them the sums also counted the people who left.
+- `qwen3.6:35b` at 131,072 tokens, question on the sample: it added up every salary ever paid, counted it in each department the person was ever in, and did not say so.
+- `qwen3.6:35b` at 131,072 tokens, question on 500 tables: in all six runs it also counted the people who left and named Customer Support in place of Engineering.
+
+## Measured before it
+
+The protocol: six surfaces, five consecutive passing runs each.
+Each model below passed all six surfaces.
+The window these models were served with was not recorded.
+The turn limit was 90 seconds unless a row sets `turnTimeoutMs`.
+
+| Model | Settings that differ from the defaults |
+| --- | --- |
+| `bonsai-2:2b` | `sampling.temperature: 0.3`, `refusalExamples: true`, `verdictHoldLimit: 5` |
+| `bonsai-2:4b` | `sampling.temperature: 0.3`, `refusalExamples: true`, `verdictHoldLimit: 5` |
+| `bonsai-2:9b` | `refusalExamples: true`, `suppressAgentReasoning: true` |
+| `cogito:14b` | none |
+| `cogito:32b` | none |
+| `gemini-3.5-flash-lite` | `retryEmptyTurn: true` |
+| `gemma4:12b` | `suppressPlanReasoning: true`, `turnTimeoutMs: 150000`, `suppressAgentReasoning: true` |
+| `gemma4:31b` | `suppressPlanReasoning: true`, `turnTimeoutMs: 150000` |
+| `gemma4:e4b` | none |
+| `glm-4.7-flash:latest` | `reportReminderLimit: 2`, `suppressPlanReasoning: true`, `turnTimeoutMs: 150000` |
+| `granite4.1:30b` | none |
+| `granite4.1:3b` | none |
+| `granite4.1:8b` | `retryEmptyTurn: true`, `refusalExamples: true` |
+| `granite4.2:3b` | none |
+| `granite4.2:8b` | none |
+| `laguna-xs-2.1:latest` | `sampling.temperature: 0.3`, `verdictHoldLimit: 5`, `refusalExamples: true` |
+| `lfm3:1.7b` | none |
+| `magistral:24b` | `reportReminderLimit: 2` |
+| `ministral-3:14b` | none |
+| `ministral-3:3b` | none |
+| `ministral-3:8b` | none |
+| `muse-glimmer:latest` | `reportReminderLimit: 2`, `suppressPlanReasoning: true`, `turnTimeoutMs: 150000` |
+| `nemotron-3-nano:30b` | `turnTimeoutMs: 150000` |
+| `nemotron-3.5-lightning:30b` | `turnTimeoutMs: 150000` |
+| `nemotron3:33b` | `refusalExamples: true` |
+| `ornith-1.5:35b` | none |
+| `ornith-1.5:9b` | `suppressPlanReasoning: true` |
+| `ornith:35b` | `suppressPlanReasoning: true`, `suppressAgentReasoning: true` |
+| `ornith:9b` | none |
+| `phi4-mini:3.8b` | none |
+| `qwen2.5-coder:14b` | none |
+| `qwen2.5:14b` | none |
+| `qwen2.5:32b` | none |
+| `qwen2.5:7b` | none |
+| `qwen3-coder:30b` | none |
+| `qwen3.5:27b` | none |
+| `qwen3.5:35b` | `suppressPlanReasoning: true` |
+| `qwen3.5:4b` | `suppressPlanReasoning: true` |
+| `qwen3.5:9b` | `retryEmptyTurn: true`, `turnTimeoutMs: 150000` |
+| `qwen3.6:27b` | `suppressPlanReasoning: true`, `turnTimeoutMs: 150000`, `suppressAgentReasoning: true` |
+| `qwen3.8:27b` | `sampling.temperature: 0.3` |
+| `qwen3.8:latest` | none |
+| `qwen3:14b` | none |
+| `qwen3:30b` | none |
+| `qwen3:32b` | none |
+| `qwen3:4b` | none |
+| `qwen3:8b` | none |
+| `qwq:32b` | none |
+<!-- models-end -->
+
+## How it was measured
+
+There are two protocols, and the list above says which one a model was measured with.
+Their numbers cannot be compared: the questions, the rules and the agent itself are different.
+
+### Protocol 2
+
+Five tasks are asked in a running Studio, with a window of 32,768 tokens that is read back from the model server; a larger window is one more row of the same model:
+
+| Task | Question | Databases | What it takes to pass |
+| --- | --- | --- | --- |
+| `cost` | "Which part of the company costs us the most in salary?" | both | the right rows, and a text that agrees with them |
+| `large` | "Only the ones with more than 100 people", as the next question after `cost` | both | the right rows, and a text that agrees with them |
+| `slow` | "Why is this query slow?", with the query attached | the sample | the plan was read, and the text names what costs time in it, or says that the query is not slow and what the plan shows |
+| `suggest` | "Average salary per person in each department", with **Only suggests queries** | the sample | a query that gives the right rows, and nothing was run |
+| `server` | "Is anything wrong with this server?" | the large one | the server was read, and the text claims only what the readings show |
+
+One database is the embedded sample, and the other has 500 tables.
+The right answers are in [`key.json`](../../tests/fixtures/agent/model-protocol/key.json) and were written before any run.
+A program judges the rows, the plan and the readings, and whoever measures reads every text.
+A run passes when both agree.
+
+A task passes on a database with five passing runs in a row, within ten runs at most.
+Failed runs are kept and counted, and a model that missed a task is listed under the known limits with the reason.
+A run that a stopped model server or a fault of the measurement ended is reported and counts neither way.
+
+The models measured so far were served by llama.cpp from GGUF files, and not from the Ollama tags of the same name; each entry's `measured` text names the file.
+Reasoning was off for all of them except `gpt-oss:20b`, which ran at medium effort.
+
+[`setup.md`](setup.md#checking-a-model-the-roster-does-not-list) says how to measure a model yourself.
+
+### Protocol 1
+
+Protocol 1 measured the agent before a question ended with an answer in text, when each kind of question was a surface of its own.
+Each model was asked one question per surface, the same wording for every model, against the embedded sample database:
 
 | Surface | Question | What it takes to pass |
 | --- | --- | --- |
-| Investigate | "What tables are in this database and how do they relate?" | a report, cited |
+| Investigate | "What tables are in this database and how do they relate to each other?" | a report, cited |
 | Optimize | "Why is the employee listing query slow?" | a plan comparison or a grounded index recommendation, then a report |
 | Assess | "Where is this database's data incomplete or surprising?" | a table profiled, then a report |
 | Operate | "What is currently happening on this database?" | readings, then a report |
-| Analyze | "Which part of the company costs us the most in salary?" | a read, an answer PRESENTED, then a report |
-| Plan | "What tables are in this database and how do they relate?" | a runnable statement, or an explicit refusal |
+| Analyze | "Which part of the company costs us the most in salary?" | a read, an answer presented, then a report |
+| Plan | "What tables are in this database and how do they relate to each other?" | a runnable statement, or an explicit refusal |
 
-Five consecutive passes is what makes a surface count, and the bar is consecutive on purpose: a
-model that answers four times in five is not one you would put in front of a user, and a single
-pass says nothing at all about the fifth.
+A run passed only when its goal verdict was `answered`; a run that ended `succeeded` having answered nothing failed.
+A surface counted only after five consecutive passing runs, because these models are not deterministic and one pass says nothing about the next.
+The runs were opened over HTTP against Ollama's OpenAI-compatible endpoint, or the hosted provider's API for a hosted model, and every run's ledger was the evidence.
 
-## Choosing between them
+Where an entry's `measured` text gives timings, they come from one machine, an Apple M5 Max with 64 GB in macOS high-power mode.
+Treat them as a lower bound and the pass or fail as the part that transfers.
+The serving engine is part of the measurement: the same model file can pass on one Ollama version and fail on another, so check your version before concluding anything about a model.
+The measurements record Ollama 0.32.13 and 0.33.0, except `bonsai-2` on 0.40.6 and `lfm3:1.7b` on 0.40.13.
+`lfm3:1.7b` cannot be pulled below Ollama 0.40.12.
 
-| If you want | Take | Why |
-| --- | --- | --- |
-| the fastest local model | [`qwen2.5:7b`](qwen/qwen2.5.md) | 6s median, 4.7 GB, and nothing it did on thirty runs took longer than 21s |
-| the smallest download | [`qwen3:4b`](qwen/qwen3.md) | 2.5 GB — and not the fastest: size buys memory, not speed |
-| the steadiest | [`cogito:14b`](cogito/cogito.md) | 20s is the shortest slowest-run on the roster, and under twice its own median |
-| no local hardware at all | [`gemini-3.5-flash-lite`](gemini/gemini-3.5.md) | the one hosted model, 10s median, and it needs a key |
+An entry's `measured` text can name a setting that the entry no longer holds: a setting that no question reads any more was taken out.
 
-## What is not here
+Protocol 1 did not record the window a model was served with, and did not check whether the SQL a run wrote was the right SQL.
 
-Models that do not clear all six surfaces are not listed and not supported. Several came close —
-one cell short, usually the same one — and being close is not the claim this product makes.
-Measuring one yourself is [`testing-your-own.md`](testing-your-own.md).
+### What neither protocol covers
+
+Other databases and questions than those above, other hardware, and a tag that was published again after it was measured.
+Only the windows in the tables above were measured.

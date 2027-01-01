@@ -4,7 +4,7 @@
  * This module exists because of a measurement, not a design preference. On
  * 2026-08-12 nine consecutive runs against a real model produced zero reports
  * (#341), and every gate this repository owns was green while they did: the unit
- * suites passed, line coverage was 100%, and the rail rendered a timeline for each
+ * suites passed, line coverage was 100%, and the panel rendered a timeline for each
  * one. Nothing was broken. The code ran correctly, and no requirement said a run
  * has to ANSWER, so nothing looked.
  *
@@ -42,10 +42,11 @@
  */
 
 import type { AgentReadingWorkflow } from "@libredb/provider-sdk/manifest";
-import { planDeliverableOf, requiredVariant } from "./agent-manifest";
+import { planDeliverableOf } from "./agent-manifest";
 import { type AgentClientPacks, MODULE_CLIENT_PACKS } from "./languages/client";
 import { mergeDisjoint } from "./disjoint-merge";
 import { composedClaims, planArtifacts, recommendsIndex, verifyInvestigationGoal } from "./goal-claims";
+import { goalRuleOf } from "./goal-rule-of-run";
 import type { AgentFamilyVerifierIds, AgentGoalRule, AgentPackShortfall } from "./languages/pack";
 import { LANGUAGE_GOAL_RULES, servedDeclaredGoalRule } from "./languages/verifiers";
 import { isPlanRefusal } from "./plan-draft";
@@ -78,7 +79,15 @@ export type AgentDeclaredShortfall = string & { readonly [declaredShortfall]: tr
  */
 export type AgentGoalVerifierId =
   | "agent-planning.1"
+  /** #3890: a question that may only suggest is answered when its run ended in words, with a statement or without. */
+  | "agent-planning.2"
   | "agent-investigation.1"
+  /**
+   * #3889: the run ended with text of its own, and the server attached what it read. How many reads there were is a fact
+   * beside the verdict and no condition of it, because "What is in this database?" is answered from the schema.
+   * `.1` keeps its rule and its filed report, for the runs opened under it and for the languages that still name it.
+   */
+  | "agent-investigation.2"
   /**
    * Retired by #356 and kept in the union anyway: verdicts recorded under it are on
    * ledgers that outlive the rule, and this is the type a reader of one holds. What
@@ -138,7 +147,7 @@ export type AgentGoalVerifierId =
 
 /**
  * What a run was required to produce and did not. Deliberately a closed union of
- * FACTS about the ledger, never a sentence: the rail and the eval harness render
+ * FACTS about the ledger, never a sentence: the panel and the eval harness render
  * their own words, and a reason a machine cannot group is a reason nothing can
  * count.
  */
@@ -229,6 +238,8 @@ export type AgentGoalShortfall =
    * event is which result it is saying it about, and how that result should be put in
    * front of the user. A run that composed the first and not the second answered a
    * question about the data with prose alone.
+   *
+   * Also a run that ends in text and ended without one (#3889): it too has no answer to show.
    */
   | "no-answer"
   /**
@@ -263,6 +274,9 @@ export interface AgentGoalVerdict {
 /** The rule for the mode that has no tools and therefore no evidence to cite. */
 export const AGENT_PLANNING_VERIFIER: AgentGoalVerifierId = "agent-planning.1";
 
+/** The rule for a question asked with the permission `suggest-only`, which a plan opened by mode and workflow is not. */
+const AGENT_SUGGESTION_VERIFIER: AgentGoalVerifierId = "agent-planning.2";
+
 /**
  * A rule and the id that names it, which are two halves of ONE decision.
  *
@@ -281,7 +295,7 @@ export interface AgentWorkflowGoal {
 /** Everything the verdict is a function of, and nothing else. */
 export type VerifiableAgentRun = Pick<
   AgentRunRecord,
-  "mode" | "workflowType" | "status" | "events" | "statementLanguage" | "verifier"
+  "mode" | "permission" | "workflowType" | "status" | "events" | "statementLanguage" | "verifier"
 >;
 
 /**
@@ -333,6 +347,16 @@ function verifyPlanningGoal(run: VerifiableAgentRun, packs: AgentClientPacks): r
   if (run.events.some((event) => event.kind === "plan-statement-drafted")) return [];
   if (closing.some((text) => isPlanRefusal(text))) return [];
   return run.status === "cancelled" ? ["cancelled"] : ["no-statement"];
+}
+
+/**
+ * `agent-planning.2`: the run ended by itself and said something. What it holds is not asked, because "What is in this
+ * database?" is answered from the schema and needs no statement.
+ */
+function verifySuggestionGoal(run: VerifiableAgentRun): readonly AgentGoalShortfall[] {
+  if (run.status === "cancelled") return ["cancelled"];
+  const said = run.events.some((event) => event.kind === "closing-statement" && event.text.trim() !== "");
+  return run.status === "succeeded" && said ? [] : ["no-plan"];
 }
 
 /**
@@ -417,7 +441,7 @@ function verifyDatabaseAssessmentGoal(run: VerifiableAgentRun): readonly AgentGo
  * repeated.** Every valid answer this workflow can give produces the event: a chart
  * of an aggregate, a table for a one-row or non-numeric result, a single number as a
  * one-row table, and a two-window comparison are all one artifact presented one way.
- * An earlier draft of the design made the editor hand-over what PRODUCED the answer,
+ * An earlier draft of the design made a hand-over to the editor what PRODUCED the answer,
  * which would have scored a run `unanswered` for having that control switched off —
  * the exact shape of #356, and the reason the design changed before any of this was
  * written.
@@ -447,7 +471,7 @@ function verifyDatabaseAssessmentGoal(run: VerifiableAgentRun): readonly AgentGo
  *    `tool-completed` result of this run, so `composeReportTool` accepts a citation of
  *    it — the tools are called in the one order that makes this satisfiable, and the
  *    workflow's rules ask for exactly that order. No valid answer is excluded: whatever
- *    the presentation, whatever the hand-over, and whether the answer is a chart, a
+ *    the presentation, and whether the answer is a chart, a
  *    table, one row or one number, the claim about it can cite it.
  *  - **Told (#350).** Stated in every language's `data-analysis` rules (`workflowToolRules()`
  *    in `languages/server.ts`), in
@@ -532,9 +556,21 @@ function verifyOperationsGoal(run: VerifiableAgentRun): readonly AgentGoalShortf
   return citesReading ? [] : ["no-reading"];
 }
 
+/**
+ * `agent-investigation.2`: the run succeeded and its ending holds the text it answered with. The loop writes that text
+ * only for a turn that called no tool.
+ */
+function verifyTextAnswerGoal(run: VerifiableAgentRun): readonly AgentGoalShortfall[] {
+  if (run.status === "cancelled") return ["cancelled"];
+  const ending = run.events.findLast((event) => event.kind === "run-finished");
+  const text = ending?.kind === "run-finished" ? (ending.answerText ?? "") : "";
+  return run.status === "succeeded" && text.trim() !== "" ? [] : ["no-answer"];
+}
+
 /** The rules every language shares; each language's own are `LANGUAGE_GOAL_RULES` in `languages/verifiers.ts`. */
 const CORE_GOAL_RULES: Readonly<Partial<Record<AgentGoalVerifierId, AgentGoalRule>>> = Object.freeze({
   "agent-investigation.1": (run: VerifiableAgentRun) => verifyInvestigationGoal(run),
+  "agent-investigation.2": verifyTextAnswerGoal,
   "agent-query-optimization.3": verifyQueryOptimizationGoal,
   "agent-database-assessment.1": verifyDatabaseAssessmentGoal,
   "agent-operations.2": verifyOperationsGoal,
@@ -659,15 +695,17 @@ function goalOf(verifier: AgentGoalVerifierId): AgentWorkflowGoal {
  * override it, for the same reason it cannot in `selectAgentTools`: planning has no
  * tools whatever it is for, so it can never be held to a bar requiring evidence.
  *
- * An agent-mode run is judged by the verifier it persisted at open. A ledger written
- * before that field reads its variant's verifier, which for a run with no language
- * is the SQL workflow's: the rule that judged every run written then.
+ * An agent-mode run is judged by the verifier it persisted at open, and one that persisted
+ * none by the rule its absence means (`UNWRITTEN_GOAL_RULES`).
  */
 function goalFor(run: VerifiableAgentRun, packs: AgentClientPacks): AgentWorkflowGoal {
+  if (run.mode === "planning" && run.permission === "suggest-only") {
+    return { verifier: AGENT_SUGGESTION_VERIFIER, verify: verifySuggestionGoal };
+  }
   if (run.mode === "planning") {
     return { verifier: AGENT_PLANNING_VERIFIER, verify: (planned) => verifyPlanningGoal(planned, packs) };
   }
-  return goalOf(run.verifier ?? requiredVariant(run.statementLanguage, run.workflowType, packs).verifier);
+  return goalOf(goalRuleOf(run));
 }
 
 /**
@@ -678,7 +716,7 @@ function goalFor(run: VerifiableAgentRun, packs: AgentClientPacks): AgentWorkflo
  * verdict derived from anything else would be a claim about a run that the run's
  * own record could not support.
  *
- * The run's language facts (its variant's verifier, a plan's deliverable) are read from
+ * The run's language facts (a plan's deliverable) are read from
  * `packs`, the registry of client facets its caller hands: the server's composed from the
  * installed catalog (`servedClientPacks` in `languages/server.ts`), which this module does
  * not import, since verifying a goal loads no server facet. A rule a provider package's curated

@@ -11,7 +11,7 @@
  * before the operator's (`./boot`).
  *
  * This module is the only code that reads `LIBREDB_PROVIDERS_DIR` and `LIBREDB_BUNDLED_PROVIDERS_DIR`;
- * `tests/unit/lib/db/provider-environment-scan.test.ts` holds it, and holds that no provider module reaches this one.
+ * `tests/unit/lib/db/provider-environment-scan.test.ts` holds it.
  *
  * Each directory is taken once per process (`providersDirectory`, `bundledProvidersDirectory`): at boot on a standalone server, right after Studio's
  * storage location (`src/instrumentation.ts`); in the VS Code backend, the bundled one at its boot
@@ -89,7 +89,7 @@ export function bundledProvidersDirectory(): string | null {
   const directory = directoryOf(process.env.LIBREDB_BUNDLED_PROVIDERS_DIR);
   holder[BUNDLED_DIRECTORY_KEY] = Object.freeze({ directory });
   if (directory === null) {
-    logger.info("No bundled providers directory is set for this process, so no bundled provider package is read", {
+    logger.info("No bundled providers directory is set for this process, so no provider package is read from one", {
       route: "bundled-providers-directory",
     });
   } else {

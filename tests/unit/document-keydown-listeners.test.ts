@@ -9,8 +9,7 @@
  *
  * That is how the previous sentence became false: it said there were TWO document listeners for as
  * long as that was true, `DataProfiler` added a third, and nothing noticed until a reviewer ran the
- * grep again. A sixth registration, or a fifth that moves to `document`, would make all three
- * sentences false in the same silence.
+ * grep again. A seventh registration would make all three sentences false in the same silence.
  *
  * So the grep runs here. This asserts the SITES, not the count: a bare number tells the next reader
  * nothing about which file grew a listener, and a diff that swaps one registration for another
@@ -59,21 +58,25 @@ describe("every global keydown listener in src", () => {
       { file: "src/components/DataProfiler.tsx", target: "document" },
       // `?` (#746), guarded against the editor and every text input. Opens a dialog of shortcut
       // labels and moves no tab. `DataProfiler.tsx` always mounts one while it is open, so this
-      // site is live on both shells even though only `Studio.tsx` mounts it directly.
+      // site is live in the standalone shell, and wherever the published DataProfiler is rendered.
       { file: "src/components/ShortcutsDialog.tsx", target: "document" },
       // The new-tab shortcut (#745), on `document` deliberately so it works while Monaco owns
       // focus. Both shells refuse it while an object apply is in flight (D82).
       { file: "src/components/studio/StudioTabBar.tsx", target: "document" },
+      // Escape (#3748), bound only while the test data generator is open. It closes that modal
+      // and moves no tab; a prevented Escape belongs to the dialog above it and is left alone.
+      { file: "src/components/TestDataGenerator.tsx", target: "document" },
     ]);
   });
 
-  test("exactly five of them are on document, which is what the apply dialog cannot refuse", () => {
+  test("exactly six of them are on document, which is what the apply dialog cannot refuse", () => {
     expect(registrations.filter((one) => one.target === "document").map((one) => one.file)).toEqual([
       "src/components/CodeGenerator.tsx",
       "src/components/CommandPalette.tsx",
       "src/components/DataProfiler.tsx",
       "src/components/ShortcutsDialog.tsx",
       "src/components/studio/StudioTabBar.tsx",
+      "src/components/TestDataGenerator.tsx",
     ]);
   });
 

@@ -108,15 +108,27 @@ deployments and an embedded studio needs no provider to follow along.
 
 ### Embedding
 
-`globals.css` is not packaged, so an app consuming `@libredb/studio` must import the tokens
-itself or every `var(--studio-*)` resolves to nothing:
+`globals.css` is not packaged, so an app consuming `@libredb/studio` imports the package's stylesheet in its own Tailwind CSS entry, or every `var(--studio-*)` resolves to nothing:
 
-```ts
-import "@libredb/studio/styles.css";
+```css
+@layer theme, base, xyflow, components, utilities;
+@import "tailwindcss";
+@import "@libredb/studio/styles.css";
+@custom-variant dark (&:where(.dark, .dark *));
 ```
 
-The same import also brings the ER diagram's base styles: `dist/styles.css` starts with the layer order `@layer theme, base, xyflow, components, utilities;` and then `@import "@xyflow/react/dist/style.css";`, which the host's bundler resolves from the package's own location.
+The last line makes the workspace's `dark:` utilities, which the host's compile generates, follow the `dark` class rather than the operating system's colour scheme, which is Tailwind CSS's default `dark` variant.
+An import from JavaScript or TypeScript does not work: Tailwind CSS reads the stylesheet's `@source`, `@theme` and layer lines only in a stylesheet it compiles, so the host would generate none of the utilities the workspace uses.
+`dist/styles.css` opens with the layer order and `@import "@xyflow/react/dist/style.css";`, the ER diagram's base styles, which the host's bundler resolves from the package's own location.
 React Flow 13 puts those styles in the `xyflow` cascade layer, and layers rank by the order they are first named, so a host that imports Tailwind first writes the same `@layer` line before its own `@import "tailwindcss";`; without it `xyflow` ranks after `utilities`.
+Then come `@source "./*.mjs";` and `@source not "./providers";`, which point the host's Tailwind CSS at the package's chunks, since its automatic source detection skips `node_modules`, and keep the provider packages out of the scan.
+Then come the studio tokens, and an `@theme default inline` mapping of the shadcn/ui colour names Studio's primitives use: `bg-popover` paints `var(--popover, var(--studio-shadcn-popover))`.
+So the parts Radix portals to `<body>`, outside the workspace's element, read the host's `--popover` when it defines one, as a shadcn/ui app does, and Studio's value when it does not.
+Inside the workspace's element the scoped style sets these names to Studio's values, so Studio's values apply there.
+The mapping is `default`, so a theme key the host declares in its own `@theme` block, such as `--color-primary`, wins over it.
+Such a key with a value of its own paints the workspace too, so Studio's `bg-primary` takes the host's colour inside the workspace's element.
+A key written the shadcn/ui way, `@theme inline { --color-primary: var(--primary); }`, reads `--primary` where it is used, so it keeps Studio's values inside.
+The stylesheet sets no unprefixed custom property, so the host's own components keep their look.
 The published JavaScript imports no stylesheet, because Node cannot load a `.css` import.
 
 ## CSS Variables
@@ -191,6 +203,11 @@ the cycle. The storage key is deliberately studio's own rather than next-themes'
 `theme`: `enableSystem={false}` does not sanitize a *stored* `"system"`, it writes it to the
 class list verbatim, so a key that a previous system-enabled build could have written is a key
 that can hand the document a `class="system"` and no palette at all.
+
+`src/app/globals.css` declares a class-based `dark` variant (`@custom-variant dark (&:where(.dark, .dark *));`), so a `dark:` utility follows the `dark` class next-themes writes rather than Tailwind's default, the operating system's colour scheme.
+Studio's dark theme paints a primitive with the token its call site names, and a primitive's own `dark:` utility outranks a call site's class of the same state, so a call-site class in a group the primitive's `dark:` utility also sets carries its `dark:` twin, as in `bg-panel dark:bg-panel`.
+`tests/unit/standalone-dark-variant.test.ts` reads every primitive use from the source and fails on one without its twin.
+A primitive's `dark:` utility for a state the call site does not name, such as a select's hover fill, stays the primitive's.
 
 Anything that renders differently per theme must be guarded against hydration mismatch — the
 server has no document to read, so `useEffectiveTheme()` answers `"dark"` there and the toggle

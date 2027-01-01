@@ -65,6 +65,7 @@ import {
 } from "../../../../helpers/single-engine-fields";
 import {
   AccountWriteConflict,
+  HIGHEST_SETTINGS_VERSION,
   LastAdminError,
   OwnerClaimConflict,
   PasskeyRegistrationConflict,
@@ -102,86 +103,99 @@ describe("PostgresStorageProvider", () => {
     expect(tableDdl()).toContain("CREATE TABLE IF NOT EXISTS user_storage");
   });
 
-  test("initialize disables SSL for localhost when no ssl params", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://localhost:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
+  /** The options of the one Pool initialize built. */
+  const poolConfig = (): { connectionString?: string; ssl?: unknown; sslnegotiation?: unknown } =>
+    (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
+      connectionString?: string;
       ssl?: unknown;
+      sslnegotiation?: unknown;
     };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+
+  test("a connection has 30 seconds to be made, so one that is accepted and never answered gives its place back", async () => {
+    await provider.initialize();
+    expect(poolConfig()).toMatchObject({ max: 5, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 30_000 });
   });
 
-  test("initialize disables SSL when sslmode=disable", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://localhost:5432/test?sslmode=disable");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  // Studio alone decides the pool's TLS (src/lib/pg-ssl.ts): the pool gets the URL without its TLS keys, the one
+  // `ssl` option Studio decided and `sslnegotiation`, so pg's own reading of those keys and of the environment never
+  // applies.
+  test("initialize gives the pool the URL without its TLS keys and the ssl option Studio decided", async () => {
+    const cases: Array<[string, string, unknown]> = [
+      ["postgresql://localhost:5432/test", "postgresql://localhost:5432/test", false],
+      ["postgresql://localhost:5432/test?sslmode=disable", "postgresql://localhost:5432/test", false],
+      ["postgresql://host.docker.internal:5432/test", "postgresql://host.docker.internal:5432/test", false],
+      ["postgresql://127.0.0.42:5432/test", "postgresql://127.0.0.42:5432/test", false],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=require&application_name=studio",
+        "postgresql://db.example.com:5432/test?application_name=studio",
+        { rejectUnauthorized: true },
+      ],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=verify-system",
+        "postgresql://db.example.com:5432/test",
+        { rejectUnauthorized: true },
+      ],
+      [
+        "postgresql://db.example.com:5432/test?sslmode=no-verify",
+        "postgresql://db.example.com:5432/test",
+        { rejectUnauthorized: false },
+      ],
+      [
+        "postgresql://db.internal.example:5432/test",
+        "postgresql://db.internal.example:5432/test",
+        { rejectUnauthorized: false },
+      ],
+    ];
+    for (const [url, connectionString, ssl] of cases) {
+      mockPoolConstructor.mockClear();
+      const built = new PostgresStorageProvider(url);
+      // oxlint-disable-next-line no-await-in-loop -- each case reads the one Pool its initialize built.
+      await built.initialize();
+      const { sslnegotiation } = poolConfig();
+      expect({ url, connectionString: poolConfig().connectionString, ssl: poolConfig().ssl, sslnegotiation }).toEqual({
+        url,
+        connectionString,
+        ssl,
+        sslnegotiation: "postgres",
+      });
+      // oxlint-disable-next-line no-await-in-loop -- closed before the next case builds its own.
+      await built.close();
+    }
   });
 
-  test("initialize disables SSL for docker local host aliases", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://host.docker.internal:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  test("initialize refuses a TLS setting Studio does not take, naming STORAGE_POSTGRES_URL, and builds no pool", async () => {
+    const refused = new PostgresStorageProvider("postgresql://studio:s3cr3t-pw@db.example.com:5432/test?ssl=false");
+    const error = await refused.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe(
+      "STORAGE_POSTGRES_URL sets ssl, which Studio does not take: TLS is set with sslmode, sslrootcert, sslcert and sslkey only",
+    );
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await refused.close();
   });
 
-  test("initialize enables SSL when sslmode=require", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.example.com:5432/test?sslmode=require");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
-    await cloudProvider.close();
+  test("initialize refuses a key that names an option Studio sets for the pool, and builds no pool", async () => {
+    const refused = new PostgresStorageProvider("postgresql://db.example.com:5432/test?max=20");
+    const error = await refused.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe("STORAGE_POSTGRES_URL sets max, which Studio sets itself: remove it from the URL");
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await refused.close();
   });
 
-  // D26: `verify-system` is this product's own mode name, and STORAGE_POSTGRES_URL is read
-  // for libpq's sslmode - so a URL naming it used to fall through every branch and land on
-  // the non-local default, `rejectUnauthorized: false`. Someone who typed the verifying mode
-  // got no verification and no complaint. It is now the one value in this reader that
-  // actually verifies.
-  test("initialize verifies the chain when the URL names the form's verify-system mode", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.example.com:5432/test?sslmode=verify-system");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: true });
-    await cloudProvider.close();
-  });
-
-  test("initialize enables SSL for non-local hosts by default", async () => {
-    const cloudProvider = new PostgresStorageProvider("postgresql://db.internal.example:5432/test");
-    await cloudProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toEqual({ rejectUnauthorized: false });
-    await cloudProvider.close();
-  });
-
-  test("initialize disables SSL for all loopback 127.x.x.x addresses", async () => {
-    const localProvider = new PostgresStorageProvider("postgresql://127.0.0.42:5432/test");
-    await localProvider.initialize();
-
-    const poolConfig = (mockPoolConstructor.mock.calls as unknown[][])[0]?.[0] as {
-      ssl?: unknown;
-    };
-    expect(poolConfig.ssl).toBe(false);
-    await localProvider.close();
+  test("initialize refuses a URL of only blanks and line breaks as empty, and builds no pool", async () => {
+    const blank = new PostgresStorageProvider(" \t\r\n");
+    const error = await blank.initialize().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toBe("STORAGE_POSTGRES_URL is empty");
+    expect(mockPoolConstructor).not.toHaveBeenCalled();
+    await blank.close();
   });
 
   test("getAllData returns parsed collections", async () => {
@@ -305,140 +319,47 @@ describe("PostgresStorageProvider", () => {
     expect(mockEnd).toHaveBeenCalledTimes(1);
   });
 
-  test("mergeData uses transaction", async () => {
-    await provider.initialize();
-
-    const mockClientQuery = mock(async (): Promise<{ rows: unknown[] }> => ({ rows: [] }));
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mock(() => {}),
-    });
-    mockPool.connect = mock(async () => client);
-
-    await provider.mergeData("admin@test.com", {
-      connections: [
-        { id: "c1", name: "Test", type: "postgres", createdAt: new Date() } as import("@/lib/types").DatabaseConnection,
-      ],
-    });
-
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    expect(queries[0]).toBe("BEGIN");
-    expect(queries[queries.length - 1]).toBe("COMMIT");
-  });
-
-  test("mergeData rolls back on error and releases client", async () => {
-    await provider.initialize();
-
-    let callCount = 0;
-    const mockClientQuery = mock(async (sql: string): Promise<{ rows: unknown[] }> => {
-      callCount++;
-      // Fail on the INSERT (3rd call: BEGIN, then INSERT fails)
-      if (callCount === 2) throw new Error("Insert failed");
-      return { rows: [] };
-    });
-    const mockClientRelease = mock(() => {});
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mockClientRelease,
-    });
-    mockPool.connect = mock(async () => client);
-
-    await expect(
-      provider.mergeData("admin@test.com", {
-        connections: [
-          {
-            id: "c1",
-            name: "Test",
-            type: "postgres",
-            createdAt: new Date(),
-          } as import("@/lib/types").DatabaseConnection,
-        ],
-      }),
-    ).rejects.toThrow("Insert failed");
-
-    // ROLLBACK should have been called
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    expect(queries).toContain("ROLLBACK");
-    // Client always released (finally block)
-    expect(mockClientRelease).toHaveBeenCalledTimes(1);
-  });
-
-  test("mergeData only writes provided collections", async () => {
-    await provider.initialize();
-
-    const mockClientQuery = mock(async (): Promise<{ rows: unknown[] }> => ({ rows: [] }));
-    const client = poolClient({
-      query: mockClientQuery,
-      release: mock(() => {}),
-    });
-    mockPool.connect = mock(async () => client);
-
-    await provider.mergeData("admin@test.com", {
-      connections: [
-        { id: "c1", name: "Test", type: "postgres", createdAt: new Date() } as import("@/lib/types").DatabaseConnection,
-      ],
-    });
-
-    const queries = (mockClientQuery.mock.calls as unknown[][]).map((c) => c[0] as string);
-    // BEGIN + 1 INSERT + COMMIT = 3 queries
-    expect(queries.length).toBe(3);
-    expect(queries[0]).toBe("BEGIN");
-    expect(queries[1]).toContain("INSERT INTO user_storage");
-    expect(queries[2]).toBe("COMMIT");
-  });
-
   test("mergeOverStoredConnections reads the stored connections row under a row lock in the transaction it writes in", async () => {
     await provider.initialize();
     const storedText = JSON.stringify([{ id: "c1", name: "Stored" }]);
-    const mockClientQuery = mock(
-      async (sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> =>
-        sql.startsWith("SELECT") ? { rows: [{ data: storedText }] } : { rows: [] },
+    const mockClientQuery = mock(async (sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> =>
+      sql.startsWith("SELECT") ? { rows: [{ data: storedText }] } : { rows: [] },
     );
     const client = poolClient({ query: mockClientQuery, release: mock(() => {}) });
     mockPool.connect = mock(async () => client);
     const written = [{ id: "c1", name: "Written" }] as unknown as import("@/lib/types").DatabaseConnection[];
     const seen: (string | null)[] = [];
 
-    await (provider as PostgresStorageProvider).mergeOverStoredConnections(
-      "admin@test.com",
-      { dismissed_seeds: ["seed-1"] },
-      (stored) => {
-        seen.push(stored);
-        return written;
-      },
-    );
+    await (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", (stored) => {
+      seen.push(stored);
+      return written;
+    });
 
     const calls = mockClientQuery.mock.calls as unknown as [string, unknown[]][];
     expect(calls.map(([sql]) => sql.replace(/\s+/g, " ").trim().split(" ").slice(0, 3).join(" "))).toEqual([
       "BEGIN",
       "SELECT data FROM",
       "INSERT INTO user_storage",
-      "INSERT INTO user_storage",
       "COMMIT",
     ]);
     expect(calls[1]?.[0]).toContain("WHERE user_id = $1 AND collection = $2 FOR UPDATE");
     expect(calls[1]?.[1]).toEqual(["admin@test.com", "connections"]);
     expect(seen).toEqual([storedText]);
-    expect([calls[2]?.[1], calls[3]?.[1]]).toEqual([
-      ["admin@test.com", "connections", JSON.stringify(written)],
-      ["admin@test.com", "dismissed_seeds", JSON.stringify(["seed-1"])],
-    ]);
+    expect(calls[2]?.[1]).toEqual(["admin@test.com", "connections", JSON.stringify(written)]);
   });
 
   test("mergeOverStoredConnections hands null for no stored row, and rolls back with nothing written when the list throws", async () => {
     await provider.initialize();
-    const mockClientQuery = mock(
-      async (_sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> => ({
-        rows: [],
-      }),
-    );
+    const mockClientQuery = mock(async (_sql: string, ..._params: unknown[]): Promise<{ rows: unknown[] }> => ({
+      rows: [],
+    }));
     const client = poolClient({ query: mockClientQuery, release: mock(() => {}) });
     mockPool.connect = mock(async () => client);
     const refusal = new Error("refused");
     const seen: (string | null)[] = [];
 
     await expect(
-      (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", { history: [] }, (stored) => {
+      (provider as PostgresStorageProvider).mergeOverStoredConnections("admin@test.com", (stored) => {
         seen.push(stored);
         throw refusal;
       }),
@@ -671,9 +592,8 @@ describe("PostgresStorageProvider", () => {
 
   test("a guarded write locks the enabled admins first and commits when one remains", async () => {
     await provider.initialize();
-    const clientQuery = mock(
-      async (sql: string): Promise<{ rows: unknown[] }> =>
-        sql.includes("COUNT(*)") ? { rows: [{ n: 1 }] } : { rows: [] },
+    const clientQuery = mock(async (sql: string): Promise<{ rows: unknown[] }> =>
+      sql.includes("COUNT(*)") ? { rows: [{ n: 1 }] } : { rows: [] },
     );
     const release = mock(() => {});
     mockPool.connect = mock(async () => poolClient({ query: clientQuery, release }));
@@ -688,9 +608,8 @@ describe("PostgresStorageProvider", () => {
 
   test("a guarded write that would leave no enabled admin rolls back with LastAdminError", async () => {
     await provider.initialize();
-    const clientQuery = mock(
-      async (sql: string): Promise<{ rows: unknown[]; rowCount: number }> =>
-        sql.includes("COUNT(*)") ? { rows: [{ n: "0" }], rowCount: 1 } : { rows: [], rowCount: 1 },
+    const clientQuery = mock(async (sql: string): Promise<{ rows: unknown[]; rowCount: number }> =>
+      sql.includes("COUNT(*)") ? { rows: [{ n: "0" }], rowCount: 1 } : { rows: [], rowCount: 1 },
     );
     const release = mock(() => {});
     mockPool.connect = mock(async () => poolClient({ query: clientQuery, release }));
@@ -1098,6 +1017,8 @@ describe("PostgresStorageProvider", () => {
     "provider_set_plans",
     "provider_replicas",
     "storage_owner_claims",
+    "settings_versions",
+    "settings_secrets",
   ];
 
   test("initialize creates storage_meta with the other tables", async () => {
@@ -1174,7 +1095,7 @@ describe("PostgresStorageProvider", () => {
     ]);
   });
 
-  test("rewriteStoredCredentials locks storage_meta, accounts and user_storage in that order, backs up every store table in its schema, rewrites and marks v2 in one transaction", async () => {
+  test("rewriteStoredCredentials locks storage_meta, accounts, user_storage and settings_versions in that order, backs up every store table in its schema, rewrites and marks v2 in one transaction", async () => {
     await provider.initialize();
     const factor = randomUUID();
     const client = scriptedClient((sql) => {
@@ -1209,7 +1130,7 @@ describe("PostgresStorageProvider", () => {
     });
     expect(client.statements).toEqual([
       { sql: "BEGIN", params: [] },
-      { sql: "LOCK TABLE storage_meta, accounts, user_storage IN EXCLUSIVE MODE", params: [] },
+      { sql: "LOCK TABLE storage_meta, accounts, user_storage, settings_versions IN EXCLUSIVE MODE", params: [] },
       { sql: "SELECT value FROM storage_meta WHERE key = $1", params: ["credential_envelope"] },
       ...BACKED_UP.map((table) => ({ sql: `CREATE TABLE ${table}_${suffix} AS TABLE ${table}`, params: [] })),
       {
@@ -1308,7 +1229,7 @@ describe("PostgresStorageProvider", () => {
     expect(result).toEqual({ kind: "already-retired" });
     expect(client.sql()).toEqual([
       "BEGIN",
-      "LOCK TABLE storage_meta, accounts, user_storage IN EXCLUSIVE MODE",
+      "LOCK TABLE storage_meta, accounts, user_storage, settings_versions IN EXCLUSIVE MODE",
       "SELECT value FROM storage_meta WHERE key = $1",
       "COMMIT",
     ]);
@@ -1974,6 +1895,113 @@ describe("PostgresStorageProvider", () => {
     expect(calls[2]).toEqual(["DELETE FROM provider_replicas WHERE seen_at < $1", ["2026-12-14T00:00:00.000Z"]]);
   });
 
+  /** A settings read as the pool gets it: a query with a time limit of its own. */
+  interface SettingsRead {
+    text: string;
+    query_timeout: number;
+  }
+
+  test("initialize creates the two settings tables in the same statement as the others", async () => {
+    await provider.initialize();
+    for (const table of ["settings_versions", "settings_secrets"]) {
+      expect(tableDdl()).toContain(`CREATE TABLE IF NOT EXISTS ${table} (`);
+    }
+  });
+
+  test("the settings and the store's role are read under a limit of 2 seconds, here and on the server", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    const answer = (rows: unknown[]) => [{ rows: [] }, { rows }] as never;
+    const version = { version: "2", document: "d", signature: "s" };
+    mockQuery.mockResolvedValueOnce(answer([{ ...version, sealed: '{ "A_NAME" : "one", "B_NAME" : "two" }' }]));
+    expect(await provider.readNewestSettings()).toEqual({
+      newest: { ...version, version: 2 },
+      sealed: { A_NAME: "one", B_NAME: "two" },
+    });
+    mockQuery.mockResolvedValueOnce(answer([{ version: null, document: null, signature: null, sealed: "{}" }]));
+    expect(await provider.readNewestSettings()).toEqual({ newest: null, sealed: {} });
+    mockQuery.mockResolvedValueOnce(answer([version]));
+    expect(await provider.listSettingsVersions(20)).toEqual([{ ...version, version: 2 }]);
+    mockQuery.mockResolvedValueOnce(answer([version]));
+    expect(await provider.readSettingsVersion(2)).toEqual({ ...version, version: 2 });
+    mockQuery.mockResolvedValueOnce(answer([]));
+    expect(await provider.readSettingsVersion(3)).toBeNull();
+    mockQuery.mockResolvedValueOnce(answer([{ rolsuper: true }]));
+    expect(await provider.storeRoleIsSuperuser()).toBe(true);
+
+    const reads = (mockQuery.mock.calls as unknown as [SettingsRead][]).map(([read]) => read);
+    expect(reads.map((read) => read.query_timeout)).toEqual([2000, 2000, 2000, 2000, 2000, 2000]);
+    expect(reads.every((read) => read.text.startsWith("SET LOCAL statement_timeout = 2000; SELECT "))).toBe(true);
+    expect(reads[0].text).toContain("FROM settings_versions WHERE version > 0 ORDER BY version DESC LIMIT 1");
+    expect(reads[2].text).toEndWith("FROM settings_versions WHERE version > 0 ORDER BY version DESC LIMIT 20");
+    expect(reads[3].text).toEndWith("FROM settings_versions WHERE version = 2");
+    expect(reads[5].text).toContain("rolname IN (current_user, session_user)");
+  });
+
+  test("a limit or a version that is no whole number in range is refused before anything is sent", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    for (const number of [0, 1.5, HIGHEST_SETTINGS_VERSION + 1, "1; SELECT 2" as unknown as number]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal at a time.
+      await expect(provider.listSettingsVersions(number)).rejects.toThrow(RangeError);
+      // oxlint-disable-next-line no-await-in-loop -- one refusal at a time.
+      await expect(provider.readSettingsVersion(number)).rejects.toThrow(RangeError);
+    }
+    expect(mockQuery).not.toHaveBeenCalled();
+  });
+
+  test("saveSettings locks the versions table, compares the base, and writes the version and the sealed rows in one transaction", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: "1" }] } : {}));
+    const seal = { A_NAME: "one", B_NAME: "two" };
+    await provider.saveSettings({ base: 1, document: "d", signature: "s", seal, remove: ["C_NAME"] });
+    expect(heads(client.sql())).toEqual([
+      "BEGIN",
+      "SET LOCAL statement_timeout",
+      "LOCK TABLE settings_versions",
+      "SELECT COALESCE(MAX(version), 0)",
+      "INSERT INTO settings_versions",
+      "INSERT INTO settings_secrets",
+      "DELETE FROM settings_secrets",
+      "COMMIT",
+    ]);
+    // Before the lock, so that the wait for it is bounded too.
+    expect(client.statements[1].sql).toBe("SET LOCAL statement_timeout = 2000");
+    expect(client.statements[2].sql).toBe("LOCK TABLE settings_versions IN EXCLUSIVE MODE");
+    expect(client.statements.slice(4, 7).map((statement) => statement.params)).toEqual([
+      [2, "d", "s"],
+      [
+        ["A_NAME", "B_NAME"],
+        ["one", "two"],
+      ],
+      [["C_NAME"]],
+    ]);
+    expect(client.statements[6].sql).toBe("DELETE FROM settings_secrets WHERE name = ANY($1::text[])");
+
+    const others = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: "2" }] } : {}));
+    await provider.saveSettings({ base: 2, document: "d", signature: "s", seal, remove: { allBut: ["A_NAME"] } });
+    expect(others.statements[6]).toMatchObject({
+      sql: "DELETE FROM settings_secrets WHERE name <> ALL($1::text[])",
+      params: [["A_NAME"]],
+    });
+  });
+
+  test("saveSettings on another base rolls back and writes nothing, and one with no version after it sends nothing", async () => {
+    await provider.initialize();
+    const save = { document: "d", signature: "s", seal: { A_NAME: "one" }, remove: ["B_NAME"] };
+    const client = scriptedClient((sql) => (sql.includes("MAX(version)") ? { rows: [{ version: 2 }] } : {}));
+    await expect(provider.saveSettings({ ...save, base: 1 })).rejects.toMatchObject({
+      name: "SettingsConflict",
+      version: 2,
+    });
+    expect(client.sql().at(-1)).toBe("ROLLBACK");
+    expect(client.sql().some((sql) => sql.startsWith("INSERT") || sql.startsWith("DELETE"))).toBe(false);
+
+    const unused = scriptedClient();
+    await expect(provider.saveSettings({ ...save, base: HIGHEST_SETTINGS_VERSION })).rejects.toThrow(RangeError);
+    expect(unused.sql()).toEqual([]);
+  });
+
   test("listConnectionEngines reads every connections row by owner and hands back owner, id, name and type only", async () => {
     await provider.initialize();
     mockQuery.mockClear();
@@ -2248,6 +2276,8 @@ describe("PostgresStorageProvider", () => {
     "provider_set_plans",
     "provider_replicas",
     "storage_owner_claims",
+    "settings_versions",
+    "settings_secrets",
   ];
 
   /** Run `body` with STORAGE_POSTGRES_SCHEMA set, then restore the variable and the pool's default reply. */
@@ -2271,7 +2301,10 @@ describe("PostgresStorageProvider", () => {
         '"studio".storage_owner_claims_moved_key',
         '"studio".storage_owner_claims_moved_subject',
       ];
-      mockQuery.mockImplementation(async (sql: string) => {
+      mockQuery.mockImplementation(async (sent: string | SettingsRead) => {
+        if (typeof sent !== "string")
+          return [{ rows: [] }, { rows: [{ version: null, sealed: "{}", rolsuper: false }] }];
+        const sql = sent;
         if (sql.includes("pg_namespace")) return { rows: [{ role: "libredb_studio", present: true }] };
         // A fresh schema: every index is missing, so initialize() creates them.
         if (sql.includes("to_regclass(index_name) IS NULL")) {
@@ -2293,7 +2326,7 @@ describe("PostgresStorageProvider", () => {
       await qualified.getAllData(ACCOUNT.email);
       await qualified.getCollection(ACCOUNT.email, "connections");
       await qualified.setCollection(ACCOUNT.email, "connections", []);
-      await qualified.mergeData(ACCOUNT.email, { connections: [] });
+      await qualified.mergeOverStoredConnections(ACCOUNT.email, () => []);
       await qualified.listAccounts();
       await qualified.getAccount(ACCOUNT.email);
       await qualified.insertAccount(ACCOUNT);
@@ -2339,6 +2372,11 @@ describe("PostgresStorageProvider", () => {
       await qualified.listReplicas();
       await qualified.pruneReplicas(PLAN.createdAt);
       await qualified.listConnectionEngines();
+      await qualified.storeRoleIsSuperuser();
+      await qualified.readNewestSettings();
+      await qualified.listSettingsVersions(20);
+      await qualified.readSettingsVersion(1);
+      await qualified.saveSettings({ base: 1, document: "d", signature: "s", seal: {}, remove: [] });
       await qualified.listOwnerKeys();
       await qualified.hasOwnerRows("sub:s1");
       await qualified.listOwnerClaims();
@@ -2366,7 +2404,8 @@ describe("PostgresStorageProvider", () => {
       await qualified.close();
 
       const poolCalls = mockQuery.mock.calls as unknown[][];
-      const statements = [...poolCalls.map((call) => call[0] as string), ...client.sql()];
+      const poolTexts = poolCalls.map(([sent]) => (typeof sent === "string" ? sent : (sent as SettingsRead).text));
+      const statements = [...poolTexts, ...client.sql()];
       const unqualified = new RegExp(`(^|[^.\\w])(${STORAGE_TABLES.join("|")})\\b`);
       expect(statements.filter((sql) => unqualified.test(sql))).toEqual([]);
       const text = statements.join("\n");

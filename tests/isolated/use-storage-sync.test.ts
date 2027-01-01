@@ -2,7 +2,8 @@ import "../setup-dom";
 
 import { describe, test, expect, mock, spyOn, beforeEach, afterEach } from "bun:test";
 import { renderHook, waitFor, act, cleanup } from "@testing-library/react";
-import { mockGlobalFetch, restoreGlobalFetch } from "../helpers/mock-fetch";
+import { type MockFetchResponse, mockGlobalFetch, restoreGlobalFetch } from "../helpers/mock-fetch";
+import { useEffect } from "react";
 
 // ── Mock storage module ─────────────────────────────────────────────────────
 
@@ -51,21 +52,28 @@ import { type StorageFlushResult, type StorageSyncState, useStorageSync } from "
 import { storageHoldSentence } from "@/lib/storage/hold-sentences";
 import { releaseAccountWorkspace } from "@/lib/storage/sign-out";
 import { workspaceTabsKey } from "@/lib/storage/local-storage";
-import { heldWorkspaceOwner, holdWorkspaceOwner } from "@/lib/config/base-path";
+import { holdWorkspaceOwner } from "@/lib/config/base-path";
 import { createErrorResponse } from "@/lib/api/errors";
 import { logger } from "@/lib/logger";
 import { STORED_CONNECTIONS_UNREADABLE_SENTENCE, StoredConnectionsUnreadable } from "@/lib/storage/types";
+import { WorkspaceOwnerGate } from "@/components/auth/WorkspaceOwnerGate";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/** Mounts the hook as the page does: inside the gate that reads the storage mode and claims the copy first. */
+const renderSync = () => renderHook(() => useStorageSync(), { wrapper: WorkspaceOwnerGate });
 
 const USERNAME = "user@libredb.org";
 
 /** What the hook shows for a store failure (5xx) and for a push that got no answer. */
 const STORE_FAILURE_MESSAGE = "The storage server could not save the change. It is retried.";
 const UNREACHABLE_MESSAGE = "The storage server could not be reached. The change is retried.";
-/** What a flush answers while the storage mode was never read. */
-const MODE_UNREAD_MESSAGE =
-  "This browser's changes were not sent: the server's storage was not read when the page loaded. Reload the page to read it again.";
+/** Makes the browser copy one that has already pulled the account's server rows, as an earlier load left it. */
+function heldCopy() {
+  localStorage.setItem("libredb_workspace_owner", USERNAME);
+  localStorage.setItem("libredb_server_migrated", "2026-12-01");
+  localStorage.setItem("libredb_server_rows_held", USERNAME);
+}
 
 /**
  * GET /api/auth/me for the signed-in account, whose earlier rows do not wait for a decision; every server-mode route
@@ -86,7 +94,6 @@ function setupServerMode(extraRoutes: Record<string, unknown> = {}) {
   return mockGlobalFetch({
     "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
     ...SIGNED_IN,
-    "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: ["connections"] } },
     "/api/storage": { ok: true, status: 200, json: { connections: [{ id: "server-c1" }] } },
     ...extraRoutes,
   });
@@ -118,15 +125,16 @@ describe("useStorageSync", () => {
   // ── Mode discovery ──────────────────────────────────────────────────────
 
   describe("mode discovery", () => {
-    test("starts with isServerMode=false", () => {
+    test("starts with isServerMode=false", async () => {
       setupLocalMode();
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current).not.toBeNull());
       expect(result.current.isServerMode).toBe(false);
     });
 
     test("stays in local mode when config returns serverMode=false", async () => {
       setupLocalMode();
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       // Wait for config fetch to resolve
       await waitFor(() => {
@@ -138,194 +146,373 @@ describe("useStorageSync", () => {
 
     test("switches to server mode when config returns serverMode=true", async () => {
       setupServerMode();
-      localStorage.setItem("libredb_server_migrated", "true"); // Skip migration
+      localStorage.setItem("libredb_server_migrated", "true");
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
       });
-    });
-
-    test("stays in local mode when config fetch fails", async () => {
-      mockGlobalFetch({
-        "/api/storage/config": { ok: false, status: 500, json: { error: "Server error" } },
-      });
-
-      const { result } = renderHook(() => useStorageSync());
-
-      // Give it time to settle
-      await waitFor(() => {
-        expect(result.current.isSyncing).toBe(false);
-      });
-
-      expect(result.current.isServerMode).toBe(false);
-    });
-
-    test("stays in local mode when config fetch throws network error", async () => {
-      globalThis.fetch = mock(async () => {
-        throw new Error("Network error");
-      }) as unknown as typeof fetch;
-
-      const { result } = renderHook(() => useStorageSync());
-
-      await waitFor(() => {
-        expect(result.current.isSyncing).toBe(false);
-      });
-
-      expect(result.current.isServerMode).toBe(false);
-      expect(result.current.syncError).toBeNull();
     });
   });
 
-  // ── Migration ───────────────────────────────────────────────────────────
+  // ── One storage mode read for the page (#3780) ──────────────────────────
 
-  describe("migration", () => {
-    test("performs migration on first server-mode visit when localStorage has data", async () => {
-      // Seed localStorage with actual data so migration has something to send
+  describe("the storage mode is read once, by the page's gate", () => {
+    const OWNER_HEADER = "x-libredb-workspace-owner";
+    const QUOTA_MESSAGE = "The quota has been exceeded.";
+    const PENDING = {
+      state: "pending",
+      claims: [{ legacyKey: USERNAME, state: "pending", offeredAt: "2026-12-16T09:00:00.000Z", decidedAt: null }],
+    };
+    /** The storage requests sent, `METHOD /path`, with ` [owner]` when the request named the workspace owner. */
+    let requests: string[];
+    /** How GET /api/storage/config answers a request; the default says server mode. */
+    let configAnswer: (req: Request) => MockFetchResponse;
+    /** How GET /api/storage/owner answers; the default says the account's storage is ready. */
+    let ownerAnswer: () => MockFetchResponse | Promise<MockFetchResponse>;
+    const originalSetItem = localStorage.setItem;
+    const originalReload = window.location.reload;
+    let reload: ReturnType<typeof mock>;
+
+    async function answer(req: Request): Promise<MockFetchResponse> {
+      const { pathname } = new URL(req.url);
+      requests.push(`${req.method} ${pathname}${req.headers.get(OWNER_HEADER) === null ? "" : " [owner]"}`);
+      if (pathname === "/api/storage/config") return configAnswer(req);
+      if (pathname === "/api/auth/me") return { json: { user: { username: USERNAME, role: "user" } } };
+      if (pathname === "/api/storage/owner") return ownerAnswer();
+      if (pathname === "/api/storage") return { json: {} };
+      return { json: { ok: true } };
+    }
+
+    const SERVER_MODE_ANSWER = { json: { provider: "postgres", serverMode: true } };
+    const storageRequests = () => requests.filter((line) => !line.startsWith("GET /api/auth/me"));
+    const configReads = () => requests.filter((line) => line.startsWith("GET /api/storage/config"));
+    const puts = () => requests.filter((line) => line.startsWith("PUT /api/storage/connections"));
+    const change = (collection: string) =>
+      act(() => {
+        window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection } }));
+      });
+    const pastDebounce = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 700)));
+    const unsaved = () => JSON.parse(localStorage.getItem("libredb_unsaved_collections") ?? "null") as unknown;
+
+    /** A browser that refuses to write `refused`, as one whose storage quota is spent does. */
+    function refuseWrites(refused: string) {
+      localStorage.setItem = (key: string, value: string) => {
+        if (key === refused) throw new DOMException(QUOTA_MESSAGE, "QuotaExceededError");
+        originalSetItem.call(localStorage, key, value);
+      };
+    }
+
+    /** A copy this account already used in server mode. */
+    function boundCopy() {
+      heldCopy();
+      localStorage.setItem("libredb_connections", JSON.stringify([{ id: "c1" }]));
+    }
+
+    beforeEach(() => {
+      requests = [];
+      configAnswer = () => SERVER_MODE_ANSWER;
+      ownerAnswer = () => ({ json: { state: "ready", claims: [] } });
+      reload = mock(() => {});
+      Object.defineProperty(window.location, "reload", { value: reload, configurable: true });
+      mockGlobalFetch({ "/api/": answer });
+    });
+
+    afterEach(() => {
+      localStorage.setItem = originalSetItem;
+      Object.defineProperty(window.location, "reload", { value: originalReload, configurable: true });
+    });
+
+    test.each([
+      ["answers an error", (): MockFetchResponse => ({ status: 500, json: { error: "down" } })],
+      [
+        "is not answered",
+        (): MockFetchResponse => {
+          throw new Error("connection reset");
+        },
+      ],
+    ])(
+      "the editor asks for the storage mode once, so a request that names the owner and %s cannot fail it",
+      async (_what, failure) => {
+        boundCopy();
+        configAnswer = (req) => (req.headers.get(OWNER_HEADER) === null ? SERVER_MODE_ANSWER : failure());
+
+        const { result } = renderSync();
+        await waitFor(() => expect(result.current?.isReady).toBe(true));
+        expect(result.current.isServerMode).toBe(true);
+        expect(result.current.hold).toBeNull();
+
+        change("connections");
+        await waitFor(() => expect(puts()).toHaveLength(1));
+        expect(configReads()).toEqual(["GET /api/storage/config"]);
+      },
+    );
+
+    test.each([
+      ["answers an error", (): MockFetchResponse => ({ status: 500, json: { error: "down" } })],
+      [
+        "is not answered",
+        (): MockFetchResponse => {
+          throw new Error("connection reset");
+        },
+      ],
+    ])(
+      "a copy bound to a server account is not opened while the storage mode %s, and its record is pushed once it is read",
+      async (_what, failure) => {
+        boundCopy();
+        localStorage.setItem("libredb_unsaved_collections", JSON.stringify(["connections"]));
+        configAnswer = failure;
+
+        const first = renderSync();
+        await waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
+        await act(async () => await new Promise((resolve) => setTimeout(resolve, 300)));
+
+        expect(first.result.current).toBeNull();
+        expect(localStorage.getItem("libredb_connections")).toBe(JSON.stringify([{ id: "c1" }]));
+        expect(unsaved()).toEqual(["connections"]);
+        expect(requests).toEqual(["GET /api/storage/config"]);
+
+        cleanup();
+        holdWorkspaceOwner(null);
+        requests = [];
+        configAnswer = () => SERVER_MODE_ANSWER;
+        const again = renderSync();
+        await waitFor(() => expect(again.result.current?.isReady).toBe(true));
+        expect(storageRequests()).toEqual([
+          "GET /api/storage/config",
+          "GET /api/storage/owner [owner]",
+          "PUT /api/storage/connections [owner]",
+          "GET /api/storage [owner]",
+        ]);
+      },
+    );
+
+    test("a change made as the editor mounts is recorded, and pushed once the owner answers", async () => {
+      boundCopy();
+      let answerOwner: () => void = () => {};
+      ownerAnswer = () =>
+        new Promise((resolve) => {
+          answerOwner = () => resolve({ json: { state: "ready", claims: [] } });
+        });
+
+      const { result } = renderHook(
+        () => {
+          const sync = useStorageSync();
+          useEffect(() => {
+            window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
+          }, []);
+          return sync;
+        },
+        { wrapper: WorkspaceOwnerGate },
+      );
+      await waitFor(() => expect(requests).toContain("GET /api/storage/owner [owner]"));
+
+      expect(unsaved()).toEqual(["connections"]);
+      expect(puts()).toEqual([]);
+
+      await act(async () => answerOwner());
+      await waitFor(() => expect(result.current.isReady).toBe(true));
+      expect(puts()).toHaveLength(1);
+      expect(unsaved()).toBeNull();
+    });
+
+    test("a browser that cannot record a waiting account's hold says the copy could not be opened and sends nothing", async () => {
+      boundCopy();
+      ownerAnswer = () => ({ json: PENDING });
+      refuseWrites("libredb_owner_hold");
+
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.isReady).toBe(true));
+
+      const failed = { reason: "failed", error: QUOTA_MESSAGE, storageFull: true } as const;
+      expect(result.current.hold).toEqual(failed);
+      expect(result.current.syncError).toBeNull();
+      let flushed: StorageFlushResult | undefined;
+      await act(async () => {
+        flushed = await result.current.flush();
+      });
+      expect(flushed).toEqual({ ok: false, error: storageHoldSentence(failed) });
+
+      change("connections");
+      await pastDebounce();
+      expect(storageRequests()).toEqual(["GET /api/storage/config", "GET /api/storage/owner [owner]"]);
+    });
+
+    test("Reload is the way out of a copy that could not be opened", async () => {
+      boundCopy();
+      ownerAnswer = () => ({ json: PENDING });
+      refuseWrites("libredb_owner_hold");
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.hold?.reason).toBe("failed"));
+      const before = requests.length;
+
+      await act(async () => {
+        await result.current.checkHold();
+      });
+
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(requests).toHaveLength(before);
+    });
+
+    // The last is the final write of the first pull: the rows are in the copy, and no room is left to say so.
+    test.each(["libredb_server_migrated", "libredb_server_rows_held"])(
+      "a start that fails to write %s sends nothing afterwards",
+      async (key) => {
+        refuseWrites(key);
+
+        const { result } = renderSync();
+        await waitFor(() => expect(result.current?.isReady).toBe(true));
+        expect(result.current.hold).toEqual({ reason: "failed", error: QUOTA_MESSAGE, storageFull: true });
+
+        change("connections");
+        await pastDebounce();
+
+        expect(puts()).toEqual([]);
+        expect(unsaved()).toEqual(["connections"]);
+      },
+    );
+
+    test("an ask that fails while it opens the copy ends in the same notice", async () => {
+      boundCopy();
+      localStorage.setItem("libredb_unsaved_collections", JSON.stringify(["connections"]));
+      let ownerReads = 0;
+      ownerAnswer = () =>
+        ownerReads++ === 0 ? { status: 503, json: { error: "down" } } : { json: { state: "ready", claims: [] } };
+
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.hold?.reason).toBe("unread"));
+      refuseWrites("libredb_unsaved_collections");
+      await waitFor(
+        () => expect(result.current.hold).toEqual({ reason: "failed", error: QUOTA_MESSAGE, storageFull: true }),
+        {
+          timeout: 4000,
+        },
+      );
+      const before = requests.length;
+      await act(async () => await new Promise((resolve) => setTimeout(resolve, 1500)));
+
+      expect(requests).toHaveLength(before);
+    });
+
+    test.each([
+      ["QuotaExceededError", true],
+      ["NS_ERROR_DOM_QUOTA_REACHED", true],
+      ["SecurityError", false],
+    ])(
+      "a step that fails with %s gives the browser's message, and says whether the storage is full",
+      async (name, storageFull) => {
+        localStorage.setItem = (key: string, value: string) => {
+          if (key === "libredb_server_migrated") throw new DOMException("Refused.", name);
+          originalSetItem.call(localStorage, key, value);
+        };
+
+        const { result } = renderSync();
+        await waitFor(() => expect(result.current?.hold).toEqual({ reason: "failed", error: "Refused.", storageFull }));
+      },
+    );
+
+    test("a sign-out from a copy that could not be opened keeps the changes for this account", async () => {
+      refuseWrites("libredb_server_migrated");
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.hold?.reason).toBe("failed"));
+      localStorage.setItem("libredb_connections", JSON.stringify([{ id: "added" }]));
+      change("connections");
+
+      let signedOut: Awaited<ReturnType<typeof releaseAccountWorkspace>> | undefined;
+      await act(async () => {
+        signedOut = await releaseAccountWorkspace(async () => new Response("{}", { status: 200 }));
+      });
+
+      expect(signedOut?.changesKept).toBe(true);
+      expect(localStorage.getItem("libredb_connections")).toBe(JSON.stringify([{ id: "added" }]));
+      expect(unsaved()).toEqual(["connections"]);
+      expect(puts()).toEqual([]);
+    });
+  });
+
+  // ── First pull ──────────────────────────────────────────────────────────
+
+  describe("first pull of a copy that has not held the server's rows", () => {
+    /** One entry of each collection, as local mode leaves it in the browser. */
+    const LOCAL_MODE_DATA: Record<string, unknown> = {
+      connections: [{ id: "c1" }],
+      history: [{ id: "h1", executedAt: "2026-12-01T00:00:00.000Z" }],
+      saved_queries: [{ id: "q1" }],
+      schema_snapshots: [{ id: "s1" }],
+      saved_charts: [{ id: "chart1" }],
+      audit_log: [{ id: "a1" }],
+      masking_config: { enabled: true, patterns: [] },
+      threshold_config: [{ metric: "m" }],
+      dismissed_seeds: ["seed-1"],
+      favorite_connections: ["fav-1"],
+      connection_order: ["c1"],
+      connection_groups: [{ id: "g1", name: "Prod", collapsed: false, connectionIds: ["c1"] }],
+    };
+    const storageCalls = (fetchMock: FetchMock) =>
+      calledPaths(fetchMock).filter((path) => path.startsWith("/api/storage") && path !== "/api/storage/config");
+
+    test("local-mode data is sent after the pull, joined with the server's rows", async () => {
       localStorage.setItem("libredb_connections", JSON.stringify([{ id: "test", name: "Test DB" }]));
       const fetchMock = setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.isReady).toBe(true));
 
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
-      // Migration flag should be set
+      expect(storageCalls(fetchMock)).toEqual(["/api/storage/owner", "/api/storage", "/api/storage/connections"]);
+      expect(JSON.parse(localStorage.getItem("libredb_connections")!)).toEqual([
+        { id: "server-c1" },
+        { id: "test", name: "Test DB" },
+      ]);
       expect(localStorage.getItem("libredb_server_migrated")).not.toBeNull();
-
-      // migrate endpoint was called
-      const calls = (fetchMock.mock.calls as unknown[][]).map((c) => {
-        const url = typeof c[0] === "string" ? c[0] : "";
-        return new URL(url, "http://localhost:3000").pathname;
-      });
-      expect(calls).toContain("/api/storage/migrate");
     });
 
-    test("skips migration on fresh browser with empty localStorage", async () => {
+    test.each([
+      ["a fresh browser", null],
+      ["a browser a sign-out cleared", "2026-01-01"],
+    ])("%s only pulls", async (_what, migrated) => {
+      if (migrated !== null) localStorage.setItem("libredb_server_migrated", migrated);
       const fetchMock = setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.isReady).toBe(true));
 
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
-      // Migration flag should still be set (to prevent future re-checks)
-      expect(localStorage.getItem("libredb_server_migrated")).not.toBeNull();
-
-      // migrate endpoint should NOT be called — no local data to migrate
-      const calls = (fetchMock.mock.calls as unknown[][]).map((c) => {
-        const url = typeof c[0] === "string" ? c[0] : "";
-        return new URL(url, "http://localhost:3000").pathname;
-      });
-      expect(calls).not.toContain("/api/storage/migrate");
-    });
-
-    test("skips migration when flag already set", async () => {
-      localStorage.setItem("libredb_server_migrated", "2026-01-01");
-      const fetchMock = setupServerMode();
-
-      const { result } = renderHook(() => useStorageSync());
-
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
-      // migrate endpoint should NOT be called
-      const calls = (fetchMock.mock.calls as unknown[][]).map((c) => {
-        const url = typeof c[0] === "string" ? c[0] : "";
-        return new URL(url, "http://localhost:3000").pathname;
-      });
-      expect(calls).not.toContain("/api/storage/migrate");
-    });
-
-    test("sets migration flag even when no data to migrate", async () => {
-      // All storage getters return empty
-      mockStorage.getConnections.mockReturnValue([]);
-      mockStorage.getActiveConnectionId.mockReturnValue(null);
-
-      setupServerMode();
-
-      const { result } = renderHook(() => useStorageSync());
-
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
+      expect(storageCalls(fetchMock)).toEqual(["/api/storage/owner", "/api/storage"]);
       expect(localStorage.getItem("libredb_server_migrated")).not.toBeNull();
     });
 
-    test("sets flag without calling migrate when local keys exist but getters return no data", async () => {
-      // Key exists in localStorage (hasLocalData=true) but the facade getter
-      // returns null, so allData stays empty and migration is skipped.
-      localStorage.setItem("libredb_active_connection_id", "stale");
-      mockStorage.getActiveConnectionId.mockReturnValue(null);
-      const fetchMock = setupServerMode();
-
-      const { result } = renderHook(() => useStorageSync());
-
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
-      expect(localStorage.getItem("libredb_server_migrated")).not.toBeNull();
-      expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
-    });
-
-    test("does not set flag when migrate fetch throws", async () => {
+    test("a first pull that gets no answer leaves local-mode data to be sent at the next load", async () => {
       localStorage.setItem("libredb_connections", JSON.stringify([{ id: "test" }]));
-      mockStorage.getConnections.mockReturnValue([{ id: "test" }]);
-      mockGlobalFetch({
-        "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
-        ...SIGNED_IN,
-        "/api/storage/migrate": () => {
-          throw new Error("migrate down");
+      setupServerMode({
+        "/api/storage": () => {
+          throw new Error("pull down");
         },
-        "/api/storage": { ok: true, status: 200, json: {} },
       });
-
-      const { result } = renderHook(() => useStorageSync());
-
-      await waitFor(() => {
-        expect(result.current.isReady).toBe(true);
-      });
-
-      // Migration failed silently; flag must stay unset so it retries next visit
+      const first = renderSync();
+      await waitFor(() => expect(first.result.current?.isReady).toBe(true));
       expect(localStorage.getItem("libredb_server_migrated")).toBeNull();
-      expect(result.current.isServerMode).toBe(true);
+      expect(first.result.current.isServerMode).toBe(true);
+
+      cleanup();
+      holdWorkspaceOwner(null);
+      const fetchMock = setupServerMode();
+      const second = renderSync();
+      await waitFor(() => expect(second.result.current?.isReady).toBe(true));
+      expect(storageCalls(fetchMock)).toContain("/api/storage/connections");
     });
 
-    test("migrates every collection through the storage facade", async () => {
-      for (const col of ALL_COLLECTIONS) {
-        localStorage.setItem(`libredb_${col}`, "x");
+    test("every collection is read through the storage facade and sent to a server that holds none", async () => {
+      for (const [collection, value] of Object.entries(LOCAL_MODE_DATA)) {
+        localStorage.setItem(`libredb_${collection}`, JSON.stringify(value));
       }
-      mockStorage.getConnections.mockReturnValue([{ id: "c1" }]);
-      mockStorage.getActiveConnectionId.mockReturnValue("c1");
-      const fetchMock = setupServerMode();
+      localStorage.setItem("libredb_active_connection_id", "c1");
+      const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current?.isReady).toBe(true));
 
-      await waitFor(() => {
-        expect(result.current.isServerMode).toBe(true);
-      });
-
-      expect(calledPaths(fetchMock)).toContain("/api/storage/migrate");
-      // Every collection getter was consulted during migration
-      expect(mockStorage.getConnections).toHaveBeenCalled();
-      expect(mockStorage.getHistory).toHaveBeenCalled();
-      expect(mockStorage.getSavedQueries).toHaveBeenCalled();
-      expect(mockStorage.getSchemaSnapshots).toHaveBeenCalled();
-      expect(mockStorage.getSavedCharts).toHaveBeenCalled();
-      expect(mockStorage.getActiveConnectionId).toHaveBeenCalled();
-      expect(mockStorage.getAuditLog).toHaveBeenCalled();
-      expect(mockStorage.getMaskingConfig).toHaveBeenCalled();
-      expect(mockStorage.getThresholdConfig).toHaveBeenCalled();
-      expect(mockStorage.getDismissedSeeds).toHaveBeenCalled();
-      expect(mockStorage.getFavoriteConnectionIds).toHaveBeenCalled();
-      expect(mockStorage.getConnectionOrder).toHaveBeenCalled();
-      expect(mockStorage.getConnectionGroups).toHaveBeenCalled();
+      expect(storageCalls(fetchMock).slice(2).sort()).toEqual(ALL_COLLECTIONS.map((c) => `/api/storage/${c}`).sort());
+      for (const getter of Object.values(mockStorage)) expect(getter).toHaveBeenCalled();
     });
   });
 
@@ -336,7 +523,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       const fetchMock = setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -354,7 +541,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -374,7 +561,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: false, status: 500, json: { error: "DB error" } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -386,7 +573,7 @@ describe("useStorageSync", () => {
     });
 
     test("sets syncError when pull fetch throws", async () => {
-      localStorage.setItem("libredb_server_migrated", "true");
+      heldCopy();
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
@@ -395,7 +582,7 @@ describe("useStorageSync", () => {
         },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.syncError).not.toBeNull();
@@ -410,7 +597,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { active_connection_id: "conn-1" } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -425,7 +612,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { favorite_connections: ["fav-1", "fav-2"] } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -442,7 +629,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { connection_order: ["c2", "c1"] } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -460,7 +647,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { connection_groups: groups } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -487,7 +674,7 @@ describe("useStorageSync", () => {
           },
         });
 
-        const { result } = renderHook(() => useStorageSync());
+        const { result } = renderSync();
         await waitFor(() => {
           expect(result.current.isReady).toBe(true);
         });
@@ -507,7 +694,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { active_connection_id: null } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -525,12 +712,11 @@ describe("useStorageSync", () => {
       const fetchMock = mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage": { ok: true, status: 200, json: {} },
         "/api/storage/connections": { ok: true, status: 200, json: { ok: true } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -570,7 +756,6 @@ describe("useStorageSync", () => {
       const fetchMock = mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           return attempts === 1
@@ -580,7 +765,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
       });
@@ -618,7 +803,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           return { ok: true, status: 200, json: { ok: true } };
@@ -626,7 +810,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
       });
@@ -699,7 +883,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": async () => {
           connectionsAttempts += 1;
           // Long enough that the next edit is dispatched while this is in flight,
@@ -714,7 +897,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
       });
@@ -767,7 +950,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": async () => {
           attempts += 1;
           await new Promise((r) => setTimeout(r, 150));
@@ -776,7 +958,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result, unmount } = renderHook(() => useStorageSync());
+      const { result, unmount } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
       });
@@ -803,12 +985,11 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": { ok: false, status: 500, json: { error: "Write failed" } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -843,7 +1024,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           return refuse
@@ -853,7 +1033,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
         expect(result.current.isSyncing).toBe(false);
@@ -894,7 +1074,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           if (fail) throw new Error("Network down");
@@ -903,7 +1082,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
         expect(result.current.isSyncing).toBe(false);
@@ -939,7 +1118,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           connectionPushes += 1;
           return { ok: false, status: 400, json: { error: "Value cannot be sealed" } };
@@ -951,7 +1129,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
         expect(result.current.isSyncing).toBe(false);
@@ -992,7 +1170,7 @@ describe("useStorageSync", () => {
         },
       });
 
-      const first = renderHook(() => useStorageSync());
+      const first = renderSync();
       await waitFor(() => expect(first.result.current.isReady).toBe(true));
       localStorage.setItem("libredb_connections", JSON.stringify([{ id: "local-edit" }]));
       act(() => {
@@ -1004,7 +1182,7 @@ describe("useStorageSync", () => {
       holdWorkspaceOwner(null);
       order.length = 0;
 
-      const second = renderHook(() => useStorageSync());
+      const second = renderSync();
       await waitFor(() => expect(second.result.current.isReady).toBe(true));
 
       expect(order).toEqual(["push", "pull"]);
@@ -1025,7 +1203,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
       act(() => {
         window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
@@ -1042,8 +1220,7 @@ describe("useStorageSync", () => {
     });
 
     test("shows a refusal of a kept unsaved collection at sign-in", async () => {
-      localStorage.setItem("libredb_server_migrated", "true");
-      localStorage.setItem("libredb_workspace_owner", USERNAME);
+      heldCopy();
       localStorage.setItem("libredb_unsaved_collections", JSON.stringify(["connections"]));
       let attempts = 0;
       mockGlobalFetch({
@@ -1056,7 +1233,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
       expect(result.current.syncError).toBe("Value cannot be sealed");
       await act(async () => await new Promise((r) => setTimeout(r, 1200)));
@@ -1065,8 +1242,7 @@ describe("useStorageSync", () => {
     });
 
     test("keeps a kept unsaved collection recorded while its push at sign-in fails on the store", async () => {
-      localStorage.setItem("libredb_server_migrated", "true");
-      localStorage.setItem("libredb_workspace_owner", USERNAME);
+      heldCopy();
       localStorage.setItem("libredb_unsaved_collections", JSON.stringify(["connections"]));
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
@@ -1075,7 +1251,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { connections: [{ id: "server-copy" }] } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
       expect(JSON.parse(localStorage.getItem("libredb_unsaved_collections")!)).toEqual(["connections"]);
       expect(localStorage.getItem("libredb_connections")).toBeNull();
@@ -1088,7 +1264,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           return expired
@@ -1098,7 +1273,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isServerMode).toBe(true));
       act(() => {
         window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
@@ -1124,7 +1299,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": () => {
           attempts += 1;
           return refusal;
@@ -1133,7 +1307,7 @@ describe("useStorageSync", () => {
       });
 
       try {
-        const { result } = renderHook(() => useStorageSync());
+        const { result } = renderSync();
         await waitFor(() => {
           expect(result.current.isServerMode).toBe(true);
           expect(result.current.isSyncing).toBe(false);
@@ -1159,7 +1333,6 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": {
           ok: false,
           status: 500,
@@ -1168,7 +1341,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isServerMode).toBe(true));
       act(() => {
         window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
@@ -1183,12 +1356,11 @@ describe("useStorageSync", () => {
       mockGlobalFetch({
         "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
         ...SIGNED_IN,
-        "/api/storage/migrate": { ok: true, status: 200, json: { ok: true, migrated: [] } },
         "/api/storage/connections": { ok: false, status: 400, json: { error: long } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isServerMode).toBe(true));
       act(() => {
         window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
@@ -1204,7 +1376,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -1233,7 +1405,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       const fetchMock = setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -1259,7 +1431,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       const fetchMock = setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
@@ -1317,7 +1489,7 @@ describe("useStorageSync", () => {
 
     test("flush pushes a pending change at once and answers ok once it is accepted", async () => {
       const fetchMock = setupFlush({ "/api/storage/connections": { ok: true, status: 200, json: { ok: true } } });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       change("connections");
@@ -1332,7 +1504,7 @@ describe("useStorageSync", () => {
 
     test("flush answers the push's error when the server refuses it", async () => {
       setupFlush({ "/api/storage/connections": { ok: false, status: 500, json: { error: "Write failed" } } });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       change("connections");
@@ -1352,7 +1524,7 @@ describe("useStorageSync", () => {
           return { ok: true, status: 200, json: { ok: true } };
         },
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       change("connections");
@@ -1369,7 +1541,7 @@ describe("useStorageSync", () => {
       const fetchMock = setupFlush({
         "/api/storage/owner": { ok: true, status: 200, json: { state: "pending", claims } },
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.hold).not.toBeNull());
 
       change("connections");
@@ -1389,7 +1561,7 @@ describe("useStorageSync", () => {
           return { ok: false, status: 409, json: { error: "Waits for confirmation", code: "STORAGE_OWNER_PENDING" } };
         },
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       change("connections");
@@ -1410,7 +1582,7 @@ describe("useStorageSync", () => {
           json: { error: "Waits for confirmation", code: "STORAGE_OWNER_PENDING" },
         },
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       change("connections");
@@ -1427,49 +1599,21 @@ describe("useStorageSync", () => {
             answerOwner = () => resolve({ ok: true, status: 200, json: { state: "ready", claims: [] } });
           }),
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(calledPaths(fetchMock)).toContain("/api/storage/owner"));
 
       expect(await flushOf(result)).toEqual({
         ok: false,
-        error: storageHoldSentence({ reason: "unread", legacyKeys: [] }),
+        error: storageHoldSentence({ reason: "unread", legacyKeys: [], addsOnly: true }),
       });
       expect(puts(fetchMock)).toEqual([]);
       answerOwner();
       await waitFor(() => expect(result.current.isReady).toBe(true));
     });
 
-    /*
-      A storage mode that was never read is not the local mode: the server may store connections and the rail may hold
-      an own: id for one, while this hook pushed none of the edits of this page. So the flush answers that nothing was
-      sent rather than ok.
-    */
-    test("flush after the storage config answered an error answers that the mode was not read and sends nothing", async () => {
-      const fetchMock = mockGlobalFetch({
-        "/api/storage/config": { ok: false, status: 500, json: { error: "Server error" } },
-      });
-      const { result } = renderHook(() => useStorageSync());
-      await waitFor(() => expect(result.current.isReady).toBe(true));
-
-      change("connections");
-      expect(await flushOf(result)).toEqual({ ok: false, error: MODE_UNREAD_MESSAGE });
-      expect(calledPaths(fetchMock)).toEqual(["/api/storage/config"]);
-    });
-
-    test("flush after the storage config could not be fetched answers that the mode was not read", async () => {
-      globalThis.fetch = mock(async () => {
-        throw new Error("Network error");
-      }) as unknown as typeof fetch;
-      const { result } = renderHook(() => useStorageSync());
-      await waitFor(() => expect(result.current.isReady).toBe(true));
-
-      change("connections");
-      expect(await flushOf(result)).toEqual({ ok: false, error: MODE_UNREAD_MESSAGE });
-    });
-
     test("flush outside server mode answers ok and sends nothing", async () => {
       const fetchMock = setupLocalMode();
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
 
       expect(await flushOf(result)).toEqual({ ok: true });
@@ -1489,7 +1633,7 @@ describe("useStorageSync", () => {
         origAdd(...args);
       }) as typeof window.addEventListener;
 
-      renderHook(() => useStorageSync());
+      renderSync();
 
       await waitFor(() => {
         // Give time for init to complete
@@ -1505,14 +1649,17 @@ describe("useStorageSync", () => {
   // ── Initial state ─────────────────────────────────────────────────────
 
   describe("initial state", () => {
-    test("returns correct initial state shape", () => {
+    test("returns correct initial state shape", async () => {
       setupLocalMode();
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
+      await waitFor(() => expect(result.current).not.toBeNull());
 
       expect(result.current).toEqual({
         isServerMode: false,
         isSyncing: false,
-        isReady: false,
+        // Outside server mode nothing is read before the copy is used.
+        isReady: true,
+        hasServerRows: true,
         lastSyncedAt: null,
         syncError: null,
         hold: null,
@@ -1526,7 +1673,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "true");
       setupServerMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
 
       await waitFor(() => {
         expect(result.current.lastSyncedAt).not.toBeNull();
@@ -1552,7 +1699,7 @@ describe("useStorageSync", () => {
       if (migrated) localStorage.setItem("libredb_server_migrated", "2026-10-01");
     }
 
-    /** Every request body the hook sent: PUT /api/storage/* and POST /api/storage/migrate. */
+    /** Every request body the hook sent. */
     function sentBodies(fetchMock: FetchMock): string[] {
       return (fetchMock.mock.calls as unknown[][])
         .map((c) => (c[1] as RequestInit | undefined)?.body)
@@ -1574,7 +1721,7 @@ describe("useStorageSync", () => {
       seedPreviousCopy(PREVIOUS, true);
       const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1584,7 +1731,6 @@ describe("useStorageSync", () => {
       expect(localStorage.getItem("libredb_active_connection_id")).toBeNull();
       expect(localStorage.getItem(workspaceTabsKey(FORM_CONNECTION.id))).toBeNull();
       expect(localStorage.getItem("libredb_workspace_owner")).toBe(USERNAME);
-      expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
 
       // A change after the sign-in pushes this account's copy, never the previous one.
       act(() => {
@@ -1603,7 +1749,7 @@ describe("useStorageSync", () => {
       seedPreviousCopy(null, true);
       const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1616,16 +1762,16 @@ describe("useStorageSync", () => {
       expect(sentBodies(fetchMock).some((body) => body.includes(FORM_CONNECTION.password))).toBe(false);
     });
 
-    test("a local-mode copy never handed to a server account is migrated into the signed-in account", async () => {
+    test("a local-mode copy never handed to a server account is sent to the signed-in account", async () => {
       seedPreviousCopy(null, false);
       const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
 
-      expect(calledPaths(fetchMock)).toContain("/api/storage/migrate");
+      expect(calledPaths(fetchMock)).toContain("/api/storage/connections");
       expect(sentBodies(fetchMock).some((body) => body.includes(FORM_CONNECTION.id))).toBe(true);
       expect(JSON.parse(localStorage.getItem("libredb_connections")!)).toEqual([FORM_CONNECTION]);
       expect(localStorage.getItem(workspaceTabsKey(FORM_CONNECTION.id))).not.toBeNull();
@@ -1638,7 +1784,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: { history: [{ id: "server-h1", query: "SELECT 3" }] } },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1648,71 +1794,62 @@ describe("useStorageSync", () => {
       expect(localStorage.getItem("libredb_active_connection_id")).toBe(FORM_CONNECTION.id);
       expect(localStorage.getItem(workspaceTabsKey(FORM_CONNECTION.id))).not.toBeNull();
       expect(localStorage.getItem("libredb_workspace_owner")).toBe(USERNAME);
-      expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
     });
 
-    test("an unreadable signed-in account leaves the copy unused and unpushed", async () => {
-      seedPreviousCopy(PREVIOUS, true);
-      const fetchMock = mockGlobalFetch({
-        "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
-        "/api/auth/me": { ok: false, status: 503, json: { error: "down" } },
-        "/api/storage": { ok: true, status: 200, json: {} },
+    for (const [what, account] of [
+      ["an unreadable signed-in account never starts the sync", { status: 503, json: { error: "down" } }],
+      [
+        "a signed-in answer without a username holds the page the same way",
+        { status: 200, json: { authenticated: true, user: {} } },
+      ],
+    ] as const) {
+      test(what, async () => {
+        seedPreviousCopy(PREVIOUS, true);
+        const fetchMock = mockGlobalFetch({
+          "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
+          "/api/auth/me": account,
+          "/api/storage": { ok: true, status: 200, json: {} },
+        });
+
+        const { result } = renderSync();
+        await waitFor(() => expect(document.querySelector('[role="alert"]')).not.toBeNull());
+
+        act(() => {
+          window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
+        });
+        await act(async () => await new Promise((r) => setTimeout(r, 700)));
+
+        expect(result.current).toBeNull();
+        expect(calledPaths(fetchMock).filter((p) => p.startsWith("/api/storage"))).toEqual(["/api/storage/config"]);
+        expect(localStorage.getItem("libredb_workspace_owner")).toBe(PREVIOUS);
       });
+    }
 
-      const { result } = renderHook(() => useStorageSync());
-      await waitFor(() => {
-        expect(result.current.syncError).not.toBeNull();
-      });
-
-      act(() => {
-        window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
-      });
-      await act(async () => await new Promise((r) => setTimeout(r, 700)));
-
-      expect(result.current.isReady).toBe(false);
-      expect(result.current.isServerMode).toBe(false);
-      expect(
-        calledPaths(fetchMock).filter((p) => p.startsWith("/api/storage/") && p !== "/api/storage/config"),
-      ).toEqual([]);
-      expect(calledPaths(fetchMock)).not.toContain("/api/storage");
-      expect(localStorage.getItem("libredb_workspace_owner")).toBe(PREVIOUS);
-    });
-
-    test("a signed-in answer without a username counts as unreadable", async () => {
-      seedPreviousCopy(PREVIOUS, true);
-      mockGlobalFetch({
-        "/api/storage/config": { ok: true, status: 200, json: { provider: "postgres", serverMode: true } },
-        "/api/auth/me": { ok: true, status: 200, json: { authenticated: true, user: {} } },
-        "/api/storage": { ok: true, status: 200, json: {} },
-      });
-
-      const { result } = renderHook(() => useStorageSync());
-      await waitFor(() => {
-        expect(result.current.syncError).not.toBeNull();
-      });
-      expect(result.current.isReady).toBe(false);
-    });
-
-    test("a page whose owner check matched another account reloads instead of claiming the copy again", async () => {
+    test("a start whose first request names another account than the session's reloads and sends nothing", async () => {
       const original = window.location.reload;
       const reload = mock(() => {});
       Object.defineProperty(window.location, "reload", { value: reload, configurable: true });
       try {
-        seedPreviousCopy(PREVIOUS, true);
-        // The page's owner check claimed the copy for PREVIOUS; another tab has since signed in.
-        holdWorkspaceOwner(PREVIOUS);
-        const fetchMock = setupServerMode();
+        seedPreviousCopy(USERNAME, true);
+        // Another tab signed in as someone else after this page's gate claimed the copy: the proxy refuses every
+        // request that names the account this tab claimed for, and the tab reloads on that refusal.
+        const fetchMock = setupServerMode({
+          "/api/storage/owner": {
+            status: 409,
+            json: { error: "Another account is signed in", code: "WORKSPACE_OWNER_MISMATCH", statusCode: 409 },
+          },
+        });
 
-        const { result } = renderHook(() => useStorageSync());
+        renderSync();
         await waitFor(() => {
           expect(reload).toHaveBeenCalledTimes(1);
         });
 
-        expect(result.current.isReady).toBe(false);
-        expect(localStorage.getItem("libredb_workspace_owner")).toBe(PREVIOUS);
-        expect(heldWorkspaceOwner()).toBe(PREVIOUS);
-        expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
-        expect(calledPaths(fetchMock).filter((path) => path === "/api/storage")).toHaveLength(0);
+        expect(localStorage.getItem("libredb_workspace_owner")).toBe(USERNAME);
+        expect(calledPaths(fetchMock).filter((p) => p.startsWith("/api/storage"))).toEqual([
+          "/api/storage/config",
+          "/api/storage/owner",
+        ]);
       } finally {
         Object.defineProperty(window.location, "reload", { value: original, configurable: true });
       }
@@ -1722,7 +1859,7 @@ describe("useStorageSync", () => {
       seedPreviousCopy(PREVIOUS, true);
       setupLocalMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1735,7 +1872,7 @@ describe("useStorageSync", () => {
     test("local mode on a fresh browser writes no owner", async () => {
       setupLocalMode();
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1776,7 +1913,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1811,7 +1948,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1839,7 +1976,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1866,7 +2003,7 @@ describe("useStorageSync", () => {
         "/api/storage/history": { ok: false, status: 503, json: { error: "Storage unreachable" } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
-      const first = renderHook(() => useStorageSync());
+      const first = renderSync();
       await waitFor(() => {
         expect(first.result.current.isReady).toBe(true);
       });
@@ -1900,7 +2037,7 @@ describe("useStorageSync", () => {
             return { ok: true, status: 200, json: { history: [{ id: "server", query: "SELECT 'server'" }] } };
           },
         });
-        const second = renderHook(() => useStorageSync());
+        const second = renderSync();
         await waitFor(() => {
           expect(second.result.current.isReady).toBe(true);
         });
@@ -1908,7 +2045,6 @@ describe("useStorageSync", () => {
         expect(order).toHaveLength(2);
         expect(order[0]).toContain("kept");
         expect(order[1]).toBe("pull");
-        expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
         // Pushed once: nothing is left to push at a later sign-in.
         expect(localStorage.getItem("libredb_unsaved_collections")).toBeNull();
       } finally {
@@ -1923,7 +2059,7 @@ describe("useStorageSync", () => {
         "/api/storage/history": { ok: false, status: 503, json: { error: "Storage unreachable" } },
         "/api/storage": { ok: true, status: 200, json: { history: [{ id: "server", query: "SELECT 'server'" }] } },
       });
-      const second = renderHook(() => useStorageSync());
+      const second = renderSync();
       await waitFor(() => {
         expect(second.result.current.isReady).toBe(true);
       });
@@ -1939,7 +2075,7 @@ describe("useStorageSync", () => {
         "/api/auth/me": { ok: true, status: 200, json: { user: { username: "other@libredb.org" } } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
-      const second = renderHook(() => useStorageSync());
+      const second = renderSync();
       await waitFor(() => {
         expect(second.result.current.isReady).toBe(true);
       });
@@ -1949,14 +2085,18 @@ describe("useStorageSync", () => {
       expect(localStorage.getItem("libredb_unsaved_collections")).toBeNull();
     });
 
-    test("a sign-out the server refused after a push that did not land leaves nothing for a later sign-in to push", async () => {
+    test("a sign-out the server refused after a push that did not land keeps the change recorded until it lands", async () => {
       localStorage.setItem("libredb_workspace_owner", USERNAME);
       localStorage.setItem("libredb_server_migrated", "2026-10-01");
+      let storeDown = true;
       setupSignOut({
-        "/api/storage/history": { ok: false, status: 503, json: { error: "Storage unreachable" } },
+        "/api/storage/history": () =>
+          storeDown
+            ? { ok: false, status: 503, json: { error: "Storage unreachable" } }
+            : { ok: true, status: 200, json: { ok: true } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -1969,12 +2109,15 @@ describe("useStorageSync", () => {
         outcome = await releaseAccountWorkspace(signOutAnswering(500));
       });
 
-      // The session goes on, and this page pushes the change itself.
+      // The session goes on, and this page pushes the change itself; closed before that, the next load does.
       expect(outcome).toMatchObject({ signedOut: false });
-      expect(localStorage.getItem("libredb_unsaved_collections")).toBeNull();
+      expect(localStorage.getItem("libredb_unsaved_collections")).toBe(JSON.stringify(["history"]));
+
+      storeDown = false;
+      await waitFor(() => expect(localStorage.getItem("libredb_unsaved_collections")).toBeNull(), { timeout: 4000 });
     });
 
-    test("a pending push refused because the session had ended clears the copy", async () => {
+    test("a pending push refused because the session had ended keeps the copy for this account", async () => {
       localStorage.setItem("libredb_workspace_owner", USERNAME);
       localStorage.setItem("libredb_server_migrated", "2026-10-01");
       localStorage.setItem("libredb_connections", JSON.stringify([{ id: "c1", password: "pw" }]));
@@ -1990,7 +2133,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -2003,10 +2146,11 @@ describe("useStorageSync", () => {
         outcome = await releaseAccountWorkspace(signOutAnswering(200, () => (signedOut = true)));
       });
 
-      expect(outcome).toMatchObject({ signedOut: true, changesKept: false });
+      expect(outcome).toMatchObject({ signedOut: true, changesKept: true });
       expect(signedOut).toBe(false);
-      expect(localStorage.getItem("libredb_connections")).toBeNull();
-      expect(localStorage.getItem("libredb_workspace_owner")).toBeNull();
+      expect(localStorage.getItem("libredb_connections")).not.toBeNull();
+      expect(localStorage.getItem("libredb_workspace_owner")).toBe(USERNAME);
+      expect(localStorage.getItem("libredb_unsaved_collections")).toBe(JSON.stringify(["history"]));
     });
 
     test("a retry armed while the sign-out waited for a failing push sends nothing afterwards", async () => {
@@ -2024,7 +2168,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -2050,7 +2194,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "2026-10-01");
       const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -2082,7 +2226,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -2123,7 +2267,7 @@ describe("useStorageSync", () => {
         "/api/storage": { ok: true, status: 200, json: {} },
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => expect(result.current.isReady).toBe(true));
       act(() => {
         window.dispatchEvent(new CustomEvent("libredb-storage-change", { detail: { collection: "connections" } }));
@@ -2143,7 +2287,7 @@ describe("useStorageSync", () => {
       localStorage.setItem("libredb_server_migrated", "2026-10-01");
       const fetchMock = setupServerMode({ "/api/storage": { ok: true, status: 200, json: {} } });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isReady).toBe(true);
       });
@@ -2173,7 +2317,7 @@ describe("useStorageSync", () => {
           }),
       });
 
-      const { result } = renderHook(() => useStorageSync());
+      const { result } = renderSync();
       await waitFor(() => {
         expect(result.current.isServerMode).toBe(true);
         expect(pullStarted).toBe(true);
@@ -2200,7 +2344,7 @@ describe("useStorageSync", () => {
         "/api/auth/me": { ok: true, status: 200, json: { user: { username: PREVIOUS } } },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
-      const first = renderHook(() => useStorageSync());
+      const first = renderSync();
       await waitFor(() => {
         expect(first.result.current.isReady).toBe(true);
       });
@@ -2224,12 +2368,11 @@ describe("useStorageSync", () => {
         },
         "/api/storage": { ok: true, status: 200, json: {} },
       });
-      const second = renderHook(() => useStorageSync());
+      const second = renderSync();
       await waitFor(() => {
         expect(second.result.current.isReady).toBe(true);
       });
 
-      expect(calledPaths(fetchMock)).not.toContain("/api/storage/migrate");
       expect(bodies.some((body) => body.includes("prior_account"))).toBe(false);
       expect(localStorage.getItem("libredb_history")).toBeNull();
       expect(localStorage.getItem("libredb_workspace_owner")).toBe(USERNAME);

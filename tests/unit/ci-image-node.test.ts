@@ -35,6 +35,7 @@ const SHARD_STEPS = JOBS["test-shard"].steps;
 const READ = STEPS.find((step) => step.id === "image-node");
 const RUNTIME_FILES = [
   "tests/unit/lib/shutdown-drain-runtimes.test.ts",
+  "tests/unit/lib/cut-request-runtimes.test.ts",
   "tests/unit/lib/provider-host/node-builtins-runtimes.test.ts",
   "tests/unit/scripts/providers-lock.test.ts",
 ];
@@ -52,7 +53,7 @@ let runs = 0;
 afterAll(() => rmSync(scratch, { recursive: true, force: true }));
 
 /** Runs the step's shell in a directory holding these Dockerfiles, as Actions runs it: bash -e, GITHUB_OUTPUT set. */
-function readStep(files: Readonly<Record<string, string>>): { code: number; output: string; log: string } {
+function readStep(files: Readonly<Record<string, string>>): { code: number | null; output: string; log: string } {
   const dir = join(scratch, String(runs++));
   mkdirSync(dir);
   for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);

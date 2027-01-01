@@ -51,6 +51,8 @@ function copyByEditingCommand(text: string): boolean {
   holder.setAttribute("readonly", "");
   holder.style.position = "fixed";
   holder.style.top = "-9999px";
+  // Selecting the text takes the focus, and removing the element would leave it on the document.
+  const focused = document.activeElement;
   document.body.appendChild(holder);
   holder.select();
 
@@ -64,6 +66,7 @@ function copyByEditingCommand(text: string): boolean {
   }
 
   holder.remove();
+  if (focused instanceof HTMLElement) focused.focus();
   return copied;
 }
 
@@ -118,7 +121,7 @@ const OUTCOME_LABELS: Readonly<Record<Exclude<CopyOutcome, "idle">, string>> = O
 const ACCESSIBLE_NAMES: Readonly<Record<CopyOutcome, string | undefined>> = Object.freeze({
   idle: undefined,
   copied: "Copied",
-  failed: "Copy failed — select the text and copy it yourself",
+  failed: "Copy failed: select the text and copy it yourself",
 });
 
 export function CopyButton({ text, testId, label = "Copy", className }: CopyButtonProps) {

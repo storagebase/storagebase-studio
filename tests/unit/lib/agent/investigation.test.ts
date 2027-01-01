@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { DATABASE_TOOL_HANDLERS, neutraliseAssistantMessages, profileTable } from "@/lib/agent/investigation";
-import { UNTRUSTED_CONTENT_BEGIN, UNTRUSTED_CONTENT_END } from "@/lib/agent/untrusted-content";
+import { UNTRUSTED_CONTENT_BEGIN, UNTRUSTED_CONTENT_END } from "@/lib/ai/untrusted-content";
 import { AgentRunService } from "@/lib/agent/run-service";
 import type { AgentToolContext } from "@/lib/agent/tools";
 import type { Turn } from "../../../isolated/fixtures/agent-scripted-model";
@@ -207,19 +207,15 @@ describe("the database tool dispatch", () => {
     expect(Object.keys(DATABASE_TOOL_HANDLERS).sort()).toEqual([
       "inspect_operations",
       "inspect_plan",
-      "inspect_schema",
       "run_read_query",
     ]);
   });
 
   test("a tool the run's language has no arm for is the server's own fault, said by name, never SQL's arm", async () => {
-    // No variant of the planted declared language offers either tool, so only a server fault routes one here: it
+    // No variant of the planted declared language offers this tool, so only a server fault routes one here: it
     // throws before anything is acquired, rather than running the SQL arm against another engine.
     const context = { statementLanguage: "acmeread" } as unknown as AgentToolContext;
     await withCatalog(agentPackageLanguageCatalog(), () => {
-      expect(() => DATABASE_TOOL_HANDLERS.inspect_schema(context, {}, null)).toThrow(
-        "agent run loop: the acmeread language has no inspect_schema arm",
-      );
       expect(() => DATABASE_TOOL_HANDLERS.inspect_plan(context, {}, null)).toThrow(
         "agent run loop: the acmeread language has no inspect_plan arm",
       );
@@ -232,7 +228,7 @@ describe("the database tool dispatch", () => {
 
     const refused = await withCatalog(agentPackageLanguageCatalog(), async () => {
       try {
-        await profileTable(service, context, { input: { table: "orders" } }, new Set());
+        await profileTable(service, context, { input: { table: "orders" } }, new Set(), null);
       } catch (error) {
         return error;
       }

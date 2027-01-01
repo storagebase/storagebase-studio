@@ -34,9 +34,8 @@ mock.module("@/storagebase/store/postgres-driver", () => ({
   },
 }));
 
-const { getForkStore, closeForkStore, readAuditRetentionDays, DEFAULT_AUDIT_RETENTION_DAYS } = await import(
-  "@/storagebase/store"
-);
+const { getForkStore, closeForkStore, readAuditRetentionDays, DEFAULT_AUDIT_RETENTION_DAYS } =
+  await import("@/storagebase/store");
 
 const savedProvider = process.env.STORAGE_PROVIDER;
 

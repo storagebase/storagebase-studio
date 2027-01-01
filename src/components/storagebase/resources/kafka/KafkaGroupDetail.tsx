@@ -7,7 +7,9 @@ import type { ResourceConnection } from "@/storagebase/resources/types";
 import type { KafkaConsumerGroupDetail } from "@/storagebase/resources/operations";
 import { errorText, postKafka } from "./kafka-api";
 import { useKafkaRead } from "./use-kafka-read";
-import { ConfirmByName, ErrorLine, fieldClass, Loading, Notice } from "./parts";
+import { ConfirmByName, ErrorLine, Loading, Notice } from "./parts";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 type ResetMode = "earliest" | "latest" | "offset" | "timestamp";
 

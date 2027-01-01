@@ -21,9 +21,10 @@ import { mock } from "bun:test";
  * through the REAL spine chain — base-provider, registry, factory, sdk-loader.
  */
 
-export const mockGetSession = mock(
-  async (): Promise<{ role: string; username: string } | null> => ({ role: "admin", username: "admin" }),
-);
+export const mockGetSession = mock(async (): Promise<{ role: string; username: string } | null> => ({
+  role: "admin",
+  username: "admin",
+}));
 
 /**
  * The session reading upstream's `guardRoute` consumes (src/lib/auth's
@@ -31,7 +32,7 @@ export const mockGetSession = mock(
  * double for both spellings: `mockGetSession.mockResolvedValueOnce(null)`
  * is an anonymous caller.
  */
-export const mockReadSession = mock(
+const mockReadSession = mock(
   async (): Promise<{ kind: "authenticated" | "anonymous"; session?: { role: string; username: string } }> => {
     const session = await mockGetSession();
     return session === null ? { kind: "anonymous" } : { kind: "authenticated", session };
@@ -40,17 +41,17 @@ export const mockReadSession = mock(
 
 // ── the factory double the routes resolve  ───────────────────────────────────────────────────────────
 
-export const mockCreateResourceProvider = mock(async (config: { type: string }): Promise<unknown> => {
+const mockCreateResourceProvider = mock(async (config: { type: string }): Promise<unknown> => {
   throw new Error(`createResourceProvider is not doubled in this run (type ${config.type})`);
 });
 
 export const mockGetOrCreateResourceProvider = mock(async (): Promise<unknown> => undefined);
 
-export const mockRemoveResourceProvider = mock(async () => undefined);
+const mockRemoveResourceProvider = mock(async () => undefined);
 
-export const mockClearResourceProviderCache = mock(() => undefined);
+const mockClearResourceProviderCache = mock(() => undefined);
 
-export const mockTestResourceConnection = mock(async () => ({ success: true, degraded: false, message: "Connected" }));
+const mockTestResourceConnection = mock(async () => ({ success: true, degraded: false, message: "Connected" }));
 
 // ── the audited read/write recorders  ───────────────────────────────────────────────────────────────
 

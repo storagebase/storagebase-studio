@@ -8,7 +8,9 @@ import type { ResourceConnection } from "@/storagebase/resources/types";
 import type { KafkaTopicListing, KafkaTopicCount } from "@/storagebase/resources/operations";
 import { errorText, parseKeyValueLines, postKafka } from "./kafka-api";
 import { useKafkaRead } from "./use-kafka-read";
-import { ErrorLine, fieldClass, Loading, Notice } from "./parts";
+import { ErrorLine, Loading, Notice } from "./parts";
+
+const fieldClass = "h-8 bg-panel dark:bg-panel border-hairline focus:border-brand-tint/50 text-xs";
 
 /** Metadata-only topic list with a name filter and the create form. */
 export function KafkaTopicsPanel({

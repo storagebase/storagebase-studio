@@ -5,8 +5,7 @@
  * values and every form `secretForms` derives from them (src/lib/db/operations/provider-text.ts), and withholds a text
  * that holds one whole. This is the cross-path absence matrix: a provider whose engine error, pre-send refusal, profile
  * refusal and warnings each carry one form of the password, and no form anywhere a reader or a model could see it.
- * Each site's own shape (fence, notice, author, status) is held beside its code; the hand-over's is in
- * tests/api/agent/handover.test.ts, and MCP's, on a provider package's engine, in
+ * Each site's own shape (fence, notice, author, status) is held beside its code; MCP's, on a provider package's engine, is in
  * tests/integration/mcp/run-statement-package-engine.test.ts.
  *
  * The password is generated at run time, so no source line holds one.
@@ -113,7 +112,7 @@ function expectNoForm(where: string, text: string): void {
   for (const form of forms) expect(text.includes(form), `${where} holds a form of the password`).toBe(false);
 }
 
-describe("on the agent path", () => {
+describe("control 3.43: on the agent path", () => {
   const scenarios: [string, (form: string) => (sql: string) => Promise<QueryResult>][] = [
     [
       "an engine error",
@@ -184,7 +183,7 @@ describe("on the agent path", () => {
 // an open or execute failure holding the connection's secret, and a warning holding it as a note, are withheld on MCP
 // in tests/integration/mcp/run-statement-package-engine.test.ts.
 
-describe("an error's SQLSTATE", () => {
+describe("control 3.43: an error's SQLSTATE", () => {
   test("a credential in an error's SQLSTATE is withheld with the error", () => {
     // A five-character credential shaped as a SQLSTATE, generated at run time: upper-case hex with a digit.
     const shaped =
@@ -205,7 +204,7 @@ describe("an error's SQLSTATE", () => {
   });
 });
 
-describe("on the editor routes and the connection test", () => {
+describe("control 3.43: on the editor routes and the connection test", () => {
   test("an error answer that holds the connection's credential in any form secretForms derives keeps its status, code, kind and outcome and holds none of the forms", async () => {
     const scrub = providerTextScrub(
       { id: "c1", name: "Prod", type: "postgres", host: "db.internal", password, createdAt: new Date(0) },
@@ -265,7 +264,7 @@ describe("on the editor routes and the connection test", () => {
   });
 });
 
-describe("on every route that resolves the calling connection", () => {
+describe("control 3.43: on every route that resolves the calling connection", () => {
   test("an object read's sentences that hold the connection's credential in any form secretForms derives are withheld", () => {
     const scrub = providerTextScrub(
       { id: "c1", name: "Prod", type: "postgres", host: "db.internal", password, createdAt: new Date(0) },
@@ -333,6 +332,7 @@ describe("on every route that resolves the calling connection", () => {
             tableCount: 1000,
             tableCountSampledFrom: `sampled by ${form}`,
             indexCount: 0,
+            metrics: [{ id: "nodes", label: "Nodes", value: 1, detail: `asked with ${form}` }],
           },
           performance: { cacheHitAdvice: `raise it for ${form}` },
           errors: { slowQueries: `permission denied for ${form}` },
@@ -340,6 +340,9 @@ describe("on every route that resolves the calling connection", () => {
       );
       expect(monitoring.errors).toEqual({ slowQueries: PROVIDER_TEXT_WITHHELD });
       expect(monitoring.overview?.tableCountSampledFrom).toBe(PROVIDER_TEXT_WITHHELD);
+      expect(monitoring.overview?.metrics).toEqual([
+        { id: "nodes", label: "Nodes", value: 1, detail: PROVIDER_TEXT_WITHHELD },
+      ]);
       expect(monitoring.performance).toEqual({ cacheHitAdvice: PROVIDER_TEXT_WITHHELD });
       const result = scrubMaintenanceResult(
         { scrub, ownWords: "scrubbed", route: "provider-text" },

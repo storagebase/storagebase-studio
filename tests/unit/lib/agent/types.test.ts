@@ -91,6 +91,7 @@ const EVENTS: Record<AgentRunEvent["kind"], AgentRunEvent> = {
     modelId: "qwen3:8b",
     provider: "ollama",
     tuning: { origin: "operator", digest: "f".repeat(64) },
+    window: { total: 16_384, basis: "setting", stated: 32_768, statedBasis: "served", overflow: "silent" },
   },
   // A call the server turned back, carrying the verifier's own name for what was missing.
   // `shortfall` is optional because the purpose-written notices answer conditions the
@@ -166,6 +167,7 @@ const EVENTS: Record<AgentRunEvent["kind"], AgentRunEvent> = {
     reasonCode: "CATALOG_READ_REFUSED",
     detail: "This run's schema inventory was refused.",
     rowBudget: { projected: 536, allowed: 200 },
+    tooLarge: true,
     // A refusal is not a free capture: the read was admitted and charged before it was
     // answered, and on this shape the engine had already produced the rows (B13).
     charged: { statements: 1, elapsedMs: 18 },
@@ -293,7 +295,6 @@ const RUN: AgentRunRecord = {
   workflowType: "query-optimization",
   workflowSource: "chosen",
   workflowReading: "unrecorded",
-  autoExecute: false,
   status: "succeeded",
   actor: { sessionId: "sess_1", role: "user" },
   connectionId: "conn_1",

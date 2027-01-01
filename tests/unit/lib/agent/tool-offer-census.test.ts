@@ -10,6 +10,7 @@ import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { z } from "zod";
 import {
+  AGENT_RESERVED_TOOL_NAMES,
   AGENT_STUDIO_CARD_CHANGES,
   AGENT_STUDIO_EVENT_KINDS,
   AGENT_STUDIO_READING_REFUSAL_CODES,
@@ -23,6 +24,7 @@ import {
 import { type AgentStatementLanguageId } from "@/lib/agent/agent-manifest";
 import { composeDeclaredLanguages, declaredClientPack } from "@/lib/agent/languages/declared-registry";
 import { composeDeclaredClientPack, offeredDeclaredReadings } from "@/lib/agent/languages/declared-client";
+import { fillAgentText } from "@/lib/agent/languages/declared-words";
 import { composeDeclaredServerPack } from "@/lib/agent/languages/declared-server";
 import { composeDeclaredAdmission } from "@/lib/db/operations/declared-language-read";
 import { AGENT_PACK_SHORTFALL_SENTENCES } from "@/lib/agent/languages/client";
@@ -38,11 +40,18 @@ import {
   AGENT_TOOL_DEFINITIONS,
   type AgentDeclaredToolName,
   type AgentToolName,
+  offeredTools,
   selectAgentTools,
 } from "@/lib/agent/tools";
-import type { AgentRunEvent, AgentRunWorkflowType } from "@/lib/agent/types";
+import { SCHEMA_TOOLS_RULE, STUDIO_OFFERED_TOOL_NAMES } from "@/lib/agent/schema-tools";
+import type { AgentContextSnapshot, AgentRunEvent, AgentRunWorkflowType } from "@/lib/agent/types";
 import { createCanonicalOperationRegistry, isStatementReadOperation } from "@/lib/db/operations/descriptors";
-import { forgetServerCatalog, installServerCatalog, serverCatalogInstalled } from "@/lib/db/server-catalog";
+import {
+  forgetServerCatalog,
+  installServerCatalog,
+  servedEngines,
+  serverCatalogInstalled,
+} from "@/lib/db/server-catalog";
 import { servedLanguageData } from "@/lib/db/operations/served-language-data";
 import { toolsNamedIn } from "../../../helpers/agent-tool-rules";
 import {
@@ -53,6 +62,12 @@ import {
 } from "../../../helpers/declared-agent-language";
 import { AGENT_LANGUAGE_COPY, AGENT_WORKFLOW_VARIANTS } from "../../../helpers/bundled-agent-registry";
 import { publishedServerCatalog } from "../../../helpers/planted-client-catalog";
+
+/** The tools Studio's agent defines, less the ones the installed SDK does not know yet. */
+const definedForTheSdk = (): string[] => {
+  const beside = new Set<string>(STUDIO_OFFERED_TOOL_NAMES);
+  return Object.keys(AGENT_TOOL_DEFINITIONS).filter((tool) => !beside.has(tool));
+};
 
 const LANGUAGES = Object.keys(AGENT_LANGUAGE_COPY) as AgentStatementLanguageId[];
 
@@ -93,7 +108,7 @@ describe("the tools a run is offered", () => {
       const arms: Partial<Record<Exclude<AgentToolName, AgentDeclaredToolName>, unknown>> =
         languageToolArms()[language];
       for (const { workflow, variant } of variantsOf(language)) {
-        for (const tool of ["inspect_schema", "inspect_plan", "profile_table"] as const) {
+        for (const tool of ["inspect_plan", "profile_table"] as const) {
           if (!variant.tools.includes(tool)) continue;
           expect(arms[tool], `${language} ${workflow} offers ${tool}`).toBeDefined();
         }
@@ -102,17 +117,113 @@ describe("the tools a run is offered", () => {
   });
 });
 
+const inventoryOf = (names: readonly string[]): AgentContextSnapshot => ({
+  connectionId: "conn_census",
+  capturedAtMs: 1,
+  fingerprint: "ctx_census",
+  objects: names.map((name) => ({ name, columns: [], indexes: [] })),
+});
+const namesOf = (tools: readonly { readonly name: string }[]): string[] => tools.map(({ name }) => name);
+
+describe("what Studio offers beside a workflow's own list", () => {
+  const schemaTools = ["search_schema", "describe_tables"];
+
+  test("the SDK keeps a package from taking exactly these names", () => {
+    expect([...STUDIO_OFFERED_TOOL_NAMES]).toEqual([...AGENT_RESERVED_TOOL_NAMES]);
+  });
+
+  test("the schema tools go to every agent run that holds an inventory, and to no operations run, and read_result to every agent run", () => {
+    for (const language of LANGUAGES) {
+      for (const { workflow } of variantsOf(language)) {
+        const run = { mode: "agent", workflowType: workflow, statementLanguage: language } as const;
+        const own = namesOf(selectAgentTools(run)).filter((tool) => tool !== "inspect_schema");
+        const offered = namesOf(offeredTools(run, inventoryOf(["orders"])));
+        expect(offered, `${language} ${workflow}`).toEqual([
+          ...own,
+          ...(workflow === "operations" ? [] : schemaTools),
+          "read_result",
+        ]);
+        // Nothing to search: no inventory was captured, or the engine lists no name to the agent.
+        for (const nothing of [null, inventoryOf([])]) {
+          expect(namesOf(offeredTools(run, nothing)), `${language} ${workflow}`).toEqual([...own, "read_result"]);
+        }
+        expect(offeredTools({ ...run, mode: "planning" }, inventoryOf(["orders"]))).toEqual([]);
+      }
+    }
+  });
+
+  test("a question that may read data is offered every reading of its language and engine, and no tool of a verdict", () => {
+    installServerCatalog(publishedServerCatalog());
+    try {
+      let curated = 0;
+      let withoutOperations = 0;
+      for (const { id: engine, grants } of servedEngines().values()) {
+        if (!grants.agentExecution || grants.statementLanguage === null) continue;
+        const statementLanguage = grants.statementLanguage as AgentStatementLanguageId;
+        const run = { mode: "agent", workflowType: "investigation", statementLanguage, engine } as const;
+        const base = namesOf(offeredTools(run, inventoryOf(["orders"])));
+        const offer = offeredTools({ ...run, permission: "read-data" }, inventoryOf(["orders"]));
+        const agent = servedLanguageData().find(({ name }) => name === statementLanguage)?.agent ?? null;
+        const readings = agent === null ? [] : offeredDeclaredReadings(agent).map(({ tool }) => tool);
+        curated += readings.length;
+        if (grants.agentReadings.length === 0) withoutOperations += 1;
+
+        expect(namesOf(offer).toSorted(), engine).toEqual(
+          [
+            ...base,
+            ...(statementLanguage === "sql" ? ["profile_table"] : []),
+            ...readings.map(({ name }) => name),
+            ...(grants.agentReadings.length === 0 ? [] : ["inspect_operations"]),
+          ].toSorted(),
+        );
+        expect(new Set(namesOf(offer)).size, engine).toBe(offer.length);
+        for (const { name, description } of readings) {
+          expect(offer.find((tool) => tool.name === name)?.description, `${engine} ${name}`).toBe(
+            fillAgentText(description, {}),
+          );
+        }
+        // Without the permission the run is one a mode and a workflow opened, and its list is what it was.
+        expect(namesOf(offeredTools({ ...run, permission: "suggest-only", mode: "planning" }, null))).toEqual([]);
+      }
+      // The census reads both: a language that declares readings, and an engine that offers none of its own.
+      expect(curated).toBeGreaterThan(0);
+      expect(withoutOperations).toBeGreaterThan(0);
+    } finally {
+      forgetServerCatalog();
+    }
+  });
+
+  test("the rule about them names those two tools and no other", () => {
+    expect(toolsNamedIn(SCHEMA_TOOLS_RULE)).toEqual(schemaTools as ReturnType<typeof toolsNamedIn>);
+  });
+
+  test("a rule text that names one of them is read, except as an absence", () => {
+    // The census below rests on this reading: the SDK's own does not know these names.
+    for (const name of STUDIO_OFFERED_TOOL_NAMES) {
+      expect(toolsNamedIn(`Call ${name} first.`)).toEqual([name]);
+      expect(toolsNamedIn(`There is no ${name} here.`)).toEqual([]);
+      expect(toolsNamedIn(`my_${name}`)).toEqual([]);
+    }
+  });
+});
+
 describe("the tool rules a run is told", () => {
-  test("name only tools the run's own variant offers, on every language and workflow", () => {
+  test("name only tools the run is offered, on every language and workflow", () => {
     // A rule naming a tool the run does not hold is answered "there is no tool called ..." and costs the run a turn
     // (#350): measured on a MongoDB optimization run told to compare_plans, which its variant does not offer.
     for (const language of LANGUAGES) {
       const rules: Partial<Record<AgentRunWorkflowType, string>> = workflowToolRules()[language];
-      for (const { workflow, variant } of variantsOf(language)) {
+      for (const { workflow } of variantsOf(language)) {
         const text = rules[workflow];
         if (text === undefined) throw new Error(`${language} has a ${workflow} variant and no rules for it`);
-        for (const tool of toolsNamedIn(text)) {
-          expect(variant.tools, `${language} ${workflow} names ${tool}`).toContain(tool);
+        const run = { mode: "agent", workflowType: workflow, statementLanguage: language } as const;
+        // The offer and not the variant's list, which still holds the withdrawn inspect_schema. A rule is said with an
+        // inventory and without one, so it may name only what both runs hold.
+        for (const inventory of [inventoryOf(["orders"]), null]) {
+          const offered = namesOf(offeredTools(run, inventory));
+          for (const tool of toolsNamedIn(text)) {
+            expect(offered, `${language} ${workflow} names ${tool}`).toContain(tool);
+          }
         }
       }
     }
@@ -124,7 +235,7 @@ describe("the SDK's vocabulary of each workflow's tools", () => {
     // The SDK refuses a declared tool rule naming a tool outside its workflow's list, so the lists are Studio's own
     // offer, and the names a rule text is read against are every tool Studio's agent defines.
     const vocabulary: readonly string[] = AGENT_TOOL_NAMES;
-    expect([...vocabulary]).toEqual(Object.keys(AGENT_TOOL_DEFINITIONS));
+    expect([...vocabulary]).toEqual(definedForTheSdk());
     expect(new Set(AGENT_TOOL_NAMES).size).toBe(AGENT_TOOL_NAMES.length);
 
     /**
@@ -242,7 +353,7 @@ describe("the SDK's names of Studio's own agent", () => {
     // less what a language pack defines: a name Studio adds is refused for a reading, and one a pack adds is not.
     const packTools = new Set(Object.keys(LANGUAGE_BASE_DEFINITIONS));
     expect<readonly string[]>([...AGENT_STUDIO_TOOL_NAMES]).toEqual(
-      Object.keys(AGENT_TOOL_DEFINITIONS).filter((tool) => !packTools.has(tool)),
+      definedForTheSdk().filter((tool) => !packTools.has(tool)),
     );
     const packCodes = new Set(Object.keys(LANGUAGE_READING_REFUSAL_TEXT));
     expect<readonly string[]>([...AGENT_STUDIO_READING_REFUSAL_CODES]).toEqual(
@@ -300,7 +411,7 @@ describe("the data-analysis rules", () => {
 
 describe("the statement reads", () => {
   test("are exactly the read operation each language's model-written statements are evaluated under", () => {
-    // `present_answer` and the auto-execute gate count a result as the model's own read by this one predicate, so a
+    // `present_answer` counts a result as the model's own read by this one predicate, so a
     // plan or a profile that answered true here would be presentable as an answer (#373).
     const registered = createCanonicalOperationRegistry().registeredIds().filter(isStatementReadOperation);
     const languages = LANGUAGES.map((language) => languageServer(language).readOperation);

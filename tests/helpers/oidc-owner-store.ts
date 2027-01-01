@@ -33,7 +33,6 @@ installNextHeadersMock();
 const callbackRoute = await import("@/app/api/auth/oidc/callback/route");
 const storageRoute = await import("@/app/api/storage/route");
 const collectionRoute = await import("@/app/api/storage/[collection]/route");
-const migrateRoute = await import("@/app/api/storage/migrate/route");
 const { closeStorageProvider, getStorageProvider } = await import("@/lib/storage/factory");
 const { resetStorageEncryptionKey } = await import("@/lib/storage/encryption");
 
@@ -138,7 +137,7 @@ export async function fileUnder(key: string, password: string, id = "c1"): Promi
   await (await store()).setCollection(key, "connections", [connection(id, password)]);
 }
 
-export function adminClaims(sub = "sub-admin"): Claims {
+function adminClaims(sub = "sub-admin"): Claims {
   return { sub, preferred_username: "kitchen-admin", realm_access: { roles: ["admin"] } };
 }
 
@@ -200,10 +199,6 @@ export async function saveConnections(list: unknown[]): Promise<Answer> {
       params: Promise.resolve({ collection: "connections" }),
     }),
   );
-}
-
-export async function migrate(data: Record<string, unknown>): Promise<Answer> {
-  return answerOf(await migrateRoute.POST(jsonRequest("http://localhost/api/storage/migrate", "POST", data)));
 }
 
 /** `POST /api/admin/storage-owners` from the browser of an administrator who just signed in. */

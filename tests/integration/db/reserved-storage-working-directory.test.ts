@@ -18,7 +18,7 @@ import { craftedCatalog, withCatalog, withEngineRecord } from "../../helpers/pac
 
 /**
  * The files Studio protects, and the file a provider opens, are decided against what this process held when they were
- * taken, not against whatever the working directory is when a provider connects (FND-2 slice 3, docs/SECURITY.md
+ * taken, not against whatever the working directory is when a provider connects (FND-2 slice 3, docs/SECURITY_CONTROLS.md
  * control 3.45). This file changes its own working directory: it takes Studio's storage location in a scratch
  * directory T, as a boot does, then moves to another, U, as a module loaded into Studio's process could. Everything it
  * changes is restored in `afterAll`. Both directories are real paths, since on macOS the temporary directory is a
@@ -103,7 +103,7 @@ test("the session the factory opened is the fake", async () => {
   expect(await withCatalog(FAKE, openedPackageStandIn)).toBeInstanceOf(FakePackageProvider);
 });
 
-describe("the files Studio protects and the file a provider opens do not move with the working directory (FND-2 slice 3)", () => {
+describe("control 3.45: the files Studio protects and the file a provider opens do not move with the working directory (FND-2 slice 3)", () => {
   test("after the working directory changes, LibreDB connections to Studio's storage database, its sidecars and the bootstrap file are refused by absolute path before the session is opened", async () => {
     process.chdir(later);
     const answers: [string, string, string | null][] = [];
@@ -156,7 +156,7 @@ describe("the files Studio protects and the file a provider opens do not move wi
   });
 });
 
-describe("the first session opened takes the storage location, whatever its engine (FND-2 slice 3)", () => {
+describe("control 3.45: the first session opened takes the storage location, whatever its engine (FND-2 slice 3)", () => {
   afterAll(() => {
     process.chdir(first);
     forgetStorageLocation();

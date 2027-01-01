@@ -33,6 +33,8 @@ export function declaredObjectKind(spec: ObjectKindSpec): ObjectKind {
     label: spec.label,
     labelPlural: spec.labelPlural,
     ...(spec.sourceLanguage === undefined ? {} : { sourceLanguage: spec.sourceLanguage }),
+    ...(spec.hasContent === true ? { hasContent: true as const } : {}),
+    ...(spec.takesUpload === undefined ? {} : { takesUpload: { maxBytes: spec.takesUpload.maxBytes } }),
     ...(spec.hasColumns === true ? { hasColumns: true as const } : {}),
     ...(spec.acceptsSourceEdits === true ? { acceptsSourceEdits: true as const } : {}),
     ...(spec.childKinds === undefined || spec.childKinds.length === 0 ? {} : { childKinds: [...spec.childKinds] }),
@@ -46,7 +48,12 @@ export function declaredObjectKind(spec: ObjectKindSpec): ObjectKind {
 }
 
 function rowAction(action: KindRowAction): DeclaredRowAction {
-  return { id: action.id, label: action.label, kinds: [...action.kinds], activates: action.activates === true };
+  return {
+    id: action.id,
+    label: action.label,
+    kinds: [...action.kinds],
+    ...(action.activates === true ? { activates: true as const } : {}),
+  };
 }
 
 function walkScope(scope: NonNullable<ProviderCapabilities["agentWalkScope"]>): AgentWalkScope {

@@ -411,7 +411,10 @@ export function AuditPage() {
     <div className="space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
         <Select value={typeFilter} onValueChange={handleTypeChange}>
-          <SelectTrigger aria-label="Event type" className="w-[170px] h-8 text-xs bg-panel border-hairline-strong">
+          <SelectTrigger
+            aria-label="Event type"
+            className="w-[170px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
+          >
             <SelectValue placeholder="Type" />
           </SelectTrigger>
           <SelectContent>
@@ -424,7 +427,10 @@ export function AuditPage() {
           </SelectContent>
         </Select>
         <Select value={resultFilter} onValueChange={setResultFilter}>
-          <SelectTrigger aria-label="Result" className="w-[120px] h-8 text-xs bg-panel border-hairline-strong">
+          <SelectTrigger
+            aria-label="Result"
+            className="w-[120px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
+          >
             <SelectValue placeholder="Result" />
           </SelectTrigger>
           <SelectContent>
@@ -434,7 +440,10 @@ export function AuditPage() {
           </SelectContent>
         </Select>
         <Select value={actionFilter} onValueChange={setActionFilter}>
-          <SelectTrigger aria-label="Action" className="w-[170px] h-8 text-xs bg-panel border-hairline-strong">
+          <SelectTrigger
+            aria-label="Action"
+            className="w-[170px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
+          >
             <SelectValue placeholder="Action" />
           </SelectTrigger>
           <SelectContent>
@@ -451,42 +460,42 @@ export function AuditPage() {
           aria-label="Search action, target, connection or statement"
           value={searchQuery}
           onChange={(event) => setSearchQuery(event.target.value)}
-          className="w-[180px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[180px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Input
           placeholder="User..."
           aria-label="Filter by user"
           value={userQuery}
           onChange={(event) => setUserQuery(event.target.value)}
-          className="w-[120px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[120px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Input
           placeholder="IP..."
           aria-label="Filter by IP"
           value={ipQuery}
           onChange={(event) => setIpQuery(event.target.value)}
-          className="w-[120px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[120px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Input
           placeholder="Connection type..."
           aria-label="Filter by connection type"
           value={engineQuery}
           onChange={(event) => setEngineQuery(event.target.value)}
-          className="w-[140px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[140px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Input
           type="datetime-local"
           aria-label="From"
           value={fromValue}
           onChange={(event) => setFromValue(event.target.value)}
-          className="w-[190px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[190px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Input
           type="datetime-local"
           aria-label="To"
           value={toValue}
           onChange={(event) => setToValue(event.target.value)}
-          className="w-[190px] h-8 text-xs bg-panel border-hairline-strong"
+          className="w-[190px] h-8 text-xs bg-panel dark:bg-panel border-hairline-strong"
         />
         <Button
           variant="ghost"

@@ -30,73 +30,15 @@
  *   matters is the one that keeps a result affordable in tokens; the editor's
  *   own paging limits are irrelevant here. The caps refuse rather than truncate
  *   (the providers throw on an over-budget result, and on the read-only statement
- *   path, the model's statements, the composed catalog, plan and profile reads and
- *   the hand-over, `runReadOnlyPage` refuses one again in core, as `runAgentReading` does for a
+ *   path, the model's statements and the composed catalog, plan and profile reads,
+ *   `runReadOnlyPage` refuses one again in core, as `runAgentReading` does for a
  *   provider package's curated reading), which is what lets a caller trust that a delivered result is complete.
  */
 
 import type { ExecutionBudget } from "@/lib/db/operations/budgets";
 import type { ExecutionPolicy } from "@/lib/db/operations/policy";
-import type { ReadOnlyStatementBudget } from "@/lib/db/types";
-import { DEFAULT_QUERY_LIMIT } from "@/lib/db/utils/query-limiter";
+import { CATALOG_READ_MAX_BYTES, CATALOG_READ_MAX_ROWS } from "@/lib/db/inventory-bounds";
 import type { AgentRunWorkflowType } from "./types";
-
-/**
- * The largest `statementTimeoutMs` the read-only path admits, which is how "no time
- * limit" is spelled.
- *
- * The checkbox promises a replay with no statement timeout, and the plumbing cannot
- * express an absent one: `assertReadOnlyBudget` requires every field to be a positive
- * integer, and it must, because an engine's read-only session interpolates this value into
- * `SET LOCAL statement_timeout = N` (SET takes no bind parameters), so anything that
- * is not an integer would be text reaching a statement. Weakening that check to admit
- * `undefined` or `0` would trade a real guard for a cosmetic one.
- *
- * So the timeout is an explicit ceiling instead: 2 147 483 647 ms - that engine's own
- * 32-bit limit for the setting, and the same figure the check tops out at - which is
- * a little over 24 days. Nothing a user waits for reaches it, so the promise holds in
- * practice; what does not hold is the word "no", and that is stated here rather than
- * implied. On an embedded engine's in-process sessions the field is a post-execution reading rather than a
- * preemption (the driver has no interrupt to call), so at this value it never refuses either.
- */
-const HANDOVER_STATEMENT_TIMEOUT_MS = 2_147_483_647;
-
-/**
- * What ONE replayed statement may spend.
- *
- * - **Rows: the editor's own default**, imported rather than restated, because the
- *   number the checkbox names and the number the server enforces have to be one
- *   value. It refuses rather than truncates, like every other read on this path
- *   (the "Handing the answer to the editor (auto-execute)" section of `docs/AGENT.md`
- *   says why no `LIMIT` is injected, and a server-side truncation would
- *   be the same lie with a different author). Condition 1 of the gate has already
- *   established that this statement
- *   returned 200 rows or fewer on the agent's own path, so the headroom to 500 is
- *   real rather than nominal.
- * - **Time: no limit, spelled as the ceiling above.**
- * - **Bytes: 64 MiB.** The editor answers a page of at most the host's page bound,
- *   32 MiB (`PAGE_MAX_BYTES` of the provider SDK), and cuts a larger page short. A cap
- *   at or below that bound would make the replay refuse where the editor answers, a
- *   bound the checkbox never mentioned. This one is twice that bound, far above what
- *   500 rows of a rendered result weigh, and still finite, so a single pathological
- *   value cannot be serialized into a JSON response unbounded.
- */
-export const AGENT_HANDOVER_BUDGET: ReadOnlyStatementBudget = Object.freeze({
-  statementTimeoutMs: HANDOVER_STATEMENT_TIMEOUT_MS,
-  maxResultRows: DEFAULT_QUERY_LIMIT,
-  maxResultBytes: 67_108_864,
-});
-
-/**
- * The billed reads ONE replay may spend, on an engine that bills every read (`RunReadAllowance` in
- * `src/lib/db/read-allowance.ts`).
- *
- * The replay is the editor's action after the run, not a step of it, so it does not draw on the run's allowance: each
- * request is handed one of its own beside the frozen caps above, which never carry one, so no two replays share it.
- * Twice the row cap, as an MCP call's is: one statement, a full result and the row past it that shows there is more,
- * with room for what the engine bills beyond the rows it returns.
- */
-export const AGENT_HANDOVER_READ_ALLOWANCE = 2 * DEFAULT_QUERY_LIMIT;
 
 /**
  * Everything one workflow's run is bounded by, in one reviewable row.
@@ -220,20 +162,24 @@ function workflowBudget(input: {
  * per-workflow record whose values are frozen constants, because the alternatives were
  * refused for reasons that do not expire. A per-run choice would make `version` a lie —
  * a request-chosen ceiling cannot be traced to a constant. And an environment-configured
- * ceiling would have to cross to the browser through a route or the rail's meter would
+ * ceiling would have to cross to the browser through a route or the panel's meter would
  * state a number the server is not enforcing, since this module is statically imported
  * into the browser bundle. If a knob is wanted later, the right shape is another named
  * row with its own `version`, not a variable.
  *
  * The reasoning behind each row, in the order the rows are written:
  *
- * - **`investigation` and `query-optimization`, 36 turns / 30 statements / 450 s /
- *   90 s.** These two were 16 / 20 / 300 s / 60 s, chosen when 16 was a backstop "well
- *   above the number of turns a real investigation takes". §1.3 of the design shows
- *   why the pair had to move together: at 300 s the turn ceiling bound every run
- *   whatever it was set to, so a wider turn ceiling alone would only have changed the
- *   word in the ledger. 450 s − 90 s of database time is 360 s of model time, which is
- *   36 turns at the slow end of the latency this workload has been seen at.
+ * - **`investigation`, 60 / 45 / 900 s / 180 s.** The row of every question asked with the permission `read-data`
+ *   (#3890), which stands in place of the four workflows that read data. So it holds the widest of what they had: the
+ *   turns and the two clocks of `data-analysis` and the statements of `database-assessment`, whose rows say below why.
+ *   It was the row below until then, and `.2` names the change.
+ * - **`query-optimization`, 36 turns / 30 statements / 450 s / 90 s.** It was 16 / 20 /
+ *   300 s / 60 s, chosen when 16 was a backstop "well above the number of turns a real
+ *   investigation takes". §1.3 of the design shows why the pair had to move together: at
+ *   300 s the turn ceiling bound every run whatever it was set to, so a wider turn ceiling
+ *   alone would only have changed the word in the ledger. 450 s − 90 s of database time is
+ *   360 s of model time, which is 36 turns at the slow end of the latency this workload
+ *   has been seen at.
  * - **`database-assessment`, 48 / 45 / 630 s / 135 s.** It profiles many tables, so it
  *   spends many statements on small results; the statement ceiling is what binds it and
  *   the wall clock follows from the turns those statements need.
@@ -299,10 +245,11 @@ function workflowBudget(input: {
 export const AGENT_WORKFLOW_BUDGETS: Readonly<Record<AgentRunWorkflowType, AgentWorkflowBudget>> = Object.freeze({
   investigation: workflowBudget({
     workflowType: "investigation",
-    maxModelTurns: 36,
-    maxStatementsPerRun: 30,
-    runDeadlineMs: 450_000,
-    maxTotalRunMs: 90_000,
+    policyRevision: 2,
+    maxModelTurns: 60,
+    maxStatementsPerRun: 45,
+    runDeadlineMs: 900_000,
+    maxTotalRunMs: 180_000,
   }),
   "query-optimization": workflowBudget({
     workflowType: "query-optimization",
@@ -334,6 +281,37 @@ export const AGENT_WORKFLOW_BUDGETS: Readonly<Record<AgentRunWorkflowType, Agent
     maxTotalRunMs: 180_000,
   }),
 } satisfies Record<AgentRunWorkflowType, AgentWorkflowBudget>);
+
+/** The most rows and bytes of one answer that goes to the server and to no prompt. */
+export interface AgentResultLimits {
+  readonly maxRows: number;
+  readonly maxBytes: number;
+}
+
+/** The limits of one catalog read of a run's grounding, and of all the reads together that share them. */
+export const CATALOG_READ_LIMITS: AgentResultLimits = Object.freeze({
+  maxRows: CATALOG_READ_MAX_ROWS,
+  maxBytes: CATALOG_READ_MAX_BYTES,
+});
+
+/**
+ * `policy`, a workflow's own, as the server's catalog reads of a run's grounding are held to it: the same risk class,
+ * roles, statement budget, database time, statement timeout and concurrency, with `limits` in place of the 200 rows and
+ * 256 KiB, which bound an answer the model reads.
+ *
+ * Named `{version}.catalog`, so a recorded refusal still leads to the numbers that caused it.
+ */
+export function catalogReadPolicy(policy: ExecutionPolicy, limits: AgentResultLimits): ExecutionPolicy {
+  return Object.freeze({
+    ...policy,
+    version: `${policy.version}.catalog`,
+    budgets: Object.freeze({
+      ...policy.budgets,
+      maxResultRows: limits.maxRows,
+      maxResultBytes: limits.maxBytes,
+    }),
+  });
+}
 
 /**
  * The most billed reads one run may spend, across all its drives, on an engine that bills every read (`RunReadAllowance` in
@@ -482,11 +460,11 @@ export const AGENT_MAX_REPAIR_ATTEMPTS = 3;
  * The longest objective a run may be started on.
  *
  * Here rather than at either end of the wire, because it used to be written twice —
- * once in the start route and once in the rail, kept in step by a COMMENT saying one
+ * once in the start route and once in the panel, kept in step by a COMMENT saying one
  * mirrored the other. That held only while the box a user types into was the sole way
  * an objective could be set. #331 T1 added a second way, a shortcut that fills the
- * rail programmatically, and review found what two constants and a comment cannot
- * catch: a prefill longer than this bypassed the textarea's `maxLength`, so the rail
+ * panel programmatically, and review found what two constants and a comment cannot
+ * catch: a prefill longer than this bypassed the textarea's `maxLength`, so the panel
  * accepted a state its own UI forbids and the route then refused the run the user
  * pressed Start on. The statement an editor shortcut prefills is exactly the kind of
  * text that reaches this length.
@@ -498,43 +476,23 @@ export const AGENT_MAX_REPAIR_ATTEMPTS = 3;
 export const AGENT_MAX_OBJECTIVE_LENGTH = 4000;
 
 /**
- * The whole budget for the conversation block a run is handed.
+ * One earlier question, as the header of a later run names it.
  *
- * It bounds two things at once, which is why it is one number: what continuing a
- * conversation costs a run in context, and how large a ledger header may grow,
- * since the derived block is persisted on it.
- *
- * The same order of magnitude as one objective, deliberately: the account of every
- * step before this run should not outweigh the question this run was asked.
- *
- * An operator who has MEASURED their model may size it per model through
- * `AGENT_MODEL_TUNING_PATH`. Nothing measured ships for it — no entry in
- * `measured-profiles.json` names it, because nobody has measured one — so this
- * compiled default drives every model until somebody does.
- */
-export const AGENT_THREAD_CONTEXT_MAX_CHARS = 4000;
-
-/**
- * One carried objective, as the conversation's spine records it.
- *
- * Capped because the spine is copied onto every header after it, while the full
+ * Capped because the list is copied onto every header after it, while the full
  * text stays on the run that owns it and is one read away.
  */
 export const AGENT_THREAD_STEP_OBJECTIVE_MAX_CHARS = 200;
 
 /**
- * How many steps a conversation carries before the OLDEST are dropped.
- *
- * Oldest rather than newest because a pronoun reaches for recent ground; and the
- * drop is stated in the derived text rather than performed silently, since a model
- * that half-read a conversation must not be confident about the half it has.
+ * How many earlier questions a header names before the OLDEST are dropped. The header counts what it dropped
+ * (`droppedSteps`), and the model is told of older questions through the headers of the runs it does name.
  */
 export const AGENT_THREAD_MAX_STEPS = 20;
 
 /**
- * How many finished conversations the run history retains, per user.
+ * How many conversations the run history lists, per user.
  *
- * The history index is append-only — one entry per finished run — so this is a READ
+ * The history index is append-only, with one entry when a run opens and one when it ends, so this is a READ
  * bound, not a write bound: `foldHistoryEntries` keeps the newest conversations up
  * to this count and drops older ones from the listing. Nothing is deleted from the
  * index stream, because deleting from an append-only ledger would be a second kind

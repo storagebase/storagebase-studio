@@ -70,7 +70,6 @@ describe("repoPath and inputPackage", () => {
 
 describe("hostViolations", () => {
   const offending = [
-    "../src/lib/db/providers/embedded/libredb.ts",
     "../src/lib/db/factory.ts",
     "../src/lib/db/engine-catalog/catalog.generated.ts",
     "../src/lib/db/engine-catalog/connection-flags.generated.ts",
@@ -132,6 +131,7 @@ describe("hostViolations", () => {
       "the host never bundles connection-secrets; it splits secrets through src/lib/storage/secret-fields.ts",
     ],
     ["src/lib/config/auth-env.ts", "the host never bundles the server's auth environment"],
+    ["src/lib/settings/values.ts", "the host never bundles the stored settings"],
   ];
   for (const [path, rule] of serverOnly) {
     it(`refuses ${path}, which the child may bundle`, () => {
@@ -256,7 +256,7 @@ describe("childViolations", () => {
   it("ignores what an input lists as external but no output leaves external: an elided type import, esbuild's runtime", () => {
     const elided = {
       inputs: {
-        "../src/lib/db/providers/document/mongodb/agent-read.ts": {
+        "../src/lib/db/planted/agent-read.ts": {
           bytes: 1,
           imports: [
             { path: "mongodb", kind: "import-statement", external: true },
@@ -427,17 +427,6 @@ describe("webviewViolations", () => {
     assert.deepEqual(webviewViolations(webview(inputs), wd), [
       "src/lib/db/engine-catalog/catalog.generated.ts: the webview never bundles the engine catalog",
       "src/lib/db/engine-catalog/sql-text.generated.ts: the webview never bundles the engine catalog",
-    ]);
-  });
-
-  it("refuses any input under src/lib/db/providers, a grammar row's included", () => {
-    const inputs = [
-      "../src/lib/db/providers/embedded/libredb-editor-syntax.ts",
-      "../src/lib/db/providers/embedded/libredb.ts",
-    ];
-    assert.deepEqual(webviewViolations(webview(inputs), wd), [
-      "src/lib/db/providers/embedded/libredb-editor-syntax.ts: the webview never bundles a provider",
-      "src/lib/db/providers/embedded/libredb.ts: the webview never bundles a provider",
     ]);
   });
 
